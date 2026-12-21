@@ -8,7 +8,7 @@
 
 use crate::records::{self, DAY_MS, SmoGps};
 use crate::{Engine, Result};
-use model::{CarId, Input, Sample, Stream};
+use model::{CarId, Input, Sample};
 use std::collections::BTreeMap;
 
 /// The values of a position: a Now takes them all from one input.
@@ -58,7 +58,7 @@ pub(crate) fn newest_api_fix(e: &Engine, car: CarId) -> Result<Option<(Sample, I
     for input in Input::apis() {
         let Some(last) = meta.api_times(input).0 else { continue };
         for back in [3_600_000, 2 * DAY_MS] {
-            let points = db.read_points::<Sample>(car, Stream::from(input), last.saturating_sub(back), last + 1)?;
+            let points = e.input_points(car, input, last.saturating_sub(back), last + 1)?;
             if let Some(f) = newest_fix_in(&points, input) {
                 best = newest(best, Some(f));
                 break;

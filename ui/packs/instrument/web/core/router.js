@@ -39,11 +39,18 @@ import { fieldIdsFromStart } from './form.js';
 import { closeDialogs } from './dialog.js';
 import { getMe, getPrefs, isAdmin } from './prefs.js';
 import { holdSnap } from './snap.js';
-import { watchLinks, warmModules, prefetchApi, pageSheet, pageSheetsOff, setStale, signedInHint } from '../shared/prefetch.js';
+import { watchLinks, warmModules, prefetchApi, pageSheet, pageSheetsOff, setStale, signedInHint, pageParts, preloadModules } from '../shared/prefetch.js';
 
 const BARE = new Set(['sign-in', 'setup', 'two-step-setup']);
-// the main sections: their modules load when the browser is idle after the first page
-const MAIN = ['car', 'drives', 'drive', 'charges', 'battery', 'statistics', 'timeline', 'fleet'];
+// the main sections: their modules load when the browser is idle after the first page; then the other pages opened
+// most
+const MAIN = ['car', 'drives', 'drive', 'charges', 'battery', 'statistics', 'timeline', 'fleet', 'thermal', 'logbook', 'settings-display'];
+// the light display face (41 KB) is drawn with on these pages alone (their style sheets; fonts.test.js looks): it loads
+// as one of them is opened, before its text is laid out. On idle its file is only fetched (see idleFiles): a face that
+// loads runs the whole-pixel snap over the page on screen
+const LIGHT = new Set(['car', 'battery', 'fleet']);
+let lightAsked = false;
+const loadLight = () => { lightAsked = true; globalThis.document?.fonts?.load?.('300 1em "SM Inter Display"').catch(() => {}); };
 // pages that may show kept answers at once (marked stale until checked): not forms
 // (kept answers first are on again: the first draw is built off screen and a page drawn again from the fresh answers
 // is swapped in at once, and the jump check, ui/tools/jumps.js, passes with them)
@@ -51,10 +58,27 @@ const takesStale = (id) => !BARE.has(id) && !/^(settings-|import$)/.test(id);
 const pageModule = (id) => import(`../pages/${id}.js`);
 const pageSheetHref = (id) => new URL(`../pages/${id}.css`, import.meta.url).href;
 // a page's module, with its style sheet asked for beside it, not after it (every page has one; it stays off until the
-// page is mounted, see pageCss())
+// page is mounted, see pageCss()), and so are the chunks it imports, where the server names them (pageParts)
+const parts = pageParts();
+const opened = new Set(); // the pages whose files were asked for
 function pageFiles(id) {
+  opened.add(id);
   pageSheet(id, pageSheetHref(id), { on: false });
+  if (parts.has(id)) preloadModules(parts.get(id).map((p) => new URL(`../${p}`, import.meta.url).href));
   return pageModule(id);
+}
+// Files only fetched on idle, after the main sections, so that the browser (or the service worker) has them: nothing of
+// them is compiled or run for a page most visits never open. The light face, where no page asked for it, and for an
+// admin Integrations (its connections' settings make it the largest page), without the chunks the pages before brought
+const fetchFile = (path) => fetch(new URL(`../${path}`, import.meta.url), { priority: 'low' }).then((r) => r.arrayBuffer());
+function idleFiles() {
+  const big = 'settings-integrations';
+  const files = () => {
+    if (opened.has(big)) return null;
+    const have = new Set([...opened].flatMap((id) => parts.get(id) || []));
+    return Promise.all([`pages/${big}.js`, `pages/${big}.css`, ...(parts.get(big) || []).filter((p) => !have.has(p))].map(fetchFile));
+  };
+  return [() => (lightAsked ? null : fetchFile('fonts/interdisplay-light.woff2')), ...(isAdmin() ? [files] : [])];
 }
 const left = new Map();  // address -> where the window was scrolled on that page, for Back / Forward
 let popped = false;      // the address change under way is Back / Forward
@@ -433,7 +457,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   if (wall) s = { ...s, car: null, period: null };
   // (the clean-up of what was there is handed to the stage alone: this page's own functions must not hold it)
   let finishOld = both(dropStage(live), unmountCurrent(live));
-  if (!live) { unready(); setStale(false); forgetSorts(); }
+  if (!live) { unready(); setStale(false); forgetSorts(); if (LIGHT.has(s.page)) loadLight(); }
   // the page builds itself again for its own address (Places' list and its editor): the control that had the
   // focus goes away with the old drawing (or lost it already, a Save button disabled while its request ran), and
   // the focus must not be left on <body>: the page gets it, as on a move to another page
@@ -635,7 +659,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
       if (!alive()) return;
       tracker?.close();
       if (!BARE.has(id)) signedInHint(true);
-      if (!warmedMain) { warmedMain = true; warmModules(MAIN.map((m) => () => pageFiles(m))); }
+      if (!warmedMain) { warmedMain = true; warmModules([...MAIN.map((m) => () => pageFiles(m)), ...idleFiles()]); }
       firstReadyDone();
       shownOnce = true;
       askedRefresh();

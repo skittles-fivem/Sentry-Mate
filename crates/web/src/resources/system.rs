@@ -1316,7 +1316,7 @@ async fn system_storage(State(app): State<AppState>, v: Viewer, p: Params) -> Ap
 }
 
 /// `/system/storage/detail`: what the data folder takes by category (one walk over it), the disk's free space, and
-/// compaction as it is now. For the Storage panel of Settings: Server and access.
+/// compaction and the trimming of old CAN logs as they are now. For the Storage panel of Settings: Server and access.
 async fn storage_detail(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<Json<Value>> {
     v.every_car(STORAGE_EVERY_CAR)?;
     p.wants_csv()?;
@@ -1331,6 +1331,7 @@ async fn storage_detail(State(app): State<AppState>, v: Viewer, p: Params) -> Ap
                 "categories": categories,
                 "free_bytes": free,
                 "compaction": e.compaction(),
+                "can_trim": e.can_trim(),
             }))
         })
         .await?;

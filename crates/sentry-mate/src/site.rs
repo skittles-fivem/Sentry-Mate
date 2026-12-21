@@ -103,6 +103,8 @@ impl EngineRun {
             engine.warm(None);
             // what is no longer written is packed when the server is idle (docs/plans/storage.md)
             engine.compact_automatically();
+            // old CAN logs trimmed to the messages known, once an admin turned that on
+            engine.trim_automatically();
             // `sentry-mate gps-layout` beside the server asks for its fit through the data folder
             rt.spawn(engine::gps_fit::watch_requests(engine.clone(), data.to_path_buf(), v));
         }
@@ -358,8 +360,14 @@ pub fn web_state(
     logs: Option<(Arc<ingest::AppLogs>, Arc<ingest::Links>, Arc<ingest::pi_logs::PiLogs>)>,
 ) -> Result<web::AppState, Fail> {
     let audit = Arc::new(accounts::Audit::open(data.join("audit"), v.clone(), accounts::system_clock())?);
+    audit.on_damage(|d| {
+        tracing::error!("the audit log's file {} is damaged: {}; it is kept as it is", d.file, d.why);
+    });
     let options = accounts::Options { hashing, ..accounts::Options::default() };
     let acc = Arc::new(accounts::Accounts::open(data.join("accounts"), v.clone(), audit.clone(), options)?);
+    for said in acc.mended() {
+        tracing::warn!("{said}");
+    }
     // the Tesla API input: builds nothing that talks to the network (the start starts its pollers, none without an
     // account)
     let events = web::Events::new();
@@ -445,6 +453,8 @@ pub fn web_state(
     // the car's Live inputs list an API input only while its integration is set up for the car (not removed, paused
     // or unmatched): the engine reads that from these services from now on
     engine.set_inputs_set_up(web::resources::fleet::inputs_set_up(&app));
+    // and nothing of an old CAN log is removed while one of these moves, exports or imports data
+    engine.set_trim_blocker(web::moving::trim_blocker(&app));
     // an export file a stop left is taken up (or removed, when it expired meanwhile); nothing writes after a move away
     if !web::moving::data_moved(&app) {
         web::moving::recover(&app);

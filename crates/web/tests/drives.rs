@@ -241,6 +241,19 @@ async fn drives_list_detail_track_and_stats() {
     assert_eq!(code(&mut admin, &format!("{base}/123")).await, (404, Some("no_such_drive".into())));
     assert_eq!(code(&mut admin, &format!("{base}/abc")).await, (404, Some("no_such_drive".into())));
 
+    // its charts, asked for by its id: the series of its own span, to a second past its end
+    let series = format!("/api/v1/cars/{car}/series?fields=speed_kph,soc_pct&max_points=3600");
+    let (t0, t1) = (d["start_ms"].as_u64().unwrap(), d["end_ms"].as_u64().unwrap());
+    let by_id = ok(&mut admin, &format!("{series}&drive={id}")).await;
+    assert!(!by_id["t_ms"].as_array().unwrap().is_empty(), "{by_id}");
+    assert_eq!(by_id, ok(&mut admin, &format!("{series}&from_ms={t0}&to_ms={}", t1 + 1000)).await);
+    for bad in ["123", "abc"] {
+        let r = code(&mut admin, &format!("{series}&drive={bad}")).await;
+        assert_eq!(r, (404, Some("no_such_drive".into())), "{bad}");
+    }
+    let r = code(&mut admin, &format!("{series}&drive={id}&from_ms={t0}")).await;
+    assert_eq!(r, (400, Some("bad_input".into())), "one or the other");
+
     // the track: GeoJSON with aligned arrays, simplified to fewer points; GPX; both as files
     let r = admin.get(&format!("{base}/{id}/track?extensions=speed,soc")).await;
     assert_eq!(r.status, 200, "{}", r.text());
@@ -295,6 +308,10 @@ async fn drives_list_detail_track_and_stats() {
     assert_eq!(code(&mut watch, "/api/v1/cars/c999/drives").await, (404, Some("no_such_car".into())));
     assert_eq!(code(&mut watch, &format!("/api/v1/cars/{other}/drive-stats")).await.0, 404);
     assert_eq!(code(&mut watch, &format!("/api/v1/cars/{other}/trip")).await.0, 404);
+    assert_eq!(
+        code(&mut watch, &format!("/api/v1/cars/{other}/series?drive={id}")).await,
+        (404, Some("no_such_car".into()))
+    );
     assert_eq!(ok(&mut watch, &format!("{base}?limit=500")).await["summary"], all["summary"]);
     assert_eq!(watch.get(&format!("{base}/{id}/track?format=gpx")).await.status, 200, "read access is export");
 }

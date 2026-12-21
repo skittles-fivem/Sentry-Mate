@@ -4,7 +4,7 @@
 //
 // The server sends what changes on the live stream (docs/ui-api.md, "Events"):
 //   job          { kind, id, status }   a job's progress, `status` exactly as its status endpoint gives it:
-//                                       full_rebuild, compaction, export, missing_scan, import, invoices (admins)
+//                                       full_rebuild, compaction, can_trim, export, missing_scan, import, invoices (admins)
 //   health       { car, health }        a car's /cars/{car}/health
 //   connections  the /integrations/overview body (admins)
 //   storage      the /system/storage body plus `compaction` (admins)

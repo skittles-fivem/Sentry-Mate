@@ -1691,6 +1691,7 @@ BO_ 644 ID284UIvehicleModes: 5 VehicleBus
  SG_ UIcarWashModeRequest284 : 32|1@1+ (1,0) [0|0] ""  Receiver
  SG_ UIvaletMode284 : 33|1@1+ (1,0) [0|0] ""  Receiver
  SG_ UIsentryMode284 : 5|1@1+ (1,0) [0|0] ""  Receiver
+ SG_ UIserviceModePlus284 : 36|1@1+ (1,0) [0|0] ""  Receiver
 
 BO_ 545 ID221VCFRONT_LVPowerState: 8 VehicleBus
  SG_ VCFRONT_LVPowerStateIndex M : 0|5@1+ (1,0) [0|1] ""  Receiver

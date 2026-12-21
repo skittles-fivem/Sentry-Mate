@@ -13,9 +13,13 @@
 //!     JSON, so together they take a fraction of their size)
 //! ```
 //!
+//! A log trimmed since it was uploaded is in the pack as the store keeps it, with its note in front
+//! (`crate::trimmed`): the format is the same, and "as uploaded" is then "as stored".
+//!
 //! An entry's offset counts from the start of its area (the logs area, or the sidecars' bytes once unpacked). Its
 //! SHA-256 is of the bytes as uploaded; reading an entry checks it.
 
+use crate::trimmed::{self, TrimNote};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::sync::Arc;
@@ -38,6 +42,17 @@ pub(crate) struct Entry {
     /// SHA-256 of the bytes as uploaded.
     pub(crate) sha: [u8; 32],
     offset: u64,
+    /// A trimmed log's note, read from the start of its bytes when the pack is opened (the index does not hold it:
+    /// `len` and `sha` are those of the bytes as they are in the pack).
+    pub(crate) trimmed: Option<Arc<TrimNote>>,
+}
+
+/// The note of a log's bytes in a pack, if it is a trimmed one. (One whose note doesn't read is told when it is read.)
+fn note_of(sidecar: bool, bytes: &[u8]) -> Option<Arc<TrimNote>> {
+    if sidecar {
+        return None;
+    }
+    trimmed::note_of(bytes).ok().flatten().map(|(n, _)| Arc::new(n))
 }
 
 impl Entry {
@@ -120,6 +135,7 @@ pub(crate) fn build(mut files: Vec<(String, Zeroizing<Vec<u8>>)>) -> std::io::Re
             len: bytes.len() as u64,
             sha: Sha256::digest(bytes.as_slice()).into(),
             offset: *area,
+            trimmed: note_of(n.sidecar, bytes),
         });
         *area += bytes.len() as u64;
     }
@@ -196,7 +212,7 @@ impl Pack {
             if offset.checked_add(len).is_none_or(|end| end > area) {
                 return Err(bad("an entry reaches past its area"));
             }
-            entries.push(Entry { name, sidecar, len, sha, offset });
+            entries.push(Entry { name, sidecar, len, sha, offset, trimmed: None });
         }
         let logs_at = plain.len() - c.0.len();
         if c.0.len() as u64 != logs_len + packed_len {
@@ -212,6 +228,11 @@ impl Pack {
         }
         if sides.len() as u64 != sides_len {
             return Err(bad("its sidecars unpack to another size"));
+        }
+        // (in range: every entry was checked against its area above)
+        for e in entries.iter_mut().filter(|e| !e.sidecar) {
+            let at = logs_at + e.offset as usize;
+            e.trimmed = note_of(false, &plain[at..at + e.len as usize]);
         }
         Ok(Pack { index: entries.into(), plain, logs_at, sides })
     }

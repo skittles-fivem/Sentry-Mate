@@ -562,6 +562,36 @@ async fn notices_say_what_the_files_say() {
     );
 }
 
+/// Damaged files kept of the accounts and the audit log are told to an admin who sees every car, while they are there;
+/// the audit log still answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damaged_files_of_the_accounts_and_the_audit_log_are_told() {
+    let s = TestServer::start_with(|b| b.cars(Arc::new(web::FixedCars([1, 2].into_iter().collect())))).await;
+    let mut admin = s.admin().await;
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    let mut watch = s.watch(&mut admin, &[1]).await;
+    let data = s.dir.path().join("data");
+    std::fs::write(data.join("accounts/sessions.journal.damaged-1700000000000"), "made up").unwrap();
+    std::fs::write(data.join("audit/2020-01.0001.log"), "made up, and long enough for a header").unwrap();
+    let r = admin.get("/api/v1/notices").await.json();
+    let of = |code: &str| r["items"].as_array().unwrap().iter().find(|n| n["code"] == code).cloned().unwrap();
+    let (kept, audit) = (of("accounts_damaged"), of("audit_damaged"));
+    assert_eq!((kept["level"].clone(), kept["since_ms"].clone()), (json!("warning"), json!(1_700_000_000_000u64)));
+    assert_eq!(kept["detail"]["files"][0]["file"], "accounts/sessions.journal.damaged-1700000000000");
+    assert_eq!(audit["level"], "error");
+    assert_eq!(audit["detail"]["files"][0]["file"], "audit/2020-01.0001.log");
+    for c in [&mut some, &mut watch] {
+        let text = c.get("/api/v1/notices").await.text();
+        assert!(!text.contains("accounts_damaged") && !text.contains("audit_damaged"), "{text}");
+    }
+    let log = admin.get("/api/v1/audit?limit=500").await;
+    assert_eq!(log.status, 200, "{}", log.text());
+    assert!(!log.json()["items"].as_array().unwrap().is_empty());
+    std::fs::remove_file(data.join("accounts/sessions.journal.damaged-1700000000000")).unwrap();
+    std::fs::remove_file(data.join("audit/2020-01.0001.log")).unwrap();
+    assert!(!admin.get("/api/v1/notices").await.text().contains("_damaged"));
+}
+
 /// Where the vault's keys lie is told to an admin who sees every car alone: not to a watch account, nor to an admin of
 /// some cars.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

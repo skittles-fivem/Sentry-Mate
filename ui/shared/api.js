@@ -241,6 +241,13 @@ export function createClient(options = {}) {
     return localNow() - e.at <= EARLY_MS && Object.keys(headers).length === 1 && headers.Accept === 'application/json' ? e : null;
   }
   function dropEarly() { for (const k of Object.keys(early)) delete early[k]; }
+  // Whether those reads showed a slow network already (none answered within STALE_GRACE_MS): the first page's own reads
+  // then need not wait that long to find it out again.
+  const sent = Object.values(early);
+  function earlySlow() {
+    const t = localNow(), late = (e) => (e.got || t) - e.at > STALE_GRACE_MS;
+    return sent.length > 0 && sent.every((e) => t - e.at <= EARLY_MS && late(e));
+  }
   // Reads that decode stored logs take turns on the server: at most 4 per account running or waiting, one
   // more is 429 at once (docs/ui-api.md, "Answers that decode stored logs take turns"). A page that asks for
   // several at once (a chart per car) sends at most heavyMax of them, so two open pages fit.
@@ -742,8 +749,8 @@ export function createClient(options = {}) {
     const call = (f, a) => { try { f?.(a); } catch (e) { console.error(e); } };
     return {
       worker,
-      // what grace() found of the network: an answer came in time, or none did
-      quick: false, slow: false,
+      // what grace() found of the network: an answer came in time, or none did (the reads boot.js sent may have said so)
+      quick: false, slow: worker && earlySlow(),
       get open() { return open && !done; },
       get stale() { return pending > 0; },
       watch(p) {

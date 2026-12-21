@@ -18,7 +18,7 @@ import * as state from '../shared/state.js';
 import { h, replace, cssVar, steady, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { format, convert, toMetric, unitLabel, getUnits } from '../shared/units.js';
-import { formatDateTime, formatDate } from '../shared/time.js';
+import { formatDateTime, formatDate, shapeTimes } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, csvButton, note, tag } from '../core/page.js';
@@ -510,7 +510,7 @@ export async function mount(ctx) {
       return b;
     });
     const at = h('span', { class: 'faint ef-readout' }, 'Point at the chart for the values at a time.');
-    const atBox = steady(at, ['Point at the chart for the values at a time.', ...ts.map((t, i) => `${formatDateTime(t, tz, { now: now() })}${st[i] && st[i] !== 'driving' && st[i] !== 'parked' && st[i] !== 'charging' ? ` · ${st[i]}` : ''}`)]);
+    const atBox = steady(at, ['Point at the chart for the values at a time.', ...shapeTimes(ts, tz, (i) => st[i]).map((i) => `${formatDateTime(ts[i], tz, { now: now() })}${st[i] && st[i] !== 'driving' && st[i] !== 'parked' && st[i] !== 'charging' ? ` · ${st[i]}` : ''}`)]);
     const tUnit = unitLabel('temperature');
     const bw = bucketWords(bms);
     const statsTbl = h('div', { class: 'tbl-scroll' }, h('table', { class: 'tbl tp-stats', 'aria-label': `Lines in the chart, from ${bw} averages: lowest, average, highest and last` },

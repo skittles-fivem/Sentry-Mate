@@ -32,6 +32,8 @@ const SPREADS: usize = 5;
 
 /// The messages the details are in; each has pages.
 pub(crate) const LV_IDS: [u32; 3] = [STATUS, SUMS, CELLS];
+/// The bus they are read on (as the DBC names it).
+pub(crate) const LV_BUS: &str = "VehicleBus";
 
 /// What a cell frame was judged: the cells, the imbalance (mV), the temperature and the target.
 #[derive(Debug, Clone, Copy, PartialEq)]

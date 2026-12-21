@@ -10,7 +10,8 @@
 //! `trusted_proxies` are the owner's reverse proxies in front of the web port ([`crate::server`]).
 //! A list by which the admin saving it would no longer count as at home, when the two-step rule would then shut them
 //! out, is refused (`409 two_step_first`). It decides who is at home, where less is asked (two-step sign-in, the
-//! password before a car is unlocked), so a change of it asks for the admin's password (and two-step code).
+//! password before a car is unlocked), so a change of it asks for the admin's password (and two-step code). So does
+//! turning on `can_trim`, or fewer days while it is on: what it removes from old CAN logs is gone for good.
 //!
 //! The frame follows the settings at once: [`apply`] sets the preference defaults ([`AppState::set_defaults`],
 //! which pushes a `prefs` event to every open stream when they change), the reverse proxies (every open stream ends
@@ -250,6 +251,46 @@ impl Default for FullRebuild {
     }
 }
 
+/// CAN logs older than `days` are trimmed to the messages Sentry Mate can identify ([`engine::trim`]): off until an
+/// admin who sees every car turns it on, since what is removed is gone for good.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CanTrim {
+    pub enabled: bool,
+    pub days: u64,
+}
+
+impl Default for CanTrim {
+    fn default() -> CanTrim {
+        CanTrim { enabled: false, days: engine::trim::MIN_DAYS }
+    }
+}
+
+impl CanTrim {
+    /// Whether going from `self` to `new` lets more be removed: turned on, or fewer days while on.
+    fn removes_more(&self, new: &CanTrim) -> bool {
+        new.enabled && (!self.enabled || new.days < self.days)
+    }
+
+    /// The audit entry of a change (`None`: nothing changed in what is done).
+    fn change_words(&self, new: &CanTrim) -> Option<(&'static str, String)> {
+        let on = |days: u64| format!("trimming CAN logs older than {days} days: what is removed is gone for good");
+        match (self.enabled, new.enabled) {
+            (false, true) => Some(("can-log-trim-on", format!("Turned on {}.", on(new.days)))),
+            (true, false) => {
+                Some(("can-log-trim-off", "Turned off trimming old CAN logs: what was trimmed stays trimmed.".into()))
+            }
+            (true, true) if self.days != new.days => {
+                Some(("can-log-trim-on", format!("Changed {} (it was {} days).", on(new.days), self.days)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The most days logs can be set to stay whole.
+pub const MAX_TRIM_DAYS: u64 = 3650;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Outbound {
@@ -284,6 +325,7 @@ pub struct ServerSettings {
     pub default_time_zone: Option<String>,
     pub import_gap_fill: ImportGapFill,
     pub full_rebuild: FullRebuild,
+    pub can_trim: CanTrim,
     pub version: u64,
 }
 
@@ -305,6 +347,7 @@ impl Default for ServerSettings {
             default_time_zone: None,
             import_gap_fill: ImportGapFill::default(),
             full_rebuild: FullRebuild::default(),
+            can_trim: CanTrim::default(),
             version: 1,
         }
     }
@@ -464,6 +507,7 @@ pub fn apply(app: &AppState, s: &ServerSettings) {
     if let Ok(e) = app.service::<Engine>() {
         e.set_import_gap_fill(s.import_gap_fill.enabled);
         e.set_full_rebuild_auto(s.full_rebuild.auto);
+        e.set_can_trim(s.can_trim.enabled, s.can_trim.days);
     }
 }
 
@@ -546,16 +590,19 @@ async fn read(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>> 
 }
 
 /// Why an admin of some cars may not change [`of_every_car`].
-const EVERY_CAR: &str = "Address lookup, map tiles, the proxy, the default time zone, import gap filling and automatic \
-     full rebuilds act on every car: only an admin who sees every car can change them.";
+const EVERY_CAR: &str = "Address lookup, map tiles, the proxy, the default time zone, import gap filling, automatic \
+     full rebuilds and trimming old CAN logs act on every car: only an admin who sees every car can change them.";
 
 /// The settings that send every car's places to an address of the admin's choice (the address lookup's, the tiles'),
 /// every car's requests to Tesla and TeslaFi through a host of their choice (the proxy, which sees when each is made
-/// and can cut them), or change every car's history (their addresses, their times, what an import fills, their
-/// rebuild).
-fn of_every_car(s: &ServerSettings) -> (&Geocode, &Tiles, &Outbound, &Option<String>, &ImportGapFill, &FullRebuild) {
-    (&s.geocode, &s.tiles, &s.outbound, &s.default_time_zone, &s.import_gap_fill, &s.full_rebuild)
+/// and can cut them), change every car's history (their addresses, their times, what an import fills, their
+/// rebuild), or remove part of every car's logs.
+fn of_every_car(s: &ServerSettings) -> OfEveryCar<'_> {
+    (&s.geocode, &s.tiles, &s.outbound, &s.default_time_zone, &s.import_gap_fill, &s.full_rebuild, &s.can_trim)
 }
+
+type OfEveryCar<'a> =
+    (&'a Geocode, &'a Tiles, &'a Outbound, &'a Option<String>, &'a ImportGapFill, &'a FullRebuild, &'a CanTrim);
 
 /// Why an admin of some cars may not change `trusted_proxies`: it decides who counts as at home for every account, as
 /// the two-step rule does.
@@ -612,14 +659,15 @@ async fn change(
     let e = app.service::<Engine>()?;
     // what is wrong with it first (no password is asked for a setting that can't be saved)
     let (e2, who, conn2, headers2, body2) = (e.clone(), v.clone(), conn, headers.clone(), body.clone());
-    let proxies = app
+    let ask = app
         .blocking(move |app| {
             let cur = load(&e2, &cert_names(app))?;
             let new = changed(app, &who, &cur, &body2, &conn2, &headers2)?;
-            Ok(cur.trusted_proxies != new.trusted_proxies)
+            // (who is at home is decided anew, or part of the logs goes for good)
+            Ok(cur.trusted_proxies != new.trusted_proxies || cur.can_trim.removes_more(&new.can_trim))
         })
         .await?;
-    if proxies {
+    if ask {
         super::mqtt_broker::reconfirm(&app, &v, &body, &headers).await?;
     }
     let who = v.clone();
@@ -666,12 +714,21 @@ async fn change(
             changed.push(k);
         }
     }
-    let summary = if changed.is_empty() {
-        "Saved the server settings unchanged.".to_string()
-    } else {
-        format!("Changed the server settings: {}.", changed.join(", "))
-    };
-    v.audit(&app, "settings-changed", Some(&target("settings", None, "server")), &summary).await?;
+    let trim = before.can_trim.change_words(&after.can_trim);
+    if let Some((action, summary)) = &trim {
+        v.audit(&app, action, Some(&target("settings", None, "server")), summary).await?;
+    } else if before.can_trim != after.can_trim {
+        changed.push("days old CAN logs stay whole");
+    }
+    // (a change of the trimming alone has its own entry)
+    if trim.is_none() || !changed.is_empty() {
+        let summary = if changed.is_empty() {
+            "Saved the server settings unchanged.".to_string()
+        } else {
+            format!("Changed the server settings: {}.", changed.join(", "))
+        };
+        v.audit(&app, "settings-changed", Some(&target("settings", None, "server")), &summary).await?;
+    }
     // the TeslaFi accounts with no zone of their own read their times in the new default from now on: each says so
     // as a change of its zone would (what a re-dating of the data read before starts from)
     if let (Some((was, is)), Ok(svc)) = (zone_moved, app.service::<super::teslafi::TeslafiService>()) {
@@ -844,6 +901,7 @@ fn patched(app: &AppState, v: &Viewer, cur: &ServerSettings, body: &JsonBody) ->
         "default_time_zone",
         "import_gap_fill",
         "full_rebuild",
+        "can_trim",
         "confirm_password",
         "code",
     ];
@@ -983,6 +1041,14 @@ fn patched(app: &AppState, v: &Viewer, cur: &ServerSettings, body: &JsonBody) ->
     {
         new.full_rebuild.auto = b;
     }
+    if let Some(m) = part(body, "can_trim", &["enabled", "days"], &mut bad) {
+        if let Some(b) = flag(m, "can_trim", "enabled", &mut bad) {
+            new.can_trim.enabled = b;
+        }
+        if let Some(n) = whole(m, "can_trim", "days", &mut bad) {
+            new.can_trim.days = n;
+        }
+    }
     if let Some(m) = part(body, "release_check", &["enabled"], &mut bad)
         && let Some(b) = flag(m, "release_check", "enabled", &mut bad)
     {
@@ -1102,6 +1168,9 @@ fn patched(app: &AppState, v: &Viewer, cur: &ServerSettings, body: &JsonBody) ->
             "outbound.proxy",
             "A proxy address such as http://proxy.lan:3128 (no name or password in it), or null.",
         );
+    }
+    if !(engine::trim::MIN_DAYS..=MAX_TRIM_DAYS).contains(&new.can_trim.days) {
+        rule.add("can_trim.days", &format!("Must be between {} and {MAX_TRIM_DAYS} days.", engine::trim::MIN_DAYS));
     }
     rule.invalid()?;
     Ok(new)

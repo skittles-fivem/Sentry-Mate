@@ -45,8 +45,10 @@ pub use import::{ExportFile, Import, Options, Opts, Outcome, Pending, Progress, 
 pub use plain::PlainSnapshot;
 
 /// The number of the formats the data folder's files are written in, said in an export's header and in a move's claim:
-/// data written with a higher number than a server's own is refused there before anything is used up. Raise it, and the
-/// workspace's version with it, with every change that makes a build write files an older one can't read: builds from
-/// before this number was said (0.1.0) compare the version alone. Two builds of one version (a local build has no
-/// build number) are told apart by this number. 0: a build that didn't say it.
-pub const DATA_FORMAT: u32 = 1;
+/// data written with a higher number than a server's own is refused there before anything is used up. Raise it with
+/// every change that makes a build write files an older one can't read. Two builds of one version (a local build has no
+/// build number) are told apart by this number; builds from before it was said (0.1.0) compare the version alone, which
+/// is why the workspace's version was raised once, with the number 1. 0: a build that didn't say it.
+///
+/// 1: as the number was first said. 2: an old CAN log may be a trimmed one (`ingest`'s `trimmed.rs`).
+pub const DATA_FORMAT: u32 = 2;

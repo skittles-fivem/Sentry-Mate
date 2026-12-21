@@ -175,24 +175,31 @@ pub fn tonight_ms(now: u64, zone: &str) -> u64 {
 }
 
 /// The decoding and rules a history is made with: the decoder's version, the timeline's rules and a digest of the
-/// DBC sets as parsed. A server that would decode stored logs otherwise has another.
+/// DBC sets as parsed ([`sets_digest`]). A server that would decode stored logs otherwise has another.
 pub fn derived_version() -> String {
     static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     V.get_or_init(|| {
-        let mut h = Sha256::new();
-        for p in [dbc::Profile::Tesla3Y, dbc::Profile::TeslaSxLegacy] {
-            h.update(p.name().as_bytes());
-            let d = p.dbc();
-            let mut ids: Vec<&u32> = d.messages.keys().collect();
-            ids.sort();
-            for id in ids {
-                h.update(format!("{:?}", d.messages[id]).as_bytes());
-            }
-        }
-        let dbc: String = h.finalize()[..4].iter().map(|b| format!("{b:02x}")).collect();
+        let dbc = sets_digest(&[dbc::Profile::Tesla3Y, dbc::Profile::TeslaSxLegacy].map(|p| (p.name(), p.dbc())));
         format!("decode-{}.rules-{}.dbc-{dbc}", records::DECODE_VERSION, timeline::RULES_VERSION)
     })
     .clone()
+}
+
+/// The digest of DBC sets (each with its name) in [`derived_version`]: of every message as parsed, without the signals
+/// no stored history is made of ([`dbc::NOT_IN_HISTORY`]), so adding one of those makes no history again.
+fn sets_digest(sets: &[(&str, &dbc::Dbc)]) -> String {
+    let mut h = Sha256::new();
+    for (name, d) in sets {
+        h.update(name.as_bytes());
+        let mut ids: Vec<&u32> = d.messages.keys().collect();
+        ids.sort();
+        for id in ids {
+            let mut m = d.messages[id].clone();
+            m.signals.retain(|s| !dbc::NOT_IN_HISTORY.contains(&(s.message_id, s.name.as_str())));
+            h.update(format!("{m:?}").as_bytes());
+        }
+    }
+    h.finalize()[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The version a car's history was made with (none kept: made before versions were kept, or no log decoded yet).
@@ -4949,5 +4956,42 @@ mod tests {
         let v = derived_version();
         assert!(v.starts_with(&format!("decode-{}.rules-{}.dbc-", records::DECODE_VERSION, timeline::RULES_VERSION)));
         assert_eq!(v, derived_version());
+    }
+
+    /// The signals no history is made of leave the digest as it was before they were in the sets, taken as it always
+    /// was (every message as parsed): an update that adds one plans no full rebuild. Any other signal changes it.
+    #[test]
+    fn a_signal_no_history_is_made_of_leaves_the_version_as_it_was() {
+        let profiles = [dbc::Profile::Tesla3Y, dbc::Profile::TeslaSxLegacy];
+        let mut before: Vec<(&str, dbc::Dbc)> = profiles.iter().map(|p| (p.name(), p.dbc().clone())).collect();
+        for (id, name) in dbc::NOT_IN_HISTORY {
+            let mut had = false;
+            for (_, d) in &mut before {
+                let Some(m) = d.messages.get_mut(id) else { continue };
+                let n = m.signals.len();
+                m.signals.retain(|s| s.name != *name);
+                if m.signals.len() < n {
+                    assert!(m.mux.is_none(), "{name}: its message has a multiplexer");
+                    had = true;
+                }
+            }
+            assert!(had, "{name} is in no set");
+        }
+        let mut h = Sha256::new();
+        for (name, d) in &before {
+            h.update(name.as_bytes());
+            let mut ids: Vec<&u32> = d.messages.keys().collect();
+            ids.sort();
+            for id in ids {
+                h.update(format!("{:?}", d.messages[id]).as_bytes());
+            }
+        }
+        let was: String = h.finalize()[..4].iter().map(|b| format!("{b:02x}")).collect();
+        assert!(derived_version().ends_with(&format!(".dbc-{was}")), "{} is not of {was}", derived_version());
+        // another signal of the same message is in the history: a change of it does change the version
+        let mut other = profiles[0].dbc().clone();
+        let m = other.messages.get_mut(&0x284).unwrap();
+        m.signals.iter_mut().find(|s| s.name == "UIserviceMode284").unwrap().start = 4;
+        assert_ne!(sets_digest(&[("x", &other)]), sets_digest(&[("x", profiles[0].dbc())]));
     }
 }

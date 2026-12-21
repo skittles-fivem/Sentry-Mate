@@ -346,6 +346,34 @@ export function formatDateTime(ms, tz, { weekday = true, month = 'short', year =
   return dateFormat(tz, o).format(ms);
 }
 
+/**
+ * The places in `ts` (times in ms) of the few whose texts (formatDate, formatTime, formatDateTime) have a shape of
+ * their own, digits counting as 0 (steady() in dom.js): one of each day of the zone and part of it, as an hour is
+ * written (12 AM, 1 to 9 AM, 10 to 11 AM, 12 PM, 1 to 9 PM, 10 to 11 PM). `by(i)`: what else the text of ts[i] shows.
+ * A chart's readout is sized from these, not from the text of each of its thousands of samples.
+ */
+export function shapeTimes(ts, tz, by = null) {
+  const seen = new Set(), out = [];
+  let day = null, offset = null; // (one offset for a day, UTC, whose clocks do not change)
+  for (let i = 0; i < ts.length; i++) {
+    const t = ts[i];
+    let key = 'none';
+    if (validMs(t)) {
+      const d = Math.floor(t / DAY);
+      if (d !== day) {
+        day = d;
+        offset = zoneOffset(d * DAY, tz);
+        if (offset !== zoneOffset(d * DAY + DAY - 1, tz)) offset = null;
+      }
+      const local = t + (offset ?? zoneOffset(t, tz)), on = Math.floor(local / DAY), hour = Math.floor((local - on * DAY) / HOUR);
+      key = `${on}|${hour === 0 ? 0 : hour < 10 ? 1 : hour < 12 ? 2 : hour === 12 ? 3 : hour < 22 ? 4 : 5}`;
+    }
+    if (by) key += `|${by(i)}`;
+    if (!seen.has(key)) { seen.add(key); out.push(i); }
+  }
+  return out;
+}
+
 // A time a Date can show: a finite number within the range of dates.
 const validMs = (v) => typeof v === 'number' && Math.abs(v) <= 8.64e15 - 2 * DAY;
 

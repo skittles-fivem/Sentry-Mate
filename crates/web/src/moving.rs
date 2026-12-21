@@ -570,6 +570,44 @@ fn old_view(s: &MoveSite, app: &AppState) -> ApiResult<Value> {
     }))
 }
 
+/// What of the web side trimming old CAN logs waits for ([`engine::Engine::set_trim_blocker`]): an import, an export
+/// file being made, a move or a restore, or a clock that is certainly not set (logs' ages can't be told then). It holds the
+/// services weakly, as [`crate::resources::fleet::inputs_set_up`] does: once they are gone it says `starting`.
+pub fn trim_blocker(app: &AppState) -> engine::trim::TrimBlocker {
+    use crate::resources::imports::Imports;
+    use std::sync::Weak;
+    let site: Option<Weak<MoveSite>> = app.service::<MoveSite>().ok().map(|s| Arc::downgrade(&s));
+    let imports: Option<Weak<Imports>> = app.service::<Imports>().ok().map(|s| Arc::downgrade(&s));
+    let offer: Option<Weak<moving::old::Offer>> = app.service::<moving::old::Offer>().ok().map(|s| Arc::downgrade(&s));
+    let clock = app.service::<crate::control::service::ServerClock>().ok().map(|c| c.0);
+    Arc::new(move || {
+        if let Some(i) = &imports {
+            match i.upgrade() {
+                Some(i) if i.running() > 0 => return Some("import"),
+                Some(_) => {}
+                None => return Some("starting"),
+            }
+        }
+        if let Some(s) = &site {
+            let Some(s) = s.upgrade() else { return Some("starting") };
+            if s.lock().export.as_ref().is_some_and(|e| e.snapshot.is_none() && e.error.is_none()) {
+                return Some("export");
+            }
+            if refuse_if_busy(&s).is_err() {
+                return Some("move");
+            }
+        }
+        if let Some(o) = &offer {
+            match o.upgrade() {
+                Some(o) if o.is_paused() || o.copying() => return Some("move"),
+                Some(_) => {}
+                None => return Some("starting"),
+            }
+        }
+        (clock.and_then(|c| c()) == Some(false)).then_some("clock")
+    })
+}
+
 /// The move's log as the pages get it: `[{ at_ms, text }]`, oldest first (nothing secret in it: [`moving::log`]).
 pub(crate) fn log_view(log: &[moving::log::Line]) -> Value {
     Value::Array(log.iter().map(|l| json!({ "at_ms": l.at_ms, "text": l.text })).collect())

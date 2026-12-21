@@ -54,6 +54,8 @@ pub const CODES: &[Code] = &[
     c("app-log-downloaded", CARS, Some("car"), "Downloaded a car's SMO app log"),
     c("can-key-renamed", CARS, Some("key"), "Named a CAN Bridge key"),
     c("can-log-downloaded", CARS, Some("car"), "Downloaded a CAN log"),
+    c("can-log-trim-off", SET, Some("settings"), "Turned off trimming old CAN logs"),
+    c("can-log-trim-on", SET, Some("settings"), "Turned on trimming old CAN logs"),
     c(
         "can-logs-missing",
         CARS,

@@ -520,12 +520,12 @@ fn only_the_tesla_crates_own_tests_point_it_at_a_fake_tesla() {
 
 /// The formats of the files in the data folder, as the code names them, and what stands for them: a build that writes
 /// files an older one can't read must say so, or an older server takes an export or a move it can't read. When this
-/// fails because a format changed: raise `moving::DATA_FORMAT` by one and the workspace's version (Cargo.toml, and
-/// every crate of ours in Cargo.lock), then bring this list up to date.
+/// fails because a format changed: raise `moving::DATA_FORMAT` by one, then bring this list up to date. (The version
+/// alone is only compared by the builds from before the number was said.) 2: an old CAN log may be a trimmed one.
 #[test]
-fn a_new_format_on_disk_raises_the_data_format_and_the_version() {
-    assert_eq!(moving::DATA_FORMAT, 1);
-    // the first version that says data format 1 (the builds before it say 0.1.0 and compare the version alone)
+fn a_new_format_on_disk_raises_the_data_format() {
+    assert_eq!(moving::DATA_FORMAT, 2);
+    // the first version that says a data format (the builds before it say 0.1.0 and compare the version alone)
     let version: Vec<u32> = env!("CARGO_PKG_VERSION").split('.').map(|n| n.parse().unwrap()).collect();
     assert!(version.as_slice() >= [0, 1, 1].as_slice(), "{version:?}");
     for (file, says) in [
@@ -536,6 +536,7 @@ fn a_new_format_on_disk_raises_the_data_format_and_the_version() {
         ("crates/import/src/teslafi/mod.rs", "pub const STATE_VERSION: u32 = 1;"),
         ("crates/ingest/src/ledger.rs", "pub(crate) const FORMAT: u32 = 2;"),
         ("crates/ingest/src/pack.rs", "const VERSION: u8 = 1;"),
+        ("crates/ingest/src/trimmed.rs", "pub(crate) const MAGIC: &[u8; 8] = b\"SMTRIM1\\n\";"),
         ("crates/kept/src/file.rs", "pub const MAGIC: &[u8; 6] = b\"SMKPK\\x01\";"),
         ("crates/vault/src/records.rs", "pub const MAGIC: &[u8; 6] = b\"SMPRT\\x02\";"),
         ("crates/vault/src/stream.rs", "pub const MAGIC: &[u8; 6] = b\"SMENC\\x01\";"),

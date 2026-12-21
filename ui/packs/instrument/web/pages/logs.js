@@ -122,7 +122,7 @@ export async function mount(ctx) {
       return {
         sum: !t.count ? 'This car’s CAN Bridge has sent no log yet.'
           : [h('span', null, `${n0(t.count)} ${t.count === 1 ? 'log' : 'logs'}, ${format(t.bytes, 'bytes')}`), t.failed ? tag(`${n0(t.failed)} failed the check`, 'danger') : null],
-        lines: pg.items.map((r) => line(r.start_ms, tag(...pick(RESULTS, r.result)), r.name, r.size_bytes == null ? null : format(r.size_bytes, 'bytes'))),
+        lines: pg.items.map((r) => line(r.start_ms, tag(...pick(RESULTS, r.result)), r.name, r.size_bytes == null ? null : `${format(r.size_bytes, 'bytes')}${r.trimmed ? ', trimmed' : ''}`)),
       };
     },
   });

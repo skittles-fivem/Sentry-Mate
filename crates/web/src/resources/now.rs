@@ -368,7 +368,15 @@ async fn awake_reasons(State(app): State<AppState>, CarParam(car): CarParam, p: 
 
 async fn series(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     let per = period(&p)?;
-    let query = q::series::SeriesQuery {
+    // (`drive=`: the drive's own span, so its page asks for the drive and its series at once)
+    let drive = match p.get("drive") {
+        Some(_) if p.has("from_ms") || p.has("to_ms") => {
+            return Err(ApiError::bad_input("drive", "Not together with from_ms or to_ms."));
+        }
+        Some(s) => Some(crate::ids::parse_big(s).ok_or_else(|| ApiError::not_found("no_such_drive"))?),
+        None => None,
+    };
+    let mut query = q::series::SeriesQuery {
         fields: list(&p, "fields", 50)?,
         from_ms: per.from_ms,
         to_ms: per.to_ms,
@@ -380,7 +388,14 @@ async fn series(State(app): State<AppState>, CarParam(car): CarParam, p: Params)
     // (no turn to wait for: most are answered from the days kept, at once, and the days a long period still has to
     // make go through the engine's own few places)
     p.wants_csv()?;
-    let value = run_stoppable(&app, move |e| q::series::series(e, car, &query, now_ms)).await?;
+    let value = run_stoppable(&app, move |e| {
+        if let Some(id) = drive {
+            let (from, to) = q::drives::span(e, car, id, now_ms)?;
+            (query.from_ms, query.to_ms) = (Some(from), Some(to));
+        }
+        q::series::series(e, car, &query, now_ms)
+    })
+    .await?;
     crate::csv::answer(&p, "series", value)
 }
 

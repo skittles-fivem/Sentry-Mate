@@ -1,5 +1,5 @@
-//! Where uploaded logs are kept: exactly as received, never replaced, and sealed with the vault (nothing is written
-//! to storage in the clear, uploads in progress included).
+//! Where uploaded logs are kept: exactly as received, never replaced (but for the two exceptions below), and sealed with
+//! the vault (nothing is written to storage in the clear, uploads in progress included).
 //!
 //! ```text
 //! <can>/<vehicleKey>/<name>.log.xz                     a finished log (sealed)
@@ -11,16 +11,25 @@
 //! <can>/<vehicleKey>/uploading/<name>.part             a file still arriving (sealed records, see vault::records)
 //! <can>/<vehicleKey>/uploading/<name>.part.json        what that upload promised: length, SHA-256, when it started
 //! <can>/<vehicleKey>/uploading/<name>.sealing          the finished file being sealed, renamed into place when done
+//! <can>/<vehicleKey>/uploading/<name>.trim.sealing     a trimmed log being written, renamed over the log once it read
+//!                                                      back (`packs/<YYYY-MM-DD>.pack.trim.tmp`: a pack with some)
 //! <can>/<vehicleKey>/uploading/<name>.part.to-v2       a part from before the vault's format 2 being written again
 //! <can>/<vehicleKey>/quarantine/<name>                 a log (or sidecar) that failed its check and was sent again:
 //!                                                      the first bad copy, kept (sealed under its own name's label)
 //!                                                      until the copy sent again verifies
 //! ```
 //!
-//! A finished file is never replaced, with one exception: a log that failed its check (and its sidecar) may be sent
+//! A finished file is never replaced, with two exceptions. The first: a log that failed its check (and its sidecar)
+//! may be sent
 //! again under its name ([`Store::receive_replacing`], when the judge says so). The new copy arrives as any upload
 //! does, and only once its last byte is here and its SHA-256 matches is the bad copy linked into `quarantine/` and the
 //! new one renamed over it, so the name always holds one whole copy.
+//!
+//! The second: when the owner turned on trimming old CAN logs, a log over 30 days old is replaced by the same log without
+//! the messages Sentry Mate can't identify ([`Store::trim_loose`], [`Store::trim_pack`]; which logs and which messages is
+//! the engine's to say). It keeps a note of what it was (`crate::trimmed`): it answers the original's SHA-256 and length
+//! ([`Store::hash`], [`Store::state_of`]), so every check that compares those goes on as before, and the original sent
+//! again is already here. What was taken out is gone.
 //!
 //! Day packs. Thousands of small files each take a whole storage block and a seal of their own, and the sidecars are
 //! nearly the same JSON over and over. So a day that is over is packed ([`Store::pack_finished`], [`Store::pack_day`]):
@@ -43,11 +52,12 @@
 //! the start of an upload take the car's log count from memory (a bounded cache of recently used cars) or its
 //! `counts.json` (kept up to date as logs arrive; counted from the folder only once, for a car stored before counts
 //! were kept), and its unfinished uploads from its small `uploading/` folder. Each car has its own lock, so cars upload
-//! in parallel. [`Store::clean_stale`] looks only in the `uploading/` folders.
+//! in parallel. [`Store::clean_stale`] looks only in the `uploading/` and `packs/` folders.
 
 use crate::cache::{KeyLocks, Lru};
 use crate::error::ApiError;
 use crate::pack::{self, Pack};
+use crate::trimmed::{self, TrimNote};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
@@ -88,7 +98,14 @@ const CACHED_PACKS: usize = 4;
 /// Packs whose list of names, lengths and SHA-256 is kept in memory (a few KB each).
 const CACHED_PACK_INDEXES: usize = 64;
 const COUNTS: &str = "counts.json";
+/// What a day's pack with trimmed logs ends in while it is written (`<YYYY-MM-DD>.pack.trim.tmp`).
+const PACK_TRIMMING: &str = "pack.trim.tmp";
 const DAY_MS: i64 = 86_400_000;
+/// A log younger than this (by the start in its name) is never trimmed, whoever asks.
+pub const MIN_TRIM_AGE_MS: u64 = 30 * 86_400_000;
+/// A log up to this old is no trimmed one: its length is its file's, without asking for its note. (A day under
+/// [`MIN_TRIM_AGE_MS`], for a clock put back a little.)
+const SURELY_WHOLE_MS: i64 = 29 * DAY_MS;
 
 /// What a packing pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -130,6 +147,8 @@ pub enum PackError {
     Verify(String),
     #[error("that is not a car key and a day (YYYY-MM-DD)")]
     BadName,
+    #[error("a log under 30 days old is never trimmed")]
+    TooYoung,
     #[error("stopped where a test asked")]
     TestStop,
 }
@@ -144,6 +163,28 @@ pub enum PackStop {
     Renamed,
     /// This many packed files are removed, the rest not.
     Removed(usize),
+}
+
+/// What putting a trimmed log (or a pack with trimmed logs) in the old one's place did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Swap {
+    /// It is in place: the bytes on disk before and after.
+    Done { before: u64, after: u64 },
+    /// The file is not the one the trimmed one was made from any more (packed, sent again, being uploaded): nothing
+    /// was changed.
+    Changed,
+}
+
+/// For tests of what a crash leaves: where a swap stops (as if the server died there).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimStop {
+    /// The new file is written and synced under its temporary name.
+    Written,
+    /// It read back as it must; nothing renamed.
+    Checked,
+    /// It is in place; the folder is not synced yet.
+    Renamed,
 }
 
 /// What tells one version of a pack file from the next (a pack is replaced by renaming a new file over it).
@@ -165,6 +206,15 @@ fn stamp(m: &std::fs::Metadata) -> Stamp {
 pub struct Version {
     packed: bool,
     stamp: Stamp,
+}
+
+/// One day's logs as they are stored ([`Store::day_logs`]): names, each with its bytes there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DayLogs {
+    /// In the car's folder, sealed files of their own.
+    pub loose: Vec<(String, u64)>,
+    /// In the day's pack.
+    pub packed: Vec<(String, u64)>,
 }
 
 /// Whether a finished file is here ([`Store::look`]).
@@ -294,6 +344,7 @@ struct Inner {
     /// How many times a pack file was read and unsealed (tests check a day read in a row opens its pack once).
     pack_opens: AtomicU64,
     pack_stop: Mutex<Option<PackStop>>,
+    trim_stop: Mutex<Option<TrimStop>>,
 }
 
 /// Where one upload's files are.
@@ -323,6 +374,24 @@ impl Drop for Busy {
     fn drop(&mut self) {
         lock(&self.0.busy).remove(&self.1);
     }
+}
+
+/// Whether a finished file's name is a log's (not a sidecar's).
+fn is_log(name: &str) -> bool {
+    name.ends_with(".log.xz")
+}
+
+/// How old a log is by the start in its name.
+fn age_ms(name: &str) -> Option<u64> {
+    let started = u64::try_from(LogName::parse(name)?.started_ms).ok()?;
+    Some(now_ms().saturating_sub(started))
+}
+
+/// Whether a log can't be a trimmed one by the start in its name. One that starts in the future can: the server's clock
+/// may have been put back since.
+fn surely_whole(name: &str) -> bool {
+    let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+    LogName::parse(name).is_some_and(|n| (0..=SURELY_WHOLE_MS).contains(&now.saturating_sub(n.started_ms)))
 }
 
 fn bad_name() -> ApiError {
@@ -404,21 +473,28 @@ impl Inner {
         })
     }
 
-    /// SHA-256 and length of a finished file's plaintext: the file in the car's folder, else its day pack's entry
-    /// (whose SHA-256 was compared with the file when it was packed, and is sealed with the pack).
+    /// SHA-256 and length of a finished file as it was uploaded: the file in the car's folder, else its day pack's
+    /// entry (whose SHA-256 was compared with the file when it was packed, and is sealed with the pack). A trimmed
+    /// log's are the original's, from its note.
     fn hash_finished(&self, name: &str) -> Result<(String, u64), ApiError> {
         let (file, label) = self.file_of(name)?;
         let f = match std::fs::File::open(&file) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return match self.packed(name).map_err(pack_err)? {
+                    Some(pack::Entry { trimmed: Some(note), .. }) => Ok((note.sha256.clone(), note.length)),
                     Some(entry) => Ok((hex::encode(entry.sha), entry.len)),
                     None => Err(e.into()),
                 };
             }
             Err(e) => return Err(e.into()),
         };
-        self.hash_complete(f, &label)
+        self.hash_complete(f, &label, is_log(name))
+    }
+
+    /// A finished file's bytes as they are used: a trimmed log's without its note.
+    fn usable(name: &str, b: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, String> {
+        if is_log(name) { trimmed::unwrapped(b) } else { Ok(b) }
     }
 
     /// A finished file's plaintext, checked as it is unsealed: the file in the car's folder, else its day pack's
@@ -427,13 +503,13 @@ impl Inner {
     fn read_found(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, ApiError> {
         let Ok((file, label)) = self.file_of(name) else { return Ok(None) };
         match self.vault.read_file(&file, &label) {
-            Ok(Some(b)) => return Ok(Some(b)),
+            Ok(Some(b)) => return Ok(Inner::usable(name, b).ok()),
             Ok(None) => {}
             Err(vault::Error::Damaged | vault::Error::NotSealed) => return Ok(None),
             Err(e) => return Err(vault_err(e)),
         }
         match self.read_packed(name) {
-            Ok(b) => Ok(b),
+            Ok(b) => Ok(b.and_then(|b| Inner::usable(name, b).ok())),
             Err(PackError::Damaged(_)) => Ok(None),
             Err(e) => Err(pack_err(e)),
         }
@@ -441,10 +517,50 @@ impl Inner {
 
     fn read_finished(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, ApiError> {
         let (file, label) = self.file_of(name)?;
-        if let Some(b) = self.vault.read_file(&file, &label).map_err(vault_err)? {
-            return Ok(Some(b));
+        let b = match self.vault.read_file(&file, &label).map_err(vault_err)? {
+            Some(b) => Some(b),
+            None => self.read_packed(name).map_err(pack_err)?,
+        };
+        b.map(|b| Inner::usable(name, b)).transpose().map_err(ApiError::server)
+    }
+
+    /// The note of a loose log (`None`: it is as uploaded), read from the start of its file.
+    fn loose_note(&self, f: std::fs::File, label: &str) -> Result<Option<TrimNote>, ApiError> {
+        let len = f.metadata()?.len();
+        let r = self.vault.open_reader(label, std::io::BufReader::new(f), len).map_err(vault_err)?;
+        let mut head = Zeroizing::new(Vec::new());
+        r.take(trimmed::HEAD as u64).read_to_end(&mut head).map_err(|e| vault_err(vault::unwrap_io(e)))?;
+        Ok(trimmed::note_of(&head).map_err(ApiError::server)?.map(|(n, _)| n))
+    }
+
+    /// [`Store::trimmed`].
+    fn trimmed(&self, name: &str) -> Result<Option<TrimNote>, ApiError> {
+        let (file, label) = self.file_of(name)?;
+        if !is_log(name) {
+            return Ok(None);
         }
-        self.read_packed(name).map_err(pack_err)
+        match std::fs::File::open(&file) {
+            Ok(f) => self.loose_note(f, &label),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let entry = self.packed(name).map_err(pack_err)?;
+                Ok(entry.and_then(|e| e.trimmed).map(|n| (*n).clone()))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// [`Store::same_as_uploaded`].
+    fn same_as_uploaded(&self, name: &str, length: u64, sha256: &str) -> Result<bool, ApiError> {
+        let had = self.state_of(name)?;
+        if had.state != State::Complete {
+            return Ok(false);
+        }
+        // (a file of another length is another file, without hashing it, unless it was trimmed since)
+        if had.length != Some(length) && self.trimmed(name).ok().flatten().is_none() {
+            return Ok(false);
+        }
+        let (sha, len) = self.hash_finished(name)?;
+        Ok(len == length && sha == sha256)
     }
 
     /// Whether a finished file of this name is here, in the car's folder or in its day pack. A pack that doesn't
@@ -575,7 +691,8 @@ impl Inner {
         Ok(self.pack_index(&pf)?.and_then(|ix| pack::find(&ix, name).cloned()))
     }
 
-    /// A name's bytes from its day pack, exactly as uploaded (checked against their SHA-256).
+    /// A name's bytes from its day pack, exactly as stored (checked against their SHA-256; a trimmed log's note is
+    /// still on them).
     fn read_packed(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PackError> {
         let Some(pf) = self.pack_file_of(name) else { return Ok(None) };
         match self.pack_body(&pf)? {
@@ -586,6 +703,170 @@ impl Inner {
 
     fn stop_at(&self, point: PackStop) -> Result<(), PackError> {
         if *lock(&self.pack_stop) == Some(point) { Err(PackError::TestStop) } else { Ok(()) }
+    }
+
+    fn trim_stop_at(&self, point: TrimStop) -> Result<(), PackError> {
+        if *lock(&self.trim_stop) == Some(point) { Err(PackError::TestStop) } else { Ok(()) }
+    }
+
+    /// Whether what is to be trimmed may be: every log old enough by its name, and room for a copy beside it.
+    fn may_trim<'a>(&self, mut names: impl Iterator<Item = &'a str>, file: u64) -> Result<(), PackError> {
+        if !names.all(|n| is_log(n) && age_ms(n).is_some_and(|a| a >= MIN_TRIM_AGE_MS)) {
+            return Err(PackError::TooYoung);
+        }
+        if (self.free_bytes)(&self.dir) < file.saturating_mul(2).saturating_add(self.min_free) {
+            let e = std::io::Error::new(std::io::ErrorKind::StorageFull, "not enough free space to trim CAN logs");
+            return Err(PackError::Io(e));
+        }
+        Ok(())
+    }
+
+    /// Writes sealed bytes to a new file, on the disk when it returns.
+    fn write_synced(file: &Path, sealed: &[u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file)?;
+        f.write_all(sealed)?;
+        vault::disk::sync_written(&f, file)
+    }
+
+    /// [`Store::trim_loose`].
+    fn trim_loose(self: &Arc<Self>, name: &str, was: Version, note: &TrimNote, xz: &[u8]) -> Result<Swap, PackError> {
+        let p = self.paths(name).map_err(|_| PackError::BadName)?;
+        let before = match std::fs::metadata(&p.file) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Swap::Changed),
+            Err(e) => return Err(e.into()),
+        };
+        self.may_trim(std::iter::once(name), before)?;
+        let taken = lock(&self.busy).insert(p.file.clone());
+        if !taken {
+            return Ok(Swap::Changed);
+        }
+        let _busy = Busy(self.clone(), p.file.clone());
+        let plain = trimmed::wrap(note, xz)?;
+        let tmp = p.up_dir.join(format!("{name}.trim.sealing"));
+        std::fs::create_dir_all(&p.up_dir)?;
+        let sealed = self.vault.seal(&p.label, &plain).map_err(pack_vault_err)?;
+        let after = sealed.len() as u64;
+        if let Err(e) = Inner::write_synced(&tmp, &sealed) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        drop(sealed);
+        self.trim_stop_at(TrimStop::Written)?;
+        // read back from storage before it takes the log's name: byte for byte what was proved
+        let same = match self.vault.read_file(&tmp, &p.label) {
+            Ok(back) => back.is_some_and(|b| b.as_slice() == plain.as_slice()),
+            Err(vault::Error::Io(e)) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            Err(_) => false,
+        };
+        if !same || trimmed::original(&plain).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(PackError::Verify("the trimmed log".into()));
+        }
+        self.trim_stop_at(TrimStop::Checked)?;
+        let car_lock = self.locks.get(&p.key);
+        let _car = lock(&car_lock);
+        if self.version(name) != Some(was) {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(Swap::Changed);
+        }
+        if let Err(e) = vault::disk::rename(&tmp, &p.file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        self.trim_stop_at(TrimStop::Renamed)?;
+        vault::disk::sync_dir(&p.car_dir)?;
+        Ok(Swap::Done { before, after })
+    }
+
+    /// [`Store::trim_pack`].
+    fn trim_pack(
+        &self,
+        key: &str,
+        day: &str,
+        was: Version,
+        logs: Vec<(String, TrimNote, Vec<u8>)>,
+    ) -> Result<Swap, PackError> {
+        let pf = self.pack_file(key, day);
+        let before = was.stamp.len;
+        self.may_trim(logs.iter().map(|(n, _, _)| n.as_str()), before)?;
+        let car_dir = self.dir.join(key);
+        // a log that is also in the folder (sent again) is left: the folder's copy is the one that counts
+        let mut new: BTreeMap<String, (TrimNote, Vec<u8>)> = logs
+            .into_iter()
+            .filter(|(n, _, _)| !car_dir.join(n).exists())
+            .map(|(n, note, xz)| (n, (note, xz)))
+            .collect();
+        let now = || Inner::pack_stamp(&pf).map(|s| s.map(|stamp| Version { packed: true, stamp }));
+        if new.is_empty() || now()? != Some(was) {
+            return Ok(Swap::Changed);
+        }
+        let Some(old) = self.pack_body(&pf)? else { return Ok(Swap::Changed) };
+        let names: HashSet<String> = new.keys().cloned().collect();
+        let mut files = Vec::with_capacity(old.index.len());
+        for e in old.index.iter() {
+            let bytes = match new.remove(&e.name) {
+                // only in place of the very log it was made from
+                Some((note, _)) if e.trimmed.is_some() || note.length != e.len || note.sha256 != hex::encode(e.sha) => {
+                    return Ok(Swap::Changed);
+                }
+                Some((note, xz)) => trimmed::wrap(&note, &xz)?,
+                None => old
+                    .read(&e.name)
+                    .map_err(PackError::Damaged)?
+                    .ok_or_else(|| PackError::Damaged("an entry is gone".into()))?,
+            };
+            files.push((e.name.clone(), bytes));
+        }
+        if !new.is_empty() {
+            return Ok(Swap::Changed);
+        }
+        let (plain, entries) = pack::build(files)?;
+        // the same names, and every file not trimmed the same file as before
+        let kept = old.index.len() == entries.len()
+            && old.index.iter().zip(&entries).all(|(a, b)| {
+                if names.contains(&a.name) { a.name == b.name && b.trimmed.is_some() } else { a.same_file(b) }
+            });
+        if !kept {
+            return Err(PackError::Verify("its list of files differs".into()));
+        }
+        drop(old);
+        let sealed = self.vault.seal(&pf.label, &plain).map_err(pack_vault_err)?;
+        drop(plain);
+        let after = sealed.len() as u64;
+        let tmp = pf.file.with_extension(PACK_TRIMMING);
+        if let Err(e) = Inner::write_synced(&tmp, &sealed) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        drop(sealed);
+        self.trim_stop_at(TrimStop::Written)?;
+        // read back from storage: every entry there, each with the SHA-256 it was built with
+        if let Err(e) = self.verify_pack(&tmp, &pf, key, &[], &entries) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        self.trim_stop_at(TrimStop::Checked)?;
+        let car_lock = self.locks.get(key);
+        let _car = lock(&car_lock);
+        if now()? != Some(was) {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(Swap::Changed);
+        }
+        if let Err(e) = vault::disk::rename(&tmp, &pf.file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        self.forget_pack(&pf);
+        self.trim_stop_at(TrimStop::Renamed)?;
+        if let Some(d) = pf.file.parent() {
+            vault::disk::sync_dir(d)?;
+        }
+        Ok(Swap::Done { before, after })
     }
 
     /// The finished logs and sidecars in a car's folder (not its packs), by the UTC day in their names; with
@@ -833,8 +1114,9 @@ impl Inner {
         Ok(n)
     }
 
-    /// SHA-256 and length of a sealed file's plaintext.
-    fn hash_complete(&self, f: std::fs::File, label: &str) -> Result<(String, u64), ApiError> {
+    /// SHA-256 and length of a sealed file's plaintext; for a trimmed log (`log`: it may be one), the original's, once
+    /// what is here is the trimmed log its note was written for.
+    fn hash_complete(&self, f: std::fs::File, label: &str, log: bool) -> Result<(String, u64), ApiError> {
         let len = f.metadata()?.len();
         let mut r = self.vault.open_reader(label, std::io::BufReader::new(f), len).map_err(vault_err)?;
         let mut h = Sha256::new();
@@ -844,6 +1126,11 @@ impl Inner {
             let n = r.read(&mut buf).map_err(|e| vault_err(vault::unwrap_io(e)))?;
             if n == 0 {
                 return Ok((hex::encode(h.finalize()), total));
+            }
+            if log && total == 0 && buf[..n].starts_with(trimmed::MAGIC) {
+                let mut whole = Zeroizing::new(buf[..n].to_vec());
+                r.read_to_end(&mut whole).map_err(|e| vault_err(vault::unwrap_io(e)))?;
+                return trimmed::original(&whole).map_err(ApiError::server);
             }
             total += n as u64;
             h.update(&buf[..n]);
@@ -858,11 +1145,16 @@ impl Inner {
     fn state_of(&self, name: &str) -> Result<FileState, ApiError> {
         let p = self.paths(name)?;
         if let Ok(m) = std::fs::metadata(&p.file) {
-            let len = vault::plaintext_len(m.len()).unwrap_or(0);
+            // (an old log may be a trimmed one: its length is the one it was uploaded with)
+            let note = (is_log(name) && !surely_whole(name))
+                .then(|| std::fs::File::open(&p.file).ok().and_then(|f| self.loose_note(f, &p.label).ok().flatten()))
+                .flatten();
+            let len = note.map_or_else(|| vault::plaintext_len(m.len()).unwrap_or(0), |n| n.length);
             return Ok(FileState { state: State::Complete, received: len, length: Some(len) });
         }
         if let Some(e) = self.packed(name).map_err(pack_err)? {
-            return Ok(FileState { state: State::Complete, received: e.len, length: Some(e.len) });
+            let len = e.trimmed.map_or(e.len, |n| n.length);
+            return Ok(FileState { state: State::Complete, received: len, length: Some(len) });
         }
         Ok(self.part_state(&p))
     }
@@ -968,7 +1260,7 @@ impl Inner {
             let under_way =
                 replace && offset > 0 && self.meta(&p).is_some_and(|m| m.length == length && m.sha256 == sha256);
             if !under_way {
-                if had.length == Some(length) && self.hash_finished(name)?.0 == sha256 {
+                if self.same_as_uploaded(name, length, sha256)? {
                     return Ok(Received {
                         received: length,
                         length,
@@ -1096,6 +1388,8 @@ impl Inner {
         let tmp = &p.sealing;
         let mut hash = Sha256::new();
         let mut side = Zeroizing::new(Vec::new());
+        // a log's first bytes: the form the server keeps a trimmed log in is never taken from outside
+        let mut head = Vec::with_capacity(trimmed::MAGIC.len());
         {
             let out = std::fs::File::create(tmp)?;
             let mut w = self.vault.seal_writer(&p.label, std::io::BufWriter::new(out)).map_err(vault_err)?;
@@ -1103,6 +1397,8 @@ impl Inner {
                 hash.update(piece);
                 if n.sidecar {
                     side.extend_from_slice(piece);
+                } else if head.len() < trimmed::MAGIC.len() {
+                    head.extend_from_slice(&piece[..piece.len().min(trimmed::MAGIC.len() - head.len())]);
                 }
                 w.write_all(piece)
             });
@@ -1121,6 +1417,10 @@ impl Inner {
                 "The file arrived different from its SHA-256; it was discarded. Upload it again from offset 0.",
             )
             .received(0));
+        }
+        if head == trimmed::MAGIC {
+            discard(Some(tmp));
+            return Err(ApiError::new(422, "bad_log", "That is not a CAN Bridge log; it was discarded.").received(0));
         }
         if n.sidecar && serde_json::from_slice::<serde_json::Value>(&side).is_err() {
             discard(Some(tmp));
@@ -1187,17 +1487,32 @@ impl Inner {
         Ok(Received { received, length, complete: true, already: false, replaced: replacing, orphan })
     }
 
+    /// Whether a file was last written longer than `ms` ago.
+    fn older_than(e: &std::fs::DirEntry, ms: u64) -> bool {
+        e.metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_millis() as u64 > ms)
+    }
+
+    /// Drops the packs with trimmed logs that a crash left half made in a car's `packs/` folder, older than `max_age_ms`
+    /// (one being made now is not: it takes seconds).
+    fn clean_packs(packs: &Path, max_age_ms: u64) {
+        for e in std::fs::read_dir(packs).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            let day = name.to_str().and_then(|f| f.strip_suffix(PACK_TRIMMING)).and_then(|f| f.strip_suffix('.'));
+            if day.is_some_and(valid_day) && Inner::older_than(&e, max_age_ms) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
     /// Drops one car's unfinished uploads older than `max_age_ms`, and leftovers of a crash while sealing or while
     /// the vault wrote a part again in its newer format (`<name>.part.to-v2`, see `vault::records`).
     fn clean_car(&self, up_dir: &Path, max_age_ms: u64) -> usize {
         let mut n = 0;
-        let old = |e: &std::fs::DirEntry| {
-            e.metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age.as_millis() as u64 > max_age_ms)
-        };
+        let old = |e: &std::fs::DirEntry| Inner::older_than(e, max_age_ms);
         for e in std::fs::read_dir(up_dir).into_iter().flatten().flatten() {
             let file_name = e.file_name();
             let f = file_name.to_string_lossy();
@@ -1243,6 +1558,7 @@ impl Store {
             pack_locks: KeyLocks::new(),
             pack_opens: AtomicU64::new(0),
             pack_stop: Mutex::new(None),
+            trim_stop: Mutex::new(None),
         }))
     }
 
@@ -1269,6 +1585,7 @@ impl Store {
             pack_locks: KeyLocks::new(),
             pack_opens: AtomicU64::new(0),
             pack_stop: Mutex::new(None),
+            trim_stop: Mutex::new(None),
         }))
     }
 
@@ -1415,12 +1732,115 @@ impl Store {
         .unwrap_or_default()
     }
 
+    /// The note of a trimmed log: what it was, when it was trimmed, and to what. `Ok(None)`: it is as it was uploaded
+    /// (or a sidecar). Reads the start of its file, or its day pack's list. Call it from a blocking thread.
+    pub fn trimmed(&self, name: &str) -> Result<Option<TrimNote>, ApiError> {
+        self.0.trimmed(name)
+    }
+
+    /// Whether the file here under this name is the one with this length and SHA-256: as it is, or trimmed since.
+    pub fn same_as_uploaded(&self, name: &str, length: u64, sha256: &str) -> Result<bool, ApiError> {
+        self.0.same_as_uploaded(name, length, sha256)
+    }
+
+    /// Whether a file is being taken in at this moment.
+    pub fn receiving(&self) -> bool {
+        !lock(&self.0.busy).is_empty()
+    }
+
+    /// Puts a trimmed log (`xz`, with its `note`) in the place of the log in the car's folder it was made from (`was`:
+    /// that file, [`Store::version`]). **What was taken out is gone for good.** The caller proved the trimmed log; this
+    /// writes it sealed beside the old one, reads it back from storage and only then renames it over the old one, so
+    /// the name holds one whole log at every moment, also after a crash. A log under 30 days old is refused, and so is
+    /// a disk without room for a copy. Call it from a blocking thread, inside the write gate.
+    pub fn trim_loose(&self, name: &str, was: Version, note: &TrimNote, xz: &[u8]) -> Result<Swap, PackError> {
+        self.0.trim_loose(name, was, note, xz)
+    }
+
+    /// [`Store::trim_loose`] for logs in a day pack (`was`: that pack, [`Store::pack_version`]): one new pack with the
+    /// trimmed logs in place of the ones they were made from and every other file as it was.
+    pub fn trim_pack(
+        &self,
+        key: &str,
+        day: &str,
+        was: Version,
+        logs: Vec<(String, TrimNote, Vec<u8>)>,
+    ) -> Result<Swap, PackError> {
+        if !crate::ledger::valid_key(key) || !valid_day(day) {
+            return Err(PackError::BadName);
+        }
+        self.0.trim_pack(key, day, was, logs)
+    }
+
+    /// The version of a day's pack now. `None`: there is none.
+    pub fn pack_version(&self, key: &str, day: &str) -> Option<Version> {
+        if !crate::ledger::valid_key(key) || !valid_day(day) {
+            return None;
+        }
+        let stamp = Inner::pack_stamp(&self.0.pack_file(key, day)).ok().flatten()?;
+        Some(Version { packed: true, stamp })
+    }
+
+    /// The logs (no sidecars) of one UTC day of a car key as they are stored: in the car's folder and in the day's
+    /// pack, each with its bytes there. Call it from a blocking thread.
+    pub fn day_logs(&self, key: &str, day: &str) -> Result<DayLogs, PackError> {
+        if !crate::ledger::valid_key(key) || !valid_day(day) {
+            return Err(PackError::BadName);
+        }
+        let mut out = DayLogs::default();
+        let car_dir = self.0.dir.join(key);
+        if let Some(ix) = self.0.pack_index(&self.0.pack_file(key, day))? {
+            out.packed = ix.iter().filter(|e| !e.sidecar).map(|e| (e.name.clone(), e.len)).collect();
+        }
+        let loose = self.0.loose_days(key, None).remove(day).unwrap_or_default();
+        for name in loose.into_iter().filter(|n| is_log(n)) {
+            let len = std::fs::metadata(car_dir.join(&name)).map_or(0, |m| m.len());
+            // (the folder's copy is the one that counts)
+            out.packed.retain(|(n, _)| *n != name);
+            out.loose.push((name, len));
+        }
+        out.loose.sort();
+        Ok(out)
+    }
+
+    /// The UTC days a car key has finished files of (in its folder or in packs) that ended by `before_ms`, oldest first,
+    /// each with how many files of its own the folder has and all their bytes on disk, the pack's too: what tells
+    /// whether a day changed. One listing of the car's folder. Call it from a blocking thread.
+    pub fn days(&self, key: &str, before_ms: u64) -> Vec<(String, u64, u64)> {
+        if !crate::ledger::valid_key(key) {
+            return Vec::new();
+        }
+        let car_dir = self.0.dir.join(key);
+        let mut days: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for (day, names) in self.0.loose_days(key, Some(before_ms)) {
+            let bytes = names.iter().map(|n| std::fs::metadata(car_dir.join(n)).map_or(0, |m| m.len())).sum();
+            days.insert(day, (names.len() as u64, bytes));
+        }
+        // (a day named before the one `before_ms` is in has ended by then)
+        let last = day_of(i64::try_from(before_ms).unwrap_or(i64::MAX));
+        for (day, bytes) in self.0.pack_sizes(key).into_iter().filter(|(d, _)| *d < last) {
+            days.entry(day).or_default().1 += bytes;
+        }
+        days.into_iter().map(|(d, (n, b))| (d, n, b)).collect()
+    }
+
+    /// For tests: a swap stops there, as if the server died.
+    #[doc(hidden)]
+    pub fn trim_stop_at(&self, point: Option<TrimStop>) {
+        *lock(&self.0.trim_stop) = point;
+    }
+
     /// A bad copy's plaintext, checked as it is unsealed (it keeps the label of its name). `Ok(None)`: none kept.
     pub async fn read_quarantined(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, ApiError> {
         let inner = self.0.clone();
         let (file, label) = self.0.file_of(name)?;
         let q = file.parent().map(|car| car.join(QUARANTINE).join(name)).ok_or_else(bad_name)?;
-        blocking(move || inner.vault.read_file(&q, &label).map_err(vault_err)).await
+        let name = name.to_string();
+        blocking(move || {
+            let b = inner.vault.read_file(&q, &label).map_err(vault_err)?;
+            b.map(|b| Inner::usable(&name, b)).transpose().map_err(ApiError::server)
+        })
+        .await
     }
 
     /// Drops the bad copies of a log and its sidecar (its copy sent again verified). Returns how many were there.
@@ -1554,7 +1974,8 @@ impl Store {
     }
 
     /// Drops unfinished uploads older than `max_age_ms` (an app that gave up, or someone filling the disk). Looks in
-    /// each car's `uploading/` folder only: the work is one folder per car plus the uploads there, not every log.
+    /// each car's `uploading/` folder, and in `packs/` for a trimmed pack a crash left half made: the work is two
+    /// folders per car, not every log.
     pub async fn clean_stale(&self, max_age_ms: u64) -> usize {
         let inner = self.0.clone();
         blocking(move || {
@@ -1565,6 +1986,7 @@ impl Store {
                     continue;
                 }
                 n += inner.clean_car(&car.path().join(UPLOADING), max_age_ms);
+                Inner::clean_packs(&car.path().join(PACKS), max_age_ms);
             }
             Ok(n)
         })

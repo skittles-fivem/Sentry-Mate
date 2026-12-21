@@ -57,6 +57,8 @@ const BY_GROUP = {
     'certificate-made': 'Made a new certificate',
     'release-checked': 'Checked for a newer build',
     'storage-compacted': 'Started packing the stored data',
+    'can-log-trim-on': 'Turned on trimming old CAN logs',
+    'can-log-trim-off': 'Turned off trimming old CAN logs',
     'recovery-key-shown': 'Showed the recovery key',
     'recovery-key-new': 'Made a new recovery key',
     'recovery-key-saved': 'Saved the recovery key',

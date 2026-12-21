@@ -269,7 +269,7 @@ async fn health_storage_and_the_servers_figures() {
     assert_eq!(code(&mut watch, "/api/v1/system/storage").await, (403, Some("not_allowed".into())));
     // the Storage panel's detail: every category with its files and bytes, and compaction as it is
     let d = ok(&mut admin, "/api/v1/system/storage/detail").await;
-    has(&d, &["categories", "total_bytes", "total_disk_bytes", "free_bytes", "compaction"]);
+    has(&d, &["categories", "total_bytes", "total_disk_bytes", "free_bytes", "compaction", "can_trim"]);
     let cats = d["categories"].as_array().unwrap();
     for c in cats {
         has(c, &["key", "group", "label", "files", "bytes", "disk_bytes"]);
@@ -994,6 +994,7 @@ async fn a_full_rebuild_counts_its_logs_bytes_and_days_and_the_live_stream_sends
     assert_eq!(full["status"]["state"], "running", "{full}");
     assert_eq!(full["status"]["logs"], held["logs"], "the same fields as the status endpoint: {full}");
     assert!(jobs.iter().any(|j| j["kind"] == "compaction" && j["status"]["status"].is_string()), "{a}");
+    assert!(jobs.iter().any(|j| j["kind"] == "can_trim" && j["status"]["state"] == "off"), "{a}");
     assert!(jobs.iter().any(|j| j["kind"] == "missing_scan"), "{a}");
     assert!(!data_of(&a, "connections").is_empty() && !data_of(&a, "storage").is_empty(), "{a}");
     let health = data_of(&w, "health");

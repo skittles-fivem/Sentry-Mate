@@ -10,8 +10,9 @@ from .. import gapfill as G
 from .. import sources as SRC
 from ..conventions import page
 from ..dataset.segments import SERIES_FIELDS
-from ..errors import bad_input
+from ..errors import bad_input, not_found
 from ..live import last_sample, now_object
+from ..rows import in_progress
 from ..util import HOUR
 
 # Decoded signals: our series name, message id, bus, unit, what it is, and the series field it feeds.
@@ -61,9 +62,20 @@ def _fields(req):
     return list(dict.fromkeys(fields))
 
 
+def _drive_span(req):
+    """drive=: from the drive's start to a second past its end (past now while it is going)."""
+    if req.q("from_ms") or req.q("to_ms"):
+        raise bad_input({"drive": "Not together with from_ms or to_ms."})
+    h = req.history()
+    d = h.by_id.get(req.q("drive")) if h else None
+    if d is None or d.kind != "drive" or d.start > req.now:
+        raise not_found("no_such_drive", "There is no such drive for this car.")
+    return d.start, (req.now if in_progress(d, req.now) else d.data_end) + 1000
+
+
 def get_series(req):
     fields = _fields(req)
-    a, b = req.period(24 * HOUR)
+    a, b = _drive_span(req) if req.q("drive") else req.period(24 * HOUR)
     max_points = req.int_param("max_points", 1000, 2, 20000)
     aggs = req.list_param("agg", S.AGGS, 6)
     source = SRC.canon(req.enum("source", SRC.FILTER_WORDS, "all"))

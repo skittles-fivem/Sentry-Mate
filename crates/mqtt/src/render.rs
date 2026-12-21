@@ -162,6 +162,8 @@ pub enum Field {
     Elevation,
     SentryMode,
     ServiceMode,
+    /// A technician's laptop with Tesla's Toolbox is or was connected (on only with `ServiceMode`).
+    ServiceModePlus,
     /// `off`, `sentry`, `dog`, `camp` or `on`: what the screen shows.
     DisplayMode,
     /// Any of the four doors open.
@@ -265,7 +267,7 @@ pub enum Field {
 }
 
 impl Field {
-    pub const COUNT: usize = 96;
+    pub const COUNT: usize = 97;
     pub const ALL: [Field; Field::COUNT] = [
         Field::State,
         Field::Driving,
@@ -300,6 +302,7 @@ impl Field {
         Field::Elevation,
         Field::SentryMode,
         Field::ServiceMode,
+        Field::ServiceModePlus,
         Field::DisplayMode,
         Field::DoorsOpen,
         Field::DoorFrontLeft,
@@ -401,6 +404,7 @@ impl Field {
             Field::Elevation => "elevation",
             Field::SentryMode => "sentry_mode",
             Field::ServiceMode => "service_mode",
+            Field::ServiceModePlus => "service_mode_plus",
             Field::DisplayMode => "display_mode",
             Field::DoorsOpen => "doors_open",
             Field::DoorFrontLeft => "door_front_left",
@@ -573,7 +577,7 @@ pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&st
         Field::Charging => s.charging.map(bool_text),
         Field::Place => Some(clip(place.unwrap_or_default(), MAX_NAME).to_string()),
         Field::Soc => text(s.car_soc(), 1),
-        Field::Range => text(s.range_km.map(|v| u.distance(v)), 1),
+        Field::Range => text(s.range_km.filter(|v| *v >= 0.0).map(|v| u.distance(v)), 1),
         Field::Speed => text(s.speed_kmh.map(|v| u.speed(v)), 1),
         Field::Power => text(s.battery_power_kw, 2),
         Field::ChargePower => text(s.charge_power_kw, 2),
@@ -601,6 +605,7 @@ pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&st
         Field::Elevation => text(s.elevation_m.map(|v| u.elevation(v)), 0),
         Field::SentryMode => x.sentry_mode.map(bool_text),
         Field::ServiceMode => x.service_mode.map(bool_text),
+        Field::ServiceModePlus => x.service_mode_plus.map(bool_text),
         Field::DisplayMode => display_mode(x).map(str::to_string),
         Field::DoorsOpen => doors_open(x).map(bool_text),
         Field::DoorFrontLeft => x.door_fl.map(bool_text),
@@ -613,7 +618,7 @@ pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&st
         Field::ClimateOn => x.climate_on.map(bool_text),
         Field::PreconditioningCabin => x.preconditioning_cabin.map(bool_text),
         Field::PreconditioningBattery => x.preconditioning_battery.map(bool_text),
-        Field::RangeIdeal => text(s.ideal_range_km.map(|v| u.distance(v)), 1),
+        Field::RangeIdeal => text(s.ideal_range_km.filter(|v| *v >= 0.0).map(|v| u.distance(v)), 1),
         Field::RangeEstimated => text(now.range_estimated_km.map(|v| u.distance(v)), 1),
         Field::SocUsable => text(x.usable_soc, 1),
         Field::PluggedIn => x.plugged_in.map(bool_text),
@@ -1275,6 +1280,8 @@ pub(crate) mod tests {
             wheels: Some("code_99".into()),
             heading_deg: Some(181.6),
             sentry_mode: Some(false),
+            service_mode: Some(true),
+            service_mode_plus: Some(false),
             display_on: Some(true),
             keep_climate: Some("dog".into()),
             door_fl: Some(false),
@@ -1300,6 +1307,7 @@ pub(crate) mod tests {
         assert_eq!(p("spoiler"), None, "not sent: not published");
         assert_eq!(p("heading").as_deref(), Some("182"), "heading is not a position");
         assert_eq!(p("elevation").as_deref(), Some("123"));
+        assert_eq!((p("service_mode").as_deref(), p("service_mode_plus").as_deref()), (Some("true"), Some("false")));
         assert_eq!(p("display_mode").as_deref(), Some("dog"));
         assert_eq!(p("doors_open").as_deref(), Some("true"), "one door open is enough");
         assert_eq!(p("door_rear_left").as_deref(), Some("true"));
@@ -1383,6 +1391,7 @@ pub(crate) mod tests {
         for key in [
             "sentry_mode",
             "service_mode",
+            "service_mode_plus",
             "doors_open",
             "door_front_left",
             "door_front_right",

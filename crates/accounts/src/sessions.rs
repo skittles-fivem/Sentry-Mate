@@ -8,6 +8,8 @@
 //!   minute ([`SEEN_FLUSH_MS`]), so requests never rewrite a file. A crash loses at most a minute of "last seen".
 //!   On a server whose data moved away requests write none ([`crate::Accounts::no_last_seen_while`]).
 //!   An end that could not be written (a full disk) is kept and written with the next line, or by the upkeep.
+//!   A journal damaged at its end (a power cut) opens without what was lost, or with no session at all when that may
+//!   have ended one ([`mend`]).
 //! - **CSRF**: each session's token is derived from its cookie token ([`csrf_token`]), so nothing more is stored and
 //!   it changes with every sign-in. Every change the web layer accepts must carry it in [`CSRF_HEADER`].
 //!
@@ -27,7 +29,7 @@
 //!   second).
 
 use crate::error::{Error, Result, corrupt};
-use crate::journal::Journal;
+use crate::journal::{self, Journal};
 use crate::{AccountId, one_line};
 use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
@@ -39,6 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use subtle::ConstantTimeEq;
 use vault::Vault;
+use vault::records::Condition;
 use zeroize::Zeroizing;
 
 const DAY_MS: u64 = 24 * 3600 * 1000;
@@ -258,6 +261,8 @@ pub(crate) struct Sessions {
     retired: AtomicBool,
     /// While it says yes, requests write no "last seen" times ([`crate::Accounts::no_last_seen_while`]).
     unseen: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// What was done about a damaged journal when this opened it, in words.
+    pub(crate) mended: Option<String>,
 }
 
 impl crate::Accounts {
@@ -275,6 +280,80 @@ fn with_ends(ends: &[Hash], events: Vec<Event>) -> Vec<Event> {
     ends.iter().map(|h| Event::End { h: hex::encode(h) }).chain(events).collect()
 }
 
+/// The sessions journal's label.
+const LABEL: &str = "accounts/sessions";
+
+/// The bytes a line takes in the journal.
+fn line_len(e: &Event) -> Option<u64> {
+    serde_json::to_vec(e).ok().map(|line| line.len() as u64 + 1)
+}
+
+/// The bytes an `end` line takes (they are all as long).
+fn end_len() -> Option<u64> {
+    line_len(&Event::End { h: "0".repeat(64) })
+}
+
+/// Whether one lost write of `n` bytes, begun on a new line, held no `end` line for sure, by its length alone: long
+/// enough for a `new` or `seen` line, too short for an `end` line and another beside it, and not one or two `end` lines.
+fn held_no_end(n: u64) -> bool {
+    // (the shortest there is: a time in ms has 13 digits, an address two characters)
+    let seen = line_len(&Event::Seen { h: "0".repeat(64), s: 1_000_000_000_000, ip: "::".into() });
+    let (Some(seen), Some(end)) = (seen, end_len()) else { return false };
+    (seen..end + seen).contains(&n) && !n.is_multiple_of(end)
+}
+
+/// Whether the journal at `path` shows for sure that no session was ever written to it: it reads whole and has no line,
+/// or is not there. Nothing is changed.
+pub(crate) fn never_any(vault: &Vault, path: &Path) -> Result<bool> {
+    let mut any = false;
+    let (found, torn) = journal::examine(vault, path, LABEL, |_| any = true)?;
+    Ok(matches!(found, Condition::Whole | Condition::Empty) && !any && !torn)
+}
+
+/// Looks at the sessions journal before it is opened: one a power cut damaged at its end must not keep the server from
+/// starting. Losing sessions only signs people out, so the damaged end is left out (a copy of the file is kept) when it
+/// can't have held the end of a session. When it can, or that is not known for sure (the lost record's length does not
+/// read, a cut line comes before it), or the file does not start as it should, every session ends: one that was signed
+/// out never comes back. A last record cut short is dropped, as an append that never ended, only while it is too short
+/// to be a whole `end` line with a damaged length. Damage in the middle is no power cut's and stays an error. What was
+/// done, in words.
+fn mend(vault: &Vault, path: &Path, now: u64) -> Result<Option<String>> {
+    let (found, torn) = journal::examine(vault, path, LABEL, |_| {})?;
+    let all_out = || -> Result<String> {
+        let kept = journal::set_aside(path, now)?;
+        Ok(format!(
+            "The list of signed-in devices is damaged, and what was lost may have signed a device out (or there was no \
+             room to keep a copy): everyone has to sign in again. The damaged file is kept: {}",
+            kept.display()
+        ))
+    };
+    Ok(match found {
+        Condition::Whole | Condition::Empty => None,
+        Condition::Short { room, .. } if !torn && end_len().is_some_and(|end| room < end) => None,
+        Condition::Middle => {
+            return Err(corrupt(format!(
+                "{}, the list of signed-in devices, is damaged in the middle, which a power cut does not do. Nothing \
+                 was changed. Stop Sentry Mate, move that file out of the folder and start it again: everyone signs in \
+                 again, nothing else is lost (docs/install.md, \"The list of accounts or of signed-in devices is \
+                 damaged\")",
+                path.display()
+            )));
+        }
+        Condition::Tail { end, plain: Some(n), sure: true } if !torn && held_no_end(n) => {
+            Some(match journal::cut_tail(path, end, now) {
+                Ok(kept) => format!(
+                    "The end of the list of signed-in devices did not read and was left out: the devices before it \
+                     stay signed in. A copy of the damaged file is kept: {}",
+                    kept.display()
+                ),
+                // (a full disk has no room for a copy; moving the file needs none)
+                Err(_) => all_out()?,
+            })
+        }
+        Condition::Short { .. } | Condition::Tail { .. } | Condition::Header => Some(all_out()?),
+    })
+}
+
 fn parse_hash(s: &str) -> Option<Hash> {
     let mut h = [0u8; 32];
     hex::decode_to_slice(s, &mut h).ok()?;
@@ -283,9 +362,10 @@ fn parse_hash(s: &str) -> Option<Hash> {
 
 impl Sessions {
     pub(crate) fn open(vault: Arc<Vault>, path: &Path, now: u64) -> Result<Sessions> {
+        let mended = mend(&vault, path, now)?;
         let mut st = State::default();
         // a line that doesn't read is the cut end of an interrupted append (the vault checked everything else)
-        let journal = Journal::open(&vault, path, "accounts/sessions", |line| match serde_json::from_slice(line) {
+        let journal = Journal::open(&vault, path, LABEL, |line| match serde_json::from_slice(line) {
             Ok(Event::New { h, a, c, s, ip, d }) => {
                 if let Some(h) = parse_hash(&h) {
                     st.remove(&h);
@@ -315,6 +395,7 @@ impl Sessions {
             vault,
             retired: AtomicBool::new(false),
             unseen: OnceLock::new(),
+            mended,
         };
         s.sweep(now);
         Ok(s)

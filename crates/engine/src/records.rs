@@ -32,6 +32,8 @@
 //!                               the stamp of the last build of it from its start ([`noted_going`])
 //! engine  car/<id>/api_since_seed  API data stored since a full rebuild of the car began its copy (built in at its
 //!                               switch)
+//! engine  car/<id>/stream_out   the seconds of the stored Tesla API samples that are no reading of the car, as runs
+//! engine  car/<id>/stream_checked  set once the car's stored samples were looked through for them ([`crate::stream_out`])
 //! engine  car/<id>/api_meta     the Tesla API's newest values beside the samples (version, settings, charger)
 //! engine  car/<id>/teslamate_local_api_meta  local TeslaMate's (the energy added, the estimated range)
 //! engine  car/<id>/teslafi_off_can  TeslaFi's newest values no CAN message carries (lock, windows, update ...)
@@ -39,6 +41,8 @@
 //! engine  car/<id>/input_versions  the versions the API inputs said the car ran, a stretch per version
 //! engine  car/<id>/fw/...       the firmware fingerprints of the car's logs, their history and the updates found
 //!                               from them ([`crate::firmware`])
+//! engine  trim/<key>/<month>    which old logs of a CAN key's month are trimmed, and which were left whole and why
+//!                               ([`crate::trim`]; a cache: a trimmed log says so itself)
 //! ```
 
 use crate::Result;

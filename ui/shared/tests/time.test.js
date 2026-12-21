@@ -192,6 +192,28 @@ test('period presets resolve against now in the car zone', () => {
   assert.deepEqual(T.periodParams(r('24h')), { from_ms: NOW - 24 * H, to_ms: NOW });
 });
 
+test('the few times a readout is sized from give every shape the whole series has', () => {
+  const shape = (s) => sp(s).replace(/[0-9]/g, '0');
+  const texts = (t, tz) => [T.formatTime(t, tz, { seconds: true }), T.formatDateTime(t, tz, { now: NOW }), T.formatDate(t, tz)].map(shape);
+  // hourly over a year's end and a clock change, and a second-by-second drive over midnight
+  const hourly = (from, n) => Array.from({ length: n }, (_, i) => Date.parse(from) + i * H);
+  const second = Array.from({ length: 3600 }, (_, i) => Date.parse('2026-11-16T05:30:00Z') + i * 1000);
+  for (const locale of ['en-US', 'en-GB', 'de-DE']) {
+    setLocale(locale);
+    for (const tz of [CHI, BER, 'Asia/Kathmandu', 'UTC']) {
+      for (const ts of [hourly('2025-12-20T00:00:00Z', 744), hourly('2026-10-20T03:10:00Z', 744), hourly('2026-03-01T00:59:59Z', 744), second]) {
+        const all = new Set(ts.flatMap((t) => texts(t, tz)));
+        const few = T.shapeTimes(ts, tz);
+        assert.deepEqual(new Set(few.flatMap((i) => texts(ts[i], tz))), all, `${locale} ${tz}`);
+        assert.ok(few.length <= ts.length / 3, `${few.length} of ${ts.length}`);
+      }
+    }
+  }
+  // what else a text shows counts too, and a time that is none is one of its own
+  assert.deepEqual(T.shapeTimes([NOW, NOW + 1000, NOW + 2000, null, null], CHI, (i) => (i === 1 ? 'asleep' : '')), [0, 1, 3]);
+  assert.deepEqual(T.shapeTimes([], CHI), []);
+});
+
 test('moving a period back and forth keeps whole days across a clock change', () => {
   const tz = CHI;
   const nov = T.resolvePeriod({ from: T.dayStart('2026-11-01', tz), to: T.dayStart('2026-11-17', tz) }, { now: NOW, tz });

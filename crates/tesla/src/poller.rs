@@ -13,6 +13,10 @@
 //! | `driving` | gear D, R or N, or moving | the streaming socket, and `vehicle_data` every 2.5 s (at least 2.5 s) beside it |
 //! | `backoff` | errors | 429: Tesla's wait (`Retry-After`, else `RateLimit-Reset`; at least 60 s, 5 min without one, at most 24 h); 5xx and network: 30 s doubling to 15 min |
 //!
+//! A stream's record counts only when it is laid out as asked for ([`crate::stream::parse_record`]) and can go with
+//! what `vehicle_data` last said of the car ([`Known`]); after several in a row that don't, the stream is closed and
+//! polling goes on alone for ten minutes, or until the car stops driving.
+//!
 //! The pace never slows because SMO (or another input) is live for the car: every input keeps reading.
 //! This server sets no limit of its own on how many requests it makes: no daily cap, no gap between requests beyond
 //! the intervals above. Tesla does the limiting, and its 429 is waited out as it asks; each new such wait is handed to
@@ -38,10 +42,11 @@ use crate::store::{
     Account, AccountCar, AccountState, Credentials, Elsewhere, ErrorInfo, Location, Match, Pacing, Renewal, Renewed,
     Store, StoreError,
 };
-use crate::stream::{StreamHandle, Streamer};
+use crate::stream::{BAD_IN_A_ROW, StreamHandle, Streamer};
 use model::{CarId, Sample};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use timeline::streamed::Known;
 
 /// The longest wait taken from Tesla's `retry-after` (a larger one is read as this).
 pub const MAX_WAIT_MS: u64 = 24 * 3_600_000;
@@ -49,6 +54,12 @@ pub const MAX_WAIT_MS: u64 = 24 * 3_600_000;
 /// After a request, the next tick comes this soon (ms): requests go one at a time, with no gap of their own between
 /// them; what is due waits for its interval.
 const NEXT_MS: u64 = 1;
+
+/// After several records in a row that can't be the car's, no stream is opened for this long (ms), or until the car
+/// stops driving: polling goes on alone.
+const BAD_STREAM_REST_MS: u64 = 10 * 60_000;
+/// A record's time further than this (ms) from the server's or the car's last one is no time of it.
+const RECORD_OFF_MS: u64 = 3_600_000;
 
 /// The error code of an account whose new tokens could not be stored.
 const STORE_FAILED: &str = "store_failed";
@@ -338,6 +349,14 @@ struct CarPoll {
     last_meta: Option<ApiMeta>,
     stream: Option<StreamHandle>,
     stream_refusals: u8,
+    /// What `vehicle_data` last said of the car: a stream's record that can't go with it is left out.
+    known: Known,
+    /// Records in a row left out so.
+    bad_records: u32,
+    /// Said in the log for the stream open now.
+    bad_said: bool,
+    /// No stream is opened before this: the last one's records were not the car's.
+    no_stream_until_ms: u64,
     last_error: Option<ErrorInfo>,
     /// Charging at a DC charger (its end is when Tesla bills the session).
     dc: bool,
@@ -364,6 +383,10 @@ impl CarPoll {
             last_meta: None,
             stream: None,
             stream_refusals: 0,
+            known: Known::default(),
+            bad_records: 0,
+            bad_said: false,
+            no_stream_until_ms: 0,
             last_error: None,
             dc: false,
             vin_noted: None,
@@ -383,6 +406,17 @@ impl CarPoll {
         self.idle_since_ms = None;
         self.stream = None;
         self.stream_refusals = 0;
+        self.no_stream_until_ms = 0;
+    }
+
+    /// What of a stream's record can't be the car's: a value that can't go with what `vehicle_data` last said
+    /// ([`Known::against`]), or a time far from that answer's and the server's (`now_ms`).
+    fn out_of_step(&self, s: &Sample, now_ms: u64) -> Option<&'static str> {
+        let said = self.known.at_ms.unwrap_or(now_ms);
+        if s.t_ms > now_ms.max(said).saturating_add(RECORD_OFF_MS) || s.t_ms.saturating_add(RECORD_OFF_MS) < said {
+            return Some("time");
+        }
+        self.known.against(s)
     }
 }
 
@@ -730,9 +764,37 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             if d.ended {
                 self.cars[i].stream = None;
             }
-            if !d.samples.is_empty() {
-                self.cars[i].last_data_ms = d.samples.last().map(|s| s.t_ms);
-                self.send(i, &d.samples, None);
+            let now_ms = self.now_ms;
+            let c = &mut self.cars[i];
+            let mut over = d.bad;
+            let mut kept = Vec::with_capacity(d.samples.len());
+            for s in d.samples {
+                let Some(field) = c.out_of_step(&s, now_ms) else {
+                    c.bad_records = 0;
+                    kept.push(s);
+                    continue;
+                };
+                c.bad_records += 1;
+                over |= c.bad_records >= BAD_IN_A_ROW;
+                if !std::mem::replace(&mut c.bad_said, true) {
+                    // (what can't be, never its value: it may tell a place)
+                    tracing::warn!(
+                        account = %self.id,
+                        field,
+                        "a record of Tesla's stream can't be the car's now: left out (said once a stream)"
+                    );
+                }
+            }
+            if over {
+                // polling goes on alone: the next stream may be laid out as asked for again
+                c.stream = None;
+                c.no_stream_until_ms = now_ms.saturating_add(BAD_STREAM_REST_MS);
+                tracing::warn!(account = %self.id, "Tesla's stream is closed for a while: its records can't be used");
+            }
+            // (only a record that counts is hearing from the car)
+            if let Some(last) = kept.last() {
+                c.last_data_ms = Some(last.t_ms);
+                self.send(i, &kept, None);
             }
         }
     }
@@ -1585,6 +1647,7 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             }
         }
         c.state = CarState::Online;
+        c.known.note(&r.sample);
         c.last_data_ms = Some(now_ms);
         c.last_error = None;
         c.just_woke = false;
@@ -1595,6 +1658,7 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         } else {
             c.stream = None;
             c.stream_refusals = 0;
+            c.no_stream_until_ms = 0;
             if a.charging {
                 c.mode = Mode::Charging;
                 c.idle_since_ms = None;
@@ -1615,9 +1679,11 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         if c.mode == Mode::Driving
             && c.stream.is_none()
             && c.stream_refusals < 2
+            && now_ms >= c.no_stream_until_ms
             && let (Some(tag), Some(access)) = (c.tag.clone(), self.creds.access.as_ref())
         {
             c.stream = self.streamer.open(&tag, access);
+            (c.bad_records, c.bad_said) = (0, false);
         }
         let gap = match c.mode {
             Mode::Driving => cad.driving_ms,

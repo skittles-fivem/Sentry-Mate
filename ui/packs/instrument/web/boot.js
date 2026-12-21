@@ -135,10 +135,23 @@
 // settings. The modules would ask for them only once they are all loaded and run; sent here they are on their way
 // meanwhile. shared/api.js takes each of them once, in place of a request of its own (window.smEarly), so nothing is
 // shown sooner than the session check allows. Only with the note of a browser that was signed in (shared/prefetch.js
-// SIGNED_IN_KEY): a signed-out one asks nothing here.
+// SIGNED_IN_KEY): a signed-out one asks nothing here. A browser that lost its storage but kept the session's cookie has
+// no note: the server says "signed-in" beside the page it sends to a valid session (Server-Timing). Not when a service
+// worker answered: its kept page still carries the headers of the day it was kept.
 (function () {
+  function signedIn() {
+    if (localStorage.getItem('sentrymate.signed-in') === '1') return true;
+    var sw = navigator.serviceWorker, perf = window.performance;
+    if ((sw && sw.controller) || !perf || !perf.getEntriesByType) return false;
+    var nav = perf.getEntriesByType('navigation')[0];
+    var told = nav && nav.type !== 'back_forward' && nav.serverTiming || [];
+    for (var i = 0; i < told.length; i++) {
+      if (told[i].name === 'signed-in') { localStorage.setItem('sentrymate.signed-in', '1'); return true; }
+    }
+    return false;
+  }
   try {
-    if (localStorage.getItem('sentrymate.signed-in') !== '1' || !window.fetch || !window.AbortController) return;
+    if (!window.fetch || !window.AbortController || !signedIn()) return;
     var paths = ['setup', 'me', 'me/preferences', 'notices'];
     var car = /^\/cars\/([^/]+)/.exec(location.pathname);
     if (car) paths.push('cars/' + encodeURIComponent(decodeURIComponent(car[1])), 'maps/config');

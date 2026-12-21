@@ -411,6 +411,7 @@ async fn the_settings_that_act_on_every_car_are_for_an_admin_who_sees_every_car(
         json!({ "version": version, "default_time_zone": "Asia/Tokyo" }),
         json!({ "version": version, "import_gap_fill": { "enabled": false } }),
         json!({ "version": version, "full_rebuild": { "auto": auto } }),
+        json!({ "version": version, "can_trim": { "enabled": true } }),
     ];
     for change in &changes {
         let r = some.patch(path, change.clone()).await;

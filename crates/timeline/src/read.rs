@@ -3,6 +3,7 @@
 
 use crate::facts::{FactsCollector, LogFacts};
 use crate::firmware::{FirmwareCollector, LogFirmware};
+use crate::identified::Identified;
 use crate::sample::{SampleBuilder, SampleParams};
 use model::{Sample, VinInfo};
 
@@ -53,7 +54,19 @@ pub fn read_log_with(
     let mut facts = FactsCollector::new(LogFacts::from_sidecar(sidecar));
     // the vehicle bus as the sidecar's bus map names it, as the decoder reads it
     let mut firmware = FirmwareCollector::on_buses(crate::firmware::vehicle_buses(decoder.buses()));
+    // only a message in the list is read: what is not in it is not in a trimmed log either
+    let identified = Identified::new(profile, sidecar);
     logfmt::read_lines(xz, logfmt::Limits::default(), |line| {
+        if let logfmt::Line::Frame(f) = line
+            && !identified.keeps(f)
+        {
+            // (it still makes its second one with frames)
+            if builder.pending() < MAX_LOG_SAMPLES {
+                builder.second(f.time_us);
+            }
+            facts.line(line);
+            return;
+        }
         if let logfmt::Line::Frame(f) = line
             && builder.pending() < MAX_LOG_SAMPLES
         {

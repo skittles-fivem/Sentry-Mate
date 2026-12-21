@@ -21,7 +21,8 @@
 
 ## What you can do today
 
-- Receive every log the CAN Bridge uploads and keep it sealed, exactly as uploaded.
+- Receive every log the CAN Bridge uploads and keep it sealed, exactly as uploaded (old ones trimmed only if you turn
+  that on).
 - Turn the checked logs into each car's history (drives, charges, states, the time series) in the background, and
   read it in the web UI on port 10101 (see [The web UI](#the-web-ui)). The web UI also changes the settings: places
   and costs, car settings, upload tokens and car keys, accounts, MQTT, the TeslaMate and TeslaFi imports.
@@ -62,10 +63,10 @@ a file it can't read is on standard error.
 | `chain KEY` | Prints a car key's chain report as JSON. Exit 1 for a car key with no logs here. |
 | `keys KEY` | Lists the signing keys of a car key's logs, and which one is trusted. |
 | `keys trust KEY SIGNING-KEY` | Trusts another signing key for a car key. It asks first; `--yes` doesn't. |
-| `log export NAME` | Writes a stored log or sidecar, unsealed, to standard output. |
+| `log export NAME` | Writes a stored log or sidecar, unsealed, to standard output. Of a trimmed log it writes what is left, and says so on standard error. |
 | `log decode NAME` | Writes a stored log's decoded signals as CSV to standard output. Only a verified or unsigned log, unless `--any`. `--model 3y` or `--model sx-legacy` picks the signal set. |
 | `log candump FILE` | Writes a plain log file of either format as candump text. |
-| `log check FILE [SIDECAR]` | Says what a plain log file's signature says. |
+| `log check FILE [SIDECAR]` | Says what a plain log file's signature says. A trimmed log (`….trimmed.log.xz`) is not the signed original: it says so, and fails. |
 | `export` | Writes the whole server as one export file to standard output. It opens on another server with this server's recovery key. With compose, use `exec -T`. |
 | `import FILE` | A new server: brings an export file in (put it in the data folder first). Asks for the recovery key. Run it again after a stop: it carries on. `import --cancel` removes a half-done import. |
 | `move code` | The old server: makes a one-time move code (shown once, valid 24 hours). Only from the home network, unless `--anywhere`. `--replace` ends a move under way and makes a new code (asks first). |
@@ -198,7 +199,8 @@ data or keys folder:
 mkdir -p ~/sentry-mate-logs
 ```
 
-A stored log, exactly as uploaded:
+A stored log, exactly as uploaded (a trimmed one: what is left of it; save it as
+`<name without .log.xz>.trimmed.log.xz`, so `log check` knows it for one):
 
 ```bash
 docker exec sentry-mate /sentry-mate log export <log name> > ~/sentry-mate-logs/<log name>

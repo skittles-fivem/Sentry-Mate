@@ -620,8 +620,8 @@ impl<R: Read> Walk<'_, '_, R> {
         let here = match &would {
             Some(sha) => Some(*sha == log.sha),
             None if had.state == State::Complete => Some(
-                had.length == Some(log.len)
-                    && e.store().hash_here(&name).map_err(|x| CanImportError::Store(x.message))?.0 == log.sha,
+                // (a log trimmed since it came is the same one)
+                e.store().same_as_uploaded(&name, log.len, &log.sha).map_err(|x| CanImportError::Store(x.message))?,
             ),
             None => None,
         };

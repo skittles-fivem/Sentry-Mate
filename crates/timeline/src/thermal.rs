@@ -2,7 +2,8 @@
 //! a table of its own.
 //!
 //! The table is apart from the DBC sets on purpose: a car's history carries a digest of those (`derived_version` in
-//! the engine), so a line added to one would rebuild every car's history. These readings are in no history: only the
+//! the engine), so a line added to one would rebuild every car's history (but for a signal `dbc::NOT_IN_HISTORY`
+//! names, of a message the sets already have). These readings are in no history: only the
 //! newest of each is kept, with its time ([`model::Thermal`]), in the car's Now and in the live view. The legacy S/X
 //! set has none. The 12 V battery's cells travel with them, under names the API does not list ([`crate::lv_cells`]).
 //!
@@ -301,6 +302,11 @@ pub(crate) fn has_thermal(id: u32) -> bool {
     HAS.get(id as usize).copied().unwrap_or(false)
 }
 
+/// The messages of [`LAYOUTS`], each with the bus it is read on.
+pub(crate) fn thermal_buses() -> Vec<(u32, &'static str)> {
+    LAYOUTS.iter().map(|l| (l.id, l.bus)).collect()
+}
+
 /// The messages the readings are in, each with whether it has pages. None carries a position.
 pub(crate) fn thermal_ids() -> BTreeMap<u32, bool> {
     let mut ids = BTreeMap::new();
@@ -401,7 +407,7 @@ impl ThermalSlots {
     /// A frame's payload, sent at `t_us` on the bus `on_bus` is true of. A frame no newer than a reading's newest leaves
     /// it as it is.
     pub(crate) fn feed(&mut self, on_bus: impl Fn(&str) -> bool, id: u32, data: &[u8], t_us: u64) {
-        if LV_IDS.contains(&id) && on_bus("VehicleBus") {
+        if LV_IDS.contains(&id) && on_bus(crate::lv_cells::LV_BUS) {
             self.lv.feed(id, data, t_us);
         }
         if matches!(id, REAR_OIL | FRONT_OIL) && no_oil(data) {

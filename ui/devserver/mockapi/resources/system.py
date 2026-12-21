@@ -46,9 +46,12 @@ def get_settings(req):
 
 
 # the settings that send every car's places or requests somewhere or change every car's history
-OF_EVERY_CAR = ("geocode", "tiles", "outbound", "default_time_zone", "import_gap_fill", "full_rebuild")
-OF_EVERY_CAR_WORDS = ("Address lookup, map tiles, the proxy, the default time zone, import gap filling and automatic "
-                      "full rebuilds act on every car: only an admin who sees every car can change them.")
+OF_EVERY_CAR = ("geocode", "tiles", "outbound", "default_time_zone", "import_gap_fill", "full_rebuild", "can_trim")
+OF_EVERY_CAR_WORDS = ("Address lookup, map tiles, the proxy, the default time zone, import gap filling, automatic "
+                      "full rebuilds and trimming old CAN logs act on every car: only an admin who sees every car can "
+                      "change them.")
+# how old a CAN log is at least before it may be trimmed, and the most that can be set (days)
+TRIM_DAYS = (30, 3650)
 # who counts as at home for every account, as the two-step rule
 EVERY_ACCOUNT_WORDS = ("The reverse proxies decide for every account whether it signs in from home: only an admin who "
                        "sees every car can change them.")
@@ -96,6 +99,23 @@ def _shut_out(req, nets):
     return any(ip in ipaddress.ip_network(n) for n in nets)
 
 
+def _trim_removes_more(was, now):
+    """Whether going from `was` to `now` (`can_trim`) lets more be removed: turned on, or fewer days while on."""
+    return now["enabled"] and (not was["enabled"] or now["days"] < was["days"])
+
+
+def _trim_words(was, now):
+    """The audit entry of a change of `can_trim`: (code, summary), or None when nothing done changed."""
+    on = f"trimming CAN logs older than {now['days']} days: what is removed is gone for good"
+    if now["enabled"] and not was["enabled"]:
+        return "can-log-trim-on", f"Turned on {on}."
+    if was["enabled"] and not now["enabled"]:
+        return "can-log-trim-off", "Turned off trimming old CAN logs: what was trimmed stays trimmed."
+    if now["enabled"] and was["days"] != now["days"]:
+        return "can-log-trim-on", f"Changed {on} (it was {was['days']} days)."
+    return None
+
+
 def patch_settings(req):
     st = req.store
     cur = st.server_settings
@@ -104,7 +124,7 @@ def patch_settings(req):
     bad, rule = {}, {}
     known = ("version", "units", "range", "car_order", "geocode", "tiles", "release_check", "outside_links",
              "outbound", "trusted_proxies", "host_names", "cert_private_names", "default_time_zone",
-             "import_gap_fill", "full_rebuild", "confirm_password", "code")
+             "import_gap_fill", "full_rebuild", "can_trim", "confirm_password", "code")
     for k in body:
         if k not in known:
             bad[k] = "Unknown field."
@@ -169,6 +189,9 @@ def patch_settings(req):
     sub("outbound", {"proxy": "str?"})
     sub("import_gap_fill", {"enabled": bool})
     sub("full_rebuild", {"auto": bool})
+    sub("can_trim", {"enabled": bool, "days": int})
+    if new["can_trim"]["days"] < 0:
+        bad["can_trim.days"] = "Must be a whole number."
     if "range" in body:
         # "rated", what "car" (the range the car's screen shows) was called, is still taken and kept as "car"
         if body["range"] not in ("car", "rated", "ideal"):
@@ -256,6 +279,8 @@ def patch_settings(req):
     px = new["outbound"].get("proxy")
     if px is not None and not re.fullmatch(r"(https?|socks5)://[A-Za-z0-9.-]+(:\d{1,5})?/?", px):
         rule["outbound.proxy"] = "A proxy address such as http://proxy.lan:3128 (no name or password in it), or null."
+    if not TRIM_DAYS[0] <= new["can_trim"]["days"] <= TRIM_DAYS[1]:
+        rule["can_trim.days"] = f"Must be between {TRIM_DAYS[0]} and {TRIM_DAYS[1]} days."
     if not 1 <= t["max_zoom"] <= 22:
         rule["tiles.max_zoom"] = "Must be between 1 and 22."
     of = t.get("offline_file")
@@ -269,15 +294,21 @@ def patch_settings(req):
         raise not_allowed(EVERY_ACCOUNT_WORDS)
     if cur["trusted_proxies"] != new["trusted_proxies"] and _shut_out(req, new["trusted_proxies"]):
         raise conflict("two_step_first", SHUTS_YOU_OUT_WORDS)
-    if cur["trusted_proxies"] != new["trusted_proxies"]:
+    if cur["trusted_proxies"] != new["trusted_proxies"] or _trim_removes_more(cur["can_trim"], new["can_trim"]):
         from .tesla import reconfirm
         reconfirm(req, body)
     with st.lock:
         new["version"] = cur["version"] + 1
         st.server_settings = new
         accounts = list(st.accounts.values())
-    st.record(req.account, "settings-changed", "settings:server",
-              "Changed the server settings: " + ", ".join(sorted(k for k in body if k not in ("version", "confirm_password", "code"))) + ".")
+    trim = _trim_words(cur["can_trim"], new["can_trim"])
+    if trim:
+        st.record(req.account, trim[0], "settings:server", trim[1])
+    # (a change of the trimming alone has its own entry)
+    if not trim or any(cur[k] != new[k] for k in cur if k not in ("version", "can_trim")):
+        said = sorted(k for k in body if k not in ("version", "confirm_password", "code") and not (trim and k == "can_trim"))
+        st.record(req.account, "settings-changed", "settings:server",
+                  "Changed the server settings: " + ", ".join(said) + ".")
     if any(cur[k] != new[k] for k in ("units", "range", "car_order")):
         # preferences default from these: everyone's (merged) preferences may have changed
         for a in accounts:
@@ -1452,9 +1483,9 @@ def _detail_base(req):
     days = max(1, series // 9_000_000)
     packed = int(logs * 0.31)  # older days are packed already (see `saved_bytes`)
     out = {
-        "logs.raw": ["logs", "CAN logs as uploaded (signed originals)", n_logs - int(n_logs * 0.31), logs - packed],
+        "logs.raw": ["logs", "CAN logs", n_logs - int(n_logs * 0.31), logs - packed],
         "logs.sidecars": ["logs", "Their sidecars as uploaded", n_logs - int(n_logs * 0.31), (n_logs - int(n_logs * 0.31)) * 412],
-        "logs.packs": ["logs", "CAN logs and sidecars as uploaded, packed by day", max(1, days // 3), int(packed * PACK_RATIO)],
+        "logs.packs": ["logs", "CAN logs and sidecars, packed by day", max(1, days // 3), int(packed * PACK_RATIO)],
         "logs.ledger": ["logs", "Check results and counts of the logs", 3, n_logs * 96],
         "series.can.snapshots": ["series", "Time series from CAN logs: days", days, int(series * 0.93)],
         "curves.can.snapshots": ["series", "Charge curves from CAN logs: days", max(1, days // 2), series - int(series * 0.93)],
@@ -1548,15 +1579,77 @@ def _compaction(req, advance=False):
     return {k: v for k, v in c.items() if not k.startswith("_")}
 
 
+# a trimming pass, a notch at a time: how much of the old logs was looked at, and what it waits for there
+TRIM_PLAN = ((0.0, None), (0.35, None), (0.35, "busy"), (0.75, None), (1.0, None))
+
+
+def trim_moving(store):
+    """Whether a trimming pass is under way (a page that watches moves it on: events.py)."""
+    s, t = store.server_settings["can_trim"], store.can_trim
+    return s["enabled"] and (t is None or t["days"] != s["days"] or t["tick"] < len(TRIM_PLAN))
+
+
+def _can_trim(req, advance=False):
+    """The trimming of old CAN logs as it is (under the store's lock): `can_trim` of the storage detail and of the `job`
+    events. Turned on (or its days changed) a pass goes through the paired car's made-up logs that are old enough, oldest
+    first, one notch at each read of the detail, whatever the clock does. What it trimmed stays trimmed; the space by
+    category does not follow."""
+    from . import canlogs
+    st = req.store
+    s = st.server_settings["can_trim"]
+    t = st.can_trim
+    if t is None:
+        # done: {log: when it was trimmed}, whole: {log: why it was left whole}; days: those the pass under way is for
+        t = st.can_trim = {"done": {}, "whole": {}, "days": None, "tick": 0, "progress_ms": None, "finished_ms": None}
+    if not s["enabled"]:
+        t.update(days=None, tick=0)
+    elif t["days"] != s["days"]:
+        t.update(days=s["days"], tick=0, finished_ms=None)
+    rows = canlogs.made_up(req, canlogs.PAIRED_CAR) if s["enabled"] or t["done"] else []
+    old = [r for r in rows if (r["start_ms"] // DAY + 1 + s["days"]) * DAY <= req.now] if s["enabled"] else []
+    if advance and s["enabled"] and t["tick"] < len(TRIM_PLAN):
+        t["tick"] += 1
+        for r in old[:int(len(old) * TRIM_PLAN[t["tick"] - 1][0])]:
+            if r["name"] in t["done"] or r["name"] in t["whole"]:
+                continue
+            why = canlogs.left_whole(r)
+            if why:
+                t["whole"][r["name"]] = why
+            else:
+                t["done"][r["name"]] = req.now
+                r["trimmed"] = canlogs.trim_facts(r, req.now)
+            t["progress_ms"] = req.now
+        if t["tick"] == len(TRIM_PLAN):
+            t["finished_ms"] = req.now
+    cut = [r for r in rows if r["trimmed"]]
+    left = [r for r in old if r["name"] not in t["done"] and r["name"] not in t["whole"]]
+    under_way = s["enabled"] and 0 < t["tick"] < len(TRIM_PLAN)
+    why = TRIM_PLAN[t["tick"] - 1][1] if under_way else None
+    whole = {}
+    for w in t["whole"].values():
+        whole[w] = whole.get(w, 0) + 1
+    before, after = sum(r["size_bytes"] for r in cut), sum(r["trimmed"]["bytes"] for r in cut)
+    counted = s["enabled"] and t["tick"] > 0
+    return {"enabled": s["enabled"], "days": s["days"],
+            "state": "off" if not s["enabled"] else "running" if under_way and why is None else "waiting", "why": why,
+            "trimmed_logs": len(cut), "before_bytes": before, "after_bytes": after, "saved_bytes": before - after,
+            "left_logs": len(left) if counted else None,
+            "left_bytes": sum(r["size_bytes"] for r in left) if counted else None,
+            "whole_logs": len(t["whole"]), "whole": whole, "progress_ms": t["progress_ms"],
+            "finished_ms": t["finished_ms"], "last_error": None}
+
+
 def storage_detail(req):
-    """GET /system/storage/detail (admin): the space on disk by category, largest first, and the compaction."""
+    """GET /system/storage/detail (admin): the space on disk by category, largest first, the compaction, and the
+    trimming of old CAN logs."""
     _storage_every_car(req)
     with req.store.lock:
         comp = _compaction(req, advance=True)
+        trim = _can_trim(req, advance=True)
         cats = _detail_categories(req, req.store.compaction["_passes"])
     return {"categories": cats, "total_bytes": sum(c["bytes"] for c in cats),
             "total_disk_bytes": sum(c["disk_bytes"] for c in cats), "free_bytes": free_bytes(req.app, req.now),
-            "compaction": comp}
+            "compaction": comp, "can_trim": trim}
 
 
 def storage_compact(req):

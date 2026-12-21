@@ -283,6 +283,141 @@ fn open_record(
     Ok(Zeroizing::new(opened.map_err(|_| damaged())?))
 }
 
+/// In what state a records file is ([`Vault::examine_records`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+    /// Every record opens, and nothing follows them.
+    Whole,
+    /// The records up to byte `end` open, and what follows says it is a record longer than what is left of the file: one
+    /// cut short (its write never ended, so it was never said to be done), or a whole one whose length and contents are
+    /// both damaged. Opening the file to add to it cuts that off.
+    Short {
+        end: u64,
+        /// The most bytes of plaintext a whole record there could have held.
+        room: u64,
+    },
+    /// Shorter than its header: nothing is in it (yet, or any more).
+    Empty,
+    /// It does not start as a records file does.
+    Header,
+    /// A record does not open, and one after it does: not what a power cut leaves.
+    Middle,
+    /// The records up to byte `end` open and nothing after them does.
+    Tail {
+        end: u64,
+        /// How many bytes of plaintext were lost, when what does not open has the length of one record.
+        plain: Option<u64>,
+        /// Whether that is one record for sure: its own length says so too, or only its length was wrong. `false`: the
+        /// length does not read, and `plain` is but what one record would have held (there may have been several).
+        sure: bool,
+    },
+}
+
+/// How many times [`Examined::opens_after`] tries to open a record at most, once the lengths no longer lead to them.
+const TRIES: u32 = 10_000;
+
+/// A records file read whole, to look at its damage.
+struct Examined<'a> {
+    bytes: &'a [u8],
+    cipher: XChaCha20Poly1305,
+    format: Format,
+    label: &'a [u8],
+}
+
+impl Examined<'_> {
+    /// The length written at `at`, if a record can have it.
+    fn length_at(&self, at: usize) -> Option<usize> {
+        let n = u32::from_be_bytes(*self.bytes.get(at..)?.first_chunk::<4>()?) as usize;
+        self.format.lengths().contains(&n).then_some(n)
+    }
+
+    /// The same, if the file holds all of that record.
+    fn whole_at(&self, at: usize) -> Option<usize> {
+        self.length_at(at).filter(|n| at + 4 + *n <= self.bytes.len())
+    }
+
+    /// The record at `at` (its length `n`), opened as record number `index` after the one whose tag is `prev`.
+    fn open(&self, at: usize, n: usize, index: u64, prev: &[u8; TAG]) -> Option<Zeroizing<Vec<u8>>> {
+        open_record(&self.cipher, self.format, self.label, index, prev, self.bytes.get(at + 4..at + 4 + n)?).ok()
+    }
+
+    /// The bytes just before `at`: the tag of the record that ends there.
+    fn tag_before(&self, at: usize) -> [u8; TAG] {
+        self.bytes.get(..at).and_then(|b| b.last_chunk::<TAG>()).copied().unwrap_or_default()
+    }
+
+    /// Whether a record after the one at `from` (number `index`, which does not open) opens. `true` too when that is
+    /// not found out within [`TRIES`].
+    fn opens_after(&self, from: usize, index: u64) -> bool {
+        // by the lengths, while they make sense
+        let (mut at, mut i) = (from, index);
+        while let Some(n) = self.whole_at(at) {
+            if i > index && self.open(at, n, i, &self.tag_before(at)).is_some() {
+                return true;
+            }
+            at += 4 + n;
+            i += 1;
+        }
+        if at == self.bytes.len() {
+            return false;
+        }
+        // a length is damaged (or the last record is cut short): a record may start anywhere, under any number the
+        // bytes before it have room for
+        let least = 4 + self.format.overhead();
+        let mut tries = 0;
+        for at in from + least..self.bytes.len() {
+            let Some(n) = self.whole_at(at) else { continue };
+            let prev = self.tag_before(at);
+            for i in index + 1..=index + ((at - from) / least) as u64 {
+                tries += 1;
+                if tries > TRIES || self.open(at, n, i, &prev).is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// [`Vault::examine_records`].
+pub(crate) fn examine(
+    vault: &Vault,
+    label: &str,
+    path: &Path,
+    mut each: impl FnMut(&[u8]),
+) -> Result<Condition, Error> {
+    let bytes = std::fs::read(path)?;
+    let Some(head) = bytes.first_chunk::<HEADER>() else { return Ok(Condition::Empty) };
+    let Some(format) = Format::of(head) else { return Ok(Condition::Header) };
+    let file = Examined { bytes: &bytes, cipher: cipher_of(vault, head), format, label: label.as_bytes() };
+    let (mut end, mut count, mut prev) = (HEADER, 0u64, [0u8; TAG]);
+    while let Some(n) = file.whole_at(end) {
+        let Some(plain) = file.open(end, n, count, &prev) else { break };
+        each(&plain);
+        end += 4 + n;
+        count += 1;
+        prev = file.tag_before(end);
+    }
+    let left = bytes.len() - end;
+    if left == 0 {
+        return Ok(Condition::Whole);
+    }
+    if file.opens_after(end, count) {
+        return Ok(Condition::Middle);
+    }
+    let said = file.length_at(end);
+    let room = left.saturating_sub(4 + format.overhead()) as u64;
+    let fits = left >= 4 && format.lengths().contains(&(left - 4));
+    // one record for sure: its length says so, or it opens with the length it should have
+    let sure = said.is_some_and(|n| 4 + n == left) || (fits && file.open(end, left - 4, count, &prev).is_some());
+    let end = end as u64;
+    if !sure && (left < 4 || said.is_some_and(|n| 4 + n > left)) {
+        return Ok(Condition::Short { end, room });
+    }
+    let one = sure || (fits && said.is_none());
+    Ok(Condition::Tail { end, plain: one.then_some(room), sure })
+}
+
 fn sync_dir(path: &Path) -> io::Result<()> {
     crate::disk::sync_dir(path.parent().unwrap_or(path))
 }
@@ -799,6 +934,79 @@ mod tests {
         assert!(std::fs::read(&empty).unwrap().starts_with(MAGIC));
         w.append(b"x").unwrap();
         assert_eq!(all(&mut v.records_read(&empty, "e").unwrap()), [b"x".to_vec()]);
+    }
+
+    /// What a file is found to be, and the records handed over.
+    fn examined(v: &Vault, path: &Path) -> (Condition, Vec<Vec<u8>>) {
+        let mut got = Vec::new();
+        let c = v.examine_records(path, "j", |p| got.push(p.to_vec())).unwrap();
+        (c, got)
+    }
+
+    #[test]
+    fn damage_is_told_as_a_tail_the_middle_or_the_header() {
+        let (_t, data, v) = vault();
+        let path = data.join("x.journal");
+        assert!(v.examine_records(&path, "j", |_| ()).unwrap_err().is_not_found());
+        let mut w = v.records(&path, "j").unwrap();
+        for p in [&b"one"[..], b"two 2", b"three 3"] {
+            w.append(p).unwrap();
+        }
+        drop(w);
+        let good = std::fs::read(&path).unwrap();
+        let (r, n) = (records_of(&good), good.len());
+        let starts = [HEADER, HEADER + r[0].len(), HEADER + r[0].len() + r[1].len()];
+        let last = Condition::Tail { end: starts[2] as u64, plain: Some(7), sure: true };
+        let maybe = Condition::Tail { end: starts[2] as u64, plain: Some(7), sure: false };
+        let short = |room| Condition::Short { end: starts[2] as u64, room };
+        let with = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut b = good.clone();
+            f(&mut b);
+            std::fs::write(&path, &b).unwrap();
+            let (c, got) = examined(&v, &path);
+            assert_eq!(std::fs::read(&path).unwrap(), b, "nothing is changed");
+            (c, got.len())
+        };
+        assert_eq!(with(&|_| ()), (Condition::Whole, 3));
+        // the last record: its contents, its tag, all of it zeros, or only its length wrong (longer, shorter)
+        assert_eq!(with(&|b| b[starts[2] + 30] ^= 1), (last, 2));
+        assert_eq!(with(&|b| b[n - 1] ^= 1), (last, 2));
+        assert_eq!(with(&|b| b[starts[2]..].fill(0)), (maybe, 2));
+        assert_eq!(with(&|b| b[starts[2] + 2] = 7), (last, 2));
+        assert_eq!(with(&|b| b[starts[2]] = 9), (last, 2));
+        // a record cut short, and a length cut short: what a write that never ended leaves
+        assert_eq!(with(&|b| b.truncate(n - 3)), (short(4), 2));
+        assert_eq!(with(&|b| b.truncate(starts[2] + 2)), (short(0), 2));
+        // a whole record whose length (longer now) and contents are both damaged can't be told from one cut short
+        let both = |b: &mut Vec<u8>| {
+            b[starts[2] + 2] = 7;
+            b[starts[2] + 30] ^= 1;
+        };
+        assert_eq!(with(&both), (short(7), 2));
+        // the first record, by its contents or its length (longer than the file, or none a record has): records after
+        // it open
+        assert_eq!(with(&|b| b[starts[0] + 30] ^= 1), (Condition::Middle, 0));
+        assert_eq!(with(&|b| b[starts[0] + 2] = 7), (Condition::Middle, 0));
+        assert_eq!(with(&|b| b[starts[0]] = 9), (Condition::Middle, 0));
+        // the second record's tag: the last one, which follows it, can't be checked: both are the tail
+        let two = Condition::Tail { end: starts[1] as u64, plain: None, sure: false };
+        assert_eq!(with(&|b| b[starts[2] - 1] ^= 1), (two, 1));
+        // the header
+        assert_eq!(with(&|b| b[..HEADER].fill(0)), (Condition::Header, 0));
+        let none = Condition::Tail { end: HEADER as u64, plain: None, sure: false };
+        assert_eq!(with(&|b| b[HEADER - 1] ^= 1), (none, 0));
+        assert_eq!(with(&|b| b.truncate(HEADER - 1)), (Condition::Empty, 0));
+        assert_eq!(with(&|b| b.clear()), (Condition::Empty, 0));
+        // a format 1 file is told the same way
+        write_v1(&v, &path, "j", &[b"one", b"two"]);
+        let mut b = std::fs::read(&path).unwrap();
+        assert_eq!(examined(&v, &path).0, Condition::Whole);
+        let at = b.len() - 1;
+        b[at] ^= 1;
+        std::fs::write(&path, &b).unwrap();
+        let end = (HEADER + 4 + TAG + 3) as u64;
+        let tail = Condition::Tail { end, plain: Some(3), sure: true };
+        assert_eq!(examined(&v, &path), (tail, vec![b"one".to_vec()]));
     }
 
     #[test]

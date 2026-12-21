@@ -193,6 +193,7 @@ class EventHub:
         self.throttle = Throttle()
         self.due = {}  # group -> time.monotonic() it is looked at next
         self.notch_at = None  # time.monotonic() a running compaction last moved on
+        self.trim_notch_at = None  # time.monotonic() the trimming of old CAN logs last moved on
         self.stop = threading.Event()
         self.thread = None
 
@@ -365,12 +366,20 @@ class EventHub:
         with self.app.store.lock:
             return system._compaction(req, advance=advance)
 
+    def _can_trim(self, advance):
+        from .resources import system
+        from .conventions import Req
+        req = Req(self.app, "GET", "/api/v1/system/storage/detail", {}, {}, b"", {}, {"account": _LIVE_ACCOUNT})
+        with self.app.store.lock:
+            return system._can_trim(req, advance=advance)
+
     def _jobs(self):
         st = self.app.store
         out = []
         fr, _ = self._get("/api/v1/system/full-rebuild")
         out.append(("full_rebuild", "", fr))
         out.append(("compaction", "", self._compaction(False)))
+        out.append(("can_trim", "", self._can_trim(False)))
         for eid in list(st.exports):
             try:
                 v, _ = self._get(f"/api/v1/system/exports/{eid}")
@@ -426,7 +435,7 @@ class EventHub:
         if not streams:
             self.throttle.clear()
             self.due.clear()
-            self.notch_at = None
+            self.notch_at = self.trim_notch_at = None
             return
         self._safely(lambda: self.live_nows(streams))
         self._safely(lambda: self.app.thermal.look(streams))
@@ -443,6 +452,16 @@ class EventHub:
                 self._compaction(True)
         else:
             self.notch_at = None
+        # and so does the trimming of old CAN logs once it is turned on
+        from .resources.system import trim_moving
+        if trim_moving(app.store):
+            if self.trim_notch_at is None:
+                self.trim_notch_at = mono
+            elif mono - self.trim_notch_at >= COMPACTION_NOTCH_S:
+                self.trim_notch_at = mono
+                self._can_trim(True)
+        else:
+            self.trim_notch_at = None
         admins = any(s.session["account"].get("role") == "admin" for s in streams)
         out = []
         looked = False

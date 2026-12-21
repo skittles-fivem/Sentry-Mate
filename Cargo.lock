@@ -2470,7 +2470,6 @@ dependencies = [
  "hex",
  "libm",
  "logfmt",
- "lzma-rust2",
  "model",
  "p256",
  "serde",

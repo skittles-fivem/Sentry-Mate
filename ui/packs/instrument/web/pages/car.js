@@ -45,6 +45,12 @@ import { packVolts, packAmps, lvVolts, lvCell, lvState as lvStateOf } from './pa
 
 // a service mode read longer ago than this (ms) says its age
 const SERVICE_OLD_MS = 5 * 60_000;
+// Service Mode Plus takes service mode's place everywhere on the page (the tag, the row, why the car is awake), never
+// beside it; it never stands while service mode itself is read as off
+const plusOn = (f) => val(f?.service_mode) !== false && val(f?.service_mode_plus) === true;
+const servicePair = (f) => (plusOn(f) ? f.service_mode_plus : f?.service_mode);
+const serviceWord = (f) => (plusOn(f) ? 'Service Mode Plus' : 'Service mode');
+const PLUS_HELP = 'The car is in Service Mode Plus: a technician\'s laptop with Tesla\'s Toolbox is or was connected to it.';
 
 export const id = 'car';
 export const css = true;
@@ -66,7 +72,7 @@ const AWAKE = {
   keep_warm: ['Battery kept warm', 'The battery heater keeps the pack warm.'],
   door_open: ['A door is open', 'An open door, trunk or frunk keeps the car awake.'],
   accessory_power: ['Keep accessory power', 'The setting keeps power to the outlets on.'],
-  service_mode: ['Service mode', 'The car is in service mode.'],
+  service_mode: ['Service mode', 'The car is in service mode.'], service_mode_plus: ['Service Mode Plus', PLUS_HELP],
   software_update: ['Software update', 'The car is downloading or installing an update.'],
 };
 const CHARGE_STATUS = { disconnected: 'Unplugged', no_power: 'Plugged in, no power', about_to_charge: 'Plugged in, waiting', charging: 'Charging', complete: 'Charge complete', stopped: 'Stopped' };
@@ -300,13 +306,16 @@ export async function mount(ctx) {
   // The parts below are drawn again as live values come in (at once, then at most once a second). redraw() leaves every node that looks
   // the same on the page, so the control that has the keyboard focus (Switch car, Timeline, Change order, Full
   // screen, a link in a panel) is still there after an update. Their listeners read `now` when they run.
-  // a car left in service mode: a tag that blinks beside its state. Read on the CAN bus only, so it can be old: then it says how old
+  // a car left in service mode: one steady tag beside its state, which names Service Mode Plus when that is on. Its word
+  // can be old (the car sends it while awake): then it says how old
   function serviceTag(n) {
-    const at = n.flags?.service_mode?.at_ms;
-    if (val(n.flags?.service_mode) !== true) return null;
+    const pair = servicePair(n.flags), at = pair?.at_ms;
+    if (val(pair) !== true) return null;
     const old = at != null && ctx.api.now() - at > SERVICE_OLD_MS;
-    return [' ', h('span', { class: 'pill pill--lg pill--service', title: `The car is in service mode${old ? ': the last word from the car, which may have left it since' : ''}. It is turned off on the car's screen.` },
-      h('span', { class: 'dot', 'aria-hidden': 'true' }), 'Service mode', old ? h('span', { class: 'pill-age' }, `· ${ago(at)}`) : null)];
+    const title = plusOn(n.flags) ? `${PLUS_HELP}${old ? ' This is the last word from the car, which may have left it since.' : ''}`
+      : `The car is in service mode${old ? ': the last word from the car, which may have left it since' : ''}. It is turned off on the car's screen.`;
+    return [' ', h('span', { class: 'pill pill--lg pill--service', title },
+      h('span', { class: 'dot', 'aria-hidden': 'true' }), serviceWord(n.flags), old ? h('span', { class: 'pill-age' }, `· ${ago(at)}`) : null)];
   }
 
   function paintHead() {
@@ -364,9 +373,6 @@ export async function mount(ctx) {
 
   function paintInputs() {
     const ins = now.inputs || [];
-    // the key goes by the values shown, not the inputs listed: the Tesla API's last values stay on show (and in the
-    // history) after its account is removed or paused, which takes it off the Live inputs
-    const api = Object.values(now).some((p) => p && typeof p === 'object' && p.sources?.[0]?.kind === 'tesla_api');
     // TeslaFi's data is stamped with TeslaFi's own time: old while the connection works means TeslaFi has had nothing
     // new from the car (its problem) or its times are read in the wrong zone (the account's setting)
     const dn = dataNote(ins, now.state, ctx.api.now());
@@ -383,7 +389,6 @@ export async function mount(ctx) {
       linkPart(),
       ins.length ? inputsLine(ins, ago, ctx.api.now()) : h('span', { class: 'src-inputs' }, h('span', { class: 'src-inputs-label' }, 'Live inputs'), h('span', { class: 'faint' }, 'none: no SMO log, and no API input set up for this car has sent data')),
       ctx.admin ? panelLink(`${state.buildUrl('settings-cars', { car: cid })}#data-sources`, 'Change order', { class: 'panel-link now-inputs-order', title: 'Which input wins when two cover the same time: Settings: Cars, Data sources' }) : null,
-      api ? h('span', { class: 'now-inputs-key' }, 'A value marked ', h('span', { class: 'src-via' }, h('i', { class: 'src-m src-m--tesla_api' }), h('span', null, 'API')), ' came from the Tesla API; the rest from SMO.') : null,
       car.sources?.length ? h('span', { class: 'now-inputs-hist' }, h('span', { class: 'faint' }, 'History: '), srcMark(car)) : null,
       dn ? h('p', { class: 'note warn now-inputs-data', role: 'status', dataset: { kind: dn.kind } }, icon('warn', 'ico--sm'), ' ', dn.text) : null);
   }
@@ -855,9 +860,10 @@ export async function mount(ctx) {
       val(f.user_present) === true && 'user_present',
       val(f.accessory_power) === true && 'accessory_power',
       val(f.keep_warm) === true && 'keep_warm',
-      val(f.service_mode) === true && 'service_mode',
+      val(servicePair(f)) === true && (plusOn(f) ? 'service_mode_plus' : 'service_mode'),
     ] : [];
-    const reasons = [...new Set([...(n.awake_reasons || []), ...flagged])].filter((r) => r && AWAKE[r]);
+    // (Service Mode Plus in place of service mode, never both)
+    const reasons = [...new Set([...(n.awake_reasons || []), ...flagged])].filter((r, i, all) => r && AWAKE[r] && !(r === 'service_mode' && all.includes('service_mode_plus')));
     // a sold car, or one that sent nothing for a while, is described as it was when it last sent (never "now")
     const old = state.isSold(car) || n.stale;
     const awakeText = n.state === 'asleep' ? 'Asleep: both buses are quiet.' : n.state === 'driving' ? 'Driving.' : n.state === 'unknown' ? 'Not known: no log for now.'
@@ -916,7 +922,7 @@ export async function mount(ctx) {
           [h('span', { cover: 'summary.flag.dog_mode' }, 'Keep climate'), flagOf(f.keep_climate, (v) => KEEP[v] || null)],
           ['Battery kept warm', onOff(f.keep_warm)],
           [h('span', { cover: 'summary.flag.driver_present' }, 'Someone in the car'), onOff(f.user_present, 'Yes', 'No')],
-          [h('span', { cover: ['summary.flag.service_mode', 'summary.state.in_service'] }, 'Service mode'), flagOf(f.service_mode, (v) => (v ? h('span', { class: 'warn' }, now.location?.place ? `On, at ${now.location.place.name}` : 'On') : 'Off'))],
+          [h('span', { cover: ['summary.flag.service_mode', 'summary.state.in_service'], title: plusOn(f) ? PLUS_HELP : null }, serviceWord(f)), flagOf(servicePair(f), (v) => (v ? h('span', { class: 'warn' }, now.location?.place ? `On, at ${now.location.place.name}` : 'On') : 'Off'))],
           [h('span', { title: 'The screen\'s "Keep Accessory Power On" setting (Controls > Electrical): the outlets stay powered while parked. It is the setting, not whether the car is powered: see Power state.' }, 'Keep accessory power'), onOff(f.accessory_power, 'On', 'Off', true)],
           [h('span', { title: 'Whether the car is powered: Off, Conditioning (powered for climate, charging or Sentry, nobody driving), Accessory or Drive. Read from the body controllers\' power state on the CAN bus.' }, 'Power state'), flagOf(f.power_state, (v) => POWER_STATE[v] || null)],
           ['Centre display', onOff(f.display_on)],

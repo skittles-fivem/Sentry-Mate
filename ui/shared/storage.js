@@ -7,7 +7,7 @@ import { format } from './units.js';
 
 /** The groups in plain words, by the server's `group`. */
 export const STORE_GROUP = {
-  logs: 'CAN logs (signed originals)', series: 'Time series', rows: 'Drives and charges', kv: 'Kept answers and records',
+  logs: 'CAN logs', series: 'Time series', rows: 'Drives and charges', kv: 'Kept answers and records',
   imports: 'Imports', server: 'Server',
 };
 /** A group's name without the note in brackets (a tag on a row). */
@@ -21,7 +21,7 @@ const STREAM = {
   teslamate: 'TeslaMate import', teslafi: 'TeslaFi import',
 };
 const SHORT = {
-  'logs.raw': 'Signed originals', 'logs.sidecars': 'Sidecars', 'logs.packs': 'Packed by day', 'logs.ledger': 'Check results',
+  'logs.raw': 'One file each', 'logs.sidecars': 'Sidecars', 'logs.packs': 'Packed by day', 'logs.ledger': 'Check results',
   'logs.quarantine': 'Failed their check (kept)', 'logs.uploading': 'Still arriving',
   'rows.snapshots': 'Drives, charges, states', 'rows.journals': 'Not yet folded in',
   'kv.engine': 'Engine records', 'kv.day-parts': 'Day parts (can be redone)', 'kv.geocode': 'Addresses looked up',
@@ -33,7 +33,7 @@ const SHORT = {
 const PART = { snapshots: 'day series', packs: 'packed days', journals: 'not yet folded' };
 const CURVE_PART = { snapshots: 'charge curves', packs: 'charge curves, packed', journals: 'charge curves, not yet folded' };
 
-/** A short name for a category: "TeslaMate import: day series", "Signed originals"; else the server's label. */
+/** A short name for a category: "TeslaMate import: day series", "Packed by day"; else the server's label. */
 export function shortName(c) {
   const key = String(c?.key || '');
   if (Object.hasOwn(SHORT, key)) return SHORT[key];

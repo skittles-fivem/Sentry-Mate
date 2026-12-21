@@ -5,6 +5,7 @@ storage that adds up from the cars to the server."""
 from __future__ import annotations
 
 import copy
+import lzma
 import os
 import threading
 
@@ -73,7 +74,8 @@ class Settings(ServerCase):
                        {"outbound": {"proxy": "http://proxy.example.org:3128"}},
                        {"trusted_proxies": ["192.0.2.5"]},
                        {"import_gap_fill": {"enabled": not s["import_gap_fill"]["enabled"]}},
-                       {"full_rebuild": {"auto": not s["full_rebuild"]["auto"]}}):
+                       {"full_rebuild": {"auto": not s["full_rebuild"]["auto"]}},
+                       {"can_trim": {"enabled": True}}, {"can_trim": {"days": 60}}):
             some.error("PATCH", "/api/v1/settings", 403, "not_allowed", body=dict(change, version=s["version"]))
         self.assertEqual(some.get("/api/v1/settings"), s)
 
@@ -563,6 +565,122 @@ class StorageDetail(ServerCase):
             self.server.app.store.compaction["progress_ms"] = NOW - 10 * 60_000
         r = self.c.json("POST", "/api/v1/system/storage/compact", expect=202)["compaction"]
         self.assertIs(r["stalled"], True)
+
+
+class CanTrim(ServerCase):
+    """Trimming old CAN logs: off at first, turned on with the password, a pass a notch at each read of the detail, and
+    what it trimmed says so wherever it is listed or downloaded. In order: each test goes on from the one before."""
+
+    PW = {"confirm_password": "sentry-mate-dev"}
+
+    def trim(self):
+        return self.c.get("/api/v1/system/storage/detail")["can_trim"]
+
+    def patch(self, status=None, code=None, **body):
+        body["version"] = self.c.get("/api/v1/settings")["version"]
+        if status is None:
+            return self.c.json("PATCH", "/api/v1/settings", body)["can_trim"]
+        return self.c.error("PATCH", "/api/v1/settings", status, code, body=body)[0]
+
+    def said(self):
+        a = self.c.get("/api/v1/audit?limit=1")["items"][0]
+        return a["action"], a["target"], a["summary"]
+
+    def test_1_off_and_checked(self):
+        self.assertEqual(self.c.get("/api/v1/settings")["can_trim"], {"enabled": False, "days": 30})
+        t = self.trim()
+        self.assertEqual(t, {"enabled": False, "days": 30, "state": "off", "why": None, "trimmed_logs": 0,
+                             "before_bytes": 0, "after_bytes": 0, "saved_bytes": 0, "left_logs": None,
+                             "left_bytes": None, "whole_logs": 0, "whole": {}, "progress_ms": None,
+                             "finished_ms": None, "last_error": None})
+        self.assertEqual(self.trim(), t, "reading it changes nothing")
+        for days in (29, 0, 3651):
+            self.assertIn("can_trim.days", self.patch(422, "invalid", can_trim={"days": days})["fields"])
+        for bad, field in (({"enabled": "yes"}, "can_trim.enabled"), ({"days": 30.5}, "can_trim.days"),
+                           ({"days": -1}, "can_trim.days"), ({"days": True}, "can_trim.days"),
+                           ({"weeks": 5}, "can_trim.weeks"), (True, "can_trim")):
+            self.assertIn(field, self.patch(400, "bad_input", can_trim=bad)["fields"])
+
+    def test_2_the_password_where_more_is_removed(self):
+        self.patch(403, "password_needed", can_trim={"enabled": True})
+        self.patch(403, "wrong_password", can_trim={"enabled": True}, confirm_password="not-it")
+        self.assertFalse(self.c.get("/api/v1/settings")["can_trim"]["enabled"])
+        self.assertEqual(self.patch(can_trim={"days": 60}), {"enabled": False, "days": 60}, "off: nothing is asked")
+        self.assertEqual(self.said()[0], "settings-changed")
+        self.assertEqual(self.patch(can_trim={"enabled": True}, **self.PW), {"enabled": True, "days": 60})
+        self.assertEqual(self.said(), ("can-log-trim-on", "settings:server",
+                                       "Turned on trimming CAN logs older than 60 days: what is removed is gone for good."))
+        self.assertEqual(self.patch(can_trim={"days": 90})["days"], 90, "more days: nothing is asked")
+        self.patch(403, "password_needed", can_trim={"days": 45})
+        self.patch(can_trim={"days": 30}, **self.PW)
+        self.assertEqual(self.said()[2], "Changed trimming CAN logs older than 30 days: what is removed is gone for "
+                                         "good (it was 90 days).")
+        # beside another setting: an entry each
+        self.patch(can_trim={"enabled": False}, range="ideal")
+        a = self.c.get("/api/v1/audit?limit=2")["items"]
+        self.assertEqual({x["action"] for x in a}, {"can-log-trim-off", "settings-changed"})
+        self.assertNotIn("can_trim", next(x for x in a if x["action"] == "settings-changed")["summary"])
+
+    def test_3_a_pass(self):
+        logs = {r["name"]: r for r in self.walk("/api/v1/cars/c1/logs", limit=500)}
+        self.assertTrue(all(r["trimmed"] is None for r in logs.values()))
+        self.patch(can_trim={"enabled": True, "days": 30}, **self.PW)
+        seen, left = [], None
+        for _ in range(10):
+            t = self.trim()
+            seen.append((t["state"], t["why"]))
+            self.assertEqual(t["saved_bytes"], t["before_bytes"] - t["after_bytes"])
+            if left is not None:
+                self.assertLessEqual(t["left_logs"], left)
+            left = t["left_logs"]
+            if t["finished_ms"] is not None:
+                break
+        self.assertIn(("running", None), seen)
+        self.assertIn(("waiting", "busy"), seen)
+        self.assertEqual((t["state"], t["why"], t["left_logs"], t["left_bytes"]), ("waiting", None, 0, 0))
+        self.assertGreater(t["trimmed_logs"], 1000)
+        self.assertEqual(t["whole_logs"], sum(t["whole"].values()))
+        self.assertGreater(t["whole"]["not_worth"], 0)
+        self.assertTrue(0.4 < t["after_bytes"] / t["before_bytes"] < 0.6)
+        self.assertEqual(self.trim(), t, "done: reading it changes nothing")
+        # only old ones, and each keeps its check and its size as uploaded
+        now = {r["name"]: r for r in self.walk("/api/v1/cars/c1/logs", limit=500)}
+        cut = [r for r in now.values() if r["trimmed"]]
+        self.assertEqual(len(cut), t["trimmed_logs"])
+        for r in cut:
+            self.assertLess(r["start_ms"], NOW - 30 * DAY)
+            self.assertEqual({**r, "trimmed": None}, logs[r["name"]])
+            self.assertEqual(r["result"], "verified")
+            self.assertLess(r["trimmed"]["bytes"], r["size_bytes"])
+            self.assertLess(r["trimmed"]["frames_after"], r["trimmed"]["frames_before"])
+
+    def test_4_downloads_say_trimmed(self):
+        r = next(r for r in self.walk("/api/v1/cars/c1/logs", limit=500) if r["trimmed"])
+        base = r["name"][:-len(".log.xz")]
+        path = f"/api/v1/cars/c1/logs/files/{r['name']}"
+        st, hd, raw = self.c.request("GET", path)
+        self.assertEqual((st, hd["content-type"]), (200, "application/x-xz"))
+        self.assertIn(f'"{base}.trimmed.log.xz"', hd["content-disposition"])
+        self.assertIn("trimmed: not the signed original", self.said()[2])
+        self.assertNotIn("7F3#", lzma.decompress(raw).decode(), "a message nobody can identify is gone")
+        st, hd, raw = self.c.request("GET", path + "?as=candump")
+        self.assertIn(f'"{base}.trimmed.log"', hd["content-disposition"])
+        self.assertTrue(raw.decode().startswith("# trimmed by Sentry Mate: "))
+        st, hd, raw = self.c.request("GET", path + "?as=sidecar")
+        self.assertIn(f'"{r["name"]}.json"', hd["content-disposition"])
+        a = r["start_ms"]
+        st, hd, raw = self.c.request("GET", f"/api/v1/cars/c1/logs/window?key={r['key']}&from_ms={a}&to_ms={a + 60_000}")
+        self.assertIn(f"# log {r['name']} (verified, trimmed)", raw.decode())
+        self.assertNotIn("UNKNOWN", raw.decode())
+
+    def test_5_off_again(self):
+        t = self.trim()
+        self.patch(can_trim={"enabled": False})
+        self.assertEqual(self.said()[:2], ("can-log-trim-off", "settings:server"))
+        off = self.trim()
+        self.assertEqual((off["enabled"], off["state"], off["why"], off["left_logs"]), (False, "off", None, None))
+        self.assertEqual((off["trimmed_logs"], off["saved_bytes"]), (t["trimmed_logs"], t["saved_bytes"]),
+                         "what is trimmed stays trimmed")
 
 
 class BigFleetSystem(ServerCase):

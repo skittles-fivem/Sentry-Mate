@@ -39,6 +39,8 @@ pub struct Options {
     pub start_ms: Option<u64>,
     /// Minutes the car stays awake (logging) after it was last used, as in Sentry Mode; `None` is synth's own 10.
     pub awake_min: Option<u32>,
+    /// What each car's odometer reads before its first drive (km); `None` is synth's own.
+    pub odometer_km: Option<u32>,
 }
 
 /// `YYYY-MM-DD` as that day's UTC midnight in Unix ms (days from 1970 through the civil calendar), at the earliest
@@ -73,10 +75,14 @@ impl Options {
         // too, both are written short (`d<day>`, `a<minutes awake>`), so the name stays within a token's 80 characters
         let start = self.start_ms.filter(|ms| *ms != synth::DEFAULT_START_MS).map(|ms| ms / 86_400_000);
         match (start, self.awake_min) {
+            (Some(day), None) if self.odometer_km.is_some() => tag.push_str(&format!(", d{day}")),
             (Some(day), None) => tag.push_str(&format!(", from day {day}")),
             (Some(day), Some(m)) => tag.push_str(&format!(", d{day}, a{m}")),
             (None, Some(m)) => tag.push_str(&format!(", a{m}")),
             (None, None) => {}
+        }
+        if let Some(km) = self.odometer_km {
+            tag.push_str(&format!(", o{km}"));
         }
         tag
     }
@@ -146,6 +152,10 @@ pub async fn run(
             };
             let s = match o.awake_min {
                 Some(m) => s.stay_awake(u64::from(m) * 60_000),
+                None => s,
+            };
+            let s = match o.odometer_km {
+                Some(km) => s.odometer(f64::from(km)),
                 None => s,
             };
             s.rates(if o.light { synth::Rates::Light } else { synth::Rates::Realistic })
@@ -256,6 +266,7 @@ mod tests {
             with_real_cars: false,
             start_ms,
             awake_min: None,
+            odometer_km: None,
         };
         assert_eq!(o(None).tag(), o(Some(synth::DEFAULT_START_MS)).tag());
         assert!(o(Some(parse_day("2026-11-10").unwrap())).tag().ends_with(", from day 20767"));
@@ -264,6 +275,9 @@ mod tests {
         let name = format!("{MADE_UP}{} ({})", synth::MAX_FLEET, long.tag());
         assert!(name.chars().count() <= 80, "{name}");
         assert!(name.ends_with(", d20767, a1440)"), "{name}");
+        let long = Options { odometer_km: Some(41_234), ..o(Some(parse_day("2026-11-10").unwrap())) };
+        let name = format!("{MADE_UP}{} ({})", synth::MAX_FLEET, long.tag());
+        assert!(name.chars().count() <= 80 && name.ends_with(", d20767, o41234)"), "{name}");
     }
 
     fn opts(days: u32, clean: bool) -> Options {
@@ -277,6 +291,7 @@ mod tests {
             with_real_cars: false,
             start_ms: None,
             awake_min: None,
+            odometer_km: None,
         }
     }
 
@@ -368,6 +383,7 @@ mod tests {
             with_real_cars: false,
             start_ms: None,
             awake_min: None,
+            odometer_km: None,
         };
         let e = seed(&kit, &tokens, &o).await.unwrap_err();
         assert!(e.contains("real car"), "{e}");

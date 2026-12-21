@@ -466,7 +466,7 @@ fn a_crash_while_two_step_sign_in_is_turned_off_does_not_lock_the_account_out() 
     secrets["recovery"] = serde_json::json!([]);
     env.vault.write_file(&path, &label, &serde_json::to_vec(&secrets).unwrap()).unwrap();
     env.reopen();
-    assert!(env.acc.account(id).unwrap().two_step, "not read yet");
+    assert!(!env.acc.account(id).unwrap().two_step, "the start sets the index right");
     // the account's file is what counts: no code is asked that could never be given
     match env.acc.sign_in("owner", OWNER_PASSWORD, &client(HOME)).unwrap() {
         SignIn::Done(_) => {}

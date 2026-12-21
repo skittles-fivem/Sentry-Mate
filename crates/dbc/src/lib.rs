@@ -63,6 +63,11 @@ pub struct Message {
     pub mux: Option<usize>,
 }
 
+/// Signals no stored history is made of (their message's id and their name), left out of the digest of the sets a car's
+/// history carries (`derived_version` in the engine): adding one rebuilds no history. Never one that a stored sample, a
+/// drive, a charge or a state is worked out from, nor one of a message with a multiplexer.
+pub const NOT_IN_HISTORY: &[(u32, &str)] = &[(0x284, "UIserviceModePlus284")];
+
 #[derive(Debug, Clone, Default)]
 pub struct Dbc {
     pub messages: HashMap<u32, Message>,
@@ -401,6 +406,10 @@ fn plain_iface(s: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
+/// The words a sidecar's bus map names a bus with, and the DBC's name of it (the first that fits).
+const BUS_WORDS: &[(&str, &str)] =
+    &[("vehicle", "VehicleBus"), ("chassis", "ChassisBus"), ("powertrain", "PowertrainBus"), ("party", "PartyBus")];
+
 /// Which DBC bus each interface is: the sidecar's map, else the set's defaults. An interface the map calls internal
 /// is no DBC bus.
 pub fn bus_map(side: &serde_json::Value, profile: Profile) -> BTreeMap<String, String> {
@@ -408,17 +417,18 @@ pub fn bus_map(side: &serde_json::Value, profile: Profile) -> BTreeMap<String, S
     for (iface, s) in side_entries(side) {
         if is_internal(&s) {
             map.remove(&iface);
-        } else if s.contains("vehicle") {
-            map.insert(iface, "VehicleBus".into());
-        } else if s.contains("chassis") {
-            map.insert(iface, "ChassisBus".into());
-        } else if s.contains("powertrain") {
-            map.insert(iface, "PowertrainBus".into());
-        } else if s.contains("party") {
-            map.insert(iface, "PartyBus".into());
+        } else if let Some((_, bus)) = BUS_WORDS.iter().find(|(w, _)| s.contains(w)) {
+            map.insert(iface, (*bus).into());
         }
     }
     map
+}
+
+/// The interfaces the sidecar's bus map names in words [`bus_map`] knows, or calls internal. In a log with frames on
+/// these alone every message is known for certain, not by the set's defaults.
+pub fn named_buses(side: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    let known = |s: &str| is_internal(s) || BUS_WORDS.iter().any(|(w, _)| s.contains(w));
+    side_entries(side).into_iter().filter(|(_, s)| known(s)).map(|(i, _)| i).collect()
 }
 
 /// The interfaces the sidecar calls internal.

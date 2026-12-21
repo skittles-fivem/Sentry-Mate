@@ -542,7 +542,8 @@ fn each_sample_of_day(
     }
     for s in model::Stream::ALL {
         let cols = e.db().read_fields::<Sample>(car, s, x, y, &read)?;
-        for (i, &t) in cols.t_ms.iter().enumerate() {
+        let out = e.stream_out(car, s)?;
+        for (i, &t) in cols.t_ms.iter().enumerate().filter(|(_, t)| !out.has(**t)) {
             for (k, (_, col)) in cols.values.iter().enumerate().take(names.len()) {
                 row[k] = col.get(i).copied().flatten().filter(|v| v.is_finite());
             }

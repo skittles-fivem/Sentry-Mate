@@ -50,7 +50,10 @@ fn api_second(marks: &[(u64, model::Inputs)], t: u64) -> bool {
 /// APIs that gave the drive's seconds, by time.
 fn data_seconds(e: &Engine, d: &Drive, a: u64, b: u64) -> QResult<Vec<(u64, bool)>> {
     let read = |stream: model::Stream| -> QResult<Vec<u64>> {
-        Ok(e.db().read_fields::<Sample>(d.car, stream, a, b, &["speed_kmh"])?.t_ms)
+        let mut t = e.db().read_fields::<Sample>(d.car, stream, a, b, &["speed_kmh"])?.t_ms;
+        let out = e.stream_out(d.car, stream)?;
+        t.retain(|t| !out.has(*t));
+        Ok(t)
     };
     let mut t: Vec<(u64, bool)> = read(model::Stream::Smo)?.into_iter().map(|x| (x, false)).collect();
     for input in d.inputs.without_smo().iter() {
@@ -965,7 +968,8 @@ fn speeds_marked(e: &Engine, car: CarId, d: &Drive) -> QResult<crate::tesla_in::
         let (lo, hi) = (a.saturating_sub(m), b.saturating_add(m));
         let f = e.db().read_fields::<Sample>(car, model::Stream::from(input), lo, hi, &["speed_kmh"])?;
         let col = f.values.into_iter().next().map(|(_, col)| col).unwrap_or_default();
-        let speeds = f.t_ms.into_iter().zip(col);
+        let out = e.stream_out(car, model::Stream::from(input))?;
+        let speeds = f.t_ms.into_iter().zip(col).filter(|(t, _)| !out.has(*t));
         read.push((speeds.map(|(t_ms, speed_kmh)| Sample { t_ms, speed_kmh, ..Sample::default() }).collect(), input));
     }
     let by: Vec<(&[Sample], model::Input)> = read.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
@@ -1033,6 +1037,15 @@ fn stat_bands_kept(
         e.keep_grouped(car, STAT_BANDS, d.id, stamp, b.clone(), std::mem::size_of_val(b.as_slice()) + 64);
     }
     Ok(b)
+}
+
+/// The time a drive's own charts cover (`/cars/{car}/series?drive=`): from its start to a second past its end, or past
+/// now while it is still going.
+pub fn span(e: &Engine, car: CarId, id: u64, now_ms: u64) -> QResult<(u64, u64)> {
+    let c = car_of(e, car)?;
+    let d: Drive = e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_drive"))?;
+    let end = if ctx(e, &c)?.live == Some(d.id) { now_ms.max(d.end_ms) } else { d.end_ms };
+    Ok((d.start_ms, end.max(d.start_ms).saturating_add(1000)))
 }
 
 /// `/cars/{car}/drives/{drive}`; `speed_band_kph` is 1 to 100 (default 10).

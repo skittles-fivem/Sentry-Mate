@@ -387,6 +387,7 @@ def _now_object(app, car_id, t):
         # keep-climate mode keeps the screen lit by itself
         "sentry_event_guess": None if legacy or not sentry else W((ts // MIN) % 37 == 0 and keep == "off", flags_at),
         "service_mode": None if legacy else W(seg.kind == "parked" and seg.pid == "p18", flags_at),
+        "service_mode_plus": None if legacy else W(False, flags_at),
         "user_present": W(driving or "user_present" in st_reasons, flags_at),
         "keep_climate": None if legacy else W(keep, flags_at),
         "climate": None if legacy else W(climate, flags_at),
@@ -499,13 +500,14 @@ def drop_stale_can(obj, newest):
 # the server's order of the Now's awake reasons (engine query::now::wake_reasons)
 WAKE_ORDER = ("sentry", "charging", "keep_climate_on", "keep_climate_dog", "keep_climate_camp", "user_present",
               "accessory_power", "preconditioning_cabin", "preconditioning_battery", "keep_warm", "door_open",
-              "service_mode", "software_update")
+              "service_mode", "service_mode_plus", "software_update")
 
 
 def _wake_reasons(reasons, flags):
     """The Now's awake reasons as the server builds them: from the same values the flags show (an open door, trunk or
-    frunk is `door_open`, service mode `service_mode`), with the made-up parked spell's own reasons, in the server's
-    order. Only while the car is parked or charging (the caller's check, as the server's)."""
+    frunk is `door_open`, service mode `service_mode`, or `service_mode_plus` in its place when that is on), with the
+    made-up parked spell's own reasons, in the server's order. Only while the car is parked or charging (the caller's
+    check, as the server's)."""
     def on(w):
         return isinstance(w, dict) and w.get("value") is True
     out = set(reasons)
@@ -513,6 +515,9 @@ def _wake_reasons(reasons, flags):
     for k in ("sentry", "user_present", "accessory_power", "keep_warm", "service_mode"):
         if on(flags.get(k)):
             out.add(k)
+    if on(flags.get("service_mode_plus")) and (flags.get("service_mode") or {}).get("value") is not False:
+        out.discard("service_mode")
+        out.add("service_mode_plus")
     if keep in ("on", "dog", "camp"):
         out.add("keep_climate_" + keep)
     if on(flags.get("battery_preconditioning")):

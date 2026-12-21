@@ -1,7 +1,8 @@
 // What the live stream says of a car's rows while a page of its past loads, in Chromium on the dev API server with a
 // made-up event stream that sends only what a test tells it to (the stream sends a change once):
 // - a drive or a charge that ends while its own page loads is shown as finished, not as in progress; the distance and
-//   the energy heard meanwhile are on the page; a finished one is not built again, and one that failed to load stays so;
+//   the energy heard meanwhile are on the page; a finished one is not built again (a drive's series and route, which may
+//   lack its end, are read once more), and one that failed to load stays so;
 // - Travel, Trip, Logbook and Places show the rows that came while they loaded.
 // Run: node --test ui/tools/rows-while-loading.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -182,6 +183,27 @@ for (const [id, list, late] of [['drive', 'drives', 'series'], ['charge', 'charg
     assert.equal(reads, 1);
   }));
 }
+
+test('a drive stored while its page reads has its series and route read again, and is built once', OPTS, () => withPage(async (page) => {
+  const row = await newest(page, 'drives');
+  const base = `/api/v1/cars/c1/drives/${row}`;
+  const asked = gate(), held = gate();
+  let whole = false, series = 0, tracks = 0, drives = 0;
+  await answer(page, base, () => { drives++; }, { asked, held });
+  // (a note under the charts tells the two answers apart)
+  await answer(page, '/api/v1/cars/c1/series', (b) => { series++; const mode = whole ? null : 'on'; b.values.climate = b.t_ms.map(() => mode); });
+  await answer(page, `${base}/track`, () => { tracks++; });
+  await page.goto(`${server.origin}/cars/c1/drives/${row}`);
+  await asked.done;
+  const until = Date.now() + 15000;
+  while ((series < 1 || tracks < 1) && Date.now() < until) await page.waitForTimeout(50);
+  whole = true;
+  await send(page, 'rows', rows('drives'));
+  held.settle();
+  await ready(page, 'drive');
+  assert.deepEqual([drives, series, tracks], [1, 2, 2]);
+  await says(page, 'drive', 'does not send the climate mode');
+}));
 
 test('a drive under way whose page failed to load is not read over and over', OPTS, () => withPage(async (page) => {
   const row = await newest(page, 'drives');

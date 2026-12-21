@@ -63,7 +63,8 @@ pub fn span_of(f: &tesla::ApiFact) -> ApiSpan {
     }
 }
 
-/// The API's samples as the timeline takes them: on whole seconds, one per second, and parked when the car answered
+/// The API's samples as the timeline takes them: without the values no car can have
+/// ([`timeline::streamed::drop_impossible`]), on whole seconds, one per second, and parked when the car answered
 /// with no gear and no speed (the API sends no gear while parked), or with no gear while charging and not clearly
 /// moving.
 /// [`normalize`] for the live fast path.
@@ -74,6 +75,8 @@ pub(crate) fn normalized(samples: Vec<Sample>) -> Vec<Sample> {
 fn normalize(mut samples: Vec<Sample>) -> Vec<Sample> {
     for s in &mut samples {
         s.t_ms -= s.t_ms % 1000;
+        // (first: what is left of a sample says whether the car stands)
+        timeline::streamed::drop_impossible(s);
         // (a Tesla can't leave P while it charges: a charging sample with no gear is in P when its speed says the car
         // is not clearly moving, a TeslaFi blank shift with a whole mph, or TeslaMate's empty shift beside its last
         // speed carried; one clearly moving is a sample made between two messages, a new speed beside the old charge)
@@ -1386,7 +1389,6 @@ impl Engine {
     /// API's and the local TeslaMate's, fused in the car's order), and the seconds that are not SMO's alone
     /// ([`timeline::Fused::marks`]).
     pub(crate) fn live_fused(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<LiveFused> {
-        let db = &self.inner.db;
         let p = &self.inner.opts.fuse;
         let order = self.source_order(car);
         // each input's samples, read as far around the window as its place in the car's order fills seconds
@@ -1394,12 +1396,7 @@ impl Engine {
         for (rank, input) in order.iter().enumerate() {
             let m = p.read_margin_ms(input, rank);
             let (lo, hi) = (from_ms.saturating_sub(m), to_ms.saturating_add(m));
-            let pts = if input == Input::TeslamateLocal {
-                Self::teslamate_points(db, car, lo, hi)?
-            } else {
-                db.read_points::<Sample>(car, Stream::from(input), lo, hi)?
-            };
-            by.push((pts, input));
+            by.push((self.input_points(car, input, lo, hi)?, input));
         }
         let by: Vec<(&[Sample], Input)> = by.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
         let mut f = timeline::fuse_ordered(&by, &order, p);

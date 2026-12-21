@@ -7,7 +7,8 @@ What Sentry Mate does today. What is left: [To do](todo.md). Back to the [README
 | Part | State |
 |---|---|
 | Upload API the bridge speaks (ping, status, resumable chunks), TLS 1.3 only | done |
-| Logs kept exactly as uploaded, never replaced | done |
+| Logs kept exactly as uploaded, never replaced (but by trimming old ones, below, off by default) | done |
+| CAN logs over 30 days old trimmed to the messages Sentry Mate can identify, for good, once an admin turns it on (`can_trim`); the same history from them, proved log by log before the old file goes | done, not yet run on a real server |
 | Upload tokens: no limit, each tied to one car key (one bridge install) on its first upload | done |
 | Any number of cars: kept per car, bounded memory, cars upload in parallel, an upload never reads a car's folder | done |
 | Signature check, pairing with the car's key, chain report (gaps, swaps, restarts) | done |

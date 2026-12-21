@@ -47,6 +47,8 @@ async fn make(data: &Path, keys: &Path, size: &Size) {
             with_real_cars: false,
             start_ms: Some(size.history.end_ms - u64::from(size.smo_days) * DAY),
             awake_min: None,
+            // (the logs carry on the odometer of the history before them)
+            odometer_km: Some(size.history.end_odometer_km().ceil() as u32),
         };
         let gate = gate::Gate::memory();
         let enter = || -> Result<gate::Pass, Box<dyn std::error::Error>> { Ok(gate.enter(GATE_WAIT)?) };
@@ -59,6 +61,16 @@ async fn make(data: &Path, keys: &Path, size: &Size) {
     engine.start().unwrap();
     let c = history::run(&engine, &size.history).await.unwrap();
     println!("perf: history {c:?} in {:.1} s", t.elapsed().as_secs_f64());
+    // the server looks once for imported drives that read above the car's own later ones and moves them off the car as
+    // another car's: here that would take the history away, and make it again while the pages are timed
+    for car in engine::rehome::car_ids(&engine).unwrap() {
+        assert_eq!(engine::rehome::strays(&engine, car).unwrap(), [], "drives of the made-up car taken for another's");
+    }
+    // `serve` opens the same folder next: nothing here may still write it
+    let stopping = engine.clone();
+    let ended = tokio::task::spawn_blocking(move || stopping.stop_writers(Duration::from_secs(60))).await.unwrap();
+    assert!(ended, "the engine's writers still ran a minute after it was stopped");
+    drop(engine);
 }
 
 /// A server on the data folder, signed in as its admin.
@@ -105,18 +117,32 @@ async fn start(data: &Path, keys: &Path, first: bool) -> Server {
     Server { task, c }
 }
 
-/// The made-up car, once the engine has nothing left to do for it.
+/// The made-up car, once the engine has nothing left to do for it. Says what it waits for every 30 s.
 async fn settled_car(c: &mut Client) -> String {
+    let mut said = Instant::now();
+    // (the last answers: the car list's status, the health's status, the health)
+    let (mut cars, mut status, mut health) = (0, 0, serde_json::Value::Null);
     for _ in 0..3000 {
         let r = c.get("/api/v1/cars").await;
+        cars = r.status;
         if let Some(car) = r.json()["items"][0]["id"].as_str() {
-            let h = c.get(&format!("/api/v1/cars/{car}/health")).await.json();
-            if h["logs_waiting"].as_u64() == Some(0) && h["rebuild_pending"] == json!(false) {
+            let h = c.get(&format!("/api/v1/cars/{car}/health")).await;
+            (status, health) = (h.status, h.json());
+            if health["logs_waiting"].as_u64() == Some(0) && health["rebuild_pending"] == json!(false) {
                 return car.to_string();
             }
         }
+        if said.elapsed() >= Duration::from_secs(30) {
+            said = Instant::now();
+            println!(
+                "perf: not settled yet: logs_waiting {}, rebuild_pending {}, rebuild_speed {} (status of cars {cars}, \
+                 of health {status})",
+                health["logs_waiting"], health["rebuild_pending"], health["rebuild_speed"]
+            );
+        }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    println!("perf: never settled (cars {cars}, health {status}): {health}");
     panic!("the engine never settled");
 }
 
@@ -338,6 +364,38 @@ const WARM_MS: f64 = 300.0;
 /// Cold answers within this (ms).
 const COLD_MS: f64 = 2000.0;
 
+/// A small history made as the timed ones are: `make` checks that none of its drives is taken for another car's and
+/// that the engine ended, and the server started on it settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: full tests (cargo test -- --include-ignored)"]
+async fn a_made_up_history_stays_with_its_car_and_the_server_settles_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+    let size = Size {
+        smo_days: 3,
+        history: history::Options {
+            days: 20,
+            end_ms: end_ms(),
+            seed: 3,
+            drives: 60,
+            charges: 12,
+            drive_step_s: 5,
+            teslafi_days: 5,
+            api_days: 4,
+            tesla_days: 0,
+            tesla_sentry: false,
+        },
+    };
+    make(&data, &keys, &size).await;
+    let mut s = start(&data, &keys, true).await;
+    let car = settled_car(&mut s.c).await;
+    let drives = s.c.get(&format!("/api/v1/cars/{car}/drives?limit=500")).await;
+    assert_eq!(drives.status, 200, "{}", drives.text());
+    assert!(drives.json()["items"].as_array().is_some_and(|d| d.len() >= 40), "{}", drives.text());
+    s.task.abort();
+    let _ = s.task.await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "perf: weekly in release (cargo test --release -p sentry-mate perf_ -- --ignored)"]
 async fn perf_pages_stay_within_their_budget() {
@@ -391,6 +449,12 @@ async fn perf_pages_stay_within_their_budget() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "measurement by hand: cargo test --release -p sentry-mate measure_pages -- --ignored --nocapture"]
 async fn measure_pages() {
+    // what the server says of its work, beside the table
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init();
     let tmp = tempfile::tempdir().unwrap();
     let base = std::env::var_os("PERF_DATA").map_or_else(|| tmp.path().to_path_buf(), PathBuf::from);
     let (data, keys) = (base.join("data"), base.join("keys"));

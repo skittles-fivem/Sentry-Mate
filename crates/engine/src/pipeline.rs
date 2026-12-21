@@ -4,7 +4,7 @@ use crate::live::Spend;
 use crate::records::{self, CarMeta, DAY_MS, LogEntry, Outcome};
 use crate::{Engine, Error, Event, NewKeys, Result, Work, live_gps, lock, now_ms};
 use db::{Query, StateRow};
-use model::{Car, CarId, Charge, ChargePoint, Drive, Input, Now, Sample, Source, StateSpan, Stream, VinInfo};
+use model::{Car, CarId, Charge, ChargePoint, Drive, Input, Now, Sample, Source, StateSpan, VinInfo};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -1602,6 +1602,49 @@ impl Engine {
         Ok(true)
     }
 
+    /// Takes the values the Tesla API sent at the seconds `out` out of the car's Now, and puts the newest ones of its
+    /// other stored samples in their place (each a value newer than what is there, as ever): a car asleep since shows
+    /// them at once. The car's store is read before its Now lock is taken. Whether the Now changed.
+    pub(crate) fn now_without(&self, car: CarId, out: &crate::stream_out::Out) -> Result<bool> {
+        let db = &self.inner.db;
+        let theirs = |at: &std::collections::BTreeMap<String, u64>,
+                      from: &std::collections::BTreeMap<String, Input>| {
+            let bad = at.iter().filter(|(f, t)| from.get(*f) == Some(&Input::TeslaApi) && out.has(**t));
+            bad.map(|(f, _)| f.clone()).collect::<Vec<String>>()
+        };
+        let Some(n) = self.now_kept(car)? else { return Ok(false) };
+        if theirs(&records::now_at(db, car)?, &records::now_from(db, car)?).is_empty() {
+            return Ok(false);
+        }
+        let from_ms = n.at_ms.saturating_sub(NOW_AGAIN_MS);
+        let good = self.input_points(car, Input::TeslaApi, from_ms, n.at_ms.saturating_add(1000))?;
+        let order = self.source_order(car);
+        let l = self.now_lock(car);
+        let _now = lock(&l);
+        let Some(mut n) = self.now_kept(car)? else { return Ok(false) };
+        let (mut at, mut from) = (records::now_at(db, car)?, records::now_from(db, car)?);
+        let fields = theirs(&at, &from);
+        if fields.is_empty() {
+            return Ok(false);
+        }
+        for f in &fields {
+            clear_record_value(&mut n.sample, f);
+            at.remove(f);
+            from.remove(f);
+        }
+        for s in &good {
+            overlay(&mut n.sample, s, &mut at, &mut from, Input::TeslaApi, &order);
+        }
+        n.driving = crate::live::drives(n.sample.gear, n.sample.speed_kmh, n.sample.charging);
+        let places = self.places();
+        n.place = n.sample.lat.zip(n.sample.lon).and_then(|(a, o)| places.place_at(a, o)).map(|p| p.id);
+        records::put_now_times_through(db, car, &at, &from)?;
+        self.now_held_follows(&n);
+        self.now_written(car);
+        db.set_now(n)?;
+        Ok(true)
+    }
+
     pub(crate) fn now_hold(&self, on: bool) {
         *lock(&self.inner.now_held) = on.then(std::collections::BTreeMap::new);
     }
@@ -1973,7 +2016,6 @@ impl Engine {
     /// inputs' fixes ([`timeline::fuse::gps_cross_check`]) and the runs of fixes kept ([`timeline::drop_bad_fixes`])
     /// are the window's. `None`: given up between its reads as `stop` said ([`Engine::build_window`]).
     fn fuse_window(&self, car: CarId, from: u64, to: u64, stop: &dyn Fn() -> bool) -> Result<Option<timeline::Fused>> {
-        let db = &self.inner.db;
         let began = Instant::now();
         let fp = &self.inner.opts.fuse;
         let order = self.source_order(car);
@@ -1984,8 +2026,7 @@ impl Engine {
             let points = match input {
                 // (the day the log's samples were just written to: from memory when it is kept there)
                 Input::Smo => self.smo_points(car, lo, hi)?,
-                Input::TeslaApi | Input::TeslafiApi => db.read_points::<Sample>(car, Stream::from(input), lo, hi)?,
-                Input::TeslamateLocal => Engine::teslamate_points(db, car, lo, hi)?,
+                Input::TeslaApi | Input::TeslafiApi | Input::TeslamateLocal => self.input_points(car, input, lo, hi)?,
                 // in no car's order
                 Input::WallConnector => Vec::new(),
             };
@@ -2051,7 +2092,6 @@ impl Engine {
         from: Option<u64>,
         to: Option<u64>,
     ) -> Result<Vec<(Vec<Sample>, Input)>> {
-        let db = &self.inner.db;
         let fp = &self.inner.opts.fuse;
         let order = self.source_order(car);
         let m = timeline::stretch_margin_ms(fp, &order);
@@ -2064,8 +2104,7 @@ impl Engine {
             let points = match input {
                 _ if lo >= hi => Vec::new(),
                 Input::Smo => self.smo_points(car, lo, hi)?,
-                Input::TeslaApi | Input::TeslafiApi => db.read_points::<Sample>(car, Stream::from(input), lo, hi)?,
-                Input::TeslamateLocal => Engine::teslamate_points(db, car, lo, hi)?,
+                Input::TeslaApi | Input::TeslafiApi | Input::TeslamateLocal => self.input_points(car, input, lo, hi)?,
                 // in no car's order
                 Input::WallConnector => Vec::new(),
             };
@@ -4155,6 +4194,25 @@ const CHARGE_FIELDS: &[&str] = &[
     "extra.charge_limit_source",
 ];
 
+/// How far before the car's Now its values are looked for again ([`Engine::now_without`]), ms.
+const NOW_AGAIN_MS: u64 = 3_600_000;
+
+/// Takes a value a streaming record can have sent out of a Now's values.
+fn clear_record_value(s: &mut Sample, field: &str) {
+    match field {
+        "lat" => s.lat = None,
+        "lon" => s.lon = None,
+        "elevation_m" => s.elevation_m = None,
+        "speed_kmh" => s.speed_kmh = None,
+        "gear" => s.gear = None,
+        "odometer_km" => s.odometer_km = None,
+        "soc" => (s.soc, s.soc_basis) = (None, None),
+        "battery_power_kw" => s.battery_power_kw = None,
+        "range_km" => s.range_km = None,
+        _ => {}
+    }
+}
+
 fn clear(s: &mut Sample, field: &str) {
     match field {
         "charge_kind" => s.charge_kind = None,
@@ -4325,6 +4383,12 @@ fn overlay(
         total_discharge_kwh,
         lv_voltage_v
     );
+    // the accuracy is the position's own: one another input sent with an older position is none of this one's
+    if s.lat.is_some() && to.gps_accuracy_m.is_some() && from.get("lat") != from.get("gps_accuracy_m") {
+        to.gps_accuracy_m = None;
+        at.remove("gps_accuracy_m");
+        from.remove("gps_accuracy_m");
+    }
     // the car's ideal range goes with its rated range (one message has both): an SMO sample newer than the held ideal
     // range of SMO's, with a rated range and no ideal range beside it, leaves none held (the Model 3/Y's
     // `UI_idealRange`, a counter that a Now kept from before still holds, or a legacy one that cannot go with the rated
@@ -4505,6 +4569,7 @@ fn overlay(
         heading_deg,
         sentry_mode,
         service_mode,
+        service_mode_plus,
         display_on,
         accessory_power,
         parking_brake,

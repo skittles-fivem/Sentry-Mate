@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use super::now::{STALE_MS, now_view};
+use super::now::{SERVICE_MODE_GIVES_WAY_MS, STALE_MS, now_view};
 use crate::Engine;
 use model::{Car, CarId, Input, Now, Sample};
 use std::sync::Arc;
@@ -105,6 +105,72 @@ fn a_now_with_no_times_at_all_is_one_reading_as_old_as_the_now() {
     let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     assert_eq!(v.outside_c.unwrap().at_ms, t);
     assert_eq!(v.battery_inlet_c.unwrap().at_ms, t);
+}
+
+/// The Now's service mode and Service Mode Plus: value, time and input of each.
+type Mode = Option<(bool, u64, String)>;
+fn service_modes(k: &Kit) -> (Mode, Mode) {
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
+    let of = |f: &str| {
+        let x = &v.flags[f];
+        let kind = x["sources"][0]["kind"].as_str().map(str::to_owned);
+        x["value"].as_bool().zip(x["at_ms"].as_u64()).zip(kind).map(|((v, at), kind)| (v, at, kind))
+    };
+    (of("service_mode"), of("service_mode_plus"))
+}
+
+/// A car whose logs stopped and never said service mode shows the Tesla API's word of it while that is current, with
+/// its own time; what the API did not send is null. The car's own word, once there, is shown with its own time until
+/// the API's is more than ten minutes newer (the bridge unplugged): then both are the API's.
+#[test]
+fn service_mode_plus_comes_from_the_tesla_api_where_the_car_sent_none() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 2 * STALE_MS;
+    k.e.note_now_live(k.car, &[frame(t, 12.0, None)], Input::Smo).unwrap();
+    assert_eq!(service_modes(&k), (None, None));
+    let told = |at: u64, service: Option<bool>, plus: Option<bool>| {
+        let mut rec = crate::records::ApiMetaRec::default();
+        rec.meta.at_ms = at;
+        (rec.meta.service_mode, rec.meta.service_mode_plus) = (service, plus);
+        crate::records::put_api_meta(k.e.db(), k.car, Input::TeslaApi, &rec).unwrap();
+    };
+    // an hour and a half after the last log
+    let api = t + STALE_MS * 3 / 2;
+    let by = |v: bool, at: u64, kind: &str| Some((v, at, kind.to_owned()));
+    told(api, Some(true), Some(true));
+    assert_eq!(service_modes(&k), (by(true, api, "tesla_api"), by(true, api, "tesla_api")));
+    told(api, Some(false), Some(false));
+    assert_eq!(service_modes(&k), (by(false, api, "tesla_api"), by(false, api, "tesla_api")));
+    told(api, Some(true), None);
+    assert_eq!(service_modes(&k), (by(true, api, "tesla_api"), None), "absent is no reading, never off");
+    // the API's reading more than an hour older than the car's newest data: not current
+    told(t - STALE_MS - 1_000, Some(true), Some(true));
+    assert_eq!(service_modes(&k), (None, None));
+    // the car's own word, with its own time, also beside an API's a little newer
+    told(t + SERVICE_MODE_GIVES_WAY_MS / 2, Some(true), Some(true));
+    let mut s = frame(t + 2_000, 12.0, None);
+    (s.extra.service_mode, s.extra.service_mode_plus) = (Some(true), Some(false));
+    k.e.note_now_live(k.car, &[s], Input::Smo).unwrap();
+    let cans = (by(true, t + 2_000, "smo"), by(false, t + 2_000, "smo"));
+    assert_eq!(service_modes(&k), cans);
+    told(t + 2_000 + SERVICE_MODE_GIVES_WAY_MS, Some(false), Some(false));
+    assert_eq!(service_modes(&k), cans, "ten minutes newer, not more");
+    // the car's last word was on and its logs stopped: the API's newer off ends it
+    told(api, Some(false), Some(false));
+    assert_eq!(service_modes(&k), (by(false, api, "tesla_api"), by(false, api, "tesla_api")));
+    // an API that gives no service mode leaves the car's word, whatever it says of plus
+    told(api, None, Some(true));
+    assert_eq!(service_modes(&k), cans);
+    // the car's last word was off: the API's newer on shows
+    let mut s = frame(t + 4_000, 12.0, None);
+    (s.extra.service_mode, s.extra.service_mode_plus) = (Some(false), Some(false));
+    k.e.note_now_live(k.car, &[s], Input::Smo).unwrap();
+    assert_eq!(service_modes(&k), (by(false, t + 4_000, "smo"), by(false, t + 4_000, "smo")));
+    told(api, Some(true), Some(true));
+    assert_eq!(service_modes(&k), (by(true, api, "tesla_api"), by(true, api, "tesla_api")));
+    // and one input gives the pair: the API's on with no word of plus shows none of the car's
+    told(api, Some(true), None);
+    assert_eq!(service_modes(&k), (by(true, api, "tesla_api"), None));
 }
 
 /// The battery % and the usable % as the Overview, the list of cars and the Battery page give them: the same on all.

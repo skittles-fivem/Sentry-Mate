@@ -25,6 +25,7 @@ pub mod pool;
 pub mod server;
 pub mod store;
 pub mod tokens;
+mod trimmed;
 
 pub use api::{Conn, Exporter, Memory, RefusedCall, Uploads, router};
 pub use app_logs::AppLogs;
@@ -36,3 +37,4 @@ pub use missing::{Missing, MissingLog};
 pub use pi_logs::PiLogs;
 pub use store::Store;
 pub use tokens::Tokens;
+pub use trimmed::TrimNote;

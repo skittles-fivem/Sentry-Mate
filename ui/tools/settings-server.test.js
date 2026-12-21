@@ -17,6 +17,9 @@
 //     and when the pass ends the groups are drawn again (the day packs first) and a note says what was freed;
 //   - a failed pass shows the server's error; a watch account gets no panel and asks for no detail;
 //   - the reading stops when the page is left while a pass runs.
+// And the trimming of old CAN logs in it: off at first; turning it on says that what is removed is gone for good and asks
+// for the password (a wrong one keeps the dialog open, Cancel changes nothing); how it goes on shows by itself; fewer
+// days ask again, more days and off do not; a wrong number of days is not sent; the logs list then says "Trimmed".
 // Run: node --test ui/tools/settings-server.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -236,12 +239,12 @@ const ready = (page, id = 'settings-server') => page.waitForFunction((want) => d
 // the page's text with every run of white space as one space (a figure and its unit are separate elements)
 const bodyText = (page) => page.evaluate(() => document.body.innerText.replace(/\s+/g, ' '));
 const compactButton = (page) => page.getByRole('button', { name: /compact now/i });
-const LOGS = 'can logs (signed originals)';
+const LOGS = 'can logs';
 // the text of the groups by kind, lower case, white space as one space
 const groupsText = (page) => page.locator('.st-groups').first().evaluate((e) => e.innerText.replace(/\s+/g, ' ').toLowerCase());
 // the CAN logs group opened (open at first in most packs; closed at first in Pebble's tile)
 async function openLogs(page) {
-  const head = page.locator('button[aria-expanded]', { hasText: /can logs \(signed originals\)/i }).first();
+  const head = page.locator('.st-groups button[aria-expanded]', { hasText: /can logs/i }).first();
   if (await head.getAttribute('aria-expanded') !== 'true') await head.click();
   await page.waitForFunction(() => [...document.querySelectorAll('button[aria-expanded="true"]')].some((b) => /can logs/i.test(b.textContent)));
 }
@@ -258,9 +261,9 @@ for (const pack of BUILTIN_PACKS) {
         await ready(page);
         await openLogs(page);
         let groups = await groupsText(page);
-        const raw = groups.indexOf('signed originals', groups.indexOf(LOGS) + LOGS.length);
+        const raw = groups.indexOf('one file each', groups.indexOf(LOGS) + LOGS.length);
         const packs = groups.indexOf('packed by day');
-        assert.ok(raw >= 0 && packs > raw, 'the logs as uploaded come first, then the day packs');
+        assert.ok(raw >= 0 && packs > raw, 'the logs of a file each come first, then the day packs');
         assert.ok(groups.indexOf('time series') > groups.indexOf('check results'), 'the groups largest first, the open group\'s rows under it');
         assert.ok(groups.indexOf('drives and charges') > groups.indexOf('kept answers and records'), 'largest first');
         assert.doesNotMatch(groups, /offline map tiles/, 'a closed group does not list its rows');
@@ -272,7 +275,7 @@ for (const pack of BUILTIN_PACKS) {
         assert.match(text, /442 gb/, 'the free space');
         assert.match(text, /21 gb/, 'the total on disk');
         assert.match(await page.locator('[title*="losslessly"]').first().getAttribute('title'),
-          /losslessly: every value stays readable exactly, and the logs[’'] signed originals are kept byte for byte/i, 'on hover');
+          /losslessly: every value stays readable exactly, and the logs[’'] signed originals are kept byte for byte \(unless you trim old logs\)/i, 'on hover');
         assert.equal(await page.locator('.st-rows:not([hidden]) > li').count() >= 4, true, 'the open group lists its categories');
         assert.equal(reads.length, 1, 'idle: the detail is read once');
 
@@ -287,7 +290,7 @@ for (const pack of BUILTIN_PACKS) {
         await page.waitForFunction(() => /Compaction is done: 3\.0\sGB freed on disk\./.test(document.body.innerText), null, { timeout: 30000 });
         text = (await bodyText(page)).toLowerCase();
         groups = await groupsText(page);
-        assert.ok(groups.indexOf('packed by day') < groups.indexOf('signed originals', groups.indexOf(LOGS) + LOGS.length), 'the groups were drawn again: the day packs are the largest now');
+        assert.ok(groups.indexOf('packed by day') < groups.indexOf('one file each', groups.indexOf(LOGS) + LOGS.length), 'the groups were drawn again: the day packs are the largest now');
         assert.match(text, /3\.0 gb freed/, 'the last pass');
         assert.match(text, /3\.9 gb/, 'saved so far grew');
         assert.ok(await compactButton(page).isEnabled());
@@ -338,13 +341,124 @@ for (const pack of BUILTIN_PACKS) {
         await page.goto(`${server.origin}/settings/server`);
         await ready(page);
         assert.equal(await compactButton(page).count(), 0, 'no Compact now for a watch account');
-        assert.doesNotMatch(await bodyText(page), /signed originals/);
+        assert.doesNotMatch(await bodyText(page), /one file each|trim old can logs/i);
         assert.equal(reads.length, 0);
         assert.deepEqual(errors, []);
         await context.close();
       } finally { await server.stop(); }
     } finally {
       await browser.close();
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ trimming old CAN logs */
+
+for (const pack of BUILTIN_PACKS) {
+  test(`${pack}: Settings: Server, trimming old CAN logs`, { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack);
+    try {
+      const { page, context, errors } = await openDesk(browser, server);
+      const sent = [];
+      page.on('request', (r) => { if (r.method() === 'PATCH' && r.url().endsWith('/api/v1/settings')) sent.push(r.postDataJSON()); });
+      await page.goto(`${server.origin}/settings/server#storage`);
+      await ready(page);
+      const row = page.locator('#storage .st-trim');
+      const box = row.locator('#ss-trim'), track = row.locator('.switch'), days = row.locator('#ss-trim-days');
+      const line = () => row.locator('.st-trim-line').innerText();
+      const dlg = page.locator('dialog[open]');
+      const height = async () => Math.round((await row.boundingBox()).height);
+      assert.equal(await box.isChecked(), false, 'off at first');
+      assert.equal(await days.inputValue(), '30');
+      assert.equal(await line(), 'Off: every log is kept whole.');
+      const tall = await height();
+
+      // a wrong number of days: said, put back, nothing sent; a right one waits for the switch
+      await days.fill('10');
+      await days.press('Enter');
+      await page.waitForFunction(() => document.body.innerText.includes('Between 30 and 3650 days.'));
+      assert.equal(await days.inputValue(), '30');
+      await days.fill('45');
+      await days.press('Enter');
+      assert.deepEqual(sent, [], 'off: nothing to save yet');
+
+      // turning it on: what is lost in plain words, then the password; Cancel changes nothing
+      await track.click();
+      await dlg.waitFor();
+      const words = (await dlg.innerText()).replace(/\s+/g, ' ');
+      assert.match(words, /Trim CAN logs older than 45 days\?/);
+      assert.match(words, /What is removed is gone for good\./);
+      assert.match(words, /can't be found in those logs later/);
+      assert.match(words, /no longer match their original signatures/);
+      assert.match(words, /download an export file first/);
+      assert.ok(await dlg.locator('button[type="submit"]').evaluate((b) => b.classList.contains('btn--danger')), 'a button that warns');
+      await dlg.getByRole('button', { name: 'Cancel' }).click();
+      await dlg.waitFor({ state: 'detached' });
+      assert.equal(await box.isChecked(), false, 'cancelled: still off');
+      assert.deepEqual(sent, []);
+
+      // a wrong password keeps the dialog open; the right one turns it on
+      await track.click();
+      await dlg.waitFor();
+      await dlg.locator('input[name="password"]').fill('not-it');
+      await dlg.getByRole('button', { name: 'Trim old logs' }).click();
+      await page.waitForFunction(() => /That is not your password/.test(document.querySelector('dialog[open]')?.innerText || ''));
+      assert.equal(await box.isChecked(), false);
+      await dlg.locator('input[name="password"]').fill('sentry-mate-dev');
+      await dlg.getByRole('button', { name: 'Trim old logs' }).click();
+      await dlg.waitFor({ state: 'detached' });
+      await page.waitForFunction(() => document.getElementById('ss-trim').checked);
+      assert.deepEqual(sent.at(-1).can_trim, { enabled: true, days: 30 }, 'the days as they stood after Cancel');
+      assert.equal(sent.at(-1).confirm_password, 'sentry-mate-dev');
+
+      // how it goes on, by itself, in a row that keeps its height
+      await page.waitForFunction(() => /Saved .+ in [\d,]+ logs\. [\d,]+ logs left\./.test(document.querySelector('.st-trim-line').innerText), null, { timeout: 30000 });
+      assert.equal(await height(), tall, 'nothing moves');
+      await page.waitForFunction(() => /Up to date\.$/.test(document.querySelector('.st-trim-line').innerText), null, { timeout: 40000 });
+      assert.match(await row.locator('.tip-btn').getAttribute('title'), /Kept whole: [\d,]+ logs that would hardly get smaller/);
+
+      // more days: saved at once; fewer: the password again
+      await days.fill('90');
+      await days.press('Enter');
+      await page.waitForFunction(() => /Trimming CAN logs older than 90 days/.test(document.body.innerText));
+      assert.deepEqual(sent.at(-1).can_trim, { enabled: true, days: 90 });
+      assert.equal(sent.at(-1).confirm_password, undefined);
+      const n = sent.length;
+      await days.fill('60');
+      await days.press('Enter');
+      await dlg.waitFor();
+      assert.match(await dlg.innerText(), /older than 60 days/);
+      await dlg.getByRole('button', { name: 'Cancel' }).click();
+      await dlg.waitFor({ state: 'detached' });
+      assert.equal(await days.inputValue(), '90', 'back to the saved days');
+      assert.equal(sent.length, n);
+
+      // off: nothing is asked, and what is trimmed stays trimmed
+      await track.click();
+      await page.waitForFunction(() => /^Off\. Logs already trimmed stay trimmed\. Saved /.test(document.querySelector('.st-trim-line').innerText));
+      assert.equal(await dlg.count(), 0);
+      assert.equal(await box.isChecked(), false);
+      assert.deepEqual(sent.at(-1).can_trim, { enabled: false });
+
+      // the logs list: an old log says Trimmed beside its check, its size now, and is not offered as the original
+      const one = await context.request.get(`${server.origin}/api/v1/cars/c1/logs?limit=500&to_ms=${await page.evaluate(() => fetch('/api/v1/cars/c1/logs?limit=1').then((r) => r.json()).then((d) => d.items[0].start_ms - 40 * 86400000))}`).then((r) => r.json());
+      const name = one.items.find((r) => r.trimmed).name;
+      await page.goto(`${server.origin}/settings/integrations?conn=smo:c1`);
+      await ready(page, 'settings-integrations');
+      await page.waitForSelector('.cd-logs tr[data-vl-row]', { timeout: 30000 });
+      const top = page.locator('.cd-logs tr[data-vl-row="0"]');
+      assert.doesNotMatch(await top.innerText(), /trimmed/i, 'a young log is whole');
+      await page.locator('.cd-logs input[type="search"]').fill(name);
+      await page.waitForFunction(() => /Trimmed/i.test(document.querySelector('.cd-logs tr[data-vl-row="0"]')?.innerText || ''), null, { timeout: 20000 });
+      assert.match(await top.innerText(), /Verified/i, 'its check stays');
+      assert.match(await top.innerText(), /now [\d.,]+\s*[kM]?B/);
+      assert.equal(await top.locator('.cd-dl').first().getAttribute('title'), 'Trimmed: not the signed original');
+      assert.deepEqual(errors, []);
+      await context.close();
+    } finally {
+      await browser.close();
+      await server.stop();
     }
   });
 }

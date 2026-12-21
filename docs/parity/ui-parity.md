@@ -237,7 +237,7 @@ Not on the CAN bus, and what Sentry Mate does instead:
 New CAN signals to decode:
 
 - Sentry mode on: Model3CAN.dbc 0x284 UIvehicleModes: UIsentryMode284. Bus: Vehicle bus (can0). Check: seen.
-- Service mode: Model3CAN.dbc 0x284 UIvehicleModes: UIserviceMode284. Bus: Vehicle bus (can0). Check: present, to check.
+- Service mode: Model3CAN.dbc 0x284 UIvehicleModes: UIserviceMode284 (Service Mode Plus: UIserviceModePlus284, bit 36), else the Tesla API's service_mode and service_mode_plus. Bus: Vehicle bus (can0). Check: present, to check.
 - Each door, trunk, frunk and liftgate: Model3CAN.dbc 0x102 / 0x103 latch status, 0x2E1 page 0 VCFRONT_frunkLatchStatus, 0x142 page 0 VCLEFT_liftgateState (page 1 liftgate angle). Bus: Vehicle bus (can0). Check: seen.
 - Climate on, preconditioning, overheat protection, fan, set points: override.dbc 0x243 page 0 VCRIGHT_hvacPowerState, hvacBlowerSegment, hvacACRunning; Model3CAN.dbc 0x2F3 UI_hvacReqUserPowerState, UI_hvacReqTempSetpointLeft/Right (raw 0 = LO, 26 = HI). Bus: Vehicle bus (can0). Check: seen.
 - Keep-climate mode (keep, dog, camp): Model3CAN.dbc 0x2F3 UI_hvacReqKeepClimateOn. Bus: Vehicle bus (can0). Check: present, to check.
@@ -1064,7 +1064,7 @@ New CAN signals to decode:
 New CAN signals to decode:
 
 - Sentry mode on: Model3CAN.dbc 0x284 UIvehicleModes: UIsentryMode284. Bus: Vehicle bus (can0). Check: seen.
-- Service mode: Model3CAN.dbc 0x284 UIvehicleModes: UIserviceMode284. Bus: Vehicle bus (can0). Check: present, to check.
+- Service mode: Model3CAN.dbc 0x284 UIvehicleModes: UIserviceMode284 (Service Mode Plus: UIserviceModePlus284, bit 36), else the Tesla API's service_mode and service_mode_plus. Bus: Vehicle bus (can0). Check: present, to check.
 - Each door, trunk, frunk and liftgate: Model3CAN.dbc 0x102 / 0x103 latch status, 0x2E1 page 0 VCFRONT_frunkLatchStatus, 0x142 page 0 VCLEFT_liftgateState (page 1 liftgate angle). Bus: Vehicle bus (can0). Check: seen.
 - Climate on, preconditioning, overheat protection, fan, set points: override.dbc 0x243 page 0 VCRIGHT_hvacPowerState, hvacBlowerSegment, hvacACRunning; Model3CAN.dbc 0x2F3 UI_hvacReqUserPowerState, UI_hvacReqTempSetpointLeft/Right (raw 0 = LO, 26 = HI). Bus: Vehicle bus (can0). Check: seen.
 - Keep-climate mode (keep, dog, camp): Model3CAN.dbc 0x2F3 UI_hvacReqKeepClimateOn. Bus: Vehicle bus (can0). Check: present, to check.
@@ -1318,7 +1318,8 @@ Replaced by: Settings > Integrations: MQTT with Home Assistant discovery, a prev
 | Signal need | Source | Bus | Check | Next check | Pages |
 |---|---|---|---|---|---|
 | Sentry mode on | Model3CAN.dbc 0x284 UIvehicleModes: UIsentryMode284 | Vehicle bus (can0) | seen | Read 1 while parked with Sentry on; confirm 0 with Sentry off. | Car overview, Timeline, Battery, Settings: Integrations |
-| Service mode | Model3CAN.dbc 0x284 UIvehicleModes: UIserviceMode284 | Vehicle bus (can0) | present, to check | Read 0; UI_limitMode (0x334) said LIMIT_SERVICE in the same minute, so check once in service mode. | Car overview, Settings: Integrations |
+| Service Mode Plus | Model3CAN.dbc 0x284 UIvehicleModes: UIserviceModePlus284 (bit 36), else the Tesla API's service_mode_plus | Vehicle bus (can0) | present, to check | From a public list (MIT); not yet seen set in a log of ours. | Car overview, Settings: Integrations |
+| Service mode | Model3CAN.dbc 0x284 UIvehicleModes: UIserviceMode284, else the Tesla API's service_mode | Vehicle bus (can0) | present, to check | Read 0; UI_limitMode (0x334) said LIMIT_SERVICE in the same minute, so check once in service mode. | Car overview, Settings: Integrations |
 | Each door, trunk, frunk and liftgate | Model3CAN.dbc 0x102 / 0x103 latch status, 0x2E1 page 0 VCFRONT_frunkLatchStatus, 0x142 page 0 VCLEFT_liftgateState (page 1 liftgate angle) | Vehicle bus (can0) | seen | All read closed with clear value names; open each one once while recording. | Car overview, Settings: Integrations |
 | Climate on, preconditioning, overheat protection, fan, set points | override.dbc 0x243 page 0 VCRIGHT_hvacPowerState, hvacBlowerSegment, hvacACRunning; Model3CAN.dbc 0x2F3 UI_hvacReqUserPowerState, UI_hvacReqTempSetpointLeft/Right (raw 0 = LO, 26 = HI) | Vehicle bus (can0) | seen | 0x243 layout checked on a Model Y's logs; set points read the same on both sides. | Car overview, Timeline, Drive detail, Battery, Efficiency and temperatures, Settings: Integrations |
 | Keep-climate mode (keep, dog, camp) | Model3CAN.dbc 0x2F3 UI_hvacReqKeepClimateOn | Vehicle bus (can0) | present, to check | Read OFF; it is the screen's request, so check once with Dog mode on. | Car overview, Timeline, Settings: Integrations |

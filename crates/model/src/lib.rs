@@ -672,6 +672,21 @@ impl VinInfo {
         };
         if self.via == 0x508 || legacy_sx { CarProfile::TeslaSxLegacy } else { CarProfile::Tesla3Y }
     }
+
+    /// Whether [`VinInfo::profile`] is the car's own set for certain, not only the one used for want of a better: the
+    /// VIN came in the car's frames, and it is a Model 3 or Y, or a Model S or X known to be from before or after the
+    /// 2021 refresh. No set is made for the other models (Cybertruck, Semi, Cybercab).
+    pub fn profile_sure(&self) -> bool {
+        let platform = vehicle::platform_of(&self.vin_prefix);
+        match (self.model, self.via) {
+            (_, 0) => false,
+            (Some('3' | 'Y'), via) => via != 0x508,
+            (Some('S' | 'X'), 0x508) => platform != Some("refresh"),
+            // (model year 2021 had both kinds)
+            (Some('S' | 'X'), _) => platform.is_some() || self.year.is_some_and(|y| y != 2021),
+            _ => false,
+        }
+    }
 }
 
 impl Car {
@@ -827,6 +842,10 @@ pub struct SampleExtra {
     pub sentry_mode: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_mode: Option<bool>,
+    /// Service Mode Plus (0x284 bit 36, only with `service_mode`): a technician's laptop with Tesla's Toolbox is or was
+    /// connected to the car.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_mode_plus: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_on: Option<bool>,
     /// The screen's "keep accessory power on" (0x273 `UI_accessoryPowerRequest`).
@@ -1723,6 +1742,28 @@ mod tests {
         assert_eq!(vin(Some('X'), Some(2019), 0).profile(), CarProfile::TeslaSxLegacy, "a VIN from a sidecar");
         assert_eq!(vin(None, None, 0x508).profile(), CarProfile::TeslaSxLegacy, "0x508 is sent by legacy cars only");
         assert_eq!(vin(None, None, 0).profile(), CarProfile::Tesla3Y);
+        for sure in [
+            vin(Some('Y'), None, 0x405),
+            vin(Some('3'), Some(2018), 0x405),
+            vin(Some('S'), Some(2022), 0x405),
+            vin(Some('X'), None, 0x508),
+            VinInfo::from_vin("5YJSA1E57MF000001", 0x405).unwrap(),
+        ] {
+            assert!(sure.profile_sure(), "{sure:?}");
+        }
+        // a Cybertruck, a Semi, a Cybercab, no known model, an S of either kind, and a VIN not from the car's frames
+        for unsure in [
+            VinInfo::from_vin("7G2CEHEE8PF000004", 0x405).unwrap(),
+            vin(Some('T'), Some(2023), 0x405),
+            vin(Some('A'), Some(2026), 0x405),
+            vin(None, None, 0x405),
+            vin(None, None, 0x508),
+            vin(Some('S'), None, 0x405),
+            vin(Some('S'), Some(2021), 0x405),
+            vin(Some('Y'), Some(2024), 0),
+        ] {
+            assert!(!unsure.profile_sure(), "{unsure:?}");
+        }
         let mut car = Car {
             id: 1,
             name: "test".into(),

@@ -845,6 +845,30 @@ pub struct LogRow {
     pub format: Option<String>,
     pub closed_because: Option<String>,
     pub app_version: Option<String>,
+    /// It was trimmed since it was uploaded (in [`logs_where`] only, else `None`): the check result and `size_bytes`
+    /// are the original's.
+    pub trimmed: Option<TrimmedLog>,
+}
+
+/// What a trimmed log says of itself in the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrimmedLog {
+    /// When it was trimmed.
+    pub ms: u64,
+    /// The bytes of its `.log.xz` now.
+    pub bytes: u64,
+    pub frames_before: u64,
+    pub frames_after: u64,
+}
+
+fn trimmed_log(e: &Engine, name: &str) -> Option<TrimmedLog> {
+    let n = e.store().trimmed(name).ok().flatten()?;
+    Some(TrimmedLog {
+        ms: n.trimmed_ms,
+        bytes: n.trimmed_length,
+        frames_before: n.frames_before,
+        frames_after: n.frames_after,
+    })
 }
 
 /// Which logs of a car a list keeps: one CAN key, one check result, text in the name or key (any case).
@@ -958,6 +982,7 @@ impl RowMaker<'_> {
             format: None,
             closed_because: None,
             app_version: None,
+            trimmed: None,
         })
     }
 }
@@ -1092,6 +1117,7 @@ pub fn logs_where(
         let first = firsts.get(&key).copied().flatten();
         let mut row = rows.row(start, name, key, &rec, first)?;
         (row.format, row.closed_because, row.app_version) = sidecar_facts(e, &row.name);
+        row.trimmed = trimmed_log(e, &row.name);
         items.push(row);
     }
     Ok(scoped(&c, List { items, next, total: None }))

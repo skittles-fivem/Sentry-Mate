@@ -189,6 +189,7 @@ const VALUES = [
   ['mqtt.center-display-state', 'display_mode', 'Display mode', null, 'published', 'Display on (0x00C), modes (0x284), keep climate (0x2F3)', 'Named modes: off, on, sentry, dog, camp. Not bare numbers.'],
   ['mqtt.service-mode', 'service_mode', 'Service mode', 'true / false', 'published', 'Vehicle modes (0x284 UIserviceMode284)', ''],
   // what Sentry Mate publishes that the list above has no row for
+  [null, 'service_mode_plus', 'Service Mode Plus', 'true / false', 'published', 'Vehicle modes (0x284 bit 36)', 'A technician’s laptop with Tesla’s Toolbox is or was connected. True only in service mode.'],
   [null, 'driving', 'Driving', 'true / false', 'published', 'The timeline', 'Sentry Mate extra.'],
   [null, 'charging', 'Charging', 'true / false', 'published', 'Charge status (0x212)', 'Sentry Mate extra.'],
   [null, 'charge_kind', 'Charger type', 'ac / dc', 'published', 'Charger type (0x13D)', 'Sentry Mate extra.'],
@@ -223,7 +224,7 @@ const ENTITY_GROUPS = [
   ['ha.entity.active-route-distance', 'Route distance', 'Distance left', 'route_distance', 'api', 'Not on CAN.'],
   ['ha.entity.active-route-minutes', 'Route minutes', 'Minutes left', 'route_minutes', 'api', 'Not on CAN.'],
   ['ha.entity.active-route-traffic', 'Route traffic', 'Minutes lost to traffic', 'route_traffic_delay', 'api', 'Not on CAN.'],
-  ['ha.entity.binary-status', 'Health on/off', 'Logger healthy, Update installing, Service mode', 'healthy, installing, service_mode', 'published', 'Update installing is CAN’s flag, else the Tesla API’s or TeslaFi’s word; a waiting update is in Software sensors.'],
+  ['ha.entity.binary-status', 'Health on/off', 'Logger healthy, Update installing, Service mode, Service Mode Plus', 'healthy, installing, service_mode, service_mode_plus', 'published', 'Update installing is CAN’s flag, else the Tesla API’s or TeslaFi’s word; a waiting update is in Software sensors.'],
   ['ha.entity.binary-security', 'Security on/off', 'Doors (any and each), trunk, frunk, Sentry mode, someone in the car', 'doors_open, door_*, trunk_open, frunk_open, sentry_mode, user_present', 'published', 'Lock and windows are their own group, from the Tesla API or TeslaFi.'],
   [null, 'Lock and windows', 'Lock (Home Assistant’s lock class), Windows (any and each), Sunroof, Sunroof open', 'locked, windows_open, window_*, sunroof_state, sunroof_open', 'api', 'Never guessed from a lock request; unknown while the reading is stale.'],
   [null, 'Charge schedule', 'Scheduled charge start, Scheduled departure', 'scheduled_charge_start, scheduled_departure', 'api', 'Timestamps; not on CAN.'],
@@ -350,10 +351,20 @@ export async function mount(ctx) {
   // the last broker test of this visit (the test answer, with its at_ms), for the setup checklist
   let lastTest = null;
   async function loadPreview() {
-    if (!carId) { pv = null; return; }
-    try { pv = await ctx.api.get('settings/mqtt/preview', { car: carId }); } catch (e) { if (e.name === 'AbortError') throw e; pv = { error: e, messages: [], ha_entities: [] }; }
+    const of = carId;
+    let got = null;
+    if (of) {
+      try { got = await ctx.api.get('settings/mqtt/preview', { car: of }); } catch (e) { if (e.name === 'AbortError') throw e; got = { error: e, messages: [], ha_entities: [] }; }
+    }
+    if (of === carId) pv = got; // (else another car was picked meanwhile: its own preview is the one)
   }
-  await loadPreview();
+  // the Overview alone (an admin who sees every car, no connection, tab or section in the address) shows nothing of the
+  // preview: the parts drawn from it are on MQTT publishing's own page, and are drawn when that one is first opened
+  const overviewOnly = pages && !ctx.query.conn && !ctx.query.add && (ctx.query.tab || 'overview') === 'overview' && location.hash.length <= 1;
+  let previewHere = false, publishedOwed = overviewOnly;
+  const previewIn = loadPreview().then(() => { previewHere = true; });
+  if (overviewOnly) previewIn.catch(() => {}); // (left meanwhile)
+  else await previewIn;
   if (!ctx.alive()) return;
 
   // what the settings say, also for an account that may not read them (from the preview's topics)
@@ -1242,6 +1253,7 @@ export async function mount(ctx) {
   let wantPublished = false;
   const publishedParts = h('div', { class: 'cd-part' });
   function mqttSettings() {
+    const drawn = drawPublished();
     publishedParts.append(topicsPanel, valuesPanel, entitiesPanel, eventsPanel);
     const go = (sel, label) => h('button', { class: 'btn btn--sm', type: 'button', onclick: goTo(sel) }, label, icon('chev-r', 'ico--sm'));
     return {
@@ -1255,7 +1267,7 @@ export async function mount(ctx) {
         activity: logSlot,
       },
       titles: { published: 'What is published: topics, values, Home Assistant entities, events', activity: 'the broker log' },
-      load: () => Promise.resolve(),
+      load: () => drawn,
       // "What is published" starts open only for the old link that asked for it (#si-values, ...): once, so the next
       // opening of this page (a row, Back) starts with it closed again
       opens: (part) => { if (part !== 'published') return false; const w = wantPublished; wantPublished = false; return w; },
@@ -1637,7 +1649,24 @@ export async function mount(ctx) {
   }
   // the router scrolls to an element with the hash's id itself; an alias (#mqtt) is scrolled to here
   if (hashEl && hashEl.id !== hash) aliasScroll = hashEl;
-  paintHead(); paintBroker(); paintStatus(); paintCarsPub(); paintTopics(); paintValues(); paintSetup(); paintHa(); paintEntities();
+  // (a part whose text field holds something typed is left as it is, as refreshAll() does)
+  function paintPublished() {
+    if (!typedIn(topicsSlot)) paintTopics();
+    paintValues(); paintSetup();
+    if (!typedIn(haSlot)) paintHa();
+    paintEntities();
+  }
+  // the parts the Overview left out, once: at once when the preview is in (before the page they are on is shown), else
+  // as soon as it is
+  async function drawPublished() {
+    if (!publishedOwed) return;
+    if (!previewHere) { try { await previewIn; } catch { return; } } // (left meanwhile)
+    if (!publishedOwed || !ctx.alive()) return;
+    publishedOwed = false;
+    paintPublished();
+  }
+  paintHead(); paintBroker(); paintStatus(); paintCarsPub();
+  if (!overviewOnly) paintPublished();
   eventsPanel.append(...eventsBody());
   paintEvents(); paintNetwork();
   // (the events table is on MQTT publishing's own page for an admin who sees every car: the tabs do not wait for it)

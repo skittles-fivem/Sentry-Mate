@@ -50,6 +50,26 @@ fn body_and_configuration() {
     assert_eq!(x.paint.as_deref(), Some("pearl_white"), "still held");
 }
 
+/// Service Mode Plus is bit 36 of 0x284, counted only in service mode (bit 3) and only from a frame long enough to have
+/// it. Made-up frames.
+#[test]
+fn service_mode_plus_counts_only_in_service_mode_and_from_a_long_enough_frame() {
+    let modes = |bytes: &[u8]| {
+        let mut b = Bench::new();
+        for s in 0..4 {
+            b.send_bytes(f64::from(s) + 0.5, 0, 0x284, bytes);
+        }
+        let s = b.finish();
+        (s[&2].extra.service_mode, s[&2].extra.service_mode_plus)
+    };
+    assert_eq!(modes(&[0x10, 0, 0, 0, 0x40, 0, 0, 0]), (Some(false), Some(false)), "neither");
+    assert_eq!(modes(&[0x18, 0, 0, 0, 0x48, 0, 0, 0]), (Some(true), Some(false)), "plain service mode");
+    assert_eq!(modes(&[0x18, 0, 0, 0, 0x58, 0, 0, 0]), (Some(true), Some(true)), "Service Mode Plus");
+    assert_eq!(modes(&[0x18, 0, 0, 0, 0x58]), (Some(true), Some(true)), "5 bytes, as older software");
+    assert_eq!(modes(&[0x10, 0, 0, 0, 0x50, 0, 0, 0]), (Some(false), Some(false)), "bit 36 without bit 3");
+    assert_eq!(modes(&[0x18, 0, 0, 0]), (Some(true), None), "too short: no reading");
+}
+
 /// Some cars send the GPS heading (0x3D9) only as raw 0 or with every bit set (511.99°, past 360: no reading),
 /// driving or not: their 0 is no heading, never due north. A car that does send headings has its 0 read as due north
 /// while it has sent another heading within the last ten minutes. Made-up frames.

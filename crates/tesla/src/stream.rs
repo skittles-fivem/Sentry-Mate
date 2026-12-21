@@ -1,6 +1,7 @@
 //! Tesla's streaming websocket, opened only while a car drives: about a record a second with speed, position,
 //! power, gear, battery and odometer. It does not wake the car; it ends when the car goes quiet, and polling takes
-//! over. Messages are capped at 16 KB; the only thing sent is the subscription (with the access token).
+//! over. A record names none of its values, so one that is not laid out as asked for is left out whole, and several in
+//! a row end the stream. Messages are capped at 16 KB; the only thing sent is the subscription (with the access token).
 
 use crate::convert::{KM_PER_MILE, gear};
 use crate::http::{Http, USER_AGENT};
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -23,6 +24,14 @@ pub const FIELDS: &str =
     "speed,odometer,soc,elevation,est_heading,est_lat,est_lng,power,shift_state,range,est_range,heading";
 
 const MAX_MESSAGE: usize = 16 * 1024;
+
+/// This many records in a row that are not laid out as asked for end the stream, for [`BAD_RECORDS`].
+pub const BAD_IN_A_ROW: u32 = 5;
+/// Why such a stream ended ([`StreamEvent::Ended`]): the poller goes on by polling alone for a while.
+pub const BAD_RECORDS: &str = "bad_records";
+
+/// A record less than this before the last one (ms) came late, and is passed over.
+const LATE_MS: u64 = 60_000;
 
 /// What a stream tells the poller.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +59,8 @@ pub struct Drained {
     pub samples: Vec<Sample>,
     pub auth_failed: bool,
     pub ended: bool,
+    /// It ended because its records were not laid out as asked for ([`BAD_RECORDS`]).
+    pub bad: bool,
 }
 
 impl StreamHandle {
@@ -82,7 +93,12 @@ impl StreamHandle {
             match next {
                 Ok(StreamEvent::Samples(s)) => d.samples.extend(s),
                 Ok(StreamEvent::AuthFailed) => d.auth_failed = true,
-                Ok(StreamEvent::Ended(_)) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                Ok(StreamEvent::Ended(why)) => {
+                    d.ended = true;
+                    d.bad = why == BAD_RECORDS;
+                    break;
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
                     d.ended = true;
                     break;
                 }
@@ -147,27 +163,68 @@ impl Streamer for WsStreamer {
     }
 }
 
+/// What is wrong with a record: its shape alone, never a value of it (a value may tell a place).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadRecord {
+    /// How many items it has after the time.
+    pub items: usize,
+    /// The first field whose item can't be one of it.
+    pub field: &'static str,
+}
+
 /// One record (`data:update` value): the time in ms, then [`FIELDS`] in order. Empty items are `None`.
-pub fn parse_record(value: &str) -> Option<Sample> {
-    let mut it = value.split(',');
-    let t: u64 = it.next()?.trim().parse().ok()?;
-    let items: Vec<&str> = it.map(str::trim).collect();
-    let num = |i: usize| items.get(i).and_then(|x| x.parse::<f64>().ok()).filter(|x| x.is_finite());
-    let (lat, lon) = match (num(5), num(6)) {
-        (Some(a), Some(o)) if (-90.0..=90.0).contains(&a) && (-180.0..=180.0).contains(&o) => (Some(a), Some(o)),
-        _ => (None, None),
+///
+/// The items name no field, so a record counts only when it is laid out as asked for: as many items as [`FIELDS`],
+/// each of them empty or a value that field can have. One that is not is no reading at all: a record with an item
+/// too many or too few reads as values of other things (the heading as the latitude, the longitude as the range).
+pub fn parse_record(value: &str) -> Result<Sample, BadRecord> {
+    let mut it = value.split(',').map(str::trim);
+    let time = it.next().unwrap_or_default();
+    let items: Vec<&str> = it.collect();
+    let bad = |field: &'static str| BadRecord { items: items.len(), field };
+    if items.len() != FIELDS.split(',').count() {
+        return Err(bad("items"));
+    }
+    // (ms since 1970: a smaller number is another value in the time's place)
+    let t = time.parse::<u64>().ok().filter(|t| *t >= 1_000_000_000_000).ok_or_else(|| bad("time"))?;
+    let num = |i: usize, field: &'static str, lo: f64, hi: f64| match items[i] {
+        "" => Ok(None),
+        x => match x.parse::<f64>() {
+            Ok(v) if (lo..=hi).contains(&v) => Ok(Some(v)),
+            _ => Err(bad(field)),
+        },
     };
-    Some(Sample {
+    let speed = num(0, "speed", 0.0, 250.0)?;
+    let odometer = num(1, "odometer", 0.0, 1_000_000.0)?;
+    let soc = num(2, "soc", 0.0, 100.0)?;
+    let elevation_m = num(3, "elevation", -500.0, 9_000.0)?;
+    num(4, "est_heading", 0.0, 360.0)?;
+    let (lat, lon) = (num(5, "est_lat", -90.0, 90.0)?, num(6, "est_lng", -180.0, 180.0)?);
+    match (lat, lon) {
+        (None, None) => {}
+        (Some(a), Some(o)) if timeline::real_fix(a, o) => {}
+        _ => return Err(bad("position")),
+    }
+    let power = num(7, "power", -1_000.0, 1_500.0)?;
+    let gear = match items[8] {
+        // (the words for no gear known)
+        "" | "SNA" | "<invalid>" => None,
+        w => Some(gear(w).ok_or_else(|| bad("shift_state"))?),
+    };
+    let range = num(9, "range", 0.0, 1_000.0)?;
+    num(10, "est_range", 0.0, 1_000.0)?;
+    num(11, "heading", 0.0, 360.0)?;
+    Ok(Sample {
         t_ms: t - t % 1000,
-        speed_kmh: num(0).map(|v| v * KM_PER_MILE),
-        odometer_km: num(1).map(|v| v * KM_PER_MILE),
-        soc: num(2),
-        elevation_m: num(3),
+        speed_kmh: speed.map(|v| v * KM_PER_MILE),
+        odometer_km: odometer.map(|v| v * KM_PER_MILE),
+        soc,
+        elevation_m,
         lat,
         lon,
-        battery_power_kw: num(7),
-        gear: items.get(8).and_then(|g| gear(g)),
-        range_km: num(9).map(|v| v * KM_PER_MILE),
+        battery_power_kw: power,
+        gear,
+        range_km: range.map(|v| v * KM_PER_MILE),
         ..Sample::default()
     })
 }
@@ -220,14 +277,19 @@ async fn run(
     // the second being collected: each record is sent on at once, as the second so far (the same second again with
     // the newer values merged in; the car's Now keeps the newest value of each)
     let mut pending: Option<Sample> = None;
+    // when the car was last heard from: a bad record is not hearing from it
+    let mut heard = Instant::now();
+    let mut bad_run = 0;
+    let mut bad_said = false;
     let why = loop {
         let wait = if hello { timing.quiet_ms } else { timing.hello_ms };
-        let msg = match timeout(Duration::from_millis(wait), ws.next()).await {
+        let msg = match timeout_at(heard + Duration::from_millis(wait), ws.next()).await {
             Err(_) => break if hello { "quiet" } else { "no_hello" },
             Ok(None) => break "closed",
             Ok(Some(Err(_))) => break "broken",
             Ok(Some(Ok(m))) => m,
         };
+        let heard_before = std::mem::replace(&mut heard, Instant::now());
         let text = match msg {
             Message::Text(t) => t.to_string(),
             Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
@@ -246,11 +308,30 @@ async fn run(
                 if v.get("tag").and_then(Value::as_str).is_some_and(|t| t != tag) {
                     continue;
                 }
+                let s = match parse_record(v.get("value").and_then(Value::as_str).unwrap_or_default()) {
+                    Ok(s) => s,
+                    Err(BadRecord { items, field }) => {
+                        heard = heard_before;
+                        bad_run += 1;
+                        if !std::mem::replace(&mut bad_said, true) {
+                            tracing::warn!(
+                                items,
+                                field,
+                                "a record of Tesla's stream is not laid out as asked for: left out (said once a stream)"
+                            );
+                        }
+                        if bad_run >= BAD_IN_A_ROW {
+                            break BAD_RECORDS;
+                        }
+                        continue;
+                    }
+                };
+                bad_run = 0;
                 retries = timing.resubscribe_ms.iter();
-                let Some(s) = v.get("value").and_then(Value::as_str).and_then(parse_record) else { continue };
                 match &mut pending {
                     Some(p) if p.t_ms == s.t_ms => merge(p, s),
-                    Some(p) if s.t_ms < p.t_ms => continue,
+                    // (a record a little late; one far before it says the time of the last was none, and is followed)
+                    Some(p) if s.t_ms < p.t_ms && p.t_ms - s.t_ms < LATE_MS => continue,
                     _ => pending = Some(s),
                 }
                 if let Some(p) = &pending {
@@ -265,6 +346,7 @@ async fn run(
                     if ws.send(subscribe()).await.is_err() {
                         break "broken";
                     }
+                    heard = Instant::now();
                 } else if kind == "client_error" {
                     let _ = tx.send(StreamEvent::AuthFailed);
                     break "refused";
@@ -285,9 +367,17 @@ mod tests {
     use super::*;
     use model::Gear;
 
+    const T: &str = "1800000000438";
+    /// The items of a made-up record after its time.
+    const ITEMS: [&str; 12] = ["27", "17195.7", "68", "169", "270", "12.5", "-45.25", "-50", "D", "235", "245", "271"];
+
+    fn parse(items: &[&str]) -> Result<Sample, BadRecord> {
+        parse_record(&format!("{T},{}", items.join(",")))
+    }
+
     #[test]
     fn records() {
-        let s = parse_record("1800000000438,27,17195.7,68,169,270,12.5,-45.25,-50,D,235,245,271").unwrap();
+        let s = parse(&ITEMS).unwrap();
         assert_eq!(s.t_ms, 1_800_000_000_000);
         assert!((s.speed_kmh.unwrap() - 43.452288).abs() < 1e-6);
         assert_eq!(s.soc, Some(68.0));
@@ -297,6 +387,73 @@ mod tests {
         assert_eq!(s.gear, Some(Gear::D));
         let empty = parse_record("1800000001000,,,,,,,,,,,,").unwrap();
         assert_eq!(empty, Sample { t_ms: 1_800_000_001_000, ..Sample::default() });
-        assert!(parse_record("x,1,2").is_none());
+        assert!(parse_record("x,1,2").is_err());
+        assert!(parse_record("").is_err());
+    }
+
+    #[test]
+    fn a_record_whose_items_stand_elsewhere_is_none_at_all() {
+        for gear in ["D", ""] {
+            let mut items = ITEMS;
+            items[8] = gear;
+            assert!(parse(&items).is_ok());
+            for by in 1..items.len() {
+                // round the end, and with the places left empty instead
+                let mut round = items;
+                round.rotate_right(by);
+                assert!(parse(&round).is_err(), "{by} on, gear {gear:?}");
+                let (mut on, mut back) = ([""; 12], [""; 12]);
+                on[by..].copy_from_slice(&items[..12 - by]);
+                back[..12 - by].copy_from_slice(&items[by..]);
+                // (the last items alone, in the first places, may each be possible: nothing of them is out of place)
+                if by < 11 {
+                    assert!(parse(&on).is_err(), "{by} on, empty before, gear {gear:?}");
+                }
+                if by != 10 {
+                    assert!(parse(&back).is_err(), "{by} back, empty after, gear {gear:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_with_an_item_too_many_or_too_few_is_none() {
+        assert_eq!(parse(&ITEMS[..11]), Err(BadRecord { items: 11, field: "items" }));
+        let mut more = ITEMS.to_vec();
+        more.insert(4, "1");
+        assert_eq!(parse(&more), Err(BadRecord { items: 13, field: "items" }));
+        // without its time: the speed stands there
+        assert_eq!(parse_record(&ITEMS.join(",")), Err(BadRecord { items: 11, field: "items" }));
+        assert_eq!(parse_record(&format!("27,{}", ITEMS.join(","))), Err(BadRecord { items: 12, field: "time" }));
+    }
+
+    #[test]
+    fn one_item_out_of_its_field_drops_the_record_and_names_the_field_alone() {
+        for (i, item, field) in [
+            (0, "-1", "speed"),
+            (1, "-3", "odometer"),
+            (1, "9999999", "odometer"),
+            (2, "101", "soc"),
+            (2, "D", "soc"),
+            (3, "17195.7", "elevation"),
+            (4, "361", "est_heading"),
+            (5, "91", "est_lat"),
+            (5, "", "position"),
+            (6, "-181", "est_lng"),
+            (6, "", "position"),
+            (6, "134.217728", "position"),
+            (7, "17195.7", "power"),
+            (8, "68", "shift_state"),
+            (9, "-45.25", "range"),
+            (10, "NaN", "est_range"),
+            (11, "-50", "heading"),
+        ] {
+            let mut items = ITEMS;
+            items[i] = item;
+            assert_eq!(parse(&items), Err(BadRecord { items: 12, field }), "{item:?} at {i}");
+        }
+        let mut none = ITEMS;
+        (none[5], none[6]) = ("0", "0");
+        assert_eq!(parse(&none), Err(BadRecord { items: 12, field: "position" }));
     }
 }

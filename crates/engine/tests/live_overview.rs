@@ -636,7 +636,7 @@ fn the_overview_shows_the_streams_doors_modes_cable_odometer_and_tyres() {
         let t = now_ms();
         let mut frames = vec![
             live_frame(t, &[("VCLEFT_frontLatchStatus", 1.0)]),
-            live_frame(t, &[("UIsentryMode284", 1.0)]),
+            live_frame(t, &[("UIsentryMode284", 1.0), ("UIserviceMode284", 1.0), ("UIserviceModePlus284", 1.0)]),
             live_frame(t, &[("UI_trailerMode", 1.0)]),
             live_frame(t, &[("CP_chargeCableState", 2.0)]),
             live_frame(t, &[("UI_odometer", 12_345.6)]),
@@ -662,6 +662,8 @@ fn the_overview_shows_the_streams_doors_modes_cable_odometer_and_tyres() {
         let live = Some("smo_live".to_owned());
         assert_eq!(flag(&n.flags["doors"]["fl"]), (Some(true), live.clone()));
         assert_eq!(flag(&n.flags["sentry"]), (Some(true), live.clone()));
+        assert_eq!(flag(&n.flags["service_mode"]), (Some(true), live.clone()));
+        assert_eq!(flag(&n.flags["service_mode_plus"]), (Some(true), live.clone()));
         assert_eq!(flag(&n.flags["tow_mode"]), (Some(true), live));
         assert_eq!(n.charge.plugged.map(|p| (p.value, p.origin)), Some((true, Origin::SmoLive)));
         assert_eq!(n.odometer_km.map(|o| (o.value, o.origin)), Some((12_345.6, Origin::SmoLive)));

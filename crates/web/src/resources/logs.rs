@@ -4,7 +4,9 @@
 //!
 //! A row: `{ name, key, start_ms, result: "verified" | "unsigned" | "failed" | "could_not_sign" | "waiting", reason,
 //! used, override_use, unsigned_kind, before_first_signed, arrived_ms, decoded: "decoded" | "left_out" | "not_yet",
-//! samples, dropped, buses, data_from_ms, data_to_ms, decoded_ms }`. A period filters by the log's start (from its
+//! samples, dropped, buses, data_from_ms, data_to_ms, decoded_ms, trimmed: null | { ms, bytes, frames_before,
+//! frames_after } }`. `trimmed`: an old log cut down to the messages Sentry Mate can identify (the setting `can_trim`);
+//! its result and `size_bytes` stay the original's. A period filters by the log's start (from its
 //! name). `unsigned_kind`: why a log without a signature has none (`no_sidecar`, `no_integrity`, `signed_false`,
 //! `could_not_sign`, `unknown`), `null` for a signed (or badly signed) one.
 //!
@@ -316,8 +318,14 @@ fn streamed_within(wait: Duration, produce: impl FnOnce(&mut dyn FnMut(&[u8]) ->
     axum::body::Body::from_stream(crate::csv::Chunks(rx)).into_response()
 }
 
+/// The first line of a trimmed log's candump text.
+const TRIMMED_LINE: &[u8] =
+    b"# trimmed by Sentry Mate: messages it can't identify were removed; not the signed original\n";
+
 /// One stored log of the car: `?as=log` (default: the `.log.xz` exactly as uploaded), `candump` (its frames as
-/// candump text, streamed) or `sidecar` (its `.json`). Admins with the export permission; recorded in the audit log.
+/// candump text, streamed) or `sidecar` (its `.json`). A trimmed log is never handed out as the original: its file is
+/// named `<name>.trimmed.log.xz`, and its text says so in its first line. Admins with the export permission; recorded
+/// in the audit log.
 async fn file(
     State(app): State<AppState>,
     Admin(v): Admin,
@@ -345,24 +353,33 @@ async fn file(
     let Some(bytes) = e.store().read(&wanted).await.map_err(ApiError::server)? else {
         return Err(ApiError::not_found(if how == "sidecar" { "no_sidecar" } else { "no_such_log" }));
     };
+    let trimmed = how != "sidecar" && {
+        let (e, name) = (e.clone(), name.clone());
+        app.blocking(move |_| e.store().trimmed(&name).map(|t| t.is_some()).map_err(ApiError::server)).await?
+    };
     let words = match how {
+        "candump" if trimmed => "as candump text, trimmed: not the signed original",
         "candump" => "as candump text",
         "sidecar" => "its sidecar",
+        _ if trimmed => "trimmed: not the signed original",
         _ => "as uploaded",
     };
     // the turn first: a download refused for being one too many (429, 503) is not in the audit log
     let turn = if how == "candump" { Some(app.heavy.download_turn(v.id()).await?) } else { None };
     let summary = format!("Downloaded the CAN log {name} of {} ({words})", app.car_name(car));
     v.audit(&app, "can-log-downloaded", Some(&target("car", Some(car), "")), &summary).await?;
-    let base = name.strip_suffix(".log.xz").unwrap_or(&name).to_string();
+    let mut base = name.strip_suffix(".log.xz").unwrap_or(&name).to_string();
+    if trimmed {
+        base.push_str(".trimmed");
+    }
     Ok(match how {
         "sidecar" => attachment(bytes.to_vec().into_response(), "application/json", &format!("{name}.json")),
         "candump" => {
             let res = streamed(move |sink| {
                 let _turn = turn;
-                let mut gone = false;
+                let mut gone = trimmed && !sink(TRIMMED_LINE);
                 let r = logfmt::read_log_while(&bytes, logfmt::Limits::default(), |l| {
-                    gone = !(sink(l) && sink(b"\n"));
+                    gone = gone || !(sink(l) && sink(b"\n"));
                     !gone
                 });
                 // a log that could not be read to its end says so at its end, never passes for a whole one
@@ -379,13 +396,13 @@ async fn file(
             });
             attachment(res, "text/plain; charset=utf-8", &format!("{base}.log"))
         }
-        _ => attachment(bytes.to_vec().into_response(), "application/x-xz", &name),
+        _ => attachment(bytes.to_vec().into_response(), "application/x-xz", &format!("{base}.log.xz")),
     })
 }
 
 /// What one CAN key recorded between `from_ms` and `to_ms` (at most 6 hours): `?key=&from_ms=&to_ms=&as=raw|signals`,
-/// raw frames as candump text (every id, those the car's DBC does not know marked `UNKNOWN`) or decoded signals as
-/// CSV, streamed as it is read ([`q::can_window`]). Admins with the export permission; recorded in the audit log.
+/// raw frames as candump text (every id the logs still hold, those the car's DBC does not know marked `UNKNOWN`) or decoded
+/// signals as CSV, streamed as it is read ([`q::can_window`]). Admins with the export permission; recorded in the audit log.
 async fn window(
     State(app): State<AppState>,
     Admin(v): Admin,

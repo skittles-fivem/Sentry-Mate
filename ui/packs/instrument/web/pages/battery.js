@@ -17,7 +17,7 @@ import * as state from '../shared/state.js';
 import { h, svg, replace, cssVar, steady, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { format, formatMoney, convert, toMetric, unitLabel, getUnits } from '../shared/units.js';
-import { formatDateTime, formatDate, formatTime, formatDuration, startOf, toIsoZoned } from '../shared/time.js';
+import { formatDateTime, formatDate, formatTime, formatDuration, startOf, toIsoZoned, shapeTimes } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, csvButton, note, tag, kv } from '../core/page.js';
@@ -42,6 +42,22 @@ export const css = true;
 const enc = encodeURIComponent;
 const DAY = 86400000;
 const pct = (v, digits = 0) => format(v, 'percent', { digits });
+// the few of a line's values whose text with one decimal can have a shape of its own (steady()): the lowest, the highest,
+// and one of each sign, count of digits and whether it is a whole number, not each of its hundreds
+function shapeNumbers(values) {
+  const known = values.filter((v) => typeof v === 'number' && Number.isFinite(v));
+  if (!known.length) return [];
+  const seen = new Map();
+  let lo = known[0], hi = known[0];
+  for (const v of known) {
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+    const tenths = Math.round(v * 10);
+    const key = `${tenths < 0}|${String(Math.trunc(Math.abs(tenths) / 10)).length}|${tenths % 10 === 0}`;
+    if (!seen.has(key)) seen.set(key, v);
+  }
+  return [...seen.values(), lo, hi];
+}
 const n0 = (v) => (v == null ? '—' : formatNumber(v, { maximumFractionDigits: 0 }));
 
 const NEW_SOURCE = {
@@ -99,7 +115,7 @@ const REASONS = {
   sentry: 'Sentry mode', keep_climate_on: 'Climate kept on', keep_climate_dog: 'Dog mode', keep_climate_camp: 'Camp mode',
   user_present: 'Someone in or near the car', preconditioning_cabin: 'Cabin preconditioning', preconditioning_battery: 'Battery preconditioning',
   charging: 'Charging', keep_warm: 'Keeping the pack warm', door_open: 'A door open', accessory_power: 'Keep accessory power',
-  service_mode: 'Service mode', software_update: 'Software update',
+  service_mode: 'Service mode', service_mode_plus: 'Service Mode Plus', software_update: 'Software update',
 };
 const ENERGY_METHOD = { counter: 'pack energy counters', bms_energy: 'pack energy reading', range: 'range change (estimated)' };
 
@@ -664,7 +680,7 @@ export async function mount(ctx) {
     replace(clSlot,
       h('div', { class: 'cl-top' },
         h('div', { class: 'legend', role: 'group', 'aria-label': 'Charge level lines' }, chips),
-        steady(h('span', { class: 'cl-cursor faint', 'aria-live': 'off' }), [CL_IDLE, ...ts.map((t) => formatDateTime(t, tz, { now: now() }))])),
+        steady(h('span', { class: 'cl-cursor faint', 'aria-live': 'off' }), [CL_IDLE, ...shapeTimes(ts, tz).map((i) => formatDateTime(ts[i], tz, { now: now() }))])),
       plotEl,
       h('div', { class: 'cl-foot' },
         h('div', { class: 'cl-shares' },
@@ -709,7 +725,7 @@ export async function mount(ctx) {
     if (opt.clMoving) data.push(mv.mean || xs.map(() => null), mv.median || xs.map(() => null), mv.p7_5 || xs.map(() => null), mv.p92_5 || xs.map(() => null));
     data.push(lim);
     // each value in its chip gets the room of the widest it can show, so pointing at the chart resizes no chip
-    entries.forEach((e, k) => chips[k].querySelector('.steady').fit(['—', ...(data[e.index] || []).map((v) => pct(v, 1))]));
+    entries.forEach((e, k) => chips[k].querySelector('.steady').fit(['—', ...shapeNumbers(data[e.index] || []).map((v) => pct(v, 1))]));
     plot.p = mountPlot(plotEl, make, data, ctx);
     clSlot.querySelector('.cl-cursor').textContent = CL_IDLE;
   }

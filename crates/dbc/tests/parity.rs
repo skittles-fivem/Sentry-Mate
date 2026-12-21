@@ -36,8 +36,9 @@ fn expected(json: &str) -> BTreeMap<String, [f64; 6]> {
 /// Signals this decoder's override has and Sentry Six Manager's does not: 0x219's tyre temperatures and sensor
 /// batteries on pages 0-3 (Sentry's override.dbc gives 0x219 its pressures only, so its expected files never have
 /// them). Only allowed as extra: one of them missing is still a difference. Their values are checked by
-/// `the_tyre_sensors_decode_from_0x219_pages_0_to_3` below.
-const OURS_ONLY: [&str; 8] = [
+/// `the_tyre_sensors_decode_from_0x219_pages_0_to_3` below. And Service Mode Plus (0x284, bit 36), which Sentry does
+/// not read: checked by `service_mode_plus_decodes_from_bit_36_of_0x284` below.
+const OURS_ONLY: [&str; 9] = [
     "VCSEC_TPMSTemperature0",
     "VCSEC_TPMSTemperature1",
     "VCSEC_TPMSTemperature2",
@@ -46,6 +47,7 @@ const OURS_ONLY: [&str; 8] = [
     "VCSEC_TPMSBatVoltage1",
     "VCSEC_TPMSBatVoltage2",
     "VCSEC_TPMSBatVoltage3",
+    "UIserviceModePlus284",
 ];
 
 /// Signals this decoder reads otherwise than Sentry Six Manager on purpose: the drive units' power (0x266, 0x2E5) from
@@ -164,6 +166,22 @@ fn the_tyre_sensors_decode_from_0x219_pages_0_to_3() {
             "page {page} carries its own sensor alone"
         );
     }
+}
+
+/// 0x284 (made-up frames, 8 bytes as newer software sends it): service mode is bit 3, Service Mode Plus bit 36; bit 35
+/// is neither. A frame that ends before bit 36 says nothing of it.
+#[test]
+fn service_mode_plus_decodes_from_bit_36_of_0x284() {
+    let msg = &Profile::Tesla3Y.dbc().messages[&0x284];
+    let modes = |bytes: &[u8]| {
+        let got = dbc::decode_frame(msg, bytes);
+        let of = |name: &str| got.iter().find(|(s, _)| s.name == name).map(|(_, v)| *v);
+        (of("UIserviceMode284"), of("UIserviceModePlus284"))
+    };
+    assert_eq!(modes(&[0x10, 0, 0, 0, 0x40, 0, 0, 0]), (Some(0.0), Some(0.0)));
+    assert_eq!(modes(&[0x18, 0, 0, 0, 0x48, 0, 0, 0]), (Some(1.0), Some(0.0)));
+    assert_eq!(modes(&[0x18, 0, 0, 0, 0x58, 0, 0, 0]), (Some(1.0), Some(1.0)));
+    assert_eq!(modes(&[0x18, 0, 0, 0]), (Some(1.0), None), "too short for bit 36");
 }
 
 /// The drive units' power: 11 bits signed from bit 41, 0.5 kW a bit (made-up frames). Bit 40 (a flag of the rear

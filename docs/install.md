@@ -73,7 +73,7 @@ Every command is in [commands.md](commands.md). The bridge app in detail is in
 
 | Folder | In the container | What is in it |
 | --- | --- | --- |
-| data | `/data` | Everything Sentry Mate stores, sealed: the logs exactly as uploaded, the tokens, the trust records, the certificate's key. |
+| data | `/data` | Everything Sentry Mate stores, sealed: the logs exactly as uploaded (old ones trimmed only if you turn that on), the tokens, the trust records, the certificate's key. |
 | keys | `/keys` | The key file that opens the data (`sentry-mate.key`). On first start also `RECOVERY-KEY.txt`, until you delete it. |
 
 **Keep keys apart from data.** Give it its own folder, on another disk if
@@ -566,6 +566,8 @@ On TrueNAS, *Edit* the app and change `latest` in the `image:` line.
 update.** A newer version can store files in a newer way that an older one
 can't open ([No way back without a backup](security.md#no-way-back-without-a-backup)).
 Back up the data before an update if you want to be able to go back.
+That is also so once you turn on *trimming old CAN logs*: a version from
+before it can't read a trimmed log, and takes it for a damaged one.
 
 - A start after a version that stored files in the clear seals them once.
   Unfinished uploads stored in the clear are dropped; the bridge sends them
@@ -800,6 +802,80 @@ still answer with an error, put the whole data folder back instead
 app, copy `db/cars/<id>` out of a snapshot of the data dataset over the
 one in the dataset (a snapshot's files are under the dataset's
 `.zfs/snapshot/<name>/`), then start the app.
+
+### The list of accounts or of signed-in devices is damaged
+
+A power cut or a failing disk can leave the end of a file with other contents.
+What Sentry Mate does then depends on the file:
+
+- **The audit log** (`audit/<month>.<number>.log`): it starts and signs people
+  in. The damaged file is kept as it is, new entries go to the next file, and
+  what reads of the old one is still listed. A notice (*audit_damaged*) and the
+  log name the file. To be rid of the notice, stop Sentry Mate, put that file
+  back from a backup or move it out of the folder, and start it again. Damage
+  that is not at a file's end can also be someone who changed the file.
+- **The signed-in devices** (`accounts/sessions.journal`), damaged or cut short at
+  its end, or damaged at its start: it starts. The devices listed before the
+  damage stay signed in only when what was lost can't have signed one out;
+  otherwise, or when that can't be told, everyone signs in again. The damaged file
+  is kept beside it (`sessions.journal.damaged-<time>`), with a notice
+  (*accounts_damaged*) until you delete it.
+- **The signed-in devices, damaged in the middle:** no power cut does that, so it
+  does not start, and the log says `the list of signed-in devices, is damaged in
+  the middle`. Stop it, move `data/accounts/sessions.journal` out of the folder
+  and start it: everyone signs in again, nothing else is lost.
+- **The accounts** (`accounts/index.journal`): it starts only when the accounts'
+  own files prove what the damaged end said (two-step sign-in turned on or off, a
+  changed number of cars), or when its last line is cut short, as by a change that
+  was never finished, and no account is missing or too many. It then keeps a copy
+  of the damaged file beside it and shows the notice *accounts_damaged*: if you
+  changed an account just before, look at its role and its cars. Otherwise it does
+  not start, and the log says `the list of accounts, is damaged` (or `is missing
+  or empty`): an account, a role or a limit could be lost without a word.
+
+To put the accounts back, Docker Compose, in the folder with
+`docker-compose.yml` (**do not delete `index.journal` instead**: without it the
+server does not start either):
+
+1. Stop Sentry Mate and put the folder aside:
+
+   ```bash
+   docker compose stop
+   ```
+
+   ```bash
+   sudo mv data/accounts ~/sentry-mate-accounts.old
+   ```
+
+2. Take the folder out of the backup. Use your backup file's name in place of
+   `sentry-mate-data-<date>.tar`:
+
+   ```bash
+   sudo tar -C data -xpf ~/sentry-mate-data-<date>.tar ./accounts
+   ```
+
+3. Remove its list of signed-in devices, which may hold one signed out since the
+   backup (everyone signs in again), give the folder to the user Sentry Mate runs
+   as, and start it:
+
+   ```bash
+   sudo rm -f data/accounts/sessions.journal
+   ```
+
+   ```bash
+   sudo chown -R 1000:1000 data/accounts
+   ```
+
+   ```bash
+   docker compose up -d
+   ```
+
+Passwords, two-step sign-in, accounts and roles are then as they were when the
+backup was made: change again what you changed since (a password you replaced, an
+account you removed). On TrueNAS, stop the app, copy `accounts` out of a snapshot
+of the data dataset over the one in the dataset, delete its `sessions.journal`,
+then start the app. A new server
+that never had an account and no backup: start again with an empty data folder.
 
 ## Moving to a new server
 
@@ -1132,6 +1208,7 @@ stopping, `docker compose ps` shows `Restarting`.
 | `the keys folder has a key file (/keys/sentry-mate.key), but the data folder /data has no vault` | The data folder is empty or not the right one: a wrong path in the data line, a disk that isn't there, or a backup that didn't go in. Sentry Mate makes no new vault over a key file, which may open your data. Fix the path, or put the data back (`sudo ls data` must show `vault.json`). To start over with no data on purpose, delete the key file. |
 | `the key file doesn't open this vault (another machine's, or replaced)` | The keys folder is another install's, or the data is a backup from before a restore. Mount the right keys folder, or [restore](#restore) with this data's recovery key. |
 | `that recovery key doesn't open this vault` (from `restore`) | A typo, the key of another install, or a key replaced with `recovery-key new`. |
+| `the list of accounts, is damaged` (at its start, in the middle or at its end), `the list of accounts, is missing or empty`, or `the list of signed-in devices, is damaged in the middle` | A failing disk, a power cut, or someone changed the file. See [The list of accounts or of signed-in devices is damaged](#the-list-of-accounts-or-of-signed-in-devices-is-damaged). |
 | `/keys/RECOVERY-KEY.txt is still there` (it starts all the same) | Copy the recovery key somewhere safe and delete the file. |
 | Only the first line, `Sentry Mate 0.1.0 ...`, again and again, and `docker compose ps` shows `Restarting (137)` | Out of memory: making the vault on first start and a restore need about 1 GiB for a few seconds. Free some memory, or raise the container's memory limit. |
 | `docker compose up -d` says `Bind for 0.0.0.0:10100 failed: port is already allocated` | Another app uses 10100: change the left number ([Ports](#ports-and-firewalls)). |

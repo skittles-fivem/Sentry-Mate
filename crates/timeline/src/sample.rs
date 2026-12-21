@@ -213,6 +213,11 @@ impl SampleBuilder {
         self.vin.add_frame(frame);
     }
 
+    /// A frame nothing reads: only its second counts, as one with frames.
+    pub fn second(&mut self, time_us: u64) {
+        self.tick(time_us);
+    }
+
     /// One decoded value (frame time in µs).
     pub fn signal(&mut self, time_us: u64, signal: &dbc::Signal, value: f64) {
         self.value(time_us, &signal.series, value);
@@ -681,6 +686,8 @@ impl SampleBuilder {
             heading_deg: num(Field::Heading).filter(|h| !model::heading_near_north(*h) || self.heading_trusted(end_us)),
             sentry_mode: flag(Field::Sentry),
             service_mode: flag(Field::Service),
+            // (of the same message: a frame too short for its bit gives none, and it counts only in service mode)
+            service_mode_plus: flag(Field::ServicePlus).map(|on| on && flag(Field::Service) == Some(true)),
             display_on: flag(Field::Display),
             accessory_power: flag(Field::AccessoryPower),
             power_state: word(Field::PowerState, &POWER_STATE),
@@ -1128,6 +1135,7 @@ const LIVE_FIELDS: &[Field] = &[
     Field::Frunk,
     Field::Sentry,
     Field::Service,
+    Field::ServicePlus,
     Field::Display,
     Field::UserPresent,
     Field::KeepClimate,

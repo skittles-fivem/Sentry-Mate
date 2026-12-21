@@ -45,6 +45,8 @@ def server_settings(now):
         "import_gap_fill": {"enabled": True},
         # a new server version that decodes stored logs differently fully rebuilds the cars made with the old one
         "full_rebuild": {"auto": True},
+        # CAN logs older than `days` are trimmed to the messages Sentry Mate can identify: gone for good, so off
+        "can_trim": {"enabled": False, "days": 30},
     }
 
 

@@ -12,6 +12,7 @@
 
 use crate::error::{Result, corrupt};
 use std::path::{Path, PathBuf};
+use vault::records::Condition;
 use vault::{Records, RecordsReader, Vault};
 
 pub(crate) struct Journal {
@@ -36,37 +37,129 @@ fn sync_dir(path: &Path) {
     }
 }
 
+/// Puts lines together again from the records they are in.
+#[derive(Default)]
+struct Lines {
+    /// The start of a line whose end has not come yet.
+    open: Vec<u8>,
+    whole: u64,
+}
+
+impl Lines {
+    fn push(&mut self, piece: &[u8], line: &mut impl FnMut(&[u8])) {
+        self.open.extend_from_slice(piece);
+        let mut start = 0;
+        while let Some(i) = self.open[start..].iter().position(|&b| b == b'\n') {
+            let l = &self.open[start..start + i];
+            if !l.is_empty() {
+                line(l);
+            }
+            self.whole += 1;
+            start += i + 1;
+        }
+        self.open.drain(..start);
+    }
+}
+
 /// Reads every whole line; returns how many there were and whether the last one was cut short.
 fn scan(records: &mut RecordsReader, line: &mut impl FnMut(&[u8])) -> Result<(u64, bool)> {
-    let (mut buf, mut lines) = (Vec::new(), 0u64);
+    let mut lines = Lines::default();
     records
         .read_all(|piece| {
-            buf.extend_from_slice(piece);
-            let mut start = 0;
-            while let Some(i) = buf[start..].iter().position(|&b| b == b'\n') {
-                let l = &buf[start..start + i];
-                if !l.is_empty() {
-                    line(l);
-                }
-                lines += 1;
-                start += i + 1;
-            }
-            buf.drain(..start);
+            lines.push(piece, line);
             Ok(())
         })
         .map_err(vault::unwrap_io)?;
-    Ok((lines, !buf.is_empty()))
+    Ok((lines.whole, !lines.open.is_empty()))
 }
 
-/// Hands each whole line of the journal at `path` to `line`, oldest first, without opening it to add to it: the file
-/// is never made, cut or changed (a missing one has no lines), so this can't harm an append under way.
-pub(crate) fn read_lines(vault: &Vault, path: &Path, label: &str, mut line: impl FnMut(&[u8])) -> Result<()> {
+/// Reads the whole lines of the records that open, going on after one that does not. Whether all of them opened.
+fn scan_good(records: &mut RecordsReader, line: &mut impl FnMut(&[u8])) -> Result<bool> {
+    let (mut lines, mut all) = (Lines::default(), true);
+    let read = records.read_lenient(|piece| {
+        match piece {
+            Some(p) => lines.push(p, line),
+            None => {
+                // (a line the lost record was part of is lost too)
+                lines.open.clear();
+                all = false;
+            }
+        }
+        Ok(())
+    });
+    match read.map_err(vault::unwrap_io) {
+        Ok(()) => Ok(all),
+        Err(vault::Error::Damaged) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Hands each whole line that reads of the journal at `path` to `line`, oldest first, without opening it to add to it:
+/// the file is never made, cut or changed (a missing one has no lines), so this can't harm an append under way. What
+/// does not read is passed over: whether everything did.
+pub(crate) fn read_lines(vault: &Vault, path: &Path, label: &str, mut line: impl FnMut(&[u8])) -> Result<bool> {
     let mut records = match vault.records_read(path, label) {
         Ok(r) => r,
-        Err(e) if e.is_not_found() => return Ok(()),
+        Err(e) if e.is_not_found() => return Ok(true),
+        Err(vault::Error::NotSealed) => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    scan(&mut records, &mut line).map(|_| ())
+    scan_good(&mut records, &mut line)
+}
+
+/// In what state the journal at `path` is, before [`Journal::open`] opens it to add to it (which cuts off what follows
+/// the last record it can reach): its whole lines up to the first damage go to `line`. Nothing is changed. A missing
+/// file is [`Condition::Empty`]. Also whether what reads ends in a cut line: what was added after it then starts with a
+/// newline, or is the rest of that line.
+pub(crate) fn examine(
+    vault: &Vault,
+    path: &Path,
+    label: &str,
+    mut line: impl FnMut(&[u8]),
+) -> Result<(Condition, bool)> {
+    let mut lines = Lines::default();
+    let found = match vault.examine_records(path, label, |piece| lines.push(piece, &mut line)) {
+        Err(e) if e.is_not_found() => Condition::Empty,
+        r => r?,
+    };
+    Ok((found, !lines.open.is_empty()))
+}
+
+/// Between a damaged file's name and when it was kept aside (ms), in the name of what is kept of it.
+pub(crate) const DAMAGED: &str = ".damaged-";
+
+/// Where a damaged file is kept: `<name>.damaged-<ms>` beside it, a name nothing has yet (nothing kept is replaced).
+fn aside(path: &Path, now: u64) -> Result<PathBuf> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    (now..now.saturating_add(1000))
+        .map(|ms| path.with_file_name(format!("{name}{DAMAGED}{ms}")))
+        .find(|p| !p.exists())
+        .ok_or_else(|| corrupt(format!("{} is damaged and has no free name to be kept under", path.display())))
+}
+
+/// Moves a damaged journal aside. Where it is kept.
+pub(crate) fn set_aside(path: &Path, now: u64) -> Result<PathBuf> {
+    let to = aside(path, now)?;
+    std::fs::rename(path, &to)?;
+    sync_dir(path);
+    Ok(to)
+}
+
+/// Keeps a copy of a damaged journal aside, then cuts the journal to its first `end` bytes. Where the copy is kept.
+pub(crate) fn cut_tail(path: &Path, end: u64, now: u64) -> Result<PathBuf> {
+    let to = aside(path, now)?;
+    let copied = std::fs::copy(path, &to)
+        .and_then(|_| std::fs::OpenOptions::new().write(true).open(&to))
+        .and_then(|f| f.sync_all());
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&to);
+        return Err(e.into());
+    }
+    sync_dir(path);
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.set_len(end)?;
+    file.sync_all()?;
+    Ok(to)
 }
 
 impl Journal {
@@ -94,9 +187,10 @@ impl Journal {
         })
     }
 
-    /// Hands each whole line to `line` again, oldest first (through this handle, so it never races its appends).
-    pub(crate) fn read(&mut self, mut line: impl FnMut(&[u8])) -> Result<()> {
-        scan(self.records.as_reader(), &mut line).map(|_| ())
+    /// Hands each whole line that reads to `line` again, oldest first (through this handle, so it never races its
+    /// appends). Whether everything read.
+    pub(crate) fn read(&mut self, mut line: impl FnMut(&[u8])) -> Result<bool> {
+        scan_good(self.records.as_reader(), &mut line)
     }
 
     /// Lines written so far (since the last compaction).
@@ -250,7 +344,7 @@ pub(crate) mod tests {
         let (_t, data, v) = vault();
         let path = data.join("x.journal");
         let mut lines = Vec::new();
-        read_lines(&v, &path, "x", |l| lines.push(l.to_vec())).unwrap();
+        assert!(read_lines(&v, &path, "x", |l| lines.push(l.to_vec())).unwrap());
         assert!(lines.is_empty() && !path.exists(), "a missing journal has no lines and isn't made");
         let mut j = Journal::open(&v, &path, "x", |_| {}).unwrap();
         j.append(&v, &["a", "b"]).unwrap();
@@ -260,10 +354,10 @@ pub(crate) mod tests {
         f.write_all(&[0, 0, 0, 90, 1, 2, 3]).unwrap();
         drop(f);
         let before = std::fs::read(&path).unwrap();
-        read_lines(&v, &path, "x", |l| lines.push(l.to_vec())).unwrap();
+        assert!(read_lines(&v, &path, "x", |l| lines.push(l.to_vec())).unwrap());
         assert_eq!(lines, [b"\"a\"".to_vec(), b"\"b\"".to_vec()]);
         assert_eq!(std::fs::read(&path).unwrap(), before, "not cut, not changed");
-        assert!(read_lines(&v, &path, "y", |_| {}).is_err(), "under another label it doesn't open");
+        assert!(!read_lines(&v, &path, "y", |_| {}).unwrap(), "under another label nothing opens");
     }
 
     #[test]
@@ -278,7 +372,7 @@ pub(crate) mod tests {
         j.append(&v, &["b", "c"]).unwrap();
         assert_eq!(j.lines(), 3);
         let mut now = Vec::new();
-        j.read(|l| now.push(String::from_utf8(l.to_vec()).unwrap())).unwrap();
+        assert!(j.read(|l| now.push(String::from_utf8(l.to_vec()).unwrap())).unwrap());
         assert_eq!(now, ["\"a\"", "\"b\"", "\"c\""]);
         drop(j);
         // and after a restart everything written since still opens

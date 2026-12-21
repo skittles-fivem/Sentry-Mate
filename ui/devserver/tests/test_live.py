@@ -20,7 +20,7 @@ VALUES = ["speed_kph", "power_kw", "soc_pct", "soc_bms_pct", "usable_soc_pct", "
           "front_motor_c", "rear_magnet_c", "front_magnet_c", "rear_inverter_c", "front_inverter_c", "charge_pin1_c",
           "charge_pin2_c", "charge_pin3_c", "lv_dcdc_a", "lv_dcdc_v", "lv_battery_a", "set_speed_kph", "speed_limit_kph",
           "setpoint_left_c", "setpoint_right_c", "lv_v", "pack_v", "pack_a", "gear"]
-FLAGS = ["sentry", "sentry_event_guess", "service_mode", "user_present", "keep_climate", "climate",
+FLAGS = ["sentry", "sentry_event_guess", "service_mode", "service_mode_plus", "user_present", "keep_climate", "climate",
          "battery_preconditioning", "keep_warm", "accessory_power", "power_state", "parking_brake", "tow_mode",
          "trailer", "lights", "turn_left", "turn_right", "reduced_range", "trunk", "frunk", "charge_port_open", "display_on"]
 CHARGE = ["status", "plugged", "kind", "power_kw", "volts_v", "amps_a", "phases", "pilot_a", "limit_source",
@@ -692,6 +692,9 @@ class WakeReasons(unittest.TestCase):
         self.assertEqual(live._wake_reasons(["user_present"], f),
                          ["sentry", "keep_climate_dog", "user_present", "door_open", "service_mode"])
         self.assertEqual(live._wake_reasons(["charging"], flags(frunk=True)), ["charging", "door_open"])
+        # Service Mode Plus in place of service mode, and only while service mode is not off
+        self.assertEqual(live._wake_reasons([], flags(service_mode=True, service_mode_plus=True)), ["service_mode_plus"])
+        self.assertEqual(live._wake_reasons([], flags(service_mode_plus=True)), [])
 
     def test_now_scenes_build_the_reasons_from_their_flags(self):
         # the made-up c1's flags before a scene: service mode on and the battery kept warm (made-up values)

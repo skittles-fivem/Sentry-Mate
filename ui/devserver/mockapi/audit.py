@@ -201,6 +201,8 @@ def seed(ds, now):
         (DAY - 40 * MIN, "admin", "pi-log-asked", "car:c1", "c1", "Asked Comet's Sentry USB for its logs."),
         (DAY - 35 * MIN, "admin", "pi-log-downloaded", "car:c1", "c1", "Downloaded the log archiveloop.log of Comet's Sentry USB."),
         (3 * DAY - 90 * MIN, "admin", "pi-log-deleted", "car:c2", "c2", "Deleted the logs of Maple's Sentry USB (48210 bytes)."),
+        (12 * DAY, "admin", "can-log-trim-on", "settings:server", None, "Turned on trimming CAN logs older than 90 days: what is removed is gone for good."),
+        (12 * DAY - 2 * MIN, "admin", "can-log-trim-off", "settings:server", None, "Turned off trimming old CAN logs: what was trimmed stays trimmed."),
         (2 * DAY - 4 * HOUR, S, "can-logs-missing", "car:c2", "c2", "Found 3 CAN logs of Maple missing on the server; asked the car to send them again"),
         (30 * DAY, "admin", "car-changed", "car:c2", "c2", "Changed Maple's time zone to America/Chicago."),
         (3 * DAY - HOUR, "admin", "car-control-switched", "settings:car_control", None, "Turned car control on for every car."),

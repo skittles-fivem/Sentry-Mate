@@ -1,4 +1,4 @@
-"""The live figures on /api/v1/events: `job` (full rebuild, compaction, export, missing_scan, import, invoices),
+"""The live figures on /api/v1/events: `job` (full rebuild, compaction, can_trim, export, missing_scan, import, invoices),
 `health`, `connections` and `storage`; sent when they change, at most once per topic's gap, admin-only ones to
 admins' streams only."""
 
@@ -79,7 +79,7 @@ class RunningRebuild(ServerCase):
         for e in of(events, "job"):
             self.assertEqual(set(e["data"]), {"kind", "id", "status"})
         kinds = {e["data"]["kind"] for e in of(events, "job")}
-        self.assertTrue({"full_rebuild", "compaction", "missing_scan", "import", "invoices"} <= kinds, kinds)
+        self.assertTrue({"full_rebuild", "compaction", "can_trim", "missing_scan", "import", "invoices"} <= kinds, kinds)
         ids = {e["data"]["id"] for e in of(events, "job", "invoices")}
         self.assertEqual(ids, {"tesla", "teslafi"})
 
@@ -159,6 +159,27 @@ class HealthConnectionsStorage(ServerCase):
         self.assertEqual(comp[-1]["status"], "idle")
         self.assertGreater(len(comp), 2)
         self.assertTrue(any(e["data"]["compaction"]["status"] == "running" for e in of(events, "storage")))
+
+
+class TrimStream(ServerCase):
+    def test_trimming_moves_on_and_is_sent(self):
+        v = self.c.get("/api/v1/settings")["version"]
+        self.c.json("PATCH", "/api/v1/settings", {"version": v, "can_trim": {"enabled": True}, "confirm_password": PW})
+
+        def ended(ev):
+            t = of(ev, "job", "can_trim")
+            return bool(t) and t[-1]["data"]["status"]["finished_ms"] is not None
+
+        events = read_events(self.server.port, self.c.cookie, ended, seconds=25)
+        got = [e["data"] for e in of(events, "job", "can_trim")]
+        self.assertEqual({d["id"] for d in got}, {""})
+        st = [d["status"] for d in got]
+        self.assertGreater(len(st), 2)
+        self.assertTrue(any(s["state"] == "running" for s in st))
+        self.assertEqual((st[-1]["state"], st[-1]["left_logs"]), ("waiting", 0))
+        for a, b in zip(st, st[1:]):
+            self.assertGreaterEqual(b["trimmed_logs"], a["trimmed_logs"])
+        self.assertEqual(st[-1], self.c.get("/api/v1/system/storage/detail")["can_trim"], "as the detail has it")
 
 
 class WatchStream(ServerCase):

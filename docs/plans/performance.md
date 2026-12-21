@@ -455,6 +455,75 @@ Left alone:
   does not trust in its disk cache, which would explain it; to be confirmed.
 - **The four fonts loaded from script** (155 KB): later or in parts, text would re-flow once drawn.
 
+#### Round 3: fewer steps before a page is ready (2026-12-21)
+
+Measured on one machine, one build after the other, means of eleven pages in ms (round 2 | round 3), with
+`--warm-pause 6000` and without `--signed-in`:
+
+| | round 2 | round 3 |
+|---|---|---|
+| Slow phone, first visit, view ready | 3309 | 3069 |
+| Slow phone, first visit, first paint | 1767 | 1708 |
+| Slow phone, return visit, view ready | 720 | 736 |
+| Slow phone, to another page, ready to use | 661 | 478 |
+| Computer, first visit, view ready | 326 | 306 |
+| Computer, return visit, view ready | 196 | 179 |
+
+To another page gains most: a drive 753 to 450, Thermal 731 to 396, Integrations 1529 to 472. **A slow phone's return visit
+is no faster** (2 % slower, within what two runs differ by), so 6 did not show. Long tasks of a first visit went up from
+351 to 386 ms and `ttu_ms` from 8893 to 9476, from the pages now loaded on idle (5). The gains named below are the
+estimates from before, from file sizes and the harness's line (180 KB/s, 150 ms a request); they overlap, so they do not
+add up.
+
+1. **The first page's modules are preloaded at last.** The server wrote the `modulepreload` links between
+   `<script type="module" src>` and its end tag, where they are the script's text and not links, since they were first
+   added: the browser learned of the core's chunks only from `core/app.js`. They stand after the script now. One round
+   trip less before the first paint on a line with room to spare; little on the harness's phone while the fonts fill
+   that line, more once 8 is done.
+2. **A page's chunks are asked for with its module.** The server names them (`<meta name="sentry-mate-page-files">`,
+   about 1 KB, bundled packs only, the same for everyone), the router preloads them (`pageFiles()`). About 150 ms of a
+   first visit and of a page change nothing had warmed. Not put into the HTML as links, which would let them share the
+   line with what the first paint needs.
+3. **The drive page takes one step instead of three.** Its series is asked for by the drive's id
+   (`/cars/{car}/series?drive=`, the server knows its span) beside the drive and its route, and the map's style sheet and
+   settings with them. MapLibre (365 KB and the longest task) is loaded once the page is ready and painted. 250 to 450 ms of
+   a first visit, 200 to 300 ms to a drive; the map itself comes a little later than the rest of the page, in the
+   place it had. The work of drawing the map is moved, not removed. A drive stored while its page reads has the series and
+   the route read once more, as they may have been read just before its end was in.
+4. **A readout is sized from a few times, not from every sample** (`shapeTimes()` in `shared/time.js`: one a day and part
+   of the day has every shape). The drive and charge pages formatted up to 3600 times, Battery 744 dates and about 4500
+   percentages, for the two or three widths they can have. 40 to 150 ms of long tasks on a slow phone.
+5. **More pages load on idle** after the main sections: Thermal, Logbook, Display and units. For an admin, Integrations'
+   files are fetched last and not run (it is the largest page, and most visits never open it). 200 to 300 ms to each.
+   About 45 KB more once per build (150 KB for an admin), never with save-data on.
+6. **A return visit does not wait 100 ms for an answer the line cannot give.** When none of the reads `boot.js` sent came in
+   within 100 ms, the first page takes the kept answers at once (marked and checked as before). Up to 100 ms of a return
+   visit on a slow line, nothing on a computer.
+7. **Integrations' Overview does not wait for MQTT publishing's preview**, which it does not show: its parts are drawn when
+   MQTT publishing's page is first opened. 150 to 250 ms, cold, warm and nav, and no work for them on the other visits; the
+   first tap on MQTT publishing does it instead.
+8. **The light display face loads on the three pages that draw with it** (Overview, Battery, All cars) and is fetched on idle, last, for the
+   others: 41 KB, about 200 ms of a first visit to any other page. And `ui/tools/fonts/subset.py` cuts the alternates no
+   page can show out of all seven fonts (282 KB, perhaps 140 after; 300 ms of a first paint and up to 800 ms of a first view):
+   **written, not run yet; the files in the pack are still the old ones.**
+9. **A browser that lost its storage but kept its session** (Safari after some time without a visit) is told by the
+   server that it has one (`Server-Timing: signed-in`, on the page of a valid session only), and sends the session's first
+   reads from `boot.js` like any other. 150 to 300 ms of such a visit. The harness's cold rows are of this kind, a
+   person's usual first load after an update is not: that one had the note already (`--signed-in`).
+
+Left alone:
+- **Integrations' connection pages in a file of their own** (about 70 KB less in front of its Overview): opening a
+  connection would become asynchronous everywhere (a second tap, Back, old links, a server update in between). With 5
+  it only counts for a visit that starts there.
+- **Account data in the page, or one answer for all first reads:** the page is one file the worker keeps on disk, the same
+  for everyone, and the reads go side by side already. Early Hints and server push are not there to use.
+- **Kept answers on disk**, against the rule that they stay in memory.
+- **The car's time zone kept in the browser**, to send a return visit's reads before the car is in: 50 to 100 ms, for one more
+  thing to forget at every sign-out.
+- **Battery's parked table drawn after ready, and `core/snap.js`:** nothing says yet how much of the long tasks is theirs. A
+  profile first.
+- **The Overview ready before its charging curves:** the page below them would move.
+
 # Plan: page speed with a long history
 
 Status (2026-11-23): done. On the owner-sized made-up history every page's calls answer within the target warm and
@@ -579,7 +648,7 @@ All of it is made up (no one's car):
 cargo build --release -p sentry-mate --features dev-seed
 B=target/release/sentry-mate
 $B --data D/data --keys D/keys init
-$B --data D/data --keys D/keys dev seed --days 75 --light --start 2026-09-07 --seed 7   # SMO logs, the last 75 days
+$B --data D/data --keys D/keys dev seed --days 75 --light --start 2026-09-07 --seed 7 --odometer 60000   # SMO logs, the last 75 days
 $B --data D/data --keys D/keys dev history --end 2026-11-21                            # the rest (about 15 min)
 ```
 
@@ -593,6 +662,11 @@ $B --data D/data --keys D/keys dev history --end 2026-11-21                     
 - **TeslaFi's API** (a sample a minute) and **local TeslaMate** (one every 5 s) as live inputs over the last 30 days:
   1,665,520 samples, built into the timeline by the engine as a poll's are;
 - gap filling on (the server's default).
+
+The SMO logs must read an odometer above the end of the history before them (`--odometer`; the perf tests give the exact
+one, `Options::end_odometer_km`): the server looks once for imported drives that read above the car's own later ones and
+moves them off the car as another car's, then makes the car's history again. The figures below are from before that was
+so.
 
 204 MB on disk.
 

@@ -78,6 +78,11 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether a sealed file does not read as it was written (not a disk that does not answer, or is full).
+    pub(crate) fn is_damage(&self) -> bool {
+        matches!(self, Error::Vault(vault::Error::Damaged | vault::Error::NotSealed))
+    }
+
     /// A short stable code for the JSON answer (`{"error": "...", "code": "..."}`).
     pub fn code(&self) -> &'static str {
         match self {

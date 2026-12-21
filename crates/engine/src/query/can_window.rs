@@ -26,7 +26,8 @@ pub const LOOKBACK_MS: u64 = 3_600_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum As {
-    /// Candump text, every CAN id; ids the DBC does not know marked `UNKNOWN`.
+    /// Candump text, every CAN id the logs still hold (a trimmed one has only those Sentry Mate can identify); ids
+    /// the DBC does not know marked `UNKNOWN`.
     Raw,
     /// Decoded signals, CSV: `timestamp_utc,t_ms,signal,message,value,unit,value_name`.
     Signals,
@@ -119,7 +120,13 @@ pub fn write(
     }
     let c = car_of(e, car)?;
     let profile = dbc::Profile::from_name(c.profile().dbc_name());
-    let names = logs_of(e, car, key, a, b)?;
+    let names = logs_of(e, car, key, a, b)?
+        .into_iter()
+        .map(|(n, word)| {
+            let trimmed = word == "verified" && matches!(e.store().trimmed(&n), Ok(Some(_)));
+            (n, if trimmed { "verified, trimmed" } else { word })
+        })
+        .collect();
     let read = |n: &str| e.store().read_here(n).map_err(|x| QueryError::Engine(crate::Error::Store(x.to_string())));
     write_logs(&Window { key, a, b, how, budget: decoding::MAX_DECODED_BYTES }, profile, names, read, sink)
 }
@@ -138,7 +145,7 @@ fn write_logs<B: std::ops::Deref<Target = Vec<u8>>>(
     let emit = |s: &str, sink: &mut dyn FnMut(&[u8]) -> bool| sink(s.as_bytes());
     let head = match how {
         As::Raw => format!(
-            "# Sentry Mate: what CAN key {key} recorded from {} to {}; candump text, every CAN id, ids the car's DBC does not know marked UNKNOWN\n",
+            "# Sentry Mate: what CAN key {key} recorded from {} to {}; candump text, every CAN id the stored logs still hold, ids the car's DBC does not know marked UNKNOWN\n",
             utc(a),
             utc(b)
         ),

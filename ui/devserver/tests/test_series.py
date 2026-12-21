@@ -29,6 +29,15 @@ class Series(ServerCase):
         asleep_nulls = [i for i, s in enumerate(d["state"]) if s == "asleep" and d["values"]["soc_pct"][i] is None]
         self.assertTrue(asleep_nulls)
 
+    def test_a_drives_own_span(self):
+        rows = self.c.get("/api/v1/cars/c1/drives?limit=50")["items"]
+        d = next(x for x in rows if x["end_ms"] is not None)
+        q = "/api/v1/cars/c1/series?fields=speed_kph,soc_pct&max_points=3600"
+        self.assertEqual(self.c.get(f"{q}&drive={d['id']}"),
+                         self.c.get(f"{q}&from_ms={d['start_ms']}&to_ms={d['end_ms'] + 1000}"))
+        self.c.get(f"{q}&drive=123", expect=404)
+        self.c.get(f"{q}&drive={d['id']}&from_ms={d['start_ms']}", expect=400)
+
     def test_pack_voltage_and_current_are_the_bms_readings_signed_into_the_pack(self):
         d = self.c.get(f"/api/v1/cars/c2/series?fields=pack_v,pack_a,power_kw&from_ms={NOW - 3 * 86_400_000}"
                        f"&max_points=400")

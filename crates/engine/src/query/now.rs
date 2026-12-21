@@ -9,6 +9,9 @@ use serde::Serialize;
 /// No upload for longer than this: stale.
 pub const STALE_MS: u64 = 3_600_000;
 
+/// The car's own word of service mode this much older than the Tesla API's gives way to it.
+pub const SERVICE_MODE_GIVES_WAY_MS: u64 = 10 * 60_000;
+
 /// A value read from the car: `{ value, at_ms, sources: [{ kind, label }] }`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct V<T> {
@@ -417,6 +420,8 @@ pub struct LiveBasis {
 pub(crate) struct FlagVals {
     sentry: Option<V<bool>>,
     service_mode: Option<V<bool>>,
+    /// As its input gave it: shown by [`flags_json`]'s rule.
+    service_mode_plus: Option<V<bool>>,
     user_present: Option<V<bool>>,
     keep_climate: Option<V<String>>,
     climate: Option<V<&'static str>>,
@@ -446,6 +451,8 @@ fn flags_json(f: &FlagVals) -> serde_json::Value {
         "sentry": f.sentry,
         "sentry_event_guess": sentry_event_guess(f.sentry, f.display_on, f.user_present, f.keep_climate.as_ref()),
         "service_mode": f.service_mode,
+        // (the two may be of different inputs or times: never on beside a service mode that is off)
+        "service_mode_plus": f.service_mode_plus.filter(|p| !p.value || f.service_mode.is_none_or(|s| s.value)),
         "user_present": f.user_present,
         "keep_climate": f.keep_climate,
         "climate": f.climate,
@@ -1359,6 +1366,11 @@ fn possible_odometer(km: Option<f64>) -> Option<f64> {
     km.filter(|k| (0.0..=2.0e6).contains(k))
 }
 
+/// No car has a range below 0 km: a Now an older server put a record of something else in shows none rather than that.
+pub(super) fn possible_range(km: Option<f64>) -> Option<f64> {
+    km.filter(|k| *k >= 0.0)
+}
+
 /// The input a live charge row was made from: SMO's CAN unless it has none of its own (a car that an API input
 /// alone reads).
 fn charge_origin(c: &model::Charge) -> model::Origin {
@@ -1586,10 +1598,21 @@ fn value_time(times: &std::collections::BTreeMap<String, u64>, field: &str, at: 
     }
 }
 
+/// Leaves service mode and Service Mode Plus to the Tesla API's word (`m`, while its reading is current) once that is
+/// more than [`SERVICE_MODE_GIVES_WAY_MS`] newer than the car's own (`can_ms`): the car goes to service with its
+/// bridge unplugged, so its last CAN word would hide the visit, or outlast it. Both go together, so an old Plus stands
+/// beside no newer word.
+fn service_mode_by_age(x: &mut model::SampleExtra, can_ms: u64, m: Option<&tesla::ApiMeta>) {
+    if m.is_some_and(|m| m.service_mode.is_some() && m.at_ms > can_ms.saturating_add(SERVICE_MODE_GIVES_WAY_MS)) {
+        (x.service_mode, x.service_mode_plus) = (None, None);
+    }
+}
+
 /// What keeps the car awake as far as its values tell, in the order the page lists them: the car's own word (CAN)
 /// first, the Tesla API's (`m`, while its reading is current) where the car sent none, as the Now's flags read them.
-/// Keep accessory power, the cabin's preconditioning, the battery's keep-warm, doors and service mode are the car's
-/// alone; a software update the Tesla API's alone (downloading or installing).
+/// Keep accessory power, the cabin's preconditioning, the battery's keep-warm and doors are the car's alone; a software
+/// update the Tesla API's alone (downloading or installing). Service Mode Plus stands in for service mode, never
+/// beside it.
 pub(crate) fn wake_reasons(x: &model::SampleExtra, m: Option<&tesla::ApiMeta>, charging: bool) -> Vec<&'static str> {
     let on =
         |can: Option<bool>, api: fn(&tesla::ApiMeta) -> Option<bool>| can.or_else(|| m.and_then(api)) == Some(true);
@@ -1624,7 +1647,10 @@ pub(crate) fn wake_reasons(x: &model::SampleExtra, m: Option<&tesla::ApiMeta>, c
     if [x.door_fl, x.door_fr, x.door_rl, x.door_rr, x.trunk_open, x.frunk_open].contains(&Some(true)) {
         out.push("door_open");
     }
-    if x.service_mode == Some(true) {
+    let service = x.service_mode.or_else(|| m.and_then(|m| m.service_mode));
+    if service != Some(false) && on(x.service_mode_plus, |m| m.service_mode_plus) {
+        out.push("service_mode_plus");
+    } else if service == Some(true) {
         out.push("service_mode");
     }
     if m.and_then(|m| m.software_update_status.as_deref()).is_some_and(|u| matches!(u, "downloading" | "installing")) {
@@ -1655,7 +1681,7 @@ pub(crate) fn wake_values_now(
     car: CarId,
 ) -> QResult<Option<(u64, model::SampleExtra, Option<tesla::ApiMeta>)>> {
     let db = e.db();
-    let Some(n) = db.entry(car)?.and_then(|x| x.summary.now) else {
+    let Some(mut n) = db.entry(car)?.and_then(|x| x.summary.now) else {
         return Ok(None);
     };
     if !wakes_in(state_now(e, car, Some(&n))?.state) {
@@ -1663,7 +1689,10 @@ pub(crate) fn wake_values_now(
     }
     let api = records::api_meta(db, car, model::Input::TeslaApi)?.meta;
     let fresh = api.at_ms > 0 && api.at_ms + STALE_MS >= n.at_ms;
-    Ok(Some((n.at_ms, n.sample.extra, fresh.then_some(api))))
+    let m = fresh.then_some(api);
+    let service_at = value_time(&records::now_at(db, car)?, "extra.service_mode", n.at_ms);
+    service_mode_by_age(&mut n.sample.extra, service_at, m.as_ref());
+    Ok(Some((n.at_ms, n.sample.extra, m)))
 }
 
 /// The reasons a parked spell still going is kept awake by ([`wake_reasons`], no charge: a spell holds none), while the
@@ -1732,6 +1761,8 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     let api = records::api_meta(db, car, model::Input::TeslaApi)?;
     let api_at = api_at(&api.meta, model::Input::TeslaApi);
     let m = fresh(&api.meta).then_some(&api.meta);
+    // (before the flags, the reasons and the live stream's basis are made of them, so all three agree)
+    service_mode_by_age(&mut s.extra, tm("extra.service_mode"), m);
     // a value more than one input gives: the first input's with one (the Tesla API's, then local TeslaMate's)
     let first = |get: &dyn Fn(&tesla::ApiMeta) -> Option<f64>, d: i32| {
         beside.iter().find_map(|(at, meta)| vf(get(meta), d, *at))
@@ -1901,12 +1932,15 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     // make again once it is sent)
     let (set_up_epoch, set_up) = e.api_inputs_set_up_at(car);
     let flag_vals = {
-        // the car's own word (CAN) first, the Tesla API's while its reading is current
+        // the car's own word (CAN) first, the Tesla API's while its reading is current (service mode's CAN word is
+        // gone from `s` where the API's is clearly newer: [`service_mode_by_age`])
         let x = &s.extra;
         let can = |value: Option<bool>, f: &str| v(value, t(&format!("extra.{f}")));
         FlagVals {
             sentry: can(x.sentry_mode, "sentry_mode").or_else(|| m.and_then(|m| v(m.sentry_mode, api_at))),
-            service_mode: can(x.service_mode, "service_mode"),
+            service_mode: can(x.service_mode, "service_mode").or_else(|| m.and_then(|m| v(m.service_mode, api_at))),
+            service_mode_plus: can(x.service_mode_plus, "service_mode_plus")
+                .or_else(|| m.and_then(|m| v(m.service_mode_plus, api_at))),
             user_present: can(x.user_present, "user_present").or_else(|| m.and_then(|m| v(m.user_present, api_at))),
             keep_climate: v(x.keep_climate.clone(), t("extra.keep_climate"))
                 .or_else(|| m.and_then(|m| v(m.climate_keeper_mode.clone(), api_at))),
@@ -1989,8 +2023,8 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         // Now's alone, as the list of cars and the Battery page read it, so all three agree. To two decimals: the
         // pages show a whole %, and 78.46 sent as 78.5 would be rounded twice, to 79
         usable_soc_pct: usable_beside(vf(usable_of(&s), 2, t("extra.usable_soc")), vf(s.car_soc(), 1, t("soc"))),
-        range_km: vf(s.range_km, 1, t("range_km")),
-        ideal_range_km: vf(s.ideal_range_km, 1, t("ideal_range_km")),
+        range_km: vf(possible_range(s.range_km), 1, t("range_km")),
+        ideal_range_km: vf(possible_range(s.ideal_range_km), 1, t("ideal_range_km")),
         est_range_km: vf(est_range, 1, t("energy_remaining_kwh")),
         est_basis: est_range.map(|_| "wh_per_km_30d"),
         car_est_range_km: first(&|m| m.est_range_km, 1),
@@ -2132,8 +2166,8 @@ const LIVE_VALUES: &[(LiveGet, LiveSlot, i32)] = &[
     (|s| s.speed_kmh, |n| &mut n.speed_kph, 1),
     (|s| s.battery_power_kw, |n| &mut n.power_kw, 1),
     (|s| s.car_soc(), |n| &mut n.soc_pct, 1),
-    (|s| s.range_km, |n| &mut n.range_km, 1),
-    (|s| s.ideal_range_km, |n| &mut n.ideal_range_km, 1),
+    (|s| possible_range(s.range_km), |n| &mut n.range_km, 1),
+    (|s| possible_range(s.ideal_range_km), |n| &mut n.ideal_range_km, 1),
     (|s| s.energy_remaining_kwh, |n| &mut n.energy_remaining_kwh, 2),
     (|s| s.battery_temp_c, |n| &mut n.battery_c, 1),
     (|s| s.outside_temp_c, |n| &mut n.outside_c, 1),
@@ -2200,6 +2234,7 @@ const LIVE_FLAGS: &[(FlagField, FlagSlot)] = &[
     (|x| &mut x.plugged_in, |n| &mut n.charge.plugged),
     (|x| &mut x.sentry_mode, |n| &mut n.live_basis.flags.sentry),
     (|x| &mut x.service_mode, |n| &mut n.live_basis.flags.service_mode),
+    (|x| &mut x.service_mode_plus, |n| &mut n.live_basis.flags.service_mode_plus),
     (|x| &mut x.user_present, |n| &mut n.live_basis.flags.user_present),
     (|x| &mut x.preconditioning_battery, |n| &mut n.live_basis.flags.battery_preconditioning),
     (|x| &mut x.keep_warm, |n| &mut n.live_basis.flags.keep_warm),
@@ -2884,6 +2919,46 @@ mod tests {
         assert_eq!(wake_reasons(&only_api, Some(&api), false), vec!["user_present", "service_mode", "software_update"]);
     }
 
+    /// Service mode is one reason, Service Mode Plus in its place when it is on: the car's own word first, the Tesla
+    /// API's where the car sent none.
+    #[test]
+    fn service_mode_is_one_reason_named_plus_when_plus_is_on() {
+        let reasons = |can: (Option<bool>, Option<bool>), api: (Option<bool>, Option<bool>)| {
+            let x = model::SampleExtra { service_mode: can.0, service_mode_plus: can.1, ..Default::default() };
+            let m = tesla::ApiMeta { service_mode: api.0, service_mode_plus: api.1, ..Default::default() };
+            wake_reasons(&x, Some(&m), false)
+        };
+        let (on, off, none) = (Some(true), Some(false), None);
+        assert_eq!(reasons((on, off), (none, none)), ["service_mode"]);
+        assert_eq!(reasons((on, on), (none, none)), ["service_mode_plus"]);
+        // the car sent neither: the API's; and none it did not send
+        assert_eq!(reasons((none, none), (on, on)), ["service_mode_plus"]);
+        assert_eq!(reasons((none, none), (on, none)), ["service_mode"]);
+        assert!(reasons((none, none), (off, off)).is_empty());
+        assert!(reasons((none, none), (none, none)).is_empty());
+        // the car's own word wins, for each
+        assert_eq!(reasons((on, off), (on, on)), ["service_mode"]);
+        assert!(reasons((off, off), (on, on)).is_empty());
+        // a frame too short for plus: the API's word of it, only in service mode
+        assert_eq!(reasons((on, none), (on, on)), ["service_mode_plus"]);
+        assert!(reasons((off, none), (on, on)).is_empty());
+    }
+
+    /// The flag never shows Service Mode Plus on beside a service mode that is off.
+    #[test]
+    fn plus_is_not_shown_beside_a_service_mode_that_is_off() {
+        let at = |value: bool| Some(V { value, at_ms: 1_790_000_000_000, origin: model::Origin::Smo });
+        let shown = |service: Option<V<bool>>, plus: Option<V<bool>>| {
+            let f = FlagVals { service_mode: service, service_mode_plus: plus, ..Default::default() };
+            flags_json(&f)["service_mode_plus"]["value"].as_bool()
+        };
+        assert_eq!(shown(at(true), at(true)), Some(true));
+        assert_eq!(shown(None, at(true)), Some(true));
+        assert_eq!(shown(at(false), at(true)), None);
+        assert_eq!(shown(at(false), at(false)), Some(false));
+        assert_eq!(shown(at(true), None), None);
+    }
+
     /// A log from before the car was plugged in, and the Tesla API's word since: a car that charges is plugged in.
     #[test]
     fn an_older_unplugged_gives_way_to_a_newer_charge() {
@@ -3409,6 +3484,28 @@ mod live_values_tests {
             assert_eq!(n.flags["sentry"]["value"].as_bool(), Some(want), "API at {at}");
             assert_eq!(n.awake_reasons.contains(&"sentry"), reason, "API at {at}: {:?}", n.awake_reasons);
         }
+    }
+
+    /// Service Mode Plus from the stream: over the Now's older word, and gone with a stream that says service mode is
+    /// off.
+    #[test]
+    fn the_streams_service_mode_plus_goes_over_the_nows() {
+        let (_d, base) = stored();
+        let shown = |service: bool, plus: bool| {
+            let mut n = base.clone();
+            n.live_basis.flags.service_mode = Some(V { value: true, at_ms: T - 1, origin: Origin::TeslaApi });
+            let mut s = parked();
+            s.extra.service_mode = Some(service);
+            s.extra.service_mode_plus = Some(plus);
+            with_live_as(&mut n, &live(s), None, T + 1_000, LiveMode::Overview);
+            let f = &n.flags["service_mode_plus"];
+            let why: Vec<_> = n.awake_reasons.iter().copied().filter(|r| r.starts_with("service_mode")).collect();
+            (f["value"].as_bool(), kind(f).map(str::to_owned), why)
+        };
+        let live = || Some("smo_live".to_owned());
+        assert_eq!(shown(true, true), (Some(true), live(), vec!["service_mode_plus"]));
+        assert_eq!(shown(true, false), (Some(false), live(), vec!["service_mode"]));
+        assert_eq!(shown(false, false), (Some(false), live(), vec![]));
     }
 
     /// The stream's tyres in 0x219's own slot order (their wheels not known yet) never go over a Now's in wheel

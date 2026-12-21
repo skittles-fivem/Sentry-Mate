@@ -441,6 +441,7 @@ the position), and `location` is the tracker's JSON.
 | `sensor.sentry_mate_c1_display_mode` | Display mode | choice: `off`, `sentry`, `dog`, `camp`, `on` |  | What the screen shows. |
 | `binary_sensor.sentry_mate_c1_user_present` | User present | on/off (occupancy) |  |  |
 | `binary_sensor.sentry_mate_c1_service_mode` | Service mode | on/off |  | Diagnostic. |
+| `binary_sensor.sentry_mate_c1_service_mode_plus` | Service Mode Plus | on/off |  | On while a technician's laptop with Tesla's Toolbox is or was connected to the car in service mode. Diagnostic. |
 
 ### Navigation
 

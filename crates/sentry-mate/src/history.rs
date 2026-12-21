@@ -14,6 +14,9 @@
 //!
 //! SMO's CAN logs come from `dev seed` (run first, with `--start` near the end of this history): the import goes to
 //! the made-up car it made, matched by its VIN.
+//! Every input here reads the same odometer. The logs must carry it on from where the history ends
+//! ([`Options::end_odometer_km`], `dev seed --odometer`): a server takes imported drives that read above the car's own
+//! later ones for another car's, and moves them off it (`engine::rehome::strays`).
 
 use engine::Engine;
 use engine::importer::{DbSink, Match};
@@ -52,6 +55,30 @@ pub struct Options {
 }
 
 impl Options {
+    /// What the car's odometer reads once the history has ended: what the SMO logs of its last days start from.
+    pub fn end_odometer_km(&self) -> f64 {
+        let mut at = 0;
+        self.plan().iter().fold(START_ODOMETER_KM, |odo, e| match *e {
+            Event::Drive { to, .. } => {
+                let (there, km) = leg(at, to);
+                at = there;
+                odo + km
+            }
+            Event::Charge { .. } => odo,
+        })
+    }
+
+    /// The UTC midnight the history starts at.
+    fn first_ms(&self) -> u64 {
+        self.end_ms - u64::from(self.days) * DAY
+    }
+
+    /// The history's drives and charges.
+    fn plan(&self) -> Vec<Event> {
+        let mut rng = Rng(self.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        plan(&mut rng, self.first_ms(), self.end_ms, self.drives, self.charges)
+    }
+
     /// The owner's size: about 12 months, 1,300 drives, 500 charges, about 3 million positions.
     #[cfg(test)]
     pub fn big(end_ms: u64) -> Options {
@@ -133,6 +160,8 @@ struct Car0 {
     soc: f64,
 }
 
+/// What the odometer reads when the history starts.
+const START_ODOMETER_KM: f64 = 12_000.0;
 const PACK_KWH: f64 = 75.0;
 const RATED_KM_PER_PCT: f64 = 5.1;
 
@@ -216,11 +245,16 @@ struct Day {
     states: Vec<StateSpan>,
 }
 
+/// A drive from the place `at` to the place `to` (the one after it, when it is there already): where it ends, its km.
+fn leg(at: usize, to: usize) -> (usize, f64) {
+    let to = if to == at { (to + 1) % SPOTS.len() } else { to };
+    (to, km_between(SPOTS[at], SPOTS[to]).max(2.0) * 1.3)
+}
+
 fn drive_of(c: &mut Car0, start: u64, mins: u64, to: usize, step: u64, out: &mut Day) {
-    let from_spot = SPOTS[c.at];
-    let to_spot = SPOTS[if to == c.at { (to + 1) % SPOTS.len() } else { to }];
+    let (to, km) = leg(c.at, to);
+    let (from_spot, to_spot) = (SPOTS[c.at], SPOTS[to]);
     let end = start + mins * MIN;
-    let km = km_between(from_spot, to_spot).max(2.0) * 1.3;
     let (odo0, soc0, range0) = (c.odo, c.soc, c.range());
     let start_pos = c.position(start, from_spot);
     let kwh = km * c.rng.range(0.14, 0.2);
@@ -240,7 +274,7 @@ fn drive_of(c: &mut Car0, start: u64, mins: u64, to: usize, step: u64, out: &mut
         s.battery_power_kw = Some(if v > 0.0 { 8.0 + v * 0.25 } else { 0.0 });
         out.samples.push(s);
     }
-    c.at = SPOTS.iter().position(|&s| s == to_spot).unwrap_or(0);
+    c.at = to;
     out.drives.push(Drive {
         id: 0,
         car: 0,
@@ -742,11 +776,10 @@ pub async fn run(e: &Engine, o: &Options) -> Result<Counts, Box<dyn std::error::
     // the SMO logs a `dev seed` put in the data folder are decoded first: the import goes to the car they made
     e.idle().await;
     let car = the_car(e)?;
-    let from = o.end_ms - u64::from(o.days) * DAY;
+    let from = o.first_ms();
     let mut counts = Counts::default();
-    let mut rng = Rng(o.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let events = plan(&mut rng, from, o.end_ms, o.drives, o.charges);
-    let start = |seed: u64| Car0 { rng: Rng(seed | 1), at: 0, odo: 12_000.0, soc: 70.0 };
+    let events = o.plan();
+    let start = |seed: u64| Car0 { rng: Rng(seed | 1), at: 0, odo: START_ODOMETER_KM, soc: 70.0 };
     {
         let mut sink = DbSink::new(e);
         let mut c = start(o.seed);
@@ -827,4 +860,42 @@ pub async fn run(e: &Engine, o: &Options) -> Result<Counts, Box<dyn std::error::
     e.idle().await;
     let _: CarId = car.id;
     Ok(counts)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn every_input_reads_one_odometer_and_the_history_says_where_it_ends() {
+        let o = Options {
+            days: 20,
+            end_ms: 1_795_046_400_000,
+            seed: 3,
+            drives: 60,
+            charges: 12,
+            drive_step_s: 5,
+            teslafi_days: 0,
+            api_days: 0,
+            tesla_days: 0,
+            tesla_sentry: false,
+        };
+        let events = o.plan();
+        // the odometer at each drive's start, as an input from `from` on reads it, by its own steps and seed
+        let read = |from: u64, step: u64, seed: u64| {
+            let mut c = Car0 { rng: Rng(seed | 1), at: 0, odo: START_ODOMETER_KM, soc: 70.0 };
+            let mut seen = std::collections::BTreeMap::new();
+            each_day(&mut c, &events, from, o.end_ms, step, step, |_, d| {
+                seen.extend(d.drives.iter().map(|d| (d.start_ms, d.start_odometer_km.unwrap())));
+                Ok(())
+            })
+            .unwrap();
+            (seen, c.odo)
+        };
+        let (import, end) = read(o.first_ms(), 5 * S, 3);
+        let (live, live_end) = read(o.end_ms - 5 * DAY, MIN, 9);
+        assert_eq!((import.len(), end, live_end), (60, o.end_odometer_km(), o.end_odometer_km()));
+        assert!(!live.is_empty() && live.iter().all(|(t, km)| import.get(t) == Some(km)), "{live:?}\n{import:?}");
+    }
 }

@@ -11,8 +11,8 @@ workspace = true
 
 [dependencies]
 # Unpacks as it is read, holding only the xz window; without its "optimization" feature the crate forbids unsafe
-# code (the unpacker `import` uses for a backup).
-lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
+# code (the unpacker `import` uses for a backup). "encoder": a trimmed log is packed again.
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "encoder"] }
 thiserror = "2"
 
 [dev-dependencies]

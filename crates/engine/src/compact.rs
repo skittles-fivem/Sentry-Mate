@@ -2,7 +2,7 @@
 //! A pass has three steps of its own, then those other parts of the server registered:
 //!
 //! - **logs**: the uploaded logs and sidecars of finished days go into one sealed pack per car and day, byte for byte
-//!   ([`ingest::Store::pack_finished`]);
+//!   ([`ingest::Store::pack_finished`]), one trimmed before as it is then ([`crate::trim`]);
 //! - **series**: journals of finished days are folded into their snapshots at the cold level, the finished months'
 //!   days packed into one file a month, the tables' journals folded ([`db::Db::compact_series`]);
 //! - **records**: the key/value store's small records go into bundles ([`db::Kv::compact`]);
@@ -362,6 +362,11 @@ impl Engine {
             saved_bytes: kept.saved_bytes,
             error: if r.running { None } else { kept.error },
         }
+    }
+
+    /// Whether a pass runs now.
+    pub(crate) fn compact_running(&self) -> bool {
+        lock(&self.inner.compaction).running
     }
 
     /// A step begins: counting what it has to do.

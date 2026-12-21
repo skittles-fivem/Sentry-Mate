@@ -79,8 +79,10 @@ pub mod repair;
 pub mod rezone;
 pub mod set_up;
 mod speed;
+mod stream_out;
 pub mod tesla_in;
 pub mod tmlocal_catchup;
+pub mod trim;
 pub mod tz;
 pub mod versions;
 mod warm;
@@ -426,6 +428,8 @@ pub(crate) enum Work {
     InvoicePrices,
     /// Past charges without a cost given their place's price ([`place_costs::run`]).
     PlaceCosts,
+    /// The stored records of Tesla's stream that are no reading of their car looked for ([`stream_out`]).
+    StreamCheck,
 }
 
 /// A car's newest values as the live stream gets them while a rebuild of the car runs.
@@ -481,6 +485,9 @@ pub(crate) struct Inner {
     lanes: lane::Lanes,
     /// Per car, the lock around a change to its Now ([`Engine::now_lock`]).
     now_locks: Mutex<HashMap<CarId, Arc<Mutex<()>>>>,
+    /// The seconds of each car's stored Tesla API samples left out of every reading, as read or found
+    /// ([`stream_out`]).
+    pub(crate) stream_out: Mutex<HashMap<CarId, Arc<stream_out::Out>>>,
     /// The live fast path ([`live`]).
     pub(crate) live: live::Live,
     /// The live CAN view, memory only ([`live_can`]).
@@ -646,6 +653,8 @@ pub(crate) struct Inner {
     pub(crate) compact_stop: std::sync::atomic::AtomicBool,
     pub(crate) compact_steps: Mutex<Vec<Arc<dyn compact::Step>>>,
     pub(crate) compact_auto: std::sync::atomic::AtomicBool,
+    /// Trimming old CAN logs ([`trim`]): the setting, and the pass under way.
+    pub(crate) trim: Mutex<trim::Trim>,
     /// The full rebuild under way ([`full`]); its record's changes, one at a time; a test's failure point.
     pub(crate) full: Mutex<full::Full>,
     /// The counters as last read for [`Engine::rebuild_speed`].
@@ -1088,6 +1097,7 @@ impl Engine {
                 now_locks: Mutex::new(HashMap::new()),
                 live,
                 live_can: live_can::LiveCan::default(),
+                stream_out: Mutex::default(),
                 live_tick: live_tick::LiveTick::default(),
                 told: Arc::default(),
                 key_wait: Mutex::new(HashMap::new()),
@@ -1163,6 +1173,7 @@ impl Engine {
                 compact_stop: std::sync::atomic::AtomicBool::new(false),
                 compact_steps: Mutex::default(),
                 compact_auto: std::sync::atomic::AtomicBool::new(false),
+                trim: Mutex::default(),
                 full: Mutex::default(),
                 speeds: Mutex::default(),
                 full_start: Mutex::new(()),
@@ -1773,6 +1784,8 @@ impl Engine {
             tracing::warn!("removing made-up VIN marks: {e}");
         }
         self.send(Work::Reconcile { car: None });
+        // the bad records an older server stored of Tesla's stream, once per car
+        self.send(Work::StreamCheck);
         // the places' prices from invoices, as the sessions and charges kept now give them
         self.invoice_prices_soon();
         // and past charges without a cost, imported ones too, their place's price
@@ -2013,6 +2026,7 @@ impl Engine {
                     Work::OffCan { input, car } => e.work_off_can(input, car),
                     Work::InvoicePrices => invoice_prices::run(&e),
                     Work::PlaceCosts => place_costs::run(&e).map(|_| ()),
+                    Work::StreamCheck => e.work_stream_check(),
                 });
                 if let Err(err) = r {
                     e.failed(&err);
@@ -2351,6 +2365,7 @@ impl WorkingGuard {
             Work::OffCan { input, car, .. } => (format!("{input:?}'s readings"), Some(*car)),
             Work::InvoicePrices => ("the places' prices from invoices".to_string(), None),
             Work::PlaceCosts => ("the costs of past charges at their places' prices".to_string(), None),
+            Work::StreamCheck => ("the stored records of Tesla's stream checked".to_string(), None),
         };
         let id = e.inner.next_working.fetch_add(1, Ordering::SeqCst);
         let now = now_ms();

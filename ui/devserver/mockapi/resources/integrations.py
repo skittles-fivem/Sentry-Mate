@@ -253,6 +253,7 @@ ENTITIES = [  # key, name, unit kind, device class
     ("heading", "Heading", "°", None), ("elevation", "Elevation", "elevation", "distance"),
     ("in_park", "In park", None, None), ("display_mode", "Display mode", None, "enum"),
     ("sentry_mode", "Sentry mode", None, None), ("service_mode", "Service mode", None, None),
+    ("service_mode_plus", "Service Mode Plus", None, None),
     ("installing", "Update installing", None, "update"), ("healthy", "Logger healthy", None, None),
     # openings and people
     ("doors_open", "Doors", None, "door"), ("door_front_left", "Door front left", None, "door"),
@@ -289,7 +290,8 @@ ENTITIES = [  # key, name, unit kind, device class
     ("since", "State since", None, "timestamp"), ("trim", "Trim", None, None),
 ]
 # true / false topics: Home Assistant gets a binary_sensor for each, the rest are sensors
-BINARY = {"driving", "charging", "in_park", "sentry_mode", "service_mode", "installing", "healthy", "doors_open",
+BINARY = {"driving", "charging", "in_park", "sentry_mode", "service_mode", "service_mode_plus", "installing", "healthy",
+          "doors_open",
           "door_front_left", "door_front_right", "door_rear_left", "door_rear_right", "trunk_open", "frunk_open",
           "user_present", "climate_on", "preconditioning_cabin", "preconditioning_battery", "plugged_in",
           "charge_port_open", "tire_low", "navigating", "update_available", "locked", "windows_open",
@@ -361,6 +363,7 @@ def _new_values(req, car, n, u, v, dist, pres):
         "elevation": _num(None if elev is None else (elev / 0.3048 if mi else elev), 0),
         "in_park": None if gear is None else _tf(gear == "P"),
         "display_mode": display, "sentry_mode": _tf(sentry), "service_mode": _tf(v(fl.get("service_mode"))),
+        "service_mode_plus": _tf(v(fl.get("service_mode_plus"))),
         "installing": None if n.get("at_ms") is None else "false",
         "healthy": None if n.get("at_ms") is None else _tf(not n.get("stale")),
         "doors_open": None if None in door.values() else _tf(any(door.values())),

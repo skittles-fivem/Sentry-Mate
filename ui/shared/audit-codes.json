@@ -6,6 +6,8 @@
   {"code":"app-log-downloaded","group":"cars","item":"car"},
   {"code":"can-key-renamed","group":"cars","item":"key"},
   {"code":"can-log-downloaded","group":"cars","item":"car"},
+  {"code":"can-log-trim-off","group":"settings","item":"settings"},
+  {"code":"can-log-trim-on","group":"settings","item":"settings"},
   {"code":"can-logs-missing","group":"cars","item":"car"},
   {"code":"can-logs-rechecked","group":"cars","item":"car"},
   {"code":"can-logs-unsigned-stopped","group":"cars","item":"car"},

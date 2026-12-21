@@ -592,7 +592,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .pill--live { --dot: var(--live); }
 .pill--danger { --dot: var(--danger); }
 .pill .ico { width: round(0.875rem, var(--e)); height: round(0.875rem, var(--e)); }
-/* a car in service mode */
+/* a car in service mode or Service Mode Plus (steady) */
 .pill--service { --dot: var(--danger); font-weight: 600; background: color-mix(in oklab, var(--dot) 26%, transparent); border-color: var(--dot); }
 .pill-age { font-weight: 500; }
 

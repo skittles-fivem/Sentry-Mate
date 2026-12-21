@@ -140,6 +140,9 @@ the UI packs, the imports' jobs and reports (not their uploads, above), and the 
 **What is in the file.** Any tar program opens it (`tar -xf`, Windows' `tar.exe`, 7-Zip):
 
 - `README.txt`: what the file is, in words.
+- A CAN log that was trimmed is carried as it is: before its xz data stands a note of what it was (`SMTRIM1`, a line
+  feed, the note's length in 4 bytes, the lowest first, and the note as JSON), so xz tools don't open that one file
+  directly. A restore reads it, and it stays marked as trimmed.
 - `manifest.json`: `kind: "plain_no_secrets"`, the format and the Sentry Mate version, when it was made, how many
   files and bytes, `left_out`, `stripped` (each file carried with fields blank, which fields), `add_again` (what to
   set up again after a restore) and `layout`.
@@ -203,6 +206,8 @@ The same as the pages, for a server you reach with a shell.
 - The new server runs the **same version of Sentry Mate as the old one, or a newer one**. If it is older, the move
   says so and nothing is used up: update it and start it again.
   (Builds before 0.1.1 all said 0.1.0, so two of those can't be told apart: update both.)
+- With *trimming old CAN logs* the data holds logs in a form that versions from before it can't read: the same rule
+  covers that (an older server refuses the data before anything is used up).
 - The new server has **empty `data` and `keys` folders**. A server that was only started once, with nothing uploaded
   to it, is fine too.
 - The new server's data folder is on a disk that **keeps exact file times**. ZFS (TrueNAS), ext4, xfs and btrfs do.
@@ -304,7 +309,7 @@ new server runs.
 A direct move is one to one: the new server takes over everything the old one did, and the old one stops all of it.
 At no moment do both read the cars or publish for them.
 
-**What moves.** The whole data folder, exactly as stored: the CAN logs and uploads still arriving, the tokens, the
+**What moves.** The whole data folder, exactly as stored: the CAN logs (trimmed ones as they are) and uploads still arriving, the tokens, the
 trust records, the certificate, the history, the accounts and the audit log, the settings, and the state of every
 input: the Tesla API and TeslaFi accounts with their saved waits (a back-off, Tesla's or TeslaFi's "wait until"),
 their pacing and the day's request count, how far the Supercharger invoices were read, the local TeslaMate's

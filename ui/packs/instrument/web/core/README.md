@@ -86,7 +86,7 @@ answer after another also exports `readsAhead = true`: the router then calls `pr
 Back, Forward and another period send its first reads side by side as well (they stop when the page is left). The router also loads the page's
 module and style sheet then, side by side (so every page needs its `pages/<id>.css`, and `css = true`); a page opened
 without a warmed link has both asked for while its car is read, the first page while the session is checked. Once the
-first page is drawn the main sections' modules and style sheets load while the browser is idle. A page (not the settings forms) takes kept answers at once for the reads it makes before `ready()`; each is
+first page is drawn the main sections' modules and style sheets load while the browser is idle (then those of the other pages opened most; the largest one, Integrations, is only fetched, for an admin). A page (not the settings forms) takes kept answers at once for the reads it makes before `ready()`; each is
 checked at the same time, `<html data-stale>` dims the page while one is on screen, and a page whose answers
 changed is built again in place, like a live refresh. On the first page after a reload the service worker's kept
 answers can come first the same way.

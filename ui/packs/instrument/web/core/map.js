@@ -99,6 +99,15 @@ function whenReady(signal) {
   });
 }
 
+// Resolves once a frame has been drawn (a tab in the background draws none: at most 100 ms).
+const painted = () => new Promise((resolve) => {
+  const late = setTimeout(resolve, 100);
+  requestAnimationFrame(() => setTimeout(() => { clearTimeout(late); resolve(); }, 0));
+});
+
+/** What a map with onShell needs before the page can be ready: asked for beside the page's first reads, not after them. */
+export function mapAhead() { mlSheet(); mapsConfig(); }
+
 /**
  * A map in container (sized by CSS):
  *   const m = await createMap(el, ctx, { center: [lon, lat], zoom: 15, bounds, interactive: true });
@@ -109,7 +118,8 @@ function whenReady(signal) {
  * (shared/lazy.js; with afterReady too, only after the page is ready and once it is in view): until then this
  * waits, so a page awaits it for ready only when nearNow(el) says it is near.
  * With onShell, the map's foot (its credit and style switch, the page's own) is laid out before MapLibre has arrived
- * and onShell() is called then: a page can be ready with its overlays where they stay, and the library (over a
+ * and onShell() is called then, and MapLibre is loaded once the page is ready and painted (a page can ask for what the
+ * foot needs ahead, mapAhead()): a page can be ready with its overlays where they stay, and the library (over a
  * megabyte) draws the map into its reserved place after.
  * Throws when MapLibre cannot start (no WebGL): show mapFallback() then.
  */
@@ -121,8 +131,11 @@ export async function createMap(container, ctx, { center = [0, 0], zoom = 14, bo
     await new Promise((resolve) => ctx.onCleanup(whenNear(container, resolve, { margin: afterReady ? 0 : 1 })));
     if (!ctx.alive()) return null;
   }
-  const mlIn = loadMapLibre();
-  mlIn.catch(() => {}); // awaited below; a page left before then does not see its failure
+  let mlIn = null;
+  if (!onShell) {
+    mlIn = loadMapLibre();
+    mlIn.catch(() => {}); // awaited below; a page left before then does not see its failure
+  }
   const [cfg] = await Promise.all([mapsConfig(), onShell ? mlSheet() : null]);
   let src = tileChoice(cfg, getPrefs());
   watchTilePolicy(src.template && !src.offline ? src.template : null);
@@ -164,7 +177,16 @@ export async function createMap(container, ctx, { center = [0, 0], zoom = 14, bo
     onShell();
   }
   let ml;
-  try { ml = await mlIn; } finally { shell?.remove(); }
+  try {
+    if (onShell) {
+      // the library is the page's largest file and its largest piece of work: neither holds up what the page is ready with
+      await whenReady(ctx.signal);
+      await painted();
+      if (!ctx.alive()) return null;
+      mlIn = loadMapLibre();
+    }
+    ml = await mlIn;
+  } finally { shell?.remove(); }
   if (!ctx.alive()) return null;
   map = new ml.Map({
     // never opens deeper than the tiles are sharp (the satellite photos end sooner than the map)

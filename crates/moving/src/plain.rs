@@ -513,7 +513,11 @@ fn readme(app: &str, made_ms: u64) -> String {
          their tokens and passwords again (the server lists them). Make new upload tokens for the CAN Bridge.\n\
          \n\
          What is inside: data/ is the server's data folder, each file opened (see manifest.json, `layout`);\n\
-         logical/ holds the database's settings and key/value store as what they mean. Any tar program opens it.\n",
+         logical/ holds the database's settings and key/value store as what they mean. Any tar program opens it.\n\
+         \n\
+         A CAN log that was trimmed (Settings, trimming old CAN logs) starts with a note of what it was, before the\n\
+         xz data: \"SMTRIM1\", a line feed, the note's length (4 bytes, the lowest first) and the note (JSON). Xz\n\
+         tools don't open such a file as it is; Sentry Mate's restore does.\n",
         day_of(made_ms)
     )
 }

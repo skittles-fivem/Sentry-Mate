@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { createClient, NOW_HEADER, STALE_OK_HEADER, STALE_HEADER } from '../api.js';
-import { linkState, prefetchApi, SIGNED_IN_KEY } from '../prefetch.js';
+import { linkState, prefetchApi, pageParts, SIGNED_IN_KEY } from '../prefetch.js';
 import { setAccountZone } from '../time.js';
 
 const tick = () => new Promise((r) => setImmediate(r));
@@ -410,6 +410,36 @@ test('a slow network is waited for once per page: the reads after the first take
   await settle();
 });
 
+test('the reads boot.js sent say whether the first page waits for a fresh answer at all', async () => {
+  const fetch = async (url, init) => {
+    if (init.headers[STALE_OK_HEADER] === '1') return new Response('{"v":0}', { status: 200, headers: { 'Content-Type': 'application/json', [STALE_HEADER]: '42000' } });
+    return new Promise(() => {}); // the network, not in yet
+  };
+  const waited = async (early, { at = 1_000_300, worker = true } = {}) => {
+    const api = createClient({ fetch, localNow: () => at, early, timeoutMs: 0 });
+    const tr = api.staleTracker({ worker: true });
+    if (!worker) assert.equal(api.staleTracker({ worker: false }).slow, false, 'a page after the first finds out itself');
+    const t = performance.now();
+    assert.deepEqual(await api.get('cars/c1/now', null, { stale: tr }), { v: 0 });
+    return performance.now() - t >= 90;
+  };
+  const read = (got) => ({ at: 1_000_000, got, res: new Promise(() => {}), stop: new AbortController() });
+  assert.equal(await waited({ '/api/v1/me': read(1_000_160), '/api/v1/setup': read(0) }, { worker: false }), false, 'none came in within 100 ms: the kept answer at once');
+  assert.equal(await waited({ '/api/v1/me': read(1_000_040), '/api/v1/setup': read(1_000_160) }), true, 'one did: a fast network');
+  assert.equal(await waited({}), true, 'nothing sent: nothing known');
+  assert.equal(await waited({ '/api/v1/me': read(1_000_160) }, { at: 1_020_000 }), true, 'too long ago');
+});
+
+test('the chunks a page needs, as the server names them', () => {
+  const parts = pageParts('ABC D-1 E_2;car 0 2;settings-cars 1;odd 7 x');
+  assert.deepEqual(parts.get('car'), ['core/c-ABC.js', 'core/c-E_2.js']);
+  assert.deepEqual(parts.get('settings-cars'), ['core/c-D-1.js']);
+  assert.deepEqual(parts.get('odd'), [], 'a place that is not there');
+  assert.equal(pageParts('').size, 0);
+  assert.equal(pageParts(undefined).size, 0, 'no meta: the sources');
+  assert.equal(pageParts('../x;car 0').get('car').length, 0, 'only a plain word names a chunk');
+});
+
 test('a kept answer that differs from the fresh one only in when its period ends is no change', async () => {
   const T = 1_800_000_000_000;
   let local = T, body = null, gate = deferred();
@@ -514,18 +544,26 @@ test('the reads of a page being opened are asked for at the usual priority and s
 
 test('Instrument\'s boot.js sends the session\'s and the car\'s reads only for a browser that was signed in', () => {
   const src = readFileSync(new URL('../../packs/instrument/web/boot.js', import.meta.url), 'utf8');
-  const run = (pathname, signedIn) => {
-    const asked = [];
+  const run = (pathname, signedIn, { told = null, type = 'navigate', worker = false } = {}) => {
+    const asked = [], noted = [];
+    const performance = { getEntriesByType: (t) => (t === 'navigation' ? [{ type, serverTiming: told ? [{ name: told }] : [] }] : []) };
     const root = { style: { setProperty() {}, getPropertyValue: () => '' }, setAttribute() {}, removeAttribute() {}, getAttribute: () => null, clientWidth: 0 };
-    const window = { addEventListener() {}, dispatchEvent() {}, innerWidth: 390, innerHeight: 844, matchMedia: () => ({ matches: false }), AbortController, fetch: () => {} };
+    const window = { addEventListener() {}, dispatchEvent() {}, innerWidth: 390, innerHeight: 844, matchMedia: () => ({ matches: false }), AbortController, fetch: () => {}, performance };
     vm.runInNewContext(src, {
-      window, AbortController, CustomEvent: class {}, document: { documentElement: root }, navigator: { userAgent: '' }, screen: { width: 390, height: 844 }, location: { pathname },
-      localStorage: { getItem: (k) => (k === SIGNED_IN_KEY && signedIn ? '1' : null) },
+      window, AbortController, CustomEvent: class {}, document: { documentElement: root }, navigator: { userAgent: '', serviceWorker: { controller: worker ? {} : null } }, screen: { width: 390, height: 844 }, location: { pathname },
+      localStorage: { getItem: (k) => (k === SIGNED_IN_KEY && signedIn ? '1' : null), setItem: (k, v) => noted.push([k, v]) },
       fetch: async (u, o) => { asked.push(u); assert.equal(o.headers.Accept, 'application/json'); return null; },
     });
     assert.deepEqual(Object.keys(window.smEarly || {}).sort(), [...asked].sort());
+    assert.deepEqual(noted, !signedIn && asked.length ? [[SIGNED_IN_KEY, '1']] : []);
     return asked.map((u) => u.replace('/api/v1/', ''));
   };
+  // the note is gone but the server says the page's request had a session; never from a worker's kept page, whose
+  // headers are of another day, nor from the browser's own copy on Back
+  assert.deepEqual(run('/settings/display', false, { told: 'signed-in' }), ['setup', 'me', 'me/preferences', 'notices']);
+  assert.deepEqual(run('/settings/display', false, { told: 'other' }), []);
+  assert.deepEqual(run('/settings/display', false, { told: 'signed-in', worker: true }), []);
+  assert.deepEqual(run('/settings/display', false, { told: 'signed-in', type: 'back_forward' }), []);
   assert.deepEqual(run('/cars/c1/drives', false), []);
   assert.deepEqual(run('/settings/display', true), ['setup', 'me', 'me/preferences', 'notices']);
   assert.deepEqual(run('/cars/c1/drives', true), ['setup', 'me', 'me/preferences', 'notices', 'cars/c1', 'maps/config']);

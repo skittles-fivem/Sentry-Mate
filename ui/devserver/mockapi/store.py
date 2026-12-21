@@ -181,6 +181,7 @@ class Store:
             self.imports.update(extras.can_import_running(now))
         self.storage = extras.storage(now)
         self.compaction = None  # the compaction's state, made on the first read (resources/system.py)
+        self.can_trim = None  # the trimming of old CAN logs, made on the first read (resources/system.py)
         from .resources import moving
         moving.seed(self, cfg, now)  # first-run set-up, the move to another server, export files
         from .resources import tesla

@@ -18,6 +18,7 @@ async fn tokens_of(data: &Path, v: Arc<Vault>) -> Vec<ingest::tokens::Token> {
 async fn every_kind_of_file_round_trips_into_a_new_server() {
     let old = server();
     fill(&old).await;
+    add_trimmed(&old).await;
     let before = carried(&old.data);
     for must in [
         "migrated.json",
@@ -82,6 +83,7 @@ async fn every_kind_of_file_round_trips_into_a_new_server() {
     assert_eq!(*a.read(&log_name(3)).await.unwrap().unwrap(), *b.read(&log_name(3)).await.unwrap().unwrap());
     assert_eq!(a.state_of(&log_name(11)).await.unwrap(), b.state_of(&log_name(11)).await.unwrap());
     assert_eq!(b.state_of(&log_name(11)).await.unwrap().received, 200_000);
+    still_trimmed(&b).await;
     let (ja, jb) = (ingest::Judge::new(a), ingest::Judge::new(b));
     assert_eq!(ja.chain(KEY).await, jb.chain(KEY).await);
     let json = |b: ingest::judge::Book| serde_json::to_string(&b.logs).unwrap();

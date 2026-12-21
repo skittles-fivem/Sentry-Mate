@@ -289,3 +289,136 @@ pub(crate) fn parts_until(body: &[u8], max_frames: u64, mut on: impl FnMut(Part<
     }
     Ok(true)
 }
+
+fn varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// A line in the exact frame form, split as (time µs, key, its data as hex), else `None` (it is kept as a note).
+fn frame_parts(l: &[u8]) -> Option<(u64, &[u8], &[u8])> {
+    let rest = l.strip_prefix(b"(")?;
+    let close = rest.iter().position(|&c| c == b')')?;
+    let (time, rest) = rest.split_at(close);
+    let dot = time.iter().position(|&c| c == b'.')?;
+    let (sec, usec) = (&time[..dot], &time[dot + 1..]);
+    let digits = |s: &[u8]| !s.is_empty() && s.iter().all(u8::is_ascii_digit);
+    if !digits(sec) || sec.len() > 12 || (sec.len() > 1 && sec[0] == b'0') || usec.len() != 6 || !digits(usec) {
+        return None;
+    }
+    let rest = rest.strip_prefix(b") ")?;
+    let hash = rest.iter().position(|&c| c == b'#')?;
+    let (key, hexd) = (&rest[..hash], &rest[hash + 1..]);
+    if key.is_empty() || key.len() > 64 || !key.iter().all(|c| (0x20..0x7f).contains(c) && *c != b'#') {
+        return None;
+    }
+    if hexd.len() % 2 != 0 || hexd.len() > 128 || !hexd.iter().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(c))
+    {
+        return None;
+    }
+    let t = std::str::from_utf8(sec).ok()?.parse::<u64>().ok()? * 1_000_000
+        + std::str::from_utf8(usec).ok()?.parse::<u64>().ok()?;
+    Some((t, key, hexd))
+}
+
+/// Encodes candump text lines (each without its LF) as a columns body, the way the CAN Bridge makes it: [`decode`]
+/// gives the same lines back. (Used where a trimmed log is written, and to make up logs for the tests.)
+pub fn encode<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut keys: Vec<&[u8]> = Vec::new();
+    let mut key_index: std::collections::HashMap<&[u8], u32> = std::collections::HashMap::new();
+    let mut notes: Vec<(u64, &[u8])> = Vec::new();
+    let mut times: Vec<u64> = Vec::new();
+    let mut key_of: Vec<u32> = Vec::new();
+    // every frame's data one after the other; `at[f]` is where frame `f`'s starts, and the last one the end
+    let mut data: Vec<u8> = Vec::new();
+    let mut at: Vec<usize> = vec![0];
+    for l in lines {
+        match frame_parts(l) {
+            Some((t, key, hexd)) => {
+                let k = *key_index.entry(key).or_insert_with(|| {
+                    keys.push(key);
+                    (keys.len() - 1) as u32
+                });
+                times.push(t);
+                key_of.push(k);
+                // (only digits and A to F, looked at above)
+                let digit = |c: u8| crate::line::hex_val(c).unwrap_or(0);
+                data.extend(hexd.as_chunks::<2>().0.iter().map(|p| (digit(p[0]) << 4) | digit(p[1])));
+                at.push(data.len());
+            }
+            None => notes.push((times.len() as u64, l)),
+        }
+    }
+    let mut out = Vec::with_capacity(16 + times.len() * 12);
+    out.extend_from_slice(MAGIC);
+    varint(&mut out, keys.len() as u64);
+    for k in &keys {
+        varint(&mut out, k.len() as u64);
+        out.extend_from_slice(k);
+    }
+    varint(&mut out, notes.len() as u64);
+    for (at, n) in &notes {
+        varint(&mut out, *at);
+        varint(&mut out, n.len() as u64);
+        out.extend_from_slice(n);
+    }
+    varint(&mut out, times.len() as u64);
+    let mut prev: i64 = 0;
+    for &t in &times {
+        let d = t as i64 - prev;
+        prev = t as i64;
+        varint(&mut out, ((d << 1) ^ (d >> 63)) as u64);
+    }
+    for &k in &key_of {
+        varint(&mut out, u64::from(k));
+    }
+    // frames grouped by key, in order within each key
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); keys.len()];
+    for (f, &k) in key_of.iter().enumerate() {
+        groups[k as usize].push(f);
+    }
+    for g in &groups {
+        for &f in g {
+            out.push((at[f + 1] - at[f]) as u8);
+        }
+    }
+    for g in &groups {
+        let longest = g.iter().map(|&f| at[f + 1] - at[f]).max().unwrap_or(0);
+        for j in 0..longest {
+            for &f in g {
+                if at[f] + j < at[f + 1] {
+                    out.push(data[at[f] + j]);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn decodes_back_to_the_same_lines() {
+        let text = "# canbridge v1 app=0.2.150\n# clock wall=1772409600.000000 mono_ns=5000\n\
+                    (1772409600.001000) can0 118#0102030405060708\n(1772409600.000500) can1 3F3#AABBCC\n\
+                    (1772409600.002000) can0 118#01\n(01772409600.002000) can0 118#01\n(1772409600.003000) can3 04F#\n\
+                    # dropped 3 chunks of frames: logger fell behind\n(1772409600.004000) can0 12345678#00FF\n\
+                    # clock wall=1772409660.000000 mono_ns=60000005000 end";
+        let lines: Vec<&[u8]> = text.lines().map(str::as_bytes).collect();
+        let body = encode(lines.iter().copied());
+        let mut back: Vec<Vec<u8>> = Vec::new();
+        decode(&body, |l| back.push(l.to_vec())).unwrap();
+        let back: Vec<&[u8]> = back.iter().map(|l| l.as_slice()).collect();
+        assert_eq!(back, lines);
+    }
+}

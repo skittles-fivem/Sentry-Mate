@@ -121,6 +121,47 @@ pub async fn fill(s: &Server) {
     std::os::unix::fs::symlink("/etc/hostname", s.data.join("can/link")).unwrap();
 }
 
+/// An old log's name (a log is only trimmed once it is 30 days old), what it was and what it was trimmed to.
+fn old_log() -> (String, Vec<u8>, Vec<u8>) {
+    let whole: Vec<u8> = (0..400u32).flat_map(|k| Sha256::digest(k.to_le_bytes()).to_vec()).collect();
+    let cut = whole[..5000].to_vec();
+    (format!("{KEY}_20250304T100000Z_900.log.xz"), whole, cut)
+}
+
+/// Adds an old CAN log that was trimmed.
+pub async fn add_trimmed(s: &Server) {
+    let (name, whole, cut) = old_log();
+    let store = store_of(s);
+    put(&store, &name, &whole, 0, &whole).await;
+    let note = ingest::TrimNote {
+        sha256: hex::encode(Sha256::digest(&whole)),
+        length: whole.len() as u64,
+        trimmed_sha256: hex::encode(Sha256::digest(&cut)),
+        trimmed_length: cut.len() as u64,
+        trimmed_ms: 1_797_530_400_000,
+        profile: "tesla-3y".into(),
+        set: "0011223344556677".into(),
+        frames_before: 100,
+        frames_after: 40,
+    };
+    let done = store.trim_loose(&name, store.version(&name).unwrap(), &note, &cut).unwrap();
+    assert!(matches!(done, ingest::store::Swap::Done { .. }), "{done:?}");
+    still_trimmed(&store).await;
+}
+
+/// The log of [`add_trimmed`] reads as trimmed, and answers as the original it was.
+pub async fn still_trimmed(store: &Store) {
+    let (name, whole, cut) = old_log();
+    let note = store.trimmed(&name).unwrap().expect("it says it is trimmed");
+    assert_eq!((note.frames_before, note.frames_after, note.length), (100, 40, whole.len() as u64));
+    assert_eq!(store.read(&name).await.unwrap().unwrap().as_slice(), cut);
+    let sha = hex::encode(Sha256::digest(&whole));
+    assert_eq!(store.hash(&name).await.unwrap(), (sha.clone(), whole.len() as u64));
+    // the original sent again is here already
+    let r = store.receive(&name, whole.clone().into(), 0, whole.len() as u64, &sha).await.unwrap();
+    assert!(r.already);
+}
+
 /// Every carried file: its bytes and time.
 pub fn carried(data: &Path) -> BTreeMap<String, (Vec<u8>, u64)> {
     let mut out = BTreeMap::new();

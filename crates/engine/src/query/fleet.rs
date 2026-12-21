@@ -390,8 +390,8 @@ pub(crate) fn item(e: &Engine, x: &FleetEntry, now: u64) -> CarItem {
             stale: n.is_none_or(|n| now.saturating_sub(n.at_ms) > STALE_MS),
             soc_pct: r(s.and_then(model::Sample::car_soc), 1),
             usable_soc_pct: r(s.and_then(super::now::usable_of), 2),
-            range_km: r(s.and_then(|s| s.range_km), 1),
-            ideal_range_km: r(s.and_then(|s| s.ideal_range_km), 1),
+            range_km: r(s.and_then(|s| super::now::possible_range(s.range_km)), 1),
+            ideal_range_km: r(s.and_then(|s| super::now::possible_range(s.ideal_range_km)), 1),
             place: place.map(|p| PlaceBrief { id: place_ref(p.id), name: p.name.clone() }),
             // (the Now keeps no charge kind or power once the car is not charging, so these are of the newest second)
             plugged: n.and_then(|n| super::now::plugged_now(&n.sample, n.drives(), &|_| n.at_ms, n.at_ms)),

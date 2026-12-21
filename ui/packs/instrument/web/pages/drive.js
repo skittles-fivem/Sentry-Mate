@@ -6,13 +6,13 @@
 import * as state from '../shared/state.js';
 import { h, replace, setVars, cssVar, steady } from '../shared/dom.js';
 import { format, convert, unitLabel, getUnits, rangeSeries, rangeFromWord, KM_PER_MI } from '../shared/units.js';
-import { formatTime, formatDate, formatDuration, zoneName, dayRange, dayKey, zonedParts } from '../shared/time.js';
+import { formatTime, formatDate, formatDuration, zoneName, dayRange, dayKey, zonedParts, shapeTimes } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { trackBounds } from '../shared/tracks.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, tag, csvButton } from '../core/page.js';
-import { createMap, routePin, boundsOf, padClear, mapFallback } from '../core/map.js';
+import { createMap, mapAhead, routePin, boundsOf, padClear, mapFallback } from '../core/map.js';
 import { loadUPlot, mountPlot, timeAxis, valueAxis, colors, areaFill, hexA } from '../core/chart.js';
 import { rpx } from '../core/display.js';
 import { TYRES, val, spotText } from '../core/fmt.js';
@@ -51,15 +51,17 @@ const exportName = (carName, ms, tz) => {
 const driveBase = (ctx) => `cars/${encodeURIComponent(ctx.car.id)}/drives/${encodeURIComponent(ctx.state.drive)}`;
 // speed bands of 10 in the viewer's own unit: 10 km/h, or 10 mph (16.09344 km/h)
 const driveRead = (ctx) => ctx.api.get(driveBase(ctx), { speed_band_kph: getUnits().distance === 'mi' ? 10 * KM_PER_MI : 10 });
-const trackRead = (ctx) => ctx.api.get(`${driveBase(ctx)}/track`, { extensions: 'speed,power' });
+const trackRead = (ctx, opts) => ctx.api.get(`${driveBase(ctx)}/track`, { extensions: 'speed,power' }, opts);
 // the range read: the ideal one beside the range the car shows when the viewer chose ideal, so a car that gives no
 // ideal range (a Model 3/Y's CAN) shows the car's own range rather than nothing
 const seriesFields = () => ['speed_kph', 'power_kw', 'soc_pct', 'usable_soc_pct', ...(getUnits().range === 'ideal' ? ['ideal_range_km'] : []), 'range_km', 'energy_remaining_kwh', 'elevation_m', 'outside_c', 'cabin_c', 'setpoint_left_c', 'setpoint_right_c', 'odometer_km', 'tyre_fl_kpa', 'tyre_fr_kpa', 'tyre_rl_kpa', 'tyre_rr_kpa', 'lat', 'lon', 'accuracy_m', 'battery_heat_kw', 'climate', 'fan_level'];
-const seriesRead = (ctx, t0, t1, fields) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/series`, { fields: fields.join(','), from_ms: t0, to_ms: t1 + 1000, max_points: 3600 });
+// (by the drive's id: the server knows its span, so the series is asked for beside the drive, not after it)
+const seriesRead = (ctx, opts) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/series`, { drive: ctx.state.drive, fields: seriesFields().join(','), max_points: 3600 }, opts);
 export async function prefetch(ctx) {
-  const [d] = await Promise.all([driveRead(ctx), trackRead(ctx), Promise.resolve().then(loadUPlot).catch(() => null)]);
-  if (!d) return;
-  await seriesRead(ctx, d.start_ms, d.end_ms ?? ctx.api.now(), seriesFields());
+  mapAhead();
+  const first = Promise.all([driveRead(ctx), trackRead(ctx), Promise.resolve().then(loadUPlot).catch(() => null)]);
+  // (its fields go by the viewer's range, not known yet on the very first page: mount() asks for it there)
+  await Promise.all([first, ctx.prefs ? seriesRead(ctx) : null]);
 }
 
 export async function mount(ctx) {
@@ -71,22 +73,30 @@ export async function mount(ctx) {
   let d = null;
   // a drive still going: build again when it ends, and keep the 'so far' figures moving meanwhile. Heard from before the
   // drive is read: the stream sends a change once, so what comes while the page loads is kept for when its answers are in
+  // (a finished drive's too: its series and route may have been read just before its end was stored)
   let changed = false, paintLive = null;
   const soFar = {}; // the distance and the energy last heard of
   const follows = [
     ctx.events('rows', (ev) => {
       if (ev.data?.car !== cid || !(ev.data.kinds || []).includes('drives')) return;
-      if (d) ctx.refresh(); else changed = true;
+      if (d?.flags?.in_progress) ctx.refresh(); else changed = true;
     }),
     ctx.events('now', (ev) => {
       const dr = ev.data?.car === cid ? ev.data.now?.drive : null;
       if (!dr || (dr.drive_id != null && dr.drive_id !== did)) return;
       for (const k of ['distance_km', 'energy_kwh']) if (dr[k] != null) soFar[k] = dr[k];
-      if (!d) return;
+      if (!d?.flags?.in_progress) return; // (a finished drive's figures are its own)
       d = { ...d, ...soFar };
       paintLive?.();
     }),
   ];
+  // the drive, its series, its route, the chart library (so the charts are drawn with the page, their space never opens
+  // up later) and what the map's foot needs, all asked for at once
+  mapAhead();
+  const fields = seriesFields();
+  let trackErr = null;   // the route's read failed: said as that, not as "no route was recorded"
+  const rest = Promise.all([seriesRead(ctx), trackRead(ctx).catch((e) => { trackErr = e; return null; }), loadUPlot()]);
+  rest.catch(() => {}); // (awaited once the drive is in: a drive that is not there is what the page says first)
   try { d = await driveRead(ctx); } catch (e) {
     if (e.status === 404) e.message = 'There is no drive with this number for this car. It may have been rebuilt under a new number; find it on Drives.';
     ctx.fail(e, { retry: null }); return;
@@ -96,16 +106,20 @@ export async function mount(ctx) {
   if (live) {
     d = { ...d, ...soFar };
     if (changed) ctx.refresh(); // (once this page is ready and on screen)
-  } else for (const stop of follows) stop(); // a finished drive is not built again
+  }
   const t0 = d.start_ms, t1 = d.end_ms ?? ctx.api.now();
-  const fields = seriesFields();
-  // uPlot loads with the data, so the charts are drawn with the page (their space never opens up later)
-  let trackErr = null;   // the route's read failed: said as that, not as "no route was recorded"
-  const [series, track] = await Promise.all([
-    seriesRead(ctx, t0, t1, fields),
-    trackRead(ctx).catch((e) => { trackErr = e; return null; }),
-    loadUPlot(),
-  ]);
+  let [series, track] = await rest;
+  if (!live) {
+    for (const stop of follows) stop(); // a finished drive is not built again
+    // it was stored while the page read: its series and route may lack its end, so these two are read again (one that
+    // fails leaves what the page has)
+    if (changed) {
+      [series, track] = await Promise.all([
+        seriesRead(ctx, { fresh: true }).catch(() => series),
+        trackRead(ctx, { fresh: true }).then((v) => { trackErr = null; return v; }, () => track),
+      ]);
+    }
+  }
   if (!ctx.alive()) return;
   // the range in the viewer's choice, sample by sample: ideal where the car gives it, else rated (a Model 3/Y's CAN
   // gives no ideal range), so a drive that mixes the two has no gaps; `range_shown_km` is what the chart and CSV show
@@ -220,7 +234,7 @@ export async function mount(ctx) {
     h('div', { class: 'drive-layout' }, mapPanel, stats),
     h('section', { class: 'panel charts-panel', 'aria-label': 'Through the drive', cover: ['dd.chart.drive', 'dd.chart.drive.tooltip'] },
       h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('signals'), 'Through the drive'),
-        h('span', { class: 'row' }, steady(timeEl, (series?.t_ms || []).map((t) => formatTime(t, tz, { seconds: true }))), srcMark(series, { short: true }), h('span', { class: 'faint' }, 'Drag across a chart to zoom; double-click for the whole drive'), resetBtn,
+        h('span', { class: 'row' }, steady(timeEl, shapeTimes(series?.t_ms || [], tz).map((i) => formatTime(series.t_ms[i], tz, { seconds: true }))), srcMark(series, { short: true }), h('span', { class: 'faint' }, 'Drag across a chart to zoom; double-click for the whole drive'), resetBtn,
           csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'drive', day), series.t_ms.map((t, i) => Object.fromEntries([['t', t], ...[...fields, 'range_shown_km', 'range_from', 'est_range_km'].map((f) => [f, series.values[f]?.[i] ?? null])])),
             [timeColumn('Time', 't', tz), column('Speed', 'speed_kph', 'speed'), column('Power', 'power_kw', 'power'), column('Battery', 'soc_pct', 'percent'), column('Usable', 'usable_soc_pct', 'percent'), column(rs.label, 'range_shown_km', 'range'), ...(wantIdeal ? [column('Range from', 'range_from')] : []), column('Estimated range (Sentry Mate)', 'est_range_km', 'range'), column('Energy left', 'energy_remaining_kwh', 'energy'), column('Elevation', 'elevation_m', 'length'), column('Outside', 'outside_c', 'temperature'), column('Cabin', 'cabin_c', 'temperature'), setColumn('Set left', 'setpoint_left_c'), setColumn('Set right', 'setpoint_right_c'), column('Climate', 'climate'), column('Fan step (0-10)', 'fan_level'), column('Battery heating', 'battery_heat_kw', 'power'), column('Odometer', 'odometer_km', 'odometer'), column('Latitude', 'lat'), column('Longitude', 'lon'), column('Accuracy', 'accuracy_m', 'length')]) }))),
       selBox, chartsHost),
@@ -263,7 +277,9 @@ export async function mount(ctx) {
     if (stops.length < 4) return ['interpolate', ['linear'], ['line-progress'], 0, ramp[1], 1, ramp[1]];
     return ['interpolate', ['linear'], ['line-progress'], ...stops];
   };
+  let colour = 'speed'; // (chosen before the map is there: the route is drawn in it)
   function colourRoute(kind) {
+    colour = kind;
     for (const b of colourSeg.querySelectorAll('[data-colour]')) b.setAttribute('aria-pressed', String(b.dataset.colour === kind));
     if (m && m.map.getLayer('route-line')) m.map.setPaintProperty('route-line', 'line-gradient', gradient(kind));
   }
@@ -282,7 +298,7 @@ export async function mount(ctx) {
       m.map.addSource('route', { type: 'geojson', lineMetrics: true, data: { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: coords } } });
       const line = { type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' } };
       m.addLayer({ ...line, id: 'route-casing', paint: { 'line-color': cssVar('--map-casing'), 'line-opacity': 0.85 } }, { 'line-width': () => rpx(8) });
-      m.addLayer({ ...line, id: 'route-line', paint: { 'line-gradient': gradient('speed') } }, { 'line-width': () => rpx(4.2) });
+      m.addLayer({ ...line, id: 'route-line', paint: { 'line-gradient': gradient(colour) } }, { 'line-width': () => rpx(4.2) });
       routePin(m, coords[0], 'A');
       routePin(m, coords[coords.length - 1], 'B');
       m.frame(() => m.map.fitBounds(routeBounds, { padding: padClear(mapEl, legend, { left: 40, top: 24, right: 60, bottom: 50 }), maxZoom: 16, duration: 0 }));

@@ -22,8 +22,9 @@ pub const NS: &str = "day-parts";
 
 pub(crate) const DAY: u64 = 86_400_000;
 
-/// Each stream's day stamps of a car's samples, read once per answer.
-pub(crate) struct Stamps(Vec<(Stream, BTreeMap<u64, u64>)>);
+/// Each stream's day stamps of a car's samples, read once per answer, and the seconds of the Tesla API's that are
+/// left out of every reading ([`crate::stream_out`]: its files stay as they are when some are found).
+pub(crate) struct Stamps(Vec<(Stream, BTreeMap<u64, u64>)>, Arc<crate::stream_out::Out>);
 
 impl Stamps {
     pub(crate) fn of(e: &Engine, car: CarId) -> QResult<Stamps> {
@@ -31,7 +32,7 @@ impl Stamps {
         for s in Stream::ALL {
             v.push((s, e.db().day_stamps::<Sample>(car, s)?.into_iter().collect()));
         }
-        Ok(Stamps(v))
+        Ok(Stamps(v, e.stream_out(car, Stream::TeslaApi)?))
     }
 
     /// The UTC days (their starts) `streams` have samples on that meet `[a, b)`.
@@ -55,6 +56,10 @@ impl Stamps {
                 d.hash(&mut h);
                 st.hash(&mut h);
             }
+        }
+        // (nothing with none there: the parts kept stay)
+        for run in self.1.within(from, to.saturating_add(DAY)) {
+            run.hash(&mut h);
         }
         h.finish()
     }

@@ -163,7 +163,8 @@ pub async fn run(
         writeln!(err, "{name} is not decoded: its check says {said}. Add --any to decode it anyway.")?;
         return Ok(ExitCode::FAILURE);
     }
-    writeln!(err, "check: {said}{}", if usable { "" } else { ", decoded anyway (--any)" })?;
+    let trimmed = if store.trimmed(name)?.is_some() { ", trimmed" } else { "" };
+    writeln!(err, "check: {said}{trimmed}{}", if usable { "" } else { ", decoded anyway (--any)" })?;
     let side = sidecar_of(store.read(&format!("{name}.json")).await?.as_deref().map(|b| &b[..]));
     let (profile, why) = signal_set(model, store, judge, n.vehicle_key, name, &log, &side).await;
     writeln!(err, "signal set {} ({}): {why}", profile.name(), set_name(profile))?;
@@ -223,6 +224,25 @@ mod tests {
         assert!(err.contains("signal set tesla-3y (Model 3 and Y, and Model S and X from 2021): the VIN in the log says Model Y of 2024"), "{err}");
         assert!(out.starts_with("timestamp_utc,signal,value,unit,value_name\n"), "{out}");
         assert!(out.contains(",DI_vehicleSpeed,8,kph,"), "{out}");
+
+        // trimmed since: said beside the verdict, and it decodes the same
+        let xz = k.store.read(&a[0]).await.unwrap().unwrap().to_vec();
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&xz));
+        let note = ingest::TrimNote {
+            sha256: sha.clone(),
+            length: xz.len() as u64,
+            trimmed_sha256: sha,
+            trimmed_length: xz.len() as u64,
+            trimmed_ms: 1_797_530_400_000,
+            profile: "tesla-3y".into(),
+            set: "0011223344556677".into(),
+            frames_before: 2,
+            frames_after: 1,
+        };
+        k.store.trim_loose(&a[0], k.store.version(&a[0]).unwrap(), &note, &xz).unwrap();
+        let (code, again, err) = decoded(&k, &a[0], false, Model::Auto).await;
+        assert_eq!((code, again), (ExitCode::SUCCESS, out), "{err}");
+        assert!(err.starts_with("check: verified, trimmed\n"), "{err}");
 
         // signed by another key: refused, and why
         let (b, _) = testkit::chain(&k, &second, 1, 1, 1, prev, Some((VIN_Y, 0x405))).await;

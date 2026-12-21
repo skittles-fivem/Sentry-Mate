@@ -26,6 +26,9 @@
 //! 6. **Import gap filling** ([`gapfill`]): where both live inputs have nothing for a value, the import shown for that
 //!    time fills it (samples and a live row's null fields), each filled value named.
 //!
+//! 7. **The messages identified** ([`identified`]): the one list of what is read from a log's frames, which decoding
+//!    goes by, and an old log trimmed to it ([`trim`]).
+//!
 //! Units are those of `model`: ms since 1970 UTC, km, km/h, kW, kWh, °C, bar; battery power positive out of the pack.
 
 mod calc;
@@ -36,13 +39,16 @@ pub mod firmware;
 pub mod fuse;
 pub mod gapfill;
 pub mod health_test;
+pub mod identified;
 pub mod lv_cells;
 mod read;
 pub mod sample;
 mod signals;
 mod states;
+pub mod streamed;
 pub mod thermal;
 mod timeline;
+pub mod trim;
 mod units;
 pub mod vin;
 mod window;
@@ -57,6 +63,7 @@ pub use fuse::{
     ApiSpan, ApiState, CrossTally, FixPlan, FuseParams, Fused, GpsCross, fixes_apart, fuse, fuse_all, fuse_ordered,
     fuse_ordered_laid, fuse_ordered_planned, plan_fixes, stretch_margin_ms,
 };
+pub use identified::Identified;
 pub use read::{LogRead, MAX_LOG_SAMPLES, read_log, read_log_with};
 pub use sample::{MAX_LIVE_MESSAGES, SampleBuilder, SampleParams, live_message_ids};
 pub use signals::{CHARGE_PIN_MIN_C, MIN_RECOMMENDED_BAR};

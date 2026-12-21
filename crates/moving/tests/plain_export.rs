@@ -105,6 +105,7 @@ fn find(hay: &[u8], needle: &[u8]) -> bool {
 async fn a_plain_export_holds_no_secret_reads_back_from_any_byte_and_restores() {
     let old = server();
     fill(&old).await;
+    add_trimmed(&old).await;
     fill_more(&old);
     let snap = make(&old);
     let all = bytes_of(&snap, &old.vault, 0, None);
@@ -149,7 +150,10 @@ async fn a_plain_export_holds_no_secret_reads_back_from_any_byte_and_restores() 
     let st = std::process::Command::new("tar").arg("-xf").arg(&t).arg("-C").arg(&out).status().unwrap();
     assert!(st.success());
     assert_eq!(std::fs::read(out.join("data/can").join(KEY).join(log_name(0))).unwrap(), log);
-    assert!(std::fs::read_to_string(out.join("README.txt")).unwrap().contains("PRIVATE"));
+    let readme = std::fs::read_to_string(out.join("README.txt")).unwrap();
+    assert!(readme.contains("PRIVATE"));
+    // (a trimmed log says what it is, before its xz data)
+    assert!(readme.contains("SMTRIM1") && find(&all, b"SMTRIM1\n"));
 
     // restored on a new server with its own vault: every kept file opens there with the same plaintext
     let new = server();
@@ -197,6 +201,7 @@ async fn a_plain_export_holds_no_secret_reads_back_from_any_byte_and_restores() 
     let a = store_of(&old);
     let b = ingest::Store::new(new.data.join("can"), v.clone());
     assert_eq!(*a.read(&log_name(3)).await.unwrap().unwrap(), *b.read(&log_name(3)).await.unwrap().unwrap());
+    still_trimmed(&b).await;
     let open = |d: &Path, vault: &Vault, p: &str| vault.read_file(&d.join(p), &moving::plain::label_of(p)).unwrap();
     assert_eq!(open(&new.data, &v, "accounts/cars-1.sealed"), open(&old.data, &old.vault, "accounts/cars-1.sealed"));
     assert!(open(&new.data, &v, "accounts/account-1.sealed").is_none());

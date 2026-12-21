@@ -10,6 +10,9 @@ history of verified logs (22 to 60 days back, about 60 a day: a few thousand row
 Each row also has `size_bytes`, `format`, `closed_because` and `app_version` (made up from its name); the files of a
 log (as uploaded, candump text, its sidecar) and a window of what a key recorded are made up from the same numbers:
 a few frames of a few CAN ids, one of them unknown to the DBC.
+
+`trimmed` is null until old logs are trimmed (`can_trim` of the settings, played by system.py `_can_trim`): then the log
+has lost the frames the DBC does not know, and its downloads and the window say that it is trimmed.
 """
 
 from __future__ import annotations
@@ -90,7 +93,25 @@ def made_up(req, cid):
             "decoded_ms": max(start + 12 * MIN, first_signed + 3 * MIN + seq * 1000),
         })
         _facts(rows[-1])
+    done = (req.store.can_trim or {}).get("done", {})
+    for r in rows:
+        r["trimmed"] = trim_facts(r, done[r["name"]]) if r["name"] in done else None
     return rows
+
+
+def trim_facts(r, ms):
+    """What a log trimmed at `ms` says of itself (a bit under half its size, as measured on real logs)."""
+    x = h01("cantrim", r["name"])
+    before = 150_000 + int(x * 60_000)
+    return {"ms": ms, "bytes": int(r["size_bytes"] * (0.45 + 0.08 * x)), "frames_before": before,
+            "frames_after": int(before * 0.42)}
+
+
+def left_whole(r):
+    """Why an old log is not trimmed (`whole` of `can_trim`), or None: a few made-up ones would hardly get smaller."""
+    if r["result"] != "verified":
+        return "not_verified"
+    return "not_worth" if h01("canwhole", r["name"]) < 0.02 else None
 
 
 HISTORY_DAYS = (22, 60)
@@ -179,6 +200,8 @@ def _frames(r, a=None, b=None):
         if (a is not None and t < a) or (b is not None and t >= b):
             continue
         for i, (cid, n) in enumerate(FRAMES):
+            if r["trimmed"] and cid not in DBC_KNOWN:
+                continue
             data = "".join(f"{int(h01(r['name'], t, cid, k) * 256):02X}" for k in range(n))
             us = (t + i * 3) * 1000
             out.append((t, cid, f"({us // 1_000_000}.{us % 1_000_000:06d}) can{i % 2} {cid:03X}#{data}"))
@@ -203,22 +226,29 @@ def _attach(body, ctype, name):
                                        "Cache-Control": "no-store"})
 
 
+TRIMMED_LINE = "# trimmed by Sentry Mate: messages it can't identify were removed; not the signed original\n"
+
+
 def log_file(req):
     r = _row(req, req.params["name"])
     how = req.q("as") or "log"
     if how not in ("log", "candump", "sidecar"):
         raise bad_input({"as": "Must be log, candump or sidecar."})
     words = {"log": "as uploaded", "candump": "as candump text", "sidecar": "its sidecar"}[how]
+    trimmed = r["trimmed"] is not None and how != "sidecar"
+    if trimmed:
+        words = ("as candump text, " if how == "candump" else "") + "trimmed: not the signed original"
     car = req.store.car_meta(req.car)["name"]
     req.store.record(req.account, "can-log-downloaded", f"car:{req.car}",
                      f"Downloaded the CAN log {r['name']} of {car} ({words})")
     text = "\n".join(line for _, _, line in _frames(r)) + "\n"
-    base = r["name"][:-len(".log.xz")]
+    base = r["name"][:-len(".log.xz")] + (".trimmed" if trimmed else "")
     if how == "sidecar":
         return _attach(json.dumps(_sidecar(r)).encode(), "application/json", r["name"] + ".json")
     if how == "candump":
+        text = (TRIMMED_LINE if trimmed else "") + text
         return _attach(text.encode(), "text/plain; charset=utf-8", base + ".log")
-    return _attach(lzma.compress(text.encode()), "application/x-xz", r["name"])
+    return _attach(lzma.compress(text.encode()), "application/x-xz", base + ".log.xz")
 
 
 WINDOW_MAX = 6 * 60 * MIN
@@ -251,14 +281,14 @@ def window(req):
                      f"({len(logs)} logs looked at)")
     short = key[:16]
     if how == "raw":
-        out = [f"# Sentry Mate: what CAN key {key} recorded from {a} to {b} (made up)"]
+        out = [f"# Sentry Mate: what CAN key {key} recorded from {a} to {b}; every CAN id the stored logs still hold (made up)"]
         n = unknown = used = 0
         for r in logs:
             fr = _frames(r, a, b)
             if not fr:
                 continue
             used += 1
-            out.append(f"# log {r['name']} ({r['result']})")
+            out.append(f"# log {r['name']} ({r['result']}{', trimmed' if r['trimmed'] else ''})")
             for _, cid, line in fr:
                 n += 1
                 if cid not in DBC_KNOWN:

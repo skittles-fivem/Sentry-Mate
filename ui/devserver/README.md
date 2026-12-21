@@ -269,7 +269,7 @@ Besides `now`, `rows`, `fleet`, `prefs` and `notice`, `/api/v1/events` carries t
 
 | Event | Who gets it | `data` |
 |---|---|---|
-| `job` | admins | `{ kind, id, status }`: `full_rebuild` (id `""`, status = `GET /system/full-rebuild`), `compaction` (`""`, the `compaction` of `GET /system/storage/detail`), `export` (the export's id, `GET /system/exports/{id}`), `missing_scan` (`""`, `{ state, keys_done, keys_total, found, started_ms, finished_ms }`; always `idle` here), `import` (the import's id, `GET /imports/{id}`), `invoices` (`tesla` or `teslafi`, the `invoices` block of `/integrations/tesla` or `/teslafi`) |
+| `job` | admins | `{ kind, id, status }`: `full_rebuild` (id `""`, status = `GET /system/full-rebuild`), `compaction` (`""`, the `compaction` of `GET /system/storage/detail`), `can_trim` (`""`, its `can_trim`; only admins who see every car), `export` (the export's id, `GET /system/exports/{id}`), `missing_scan` (`""`, `{ state, keys_done, keys_total, found, started_ms, finished_ms }`; always `idle` here), `import` (the import's id, `GET /imports/{id}`), `invoices` (`tesla` or `teslafi`, the `invoices` block of `/integrations/tesla` or `/teslafi`) |
 | `health` | streams that see the car | `{ car, health }`, health = `GET /cars/{car}/health` (featured cars) |
 | `connections` | admins | `GET /integrations/overview` |
 | `storage` | admins | `GET /system/storage` plus `compaction` |
@@ -295,6 +295,8 @@ What moves on the virtual clock:
 - The overview's `last_ok_ms`, `next_ms` and today's counts move with the clock: `connections`.
 - A compaction started with `POST /system/storage/compact` moves one notch every 2 s while a stream is open (and at
   each read of the detail, as before), five notches to done: `job` compaction and `storage`.
+- The trimming of old CAN logs, once turned on (`PATCH /settings` `can_trim`), in the same way: five notches to done,
+  `job` can_trim.
 - An export being prepared (`--export slow`, `--export-state preparing`): `job` export.
 
 ## First-run set-up and moving
@@ -367,6 +369,13 @@ most logs and sidecars as uploaded have then gone into the day packs, the series
 `last_saved_bytes` is what the disk total lost. A later pass finds nothing left (`last_saved_bytes` 0). A `failed`
 pass is not played; tests set it in the store (`store.compaction`).
 
+**Trimming old CAN logs** (`can_trim` of `/settings`, off at first; turning it on, or fewer days while it is on, asks
+for the password again): once on, `can_trim` of the storage detail goes through `c1`'s made-up logs that are old
+enough, oldest first, a notch at each read (looked for, a third, waiting for uploads (`why: "busy"`), three quarters,
+done), a few left whole as `not_worth`. A trimmed log has `trimmed` in `/cars/c1/logs`, its downloads are named
+`….trimmed.log.xz` and `….trimmed.log`, and the frames the DBC does not know are gone from them and from the window. Off
+again, what was trimmed stays trimmed. The space by category does not follow.
+
 ## Layout
 
 ```
@@ -433,7 +442,8 @@ They start servers in-process on free ports (about 45 s for all). They cover:
   the document lacks, on anything under "Deliberately absent" that answers, and on a VIN serial in any answer;
 - determinism, a 200,000-car fleet paged under 200 ms a page, and the event stream (with `--rows-every-s` at its pace).
 - storage in detail and compaction (`test_system.py`): categories largest first that add up, idle at start, a pass that
-  runs for a few reads and moves the logs into the day packs, a second pass with nothing left, a failed pass, admin only.
+  runs for a few reads and moves the logs into the day packs, a second pass with nothing left, a failed pass, admin only;
+  and the trimming of old CAN logs: off at first, its checks, the password, the audit entries, a pass, its downloads.
 - Supercharger invoices (`test_invoices.py`): the sessions, the cost they give a charge (an entered one wins), the
   PDFs, the zip, the list and its CSV, the blocks and their PATCH with the password asked again, admin only.
 - the integrations overview (`test_overview.py`): its shape, admin only, problems newest first with one open, 24

@@ -143,3 +143,72 @@ async fn a_record_is_sent_the_moment_it_arrives_not_with_the_next_second() {
     assert!(!d.ended);
     assert_eq!(d.samples[0].t_ms, 1_800_000_000_000);
 }
+
+/// A record laid out otherwise than asked for: each value one place on, as many items as asked for.
+const MOVED: &str = "90,10,1000,70,100,90,12.5,-45.25,5,D,200,190";
+
+#[tokio::test]
+async fn a_record_laid_out_otherwise_is_left_out_whole() {
+    let f = Fake::start(true).await;
+    *f.stream_script.lock().unwrap() = vec![
+        StreamStep::Send(json!({"msg_type": "control:hello", "connection_timeout": 0})),
+        StreamStep::Expect,
+        update(1_800_000_000_100, "20,1000.0,70,100,90,12.5,-45.25,15,D,200,190,90"),
+        update(1_800_000_000_300, MOVED),
+        update(1_800_000_000_400, "20,1000.0,70,100,90,12.5,-45.25,15,D,200,190"),
+        update(1_800_000_000_500, "20,1000.0,70,100,90,90,12.5,-45.25,15,D,200,190,90"),
+        update(1_800_000_000_600, "22,1000.0,70,,,12.5001,-45.2501,16,D,200,190,90"),
+        StreamStep::Close,
+    ];
+    let mut h = streamer(&f, StreamTiming::default()).open("501", &Secret::new("made-up-access")).unwrap();
+    let d = until_ended(&mut h).await;
+    assert_eq!(d.samples.len(), 2, "{:?}", d.samples);
+    let last = d.samples.last().unwrap();
+    assert_eq!((last.soc, last.lat, last.lon), (Some(70.0), Some(12.5001), Some(-45.2501)));
+    assert_eq!(last.elevation_m, Some(100.0), "the good record's of the same second");
+}
+
+#[tokio::test]
+async fn one_record_with_a_time_far_ahead_does_not_silence_the_stream() {
+    let f = Fake::start(true).await;
+    let good = "20,1000.0,70,100,90,12.5,-45.25,15,D,200,190,90";
+    *f.stream_script.lock().unwrap() = vec![
+        StreamStep::Send(json!({"msg_type": "control:hello", "connection_timeout": 0})),
+        StreamStep::Expect,
+        update(1_800_000_005_000, good),
+        update(1_800_086_400_000, good),
+        update(1_800_000_006_000, good),
+        update(1_800_000_004_000, good),
+        update(1_800_000_007_000, good),
+        StreamStep::Close,
+    ];
+    let mut h = streamer(&f, StreamTiming::default()).open("501", &Secret::new("made-up-access")).unwrap();
+    let times: Vec<u64> = until_ended(&mut h).await.samples.iter().map(|s| s.t_ms).collect();
+    // (one a little late is passed over, as ever)
+    assert_eq!(times, [1_800_000_005_000, 1_800_086_400_000, 1_800_000_006_000, 1_800_000_007_000]);
+}
+
+#[tokio::test]
+async fn bad_records_in_a_row_end_the_stream() {
+    let f = Fake::start(true).await;
+    let mut steps = vec![
+        StreamStep::Send(json!({"msg_type": "control:hello", "connection_timeout": 0})),
+        StreamStep::Expect,
+        update(1_800_000_000_000, "20,1000.0,70,100,90,12.5,-45.25,15,D,200,190,90"),
+    ];
+    steps.extend((1..=5).map(|s| update(1_800_000_000_000 + s * 1000, MOVED)));
+    steps.push(update(1_800_000_009_000, "20,1000.0,70,100,90,12.5,-45.25,15,D,200,190,90"));
+    *f.stream_script.lock().unwrap() = steps;
+    let mut h = streamer(&f, StreamTiming::default()).open("501", &Secret::new("made-up-access")).unwrap();
+    let mut n = 0;
+    let bad = loop {
+        tokio::time::timeout(Duration::from_secs(10), h.ready()).await.expect("the stream did not end");
+        let d = h.drain();
+        n += d.samples.len();
+        if d.ended {
+            break d.bad;
+        }
+    };
+    assert!(bad, "ended for another reason");
+    assert_eq!(n, 1);
+}

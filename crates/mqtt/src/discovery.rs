@@ -149,6 +149,7 @@ const ENTITIES: &[Entity] = &[
     sensor(Field::Elevation, "Elevation", "distance", Unit::Elevation).digits(0),
     flag(Field::SentryMode, "Sentry mode", "mdi:cctv"),
     Entity { diagnostic: true, ..flag(Field::ServiceMode, "Service mode", "mdi:wrench") },
+    Entity { diagnostic: true, ..flag(Field::ServiceModePlus, "Service Mode Plus", "mdi:laptop") },
     text(Field::DisplayMode, "Display mode", "mdi:monitor", &DISPLAY_MODES),
     binary(Field::DoorsOpen, "Doors", "door"),
     binary(Field::DoorFrontLeft, "Door front left", "door"),
@@ -653,13 +654,13 @@ mod tests {
     /// How many configs a car has, and that every value topic is in `Field::ALL` at its own place.
     #[test]
     fn counts_per_car() {
-        assert_eq!(Field::COUNT, 96);
+        assert_eq!(Field::COUNT, 97);
         assert!(Field::ALL.iter().enumerate().all(|(i, f)| f.index() == i), "ALL is in the enum's order");
-        // every value topic but the three position ones has an entity; with the tracker and the event, 95 configs
-        assert_eq!(ENTITIES.len(), 93);
+        // every value topic but the three position ones has an entity; with the tracker and the event, 96 configs
+        assert_eq!(ENTITIES.len(), 94);
         for l in [layout(true, Units::default()), layout(false, Units::default())] {
-            assert_eq!(configs(&l, 7, &info()).len(), 95);
-            assert_eq!(removals(&l, 7).len(), 95);
+            assert_eq!(configs(&l, 7, &info()).len(), 96);
+            assert_eq!(removals(&l, 7).len(), 96);
             assert_eq!(crate::render::clear_messages(&l, 7).len(), Field::COUNT);
         }
     }

@@ -8,15 +8,21 @@
 //! A new part starts each month (UTC) and whenever the current one reaches [`PART_ENTRIES`] entries, so no file ever
 //! becomes huge and reading a page costs at most a part or two, however long the server has run. Listing goes
 //! newest first, a page at a time, with a cursor (`<part>:<entry>`) for the next page.
+//!
+//! A part that does not read as it was written (a power cut can leave its last record, or its header, with other
+//! contents) is never changed, moved or deleted: it keeps its name, nothing is added to it any more, and the next part
+//! is started, so what must be written before it is done (a sign-in) works at once. Its entries that read are still
+//! listed, and the part is told ([`Audit::damaged`], [`Audit::on_damage`]).
 
 use crate::error::{Error, Result, corrupt};
 use crate::journal::{self, Journal};
-use crate::{Clock, one_line};
-use std::collections::VecDeque;
+use crate::{Clock, lock, one_line};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use vault::Vault;
+use vault::records::Condition;
 
 /// Entries per part at most (about 200 bytes each: a part stays around 2 MB).
 pub const PART_ENTRIES: u64 = 10_000;
@@ -50,16 +56,45 @@ pub struct Page {
     pub next: Option<String>,
 }
 
+/// A part of the log that does not read whole. It is kept as it is.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DamagedPart {
+    /// The file, under the data folder (`audit/2026-11.0001.log`).
+    pub file: String,
+    /// What is wrong with it, in words.
+    pub why: &'static str,
+    /// When it was last written, ms since 1970 UTC.
+    pub since_ms: Option<u64>,
+}
+
+/// What is known of the parts nothing is added to.
+#[derive(Default)]
+struct Looked {
+    good: BTreeSet<String>,
+    damaged: BTreeMap<String, DamagedPart>,
+    /// Parts the disk did not give when they were looked at: tried again after those not looked at yet.
+    unread: BTreeSet<String>,
+}
+
+/// How many parts one [`Audit::damaged`] looks at (each up to about 2 MB to read).
+const LOOK_AT_ONCE: usize = 4;
+
 struct Current {
     stem: String,
     journal: Journal,
 }
+
+/// Told of each damaged part once.
+type OnDamage = Box<dyn Fn(&DamagedPart) + Send + Sync>;
 
 pub struct Audit {
     dir: PathBuf,
     vault: Arc<Vault>,
     clock: Clock,
     current: Mutex<Option<Current>>,
+    /// (`current` is never waited for while this is held)
+    looked: Mutex<Looked>,
+    on_damage: OnceLock<OnDamage>,
 }
 
 /// Year and month (UTC) of a time (Howard Hinnant's civil_from_days).
@@ -93,6 +128,13 @@ fn label(stem: &str) -> String {
     format!("audit/{stem}")
 }
 
+/// The bytes the shortest entry there can be takes in a part.
+fn shortest_entry() -> u64 {
+    let (action, details) = (String::new(), String::new());
+    let e = Entry { t_ms: 1_000_000_000_000, account: None, address: None, action, details };
+    serde_json::to_vec(&e).map_or(0, |line| line.len() as u64 + 1)
+}
+
 impl Audit {
     /// Opens the audit log kept in `dir` (made when needed). One `Audit` per folder at a time: the server's parts share
     /// it with an `Arc`.
@@ -108,7 +150,7 @@ impl Audit {
                 let _ = std::fs::remove_file(e.path());
             }
         }
-        Ok(Audit { dir, vault, clock, current: Mutex::new(None) })
+        Ok(Audit { dir, vault, clock, current: Mutex::new(None), looked: Mutex::default(), on_damage: OnceLock::new() })
     }
 
     fn path(&self, stem: &str) -> PathBuf {
@@ -132,6 +174,120 @@ impl Audit {
         Journal::open(&self.vault, &self.path(stem), &label(stem), |_| {})
     }
 
+    /// Tells `say` of each damaged part when it is found (for the server's log). The first one given stays.
+    pub fn on_damage(&self, say: impl Fn(&DamagedPart) + Send + Sync + 'static) {
+        self.on_damage.get_or_init(|| Box::new(say));
+    }
+
+    /// What is wrong with a part, if anything. Nothing is changed.
+    fn look(&self, stem: &str) -> Result<Option<&'static str>> {
+        let (found, _) = journal::examine(&self.vault, &self.path(stem), &label(stem), |_| {})?;
+        Ok(match found {
+            Condition::Whole | Condition::Empty => None,
+            // (too short for a whole entry with a damaged length: an append that never ended, cut off as it is opened)
+            Condition::Short { room, .. } if room < shortest_entry() => None,
+            Condition::Short { .. } => Some("its last entry is cut short"),
+            Condition::Header => Some("its start is not that of a file of this server"),
+            Condition::Middle => Some("an entry before its end does not read"),
+            Condition::Tail { .. } => Some("its end does not read"),
+        })
+    }
+
+    /// Notes a damaged part (told once).
+    fn note(&self, stem: &str, why: &'static str) {
+        let since_ms = std::fs::metadata(self.path(stem))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64);
+        let part = DamagedPart { file: format!("{}.log", label(stem)), why, since_ms };
+        let mut looked = lock(&self.looked);
+        if looked.damaged.contains_key(stem) {
+            return;
+        }
+        looked.damaged.insert(stem.to_string(), part.clone());
+        drop(looked);
+        if let Some(say) = self.on_damage.get() {
+            say(&part);
+        }
+    }
+
+    /// The damaged parts known, oldest first. Each call looks at a few parts nothing is added to any more that were not
+    /// looked at since the start, newest first, so a few calls after a start all of them are known. A part the disk does
+    /// not give is not called damaged: it is an error while no damaged part is known, and never hides those that are.
+    pub fn damaged(&self) -> Result<Vec<DamagedPart>> {
+        let current = lock(&self.current).as_ref().map(|c| c.stem.clone());
+        let parts = self.parts()?;
+        let new: Vec<&String> = {
+            let looked = lock(&self.looked);
+            let known = |s: &&String| looked.good.contains(*s) || looked.damaged.contains_key(*s);
+            let mut new: Vec<&String> =
+                parts.iter().rev().filter(|s| current.as_ref() != Some(*s) && !known(s)).collect();
+            new.sort_by_key(|s| looked.unread.contains(*s));
+            new.truncate(LOOK_AT_ONCE);
+            new
+        };
+        let mut failed = None;
+        for stem in new {
+            match self.look(stem) {
+                Ok(Some(why)) => self.note(stem, why),
+                Ok(None) => {
+                    lock(&self.looked).good.insert(stem.clone());
+                }
+                Err(e) => {
+                    lock(&self.looked).unread.insert(stem.clone());
+                    failed = Some(e);
+                }
+            }
+        }
+        let looked = lock(&self.looked);
+        let known = looked.damaged.iter().filter(|(stem, _)| parts.contains(stem));
+        let known: Vec<DamagedPart> = known.map(|(_, d)| d.clone()).collect();
+        match failed {
+            Some(e) if known.is_empty() => Err(e),
+            _ => Ok(known),
+        }
+    }
+
+    /// Whether the log shows for sure that a setup code was made and nobody has used an account yet: every part reads
+    /// whole, an entry says a code was made, and none is an account's.
+    pub(crate) fn only_a_setup_code(&self) -> Result<bool> {
+        let (mut code, mut account) = (false, false);
+        for stem in self.parts()? {
+            if self.look(&stem)?.is_some() {
+                return Ok(false);
+            }
+            self.read_part(&stem, |e| {
+                code |= e.action == "setup-code-made";
+                account |= e.account.is_some();
+            })?;
+        }
+        Ok(code && !account)
+    }
+
+    /// The part of `month` to add to: its newest while that has room, else the next one. A newest part that is damaged
+    /// is left as it is and noted, and the next one is started. A disk that can't be read or written is an error.
+    fn part_to_add_to(&self, month: &str) -> Result<Current> {
+        let stem = match self.parts()?.into_iter().rev().find(|s| s.starts_with(month)) {
+            None => format!("{month}.0001"),
+            Some(newest) => {
+                match self.look(&newest)? {
+                    Some(why) => self.note(&newest, why),
+                    None => {
+                        let journal = self.open_part(&newest)?;
+                        if journal.lines() < PART_ENTRIES {
+                            return Ok(Current { stem: newest, journal });
+                        }
+                    }
+                }
+                let n: u32 = newest[8..].parse().map_err(corrupt)?;
+                format!("{month}.{:04}", n + 1)
+            }
+        };
+        let journal = self.open_part(&stem)?;
+        Ok(Current { stem, journal })
+    }
+
     /// Adds an entry (synced before it returns). Text is cut to one line of a sensible length.
     pub fn record(&self, account: Option<&str>, address: Option<IpAddr>, action: &str, details: &str) -> Result<()> {
         let t_ms = (self.clock)();
@@ -143,33 +299,22 @@ impl Audit {
             details: one_line(details, 2000),
         };
         let month = month_of(t_ms);
-        let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        let stale = match &*cur {
-            Some(c) => !c.stem.starts_with(&month) || c.journal.lines() >= PART_ENTRIES,
-            None => true,
-        };
-        if stale {
-            // carry on in this month's newest part while it has room, else start the next one
-            let newest = self.parts()?.into_iter().rev().find(|s| s.starts_with(&month));
-            let mut next = format!("{month}.0001");
-            if let Some(stem) = newest {
-                let j = self.open_part(&stem)?;
-                if j.lines() < PART_ENTRIES {
-                    *cur = Some(Current { stem, journal: j });
-                    next.clear();
-                } else {
-                    let n: u32 = stem[8..].parse().map_err(corrupt)?;
-                    next = format!("{month}.{:04}", n + 1);
+        let mut cur = lock(&self.current);
+        let mut again = true;
+        loop {
+            let fits = |c: &Current| c.stem.starts_with(&month) && c.journal.lines() < PART_ENTRIES;
+            if !cur.as_ref().is_some_and(fits) {
+                *cur = Some(self.part_to_add_to(&month)?);
+            }
+            let Some(c) = cur.as_mut() else { return Err(corrupt("no audit part")) };
+            match c.journal.append(&self.vault, std::slice::from_ref(&entry)) {
+                // (opened again after a write that failed, the part no longer reads: looked at anew, once)
+                Err(e) if e.is_damage() && again => {
+                    again = false;
+                    *cur = None;
                 }
+                written => return written,
             }
-            if !next.is_empty() {
-                let j = self.open_part(&next)?;
-                *cur = Some(Current { stem: next, journal: j });
-            }
-        }
-        match cur.as_mut() {
-            Some(c) => c.journal.append(&self.vault, std::slice::from_ref(&entry)),
-            None => Err(corrupt("no audit part")),
         }
     }
 
@@ -228,7 +373,8 @@ impl Audit {
         Ok((out, None))
     }
 
-    /// Hands each entry of a part to `each`, oldest first.
+    /// Hands each entry of a part to `each`, oldest first. In a damaged part those that read are given, and the part is
+    /// noted.
     fn read_part(&self, stem: &str, mut each: impl FnMut(Entry)) -> Result<()> {
         let mut keep = |line: &[u8]| {
             if let Ok(e) = serde_json::from_slice::<Entry>(line) {
@@ -237,11 +383,16 @@ impl Audit {
         };
         // the part being added to is read through the writer's own handle, under its lock; any other is opened to read
         // only, which never cuts or changes it
-        let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        match cur.as_mut().filter(|c| c.stem == stem) {
+        let mut cur = lock(&self.current);
+        let all = match cur.as_mut().filter(|c| c.stem == stem) {
             Some(c) => c.journal.read(&mut keep),
             None => journal::read_lines(&self.vault, &self.path(stem), &label(stem), &mut keep),
+        }?;
+        drop(cur);
+        if !all {
+            self.note(stem, "an entry in it does not read");
         }
+        Ok(())
     }
 
     /// Where the log is kept.

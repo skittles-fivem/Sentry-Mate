@@ -400,7 +400,9 @@ impl Loaded {
                     .or_else(|| base.as_ref().and_then(|b| b.files.get(p)))
                     .map(|f| f.bytes.clone())
             };
-            let html = index::rewrite(&String::from_utf8_lossy(&src.bytes), &self.version, build, &has, &read);
+            let mut pages: Vec<&str> = bundle.keys().map(String::as_str).filter(|p| p.starts_with("pages/")).collect();
+            pages.sort_unstable();
+            let html = index::rewrite(&String::from_utf8_lossy(&src.bytes), &self.version, build, &pages, &has, &read);
             let bytes = Bytes::from(html);
             let sum = Sha256::digest(&bytes);
             let etag = format!("\"{}-{}\"", self.meta.id, hex::encode(&sum[..12]));
@@ -1310,6 +1312,10 @@ pub async fn fallback(State(app): State<AppState>, req: Request) -> Response {
     serve_file(&app, &pack, &path, &headers, signed)
 }
 
+/// Said beside the page of a request with a valid session (`Server-Timing`, the one header a page can read of its own
+/// load), and nothing more: boot.js then sends the session's first reads at once in a browser that lost its storage.
+pub const SIGNED_IN_TIMING: &str = "signed-in";
+
 /// How long a file under `/_v/<version>/` is kept: its address changes whenever any file of the pack does.
 pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
@@ -1370,6 +1376,9 @@ pub fn serve_file(app: &AppState, pack: &Loaded, path: &str, headers: &HeaderMap
     } else {
         format!("{}-{}\"", etag.trim_end_matches('"'), hex::encode(&Sha256::digest(policy.as_bytes())[..6]))
     };
+    // the page of a signed-in request says so (below): a `304` never hands that over to a signed-out one
+    let told = signed && page;
+    let etag = if told { format!("{}-in\"", etag.trim_end_matches('"')) } else { etag };
     let (encoding, body) = file.encoded(Encoding::accepted(headers));
     // each encoding is its own representation, with its own tag
     let etag = match encoding.name() {
@@ -1405,6 +1414,9 @@ pub fn serve_file(app: &AppState, pack: &Loaded, path: &str, headers: &HeaderMap
         h.insert(header::CONTENT_SECURITY_POLICY, v);
     }
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static(referrer_policy(&tiles)));
+    if told {
+        h.insert("server-timing", HeaderValue::from_static(SIGNED_IN_TIMING));
+    }
     res
 }
 
@@ -1571,6 +1583,8 @@ mod tests {
         let bundle = vec![
             ("core/app.js".to_string(), b("import{a}from\"./c-ABC.js\";a();")),
             ("core/c-ABC.js".to_string(), b("export const a=()=>1;")),
+            ("core/c-DEF.js".to_string(), b("import{a}from\"./c-ABC.js\";export const d=a;")),
+            ("pages/car.js".to_string(), b("import{d}from\"../core/c-DEF.js\";d();")),
         ];
         let plain = Loaded::bundled(meta("p"), Bytes::new(), src.clone(), Vec::new());
         let packed = Arc::new(Loaded::bundled(meta("p"), Bytes::new(), src.clone(), bundle));
@@ -1581,6 +1595,9 @@ mod tests {
         let index = String::from_utf8_lossy(&packed.index.as_ref().unwrap().bytes).into_owned();
         assert!(index.contains(&format!("modulepreload\" href=\"/_v/{}/core/c-ABC.js\"", packed.version)), "{index}");
         assert!(!index.contains("core/fmt.js"), "the bundle's graph is preloaded, not the sources': {index}");
+        assert!(index.contains("<meta name=\"sentry-mate-page-files\" content=\"DEF;car 0\">"), "{index}");
+        let sources = String::from_utf8_lossy(&plain.index.as_ref().unwrap().bytes).into_owned();
+        assert!(!sources.contains(index::PAGE_FILES_META), "a page's files are its bundle's: {sources}");
         let limits = zip::Limits { max_entries: 10, max_entry_bytes: 1 << 20, max_total_bytes: 1 << 20 };
         let zip = zip::read(&packed.zip(), limits).unwrap();
         let app = zip.iter().find(|e| e.name == "web/core/app.js").map(|e| e.data.clone()).unwrap();

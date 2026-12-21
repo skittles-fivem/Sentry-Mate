@@ -243,6 +243,36 @@ async fn only_a_signed_in_page_names_the_tile_server() {
     assert_eq!(nobody.request("GET", "/", None, &[("If-None-Match", now)]).await.status, 200);
 }
 
+/// The page of a signed-in request says that it is one (boot.js then sends the session's reads at once), and nothing
+/// else: no other file says it, and no request without a session hears it.
+#[tokio::test]
+async fn only_a_signed_in_page_says_so() {
+    let (s, _dir) = server().await;
+    let mut admin = s.admin().await;
+    let mut nobody = s.client();
+    let mut made_up = s.client();
+    made_up.cookies = admin.cookies.iter().map(|(k, _)| (k.clone(), format!("sms_{}", "A".repeat(43)))).collect();
+    let page = admin.get("/cars/c1").await;
+    assert_eq!(page.header("server-timing"), Some("signed-in"), "{:?}", page.headers);
+    let file = format!("/_v/{}", page.text().split("/_v/").nth(1).unwrap().split('"').next().unwrap());
+    for p in [file.as_str(), "/sw.js", "/api/v1/me", "/favicon.svg"] {
+        assert_eq!(admin.get(p).await.header("server-timing"), None, "{p}");
+    }
+    for c in [&mut nobody, &mut made_up] {
+        for p in ["/", "/cars/c1", "/sign-in", file.as_str()] {
+            assert_eq!(c.get(p).await.header("server-timing"), None, "{p}");
+        }
+    }
+    // the same page otherwise, under another tag: a browser that kept the one never takes it for the other
+    let plain = nobody.get("/cars/c1").await;
+    assert_eq!(plain.body, page.body);
+    let (out, inside) = (plain.header("etag").unwrap(), page.header("etag").unwrap());
+    assert_ne!(out, inside);
+    assert_eq!(nobody.request("GET", "/", None, &[("If-None-Match", inside)]).await.status, 200);
+    let kept = admin.request("GET", "/", None, &[("If-None-Match", inside)]).await;
+    assert_eq!((kept.status, kept.header("server-timing")), (304, Some("signed-in")));
+}
+
 /// Bodies are kept in memory before anything is known of who sends them: small ones only without a session.
 #[tokio::test]
 async fn a_body_before_the_sign_in_is_small() {

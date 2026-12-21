@@ -2,7 +2,8 @@
 
 Status (2026-11-23): measured, and two rounds of savings are in (the second: "Every input's raw, as small as it
 goes", below). Every value, log, signature and imported row
-reads exactly as before: nothing here is lossy, and the signed logs are kept byte for byte.
+reads exactly as before: nothing here is lossy, and the signed logs are kept byte for byte. The one exception is off
+until the owner turns it on: "Trimming old CAN logs", at the end.
 
 ## How it is measured
 
@@ -440,3 +441,43 @@ After:
 | `server.vault` | 1 | 445 | 4096 |
 | `server.other` | 3 | 0 | 0 |
 | **total** | 293 | 39879256 | 40562688 |
+
+## Trimming old CAN logs (off by default, for good)
+
+The one thing here that removes something. An admin who sees every car can turn on, in Settings → Server and access,
+that CAN logs older than 30 days (more if they set so, never fewer) keep only the messages Sentry Mate can identify.
+What is removed can't be brought back, a signal nobody knows yet can't be found in those logs later, and they no longer
+match their signatures.
+
+**Measured** on 160 real-size logs (28,433,713 frames, 54,807,048 bytes): the messages known today (162 named ones,
+and the few read from their raw bytes) are 42.2% of the frames, and the logs trimmed to them, packed again, are 47.9%
+of today's size. The history made from them was the same in every value. (The real figure is a little higher: a log
+also keeps a few other frames, those that say when it began and ended and that a second had data.)
+
+**Which messages** is one list, `crates/timeline/src/identified.rs`: every message the car's DBC set names, and those
+read from their raw bytes (thermal, the 12 V battery's cells, the VIN, the firmware, the Screenmate's GPS). Decoding
+itself is handed only what is in it, and a test feeds every message with and without the list, so a new reader that is
+not in the list fails it.
+
+**Left whole**: a log that isn't verified and signed, isn't in the history as this version makes it, or has no
+sidecar; one that came to this server less than those days ago, whatever its name says (a device whose clock was behind
+makes a new log look old; an imported log waits too); one of a car whose own frames never said its VIN, or whose model
+no DBC set is made for; one with frames on a bus its sidecar doesn't name; one that
+doesn't read to its end; and one the trimming would hardly make smaller. Nothing is trimmed while a rebuild, a repair, an
+import, an export, a move or compaction runs, while logs come in, or while the server's clock is known to be wrong.
+
+**The form.** The file has the same name and the same sealing. Before the xz data stands a note: `SMTRIM1` and a line
+feed, the note's length (4 bytes, the lowest first), and the note as JSON (the original's SHA-256 and length, the
+trimmed log's own, when, the set, the frames before and after). A day pack holds it in the same form. Frames keep
+their order, their exact times and the log's format (candump or columns). Whoever asks for the log's hash or length
+gets the original's, so the CAN Bridge, a CAN export imported again and the chain see the log they know.
+
+**Safety, as above and one step more**: a log is trimmed in memory, read back, and must hold every line it should and
+give the same samples, facts, VIN, firmware and positions as the whole one. Then it is written sealed under a temporary
+name, synced, read back from the disk and compared, and only then renamed over the old one, if that is still the file it
+was made from. A crash leaves the whole log or the trimmed one. A half made file it leaves is dropped after two days,
+with the unfinished uploads.
+
+**When it runs**: 10 minutes after a start and every 6 hours, and at once when it is turned on; one log at a time on
+a thread of the lowest priority, with a pause twice as long as each log took. Turned off, it stops before the next log.
+A server that never had it on writes nothing for it.

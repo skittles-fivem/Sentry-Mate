@@ -2831,3 +2831,103 @@ fn an_old_park_or_charge_holds_against_a_newer_speed_of_one_mph() {
         }
     });
 }
+
+/// The trip from `x` to `y` as Tesla's stream (a record a second) and `vehicle_data` (every 5 s, which alone says
+/// more than a record) give it.
+fn streamed(x: u64, y: u64, trip: Trip) -> Vec<Sample> {
+    let of = |(s, r): (u64, Sample)| {
+        if s % 5 == 2 {
+            Sample { charging: Some(false), ..r }
+        } else {
+            Sample { inside_temp_c: None, outside_temp_c: None, ..r }
+        }
+    };
+    (x..y).zip(api_readings(x, y, 1, trip)).map(of).collect()
+}
+
+/// Records of Tesla's stream an older server stored as values of other things (each possible by itself): after the
+/// update they are left out, the drive they were in and the car's Now are made again, and the stored samples stay.
+#[test]
+fn stored_records_laid_out_otherwise_are_left_out_after_an_update() {
+    rt().block_on(async {
+        let k = kit();
+        let trip = Trip { a: 600, b: 1800 };
+        // around the drive's end, and the last seconds of all
+        let moved = |s: u64| s % 5 != 2 && ((1795..1815).contains(&s) || s >= 2393);
+        let at = |x: &Sample| (x.t_ms - T0) / 1000;
+        let good = streamed(0, 2400, trip);
+        let without: Vec<Sample> = good.iter().filter(|x| !moved(at(x))).cloned().collect();
+        let hurt: Vec<Sample> = good
+            .into_iter()
+            .map(|x| {
+                if moved(at(&x)) {
+                    Sample { soc: Some(7.0), lat: Some(71.0), lon: Some(LAT), range_km: Some(20.0), ..x }
+                } else {
+                    x
+                }
+            })
+            .collect();
+        let (a, b) = (api_car(&k), api_car(&k));
+        k.engine.api_points(a, without, vec![online(0, 2400)]);
+        k.engine.api_points(b, hurt, vec![online(0, 2400)]);
+        k.engine.idle().await;
+        let rows = |k: &Kit, car: u32| {
+            let of = |d: &query::drives::DriveView| {
+                let ends = (d.start_soc_pct, d.end_soc_pct, d.start_range_km, d.end_range_km);
+                (d.start_ms, d.end_ms, d.distance_km, d.speed_max_kph, ends)
+            };
+            drives(k, car).iter().map(of).collect::<Vec<_>>()
+        };
+        let now = |k: &Kit, car: u32| {
+            let s = k.db.entry(car).unwrap().unwrap().summary.now.expect("a stored Now").sample;
+            (s.soc, s.lat, s.range_km)
+        };
+        let raw = |k: &Kit| k.db.read_points::<Sample>(b, model::Stream::TeslaApi, 0, u64::MAX).unwrap();
+        assert_ne!(rows(&k, b), rows(&k, a), "the drive ends at 7 %");
+        assert_eq!(now(&k, b), (Some(7.0), Some(71.0), Some(20.0)));
+        let stored = raw(&k);
+
+        // the update: the cars not looked at yet
+        for car in [a, b] {
+            k.db.kv().delete("engine", &format!("car/{car}/stream_checked")).unwrap();
+        }
+        let k = restarted(k);
+        k.engine.idle().await;
+        assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+        assert_eq!(rows(&k, b), rows(&k, a), "as if the bad records had never come");
+        assert_eq!(now(&k, b), (Some(70.0), Some(LAT), Some(200.0)));
+        assert_eq!(raw(&k), stored, "the stored samples stay as they came");
+        assert!(k.db.kv().get("engine", &format!("car/{a}/stream_out")).unwrap().is_none(), "none of a real drive");
+
+        // a whole rebuild of the car leaves them out too
+        k.engine.rebuild(engine::Scope::car(b)).unwrap();
+        k.engine.idle().await;
+        assert_eq!(rows(&k, b), rows(&k, a));
+    });
+}
+
+/// Values no car can have are taken out of any API input's sample before it is the car's Now or its history.
+#[test]
+fn a_sample_with_values_no_car_has_gives_only_its_others() {
+    rt().block_on(async {
+        let k = kit();
+        let car = api_car(&k);
+        let t = wall_ms() / 1000 * 1000 - 60_000;
+        let first = Sample { t_ms: t, ..api_readings(0, 1, 1, Trip { a: 10, b: 20 }).remove(0) };
+        k.engine.api_points(car, vec![first.clone()], Vec::new());
+        let odd = Sample {
+            t_ms: t + 5_000,
+            soc: Some(104.0),
+            range_km: Some(-20.0),
+            lat: Some(91.0),
+            odometer_km: Some(12_345.5),
+            ..first
+        };
+        k.engine.api_points(car, vec![odd], Vec::new());
+        k.engine.idle().await;
+        let s = k.db.entry(car).unwrap().unwrap().summary.now.expect("a stored Now").sample;
+        assert_eq!((s.soc, s.range_km, s.lat, s.odometer_km), (Some(70.0), Some(200.0), Some(LAT), Some(12_345.5)));
+        let stored = k.db.read_points::<Sample>(car, model::Stream::TeslaApi, t + 5_000, t + 6_000).unwrap();
+        assert_eq!((stored[0].soc, stored[0].range_km, stored[0].lat, stored[0].lon), (None, None, None, None));
+    });
+}

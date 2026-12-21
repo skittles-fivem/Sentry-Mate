@@ -9,7 +9,7 @@
 import * as state from '../shared/state.js';
 import { h, replace, cssVar, steady, cover } from '../shared/dom.js';
 import { format, formatMoney, convert, unitLabel, getUnits, rangeSeries, rangeFromWord } from '../shared/units.js';
-import { formatTime, formatDate, formatDuration, formatDateRange, zoneName, dayKey, addDays, dayRange, startOf, DAY } from '../shared/time.js';
+import { formatTime, formatDate, formatDuration, formatDateRange, zoneName, dayKey, addDays, dayRange, startOf, DAY, shapeTimes } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { trackBounds } from '../shared/tracks.js';
@@ -291,7 +291,7 @@ export async function mount(ctx) {
     [timeColumn('Time', 't', tz), column('State', 'state'), column('Battery', 'soc', 'percent'), column(seriesRangeLabel, 'range', 'range'), ...(wantIdeal ? [column('Range from', 'rangeFrom')] : []), column('Elevation', 'elev', 'length')]);
   const chartsPanel = h('section', { class: 'panel trip-charts', 'aria-label': 'Battery and elevation', cover: 'trip.control.zoom' },
     h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('battery'), 'Battery and elevation'),
-      h('span', { class: 'row', title: series ? srcText(series) || null : null }, steady(chartTime, (series?.t_ms || []).map((v) => `${formatDate(v, tz, { year: false })}, ${formatTime(v, tz)}`)), h('span', { class: 'faint' }, 'Drag across a chart to make that span the trip'), csvButton({ onClick: seriesCsv }))),
+      h('span', { class: 'row', title: series ? srcText(series) || null : null }, steady(chartTime, shapeTimes(series?.t_ms || [], tz).map((i) => series.t_ms[i]).map((v) => `${formatDate(v, tz, { year: false })}, ${formatTime(v, tz)}`)), h('span', { class: 'faint' }, 'Drag across a chart to make that span the trip'), csvButton({ onClick: seriesCsv }))),
     h('div', { class: 'chart-block', dataset: { series: 'batt' }, cover: ['trip.chart.battery.soc', 'trip.chart.battery.range'] },
       h('div', { class: 'chart-label' }, h('span', { class: 'name' }, 'Battery', h('span', { class: 'chart-unit' }, ' · % and ', unitLabel('range'))),
         h('span', { class: 'key' }, h('i', { vars: { '--c': 'var(--c-soc)' } }), 'Battery %'),

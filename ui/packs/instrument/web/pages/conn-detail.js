@@ -367,12 +367,20 @@ function feedView(ctx, id, kind, signal) {
 /* ---------------------------------------------------------------------- a CAN Bridge: the car's logs */
 
 const RESULT_WORDS = { verified: ['Verified', 'live'], failed: ['Failed', 'danger'], unsigned: ['Unsigned', 'warm'], could_not_sign: ['Could not sign', 'warm'], waiting: ['Waiting', 'plain'] };
+// an old log cut down to the messages Sentry Mate can identify: its check and its size are the original's
+const trimmedTag = (r) => {
+  const t = tag('Trimmed', 'plain');
+  t.title = `Trimmed ${dateTime(r.trimmed.ms, LOCAL)}: ${n0(r.trimmed.frames_after)} of ${n0(r.trimmed.frames_before)} frames kept, the messages Sentry Mate can identify. The check is of the original; what is left is not the signed original.`;
+  return t;
+};
 const seqOf = (name) => { const m = /_(\d+)\.log\.xz$/.exec(name || ''); return m ? m[1] : null; };
 
 function dlLinks(ctx, car, r) {
   const base = `cars/${enc(car)}/logs/files/${enc(r.name)}`;
   const a = (as, text, title) => h('a', { class: 'cd-dl', href: ctx.api.url(base, as === 'log' ? {} : { as }), download: '', rel: 'nofollow', title }, text);
-  return h('span', { class: 'cd-dls' }, a('log', '.log.xz', 'The log exactly as uploaded'), a('candump', 'candump', 'Its frames as candump text'), a('sidecar', '.json', 'Its sidecar'));
+  // (a trimmed log is never offered as the original)
+  const cut = r.trimmed ? 'Trimmed: not the signed original' : null;
+  return h('span', { class: 'cd-dls' }, a('log', '.log.xz', cut || 'The log exactly as uploaded'), a('candump', 'candump', cut ? `${cut}. What is left of its frames as candump text` : 'Its frames as candump text'), a('sidecar', '.json', cut ? 'The sidecar of the original' : 'Its sidecar'));
 }
 
 function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
@@ -384,7 +392,7 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
   // the line over everything: how many, how big, kept as recorded
   // the sentence is there from the start, the count joins it when read: the panel keeps its height as it loads
   const headCount = h('span', { class: 'cd-lede-n' }, '\u00a0');
-  const headLine = h('p', { class: 'cd-lede' }, headCount, 'Kept exactly as recorded: a log is checked (its signature, hash and chain) and never changed; a download is the file as the CAN Bridge sent it. There is no Pull now here: the CAN Bridge sends its stream live, so the car\'s Now page is already as fresh as it gets.');
+  const headLine = h('p', { class: 'cd-lede' }, headCount, 'Kept exactly as recorded: a log is checked (its signature, hash and chain) and never changed, unless old logs are trimmed (Settings: Server and access, Storage); a download is the file as the CAN Bridge sent it, or named trimmed. There is no Pull now here: the CAN Bridge sends its stream live, so the car\'s Now page is already as fresh as it gets.');
   const figs = h('div', { class: 'cd-figs', role: 'list' });
   const fig = (label, tone) => { const v = h('span', { class: 'cd-fig-v' }); const s = h('span', { class: 'cd-fig-s' }); figs.append(h('div', { class: ['cd-fig', tone && `cd-fig--${tone}`], role: 'listitem' }, h('span', { class: 'cd-fig-k' }, label), v, s)); return { v, s }; };
   const fV = fig('Verified', 'live'), fF = fig('Failed', 'danger'), fU = fig('Unsigned', 'warm'), fW = fig('Waiting');
@@ -457,9 +465,9 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
   const columns = [
     { key: 'start', label: 'Started', render: (r) => cell(atShort(r.start_ms), seqOf(r.name) ? `#${seqOf(r.name)}` : null), csv: (r) => r.start_ms },
     { key: 'car', label: 'Car', cls: 'cd-key-cell', render: (r) => cell(carName, r.key, 'cd-mono-sub'), csv: (r) => r.key },
-    { key: 'check', label: 'Check', render: (r) => { const [w, tone] = RESULT_WORDS[r.result] || [words(r.result), 'plain']; return h('span', { class: 'cell-text' }, h('span', { class: 'main' }, tag(w, tone)), h('span', { class: 'sub', title: r.reason || '' }, r.reason || (r.unsigned_kind ? words(r.unsigned_kind) : r.result === 'verified' ? 'Signature, hash and chain good' : DASH))); }, csv: (r) => r.result },
+    { key: 'check', label: 'Check', render: (r) => { const [w, tone] = RESULT_WORDS[r.result] || [words(r.result), 'plain']; return h('span', { class: 'cell-text' }, h('span', { class: 'main' }, tag(w, tone), r.trimmed ? [' ', trimmedTag(r)] : null), h('span', { class: 'sub', title: r.reason || '' }, r.reason || (r.unsigned_kind ? words(r.unsigned_kind) : r.result === 'verified' ? 'Signature, hash and chain good' : DASH))); }, csv: (r) => r.result },
     { key: 'used', label: 'Used', render: (r) => cell(r.used ? (r.override_use ? 'Yes, on an admin’s word' : 'Yes') : 'No', r.decoded === 'decoded' ? `${n0(r.samples)} samples` : r.decoded === 'left_out' ? 'Left out' : 'Not worked on yet'), csv: (r) => r.used },
-    { key: 'size', label: 'Size', num: true, render: (r) => cell(r.size_bytes != null ? format(r.size_bytes, 'bytes') : DASH), csv: (r) => r.size_bytes },
+    { key: 'size', label: 'Size', num: true, render: (r) => cell(r.size_bytes != null ? format(r.size_bytes, 'bytes') : DASH, r.trimmed ? `now ${format(r.trimmed.bytes, 'bytes')}` : null), csv: (r) => r.size_bytes },
     { key: 'format', label: 'Format', render: (r) => cell(r.format ? cap(r.format) : DASH, [r.closed_because ? `closed: ${r.closed_because}` : null, r.app_version ? `app ${r.app_version}` : null].filter(Boolean).join(' · ') || null), csv: (r) => r.format },
     { key: 'arrived', label: 'Arrived', render: (r) => cell(atShort(r.arrived_ms), r.decoded_ms ? `worked on ${rel(r.decoded_ms, ctx.api.now())}` : null), csv: (r) => r.arrived_ms },
     { key: 'dl', label: 'Download', render: (r) => dlLinks(ctx, car, r), csv: false },
@@ -585,7 +593,7 @@ function windowTool(ctx, car, keysOf, keyNow) {
       el.tabIndex = why ? -1 : 0;
     }
     msg.classList.toggle('warn', !!why);
-    msg.textContent = why || `From ${at(a)} to ${at(b)} ${tzName(LOCAL)}: every frame the key recorded, every CAN id; ids the car’s DBC does not know are marked UNKNOWN. Or the decoded signals, a row each time a value changes. Each download is in the audit log.`;
+    msg.textContent = why || `From ${at(a)} to ${at(b)} ${tzName(LOCAL)}: every frame the stored logs hold, every CAN id (of a trimmed log only the messages Sentry Mate can identify); ids the car’s DBC does not know are marked UNKNOWN. Or the decoded signals, a row each time a value changes. Each download is in the audit log.`;
   }
   const block = (e) => { if (e.currentTarget.getAttribute('aria-disabled') === 'true') e.preventDefault(); };
   raw.addEventListener('click', block); sig.addEventListener('click', block);

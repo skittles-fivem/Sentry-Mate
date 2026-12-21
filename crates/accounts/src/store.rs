@@ -16,7 +16,7 @@
 //! more than one lock per account.
 
 use crate::error::{Error, Result, corrupt};
-use crate::journal::Journal;
+use crate::journal::{self, Journal};
 use crate::role::{CarAccess, Role};
 use crate::{AccountId, AccountView};
 use model::CarId;
@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use vault::Vault;
+use vault::records::Condition;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// What the index keeps of an account.
@@ -58,6 +59,16 @@ impl Summary {
             password_needed: self.password_needed,
         }
     }
+
+    /// The same account, with what its own files say of it.
+    fn as_its_files_say(&self, l: &Loaded) -> Summary {
+        Summary {
+            two_step: l.secrets.totp.is_some(),
+            cars: l.cars.count().map(|n| n as u64),
+            password_needed: l.secrets.password.is_empty(),
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -73,6 +84,164 @@ enum IndexEvent {
     },
 }
 
+/// The index journal's label.
+const INDEX: &str = "accounts/index";
+
+/// The index's lines, taken in one after the other.
+struct Replay {
+    by_id: HashMap<AccountId, Summary>,
+    next_id: AccountId,
+}
+
+impl Replay {
+    fn new() -> Replay {
+        Replay { by_id: HashMap::new(), next_id: 1 }
+    }
+
+    fn take(&mut self, line: &[u8]) {
+        match serde_json::from_slice(line) {
+            Ok(IndexEvent::Put(s)) => {
+                self.next_id = self.next_id.max(s.id + 1);
+                self.by_id.insert(s.id, s);
+            }
+            Ok(IndexEvent::Remove { id }) => {
+                self.by_id.remove(&id);
+            }
+            Ok(IndexEvent::Next { id }) => self.next_id = self.next_id.max(id),
+            // the cut end of an interrupted append
+            Err(_) => {}
+        }
+    }
+}
+
+/// The bytes an index line takes in the journal.
+fn line_len(e: &IndexEvent) -> Result<u64> {
+    Ok(serde_json::to_vec(e).map_err(corrupt)?.len() as u64 + 1)
+}
+
+/// An index whose end was cut off ([`mend_index`]).
+pub(crate) struct Mended {
+    /// The account as the lost line had it, known from the account's own files: to be written again. `None`: the line
+    /// was one cut short, and what it was to say is not known.
+    pub account: Option<Summary>,
+    /// Where a copy of the damaged index is kept.
+    pub kept: PathBuf,
+}
+
+/// Looks at the index before it is opened. One that reads is left alone. One whose last record does not read is cut
+/// before it only when the account files prove what it said, and that is then to be written again: an account's file is
+/// written before its index line (two-step sign-in, its cars, a password it needed), so a lost line of those is one
+/// account whose files say something else than the index does, and a line that says so is exactly as long as what was
+/// lost (each start sets the index right by the files, [`follow_the_files`], so an older difference is not taken for
+/// it). A last record cut short is a change that was never said to be done: it is cut off, a copy kept and told, while
+/// each account in the index has its file and each file its account. Anything else (an account added or removed, a role,
+/// a design, damage in the middle, an index that is gone or holds nobody while there are account files) can't be known
+/// and is an error: the server must not start on a guess, nor think that nobody has an account yet.
+///
+/// `first_setup_cut`: whether everything else shows that nobody ever had an account, asked when the one file there is
+/// is that of the first account (a crash between writing it and its index line).
+pub(crate) fn mend_index(
+    vault: &Vault,
+    files: &Files,
+    path: &Path,
+    now: u64,
+    first_setup_cut: impl FnOnce() -> bool,
+) -> Result<Option<Mended>> {
+    let mut good = Replay::new();
+    let (found, torn) = journal::examine(vault, path, INDEX, |l| good.take(l))?;
+    let refused = |what: &str| {
+        corrupt(format!(
+            "{}, the list of accounts, {what}. The server does not start without all of it: an account, a role or a \
+             limit could be lost without a word. Nothing was changed. Stop Sentry Mate, put the whole accounts folder \
+             back from a backup and start it again; do not delete the file (docs/install.md, \"The list of accounts or \
+             of signed-in devices is damaged\")",
+            path.display()
+        ))
+    };
+    let cut = |end: u64| {
+        journal::cut_tail(path, end, now).map_err(|e| {
+            corrupt(format!(
+                "{}, the list of accounts, is damaged at its end, and no copy of it could be kept before mending it \
+                 ({e}). Make room on the disk and start Sentry Mate again",
+                path.display()
+            ))
+        })
+    };
+    let (end, lost) = match found {
+        Condition::Whole | Condition::Empty | Condition::Short { .. } if good.by_id.is_empty() => {
+            let ids = files.ids()?;
+            if ids.is_empty() || (ids == [1] && first_setup_cut()) {
+                return Ok(None);
+            }
+            return Err(refused("is missing or empty, though there are accounts"));
+        }
+        Condition::Whole | Condition::Empty => return Ok(None),
+        // (too short for a whole line with a damaged length: an append that never ended, cut off as it is opened)
+        Condition::Short { room, .. } if room < line_len(&IndexEvent::Remove { id: 1 })? => return Ok(None),
+        Condition::Short { .. } if !same_accounts(files, &good)? => {
+            return Err(refused("is damaged at its end, and does not hold the same accounts as there are files of"));
+        }
+        Condition::Short { end, .. } => return Ok(Some(Mended { account: None, kept: cut(end)? })),
+        Condition::Header => return Err(refused("is damaged at its start")),
+        Condition::Middle => return Err(refused("is damaged in the middle, which a power cut does not do")),
+        Condition::Tail { end, plain, .. } => (end, plain),
+    };
+    let proven = match lost {
+        Some(lost) => proven_line(files, &good, lost, torn)?,
+        None => None,
+    };
+    let Some(account) = proven else {
+        return Err(refused("is damaged at its end, and the account files do not prove what the damaged part said"));
+    };
+    Ok(Some(Mended { account: Some(account), kept: cut(end)? }))
+}
+
+/// Whether the index has the accounts that have a file, and no other.
+fn same_accounts(files: &Files, index: &Replay) -> Result<bool> {
+    let ids = files.ids()?;
+    Ok(ids.len() == index.by_id.len() && ids.iter().all(|id| index.by_id.contains_key(id)))
+}
+
+/// The account a lost index line of `lost` bytes was about, as its files have it ([`mend_index`]). `torn`: a cut line
+/// comes before it, so it started with a newline.
+fn proven_line(files: &Files, good: &Replay, lost: u64, torn: bool) -> Result<Option<Summary>> {
+    if !same_accounts(files, good)? {
+        return Ok(None);
+    }
+    let mut changed = None;
+    for s in good.by_id.values() {
+        let l = match files.load(s.id) {
+            Ok(Some(l)) => l,
+            Ok(None) => return Ok(None),
+            Err(e) if e.is_damage() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let now = s.as_its_files_say(&l);
+        if now != *s && changed.replace(now).is_some() {
+            return Ok(None);
+        }
+    }
+    let Some(s) = changed else { return Ok(None) };
+    let line = line_len(&IndexEvent::Put(s.clone()))?;
+    Ok((lost == line + u64::from(torn)).then_some(s))
+}
+
+/// Sets the index right by the accounts' own files, which are written first: a crash or a failed write in between leaves
+/// them apart, and [`mend_index`] takes a difference for the line that was lost. An account whose files can't be read is
+/// left as it is.
+pub(crate) fn follow_the_files(index: &mut Index, files: &Files, vault: &Vault) -> Result<()> {
+    let mut all: Vec<Summary> = index.by_id.values().cloned().collect();
+    all.sort_by_key(|s| s.id);
+    for s in all {
+        let Ok(Some(l)) = files.load(s.id) else { continue };
+        let now = s.as_its_files_say(&l);
+        if now != s {
+            index.put(vault, now)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct Index {
     pub by_id: HashMap<AccountId, Summary>,
     pub by_key: BTreeMap<String, AccountId>,
@@ -83,19 +252,9 @@ pub(crate) struct Index {
 
 impl Index {
     pub(crate) fn open(vault: &Vault, path: &Path) -> Result<Index> {
-        let (mut by_id, mut next_id) = (HashMap::<AccountId, Summary>::new(), 1);
-        let journal = Journal::open(vault, path, "accounts/index", |line| match serde_json::from_slice(line) {
-            Ok(IndexEvent::Put(s)) => {
-                next_id = next_id.max(s.id + 1);
-                by_id.insert(s.id, s);
-            }
-            Ok(IndexEvent::Remove { id }) => {
-                by_id.remove(&id);
-            }
-            Ok(IndexEvent::Next { id }) => next_id = next_id.max(id),
-            // the cut end of an interrupted append
-            Err(_) => {}
-        })?;
+        let mut all = Replay::new();
+        let journal = Journal::open(vault, path, INDEX, |line| all.take(line))?;
+        let Replay { by_id, next_id } = all;
         let by_key = by_id.values().map(|s| (s.key.clone(), s.id)).collect();
         let admins = by_id.values().filter(|s| s.role == Role::Admin).count();
         Ok(Index { by_id, by_key, admins, next_id, journal })
@@ -237,6 +396,18 @@ impl Files {
 
     fn cars_path(&self, id: AccountId) -> PathBuf {
         self.dir.join(format!("cars-{id}.sealed"))
+    }
+
+    /// The accounts that have a file here.
+    fn ids(&self) -> Result<Vec<AccountId>> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(&self.dir)? {
+            let name = e?.file_name();
+            let id: Option<AccountId> =
+                name.to_str().and_then(|n| n.strip_prefix("account-")?.strip_suffix(".sealed")?.parse().ok());
+            out.extend(id);
+        }
+        Ok(out)
     }
 
     /// The account's files, or `None` if it has none (removed, or never was).

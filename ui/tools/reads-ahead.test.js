@@ -6,7 +6,8 @@
 // Integrations' Stream Deck link with its first reads. A page's module and style sheet are asked for while its car is
 // held back (Back, Forward) or, on the first page of a browser with no note that it was signed in, while the session
 // is; Charges asks for the chart library as it mounts. A browser that was signed in at its last page also has its session's reads under way
-// from boot.js, each sent once.
+// from boot.js, each sent once; so has one that lost the note but whose page the server marks as a session's
+// (Server-Timing). A drive's series and route are asked for beside the drive, and the map library once the page is ready.
 // Run: node --test ui/tools/reads-ahead.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -207,6 +208,85 @@ test('a page opened without a warmed link asks for its first reads side by side,
       letGo();
       await readyAs(page, 'charges');
       await context.close();
+    });
+
+    await t.test('a drive’s series and route are asked for beside the drive, the map library once the page is ready', async () => {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+      const page = await context.newPage();
+      const list = await (await page.request.get(`${server.origin}/api/v1/cars/c1/drives?limit=50`)).json();
+      const drive = list.items.find((x) => x.end_ms != null).id;
+      const errors = [], got = filesOf(page), asked = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      page.on('request', (r) => { const u = new URL(r.url()); if (u.pathname.startsWith('/api/v1/cars/c1/')) asked.push(u.pathname.slice(16) + u.search); });
+      // (when the library is asked for: whether the page was ready then)
+      let readyThen = null;
+      await page.route((u) => u.pathname.endsWith('/maplibre-gl.mjs'), async (route) => {
+        readyThen ??= await page.evaluate(() => document.documentElement.dataset.ready ?? 'not ready');
+        await route.continue();
+      });
+      const letGo = await hold(page, `/api/v1/cars/c1/drives/${drive}`);
+      await page.goto(`${server.origin}/cars/c1/drives/${drive}`, { waitUntil: 'commit' });
+      await waitFor(page, got, ['/vendor/maplibre-gl/maplibre-gl.css', '/vendor/uplot/uPlot.iife.min.js']);
+      const until = Date.now() + 15000;
+      const want = ['series', `drives/${drive}/track`];
+      const missing = () => want.filter((p) => !asked.some((u) => u.split('?')[0] === p));
+      while (missing().length && Date.now() < until) await page.waitForTimeout(50);
+      assert.deepEqual(missing(), [], 'asked for while the drive is held back');
+      assert.ok(!got.some((p) => p.endsWith('/maplibre-gl.mjs')), 'the library waits');
+      letGo();
+      await readyAs(page, 'drive');
+      const till = Date.now() + 15000;
+      while (readyThen === null && Date.now() < till) await page.waitForTimeout(50);
+      assert.equal(readyThen, 'drive');
+      assert.deepEqual(twice(asked.filter((u) => want.includes(u.split('?')[0]))), [], 'no address twice');
+      assert.deepEqual(errors, []);
+      await context.close();
+    });
+
+    await t.test('MQTT publishing opened before its preview is in shows what is published once it is', async () => {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      const letGo = await hold(page, '/api/v1/settings/mqtt/preview');
+      await page.goto(`${server.origin}/settings/integrations`);
+      await readyAs(page, 'settings-integrations'); // (the Overview does not wait for it)
+      await page.locator('#si-overview .co-row[href$="conn=mqtt"]').click();
+      await page.locator('#si-conn #si-ha').waitFor({ state: 'attached' });
+      letGo();
+      for (const part of ['#si-topics .si-tree', '#si-values .si-values > *', '#si-ha-setup > *', '#si-entities .si-ents > *']) {
+        await page.locator(`#si-conn ${part}`).first().waitFor({ state: 'attached', timeout: 15000 });
+      }
+      // opened again: the same parts, drawn once
+      await page.locator('#si-conn .cd-back').click();
+      await page.locator('#si-overview .co-row[href$="conn=mqtt"]').click();
+      await page.locator('#si-conn #si-topics .si-tree').waitFor({ state: 'attached' });
+      assert.equal(await page.locator('#si-topics .si-tree').count(), 1);
+      assert.deepEqual(errors, []);
+      await context.close();
+    });
+
+    await t.test('a browser with a session but no note of it sends its first reads when the server says so', async () => {
+      for (const says of [true, false]) {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+        const page = await context.newPage();
+        const asked = [];
+        page.on('request', (r) => { const p = new URL(r.url()).pathname; if (p.startsWith('/api/v1/')) asked.push(p.slice(8)); });
+        await page.route((u) => u.pathname === '/cars/c1/drives', async (route) => {
+          if (!route.request().isNavigationRequest()) { await route.continue(); return; }
+          const res = await route.fetch();
+          await route.fulfill({ response: res, headers: { ...res.headers(), ...(says ? { 'server-timing': 'signed-in' } : {}) } });
+        });
+        const letGo = await hold(page, '/core/app.js');
+        await page.goto(`${server.origin}/cars/c1/drives`, { waitUntil: 'commit' });
+        const first = ['cars/c1', 'maps/config', 'me', 'me/preferences', 'notices', 'setup'];
+        const until = Date.now() + (says ? 15000 : 1500);
+        while (asked.length < first.length && Date.now() < until) await page.waitForTimeout(50);
+        assert.deepEqual([...asked].sort(), says ? first : [], says ? 'before the modules are in' : 'no note and no word of the server: nothing');
+        letGo();
+        await readyAs(page, 'drives');
+        await context.close();
+      }
     });
 
     await t.test('the reads boot.js sends are the ones the page takes', async () => {

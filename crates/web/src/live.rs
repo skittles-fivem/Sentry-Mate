@@ -205,9 +205,9 @@ fn next(t0: u64, t1: u64, gap: u64) -> u64 {
 
 fn job(kind: &'static str, id: &str, status: Value) -> (Topic, Out) {
     let data = json!({ "kind": kind, "id": id, "status": status });
-    // (the invoices' fetching counts every car's sessions: for admins who see every car only; the connections
-    // overview goes to an admin of some cars filtered, `overview::shown_for`, by the stream)
-    (Topic::Job(kind, id.to_string()), ("job", None, true, kind == "invoices", data))
+    // (the invoices' fetching counts every car's sessions, the trimming every car's logs: for admins who see every car
+    // only; the connections overview goes to an admin of some cars filtered, `overview::shown_for`, by the stream)
+    (Topic::Job(kind, id.to_string()), ("job", None, true, matches!(kind, "invoices" | "can_trim"), data))
 }
 
 /// The jobs as their status endpoints give them.
@@ -218,6 +218,7 @@ fn jobs(app: &AppState, e: &Arc<Engine>) -> Vec<(Topic, Out)> {
         out.push(job("full_rebuild", "", status));
     }
     out.push(job("compaction", "", serde_json::to_value(e.compaction()).unwrap_or(Value::Null)));
+    out.push(job("can_trim", "", serde_json::to_value(e.can_trim()).unwrap_or(Value::Null)));
     if let Some(x) = crate::moving::export_now(app) {
         let id = x["id"].as_str().unwrap_or_default().to_string();
         out.push(job("export", &id, x));

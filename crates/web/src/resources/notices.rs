@@ -88,6 +88,7 @@ async fn list(State(app): State<AppState>, v: crate::Viewer, q: crate::Params) -
                 out.extend(super::wall_connector::notices(app));
                 out.extend(super::mqtt_broker::notices(app));
                 out.extend(crate::packs::notices(app));
+                out.extend(kept_notices(app));
             }
             if v.is_admin() {
                 out.extend(super::stream_deck::notices(app, &v));
@@ -172,6 +173,59 @@ pub fn move_notices(data: &Path, vault: &vault::Vault, now_ms: u64, paused: bool
         fix_link: link,
         detail: Some(json!({ "expires_ms": c.expires_ms })),
     }]
+}
+
+/// What a power cut or a disk fault damaged of the accounts and the audit log, kept as it was: a damaged list of
+/// signed-in devices or of accounts (`accounts_damaged`) and damaged parts of the audit log (`audit_damaged`), each
+/// while the file is there.
+fn kept_notices(app: &AppState) -> Vec<Notice> {
+    let mut out = Vec::new();
+    let kept = app.accounts.kept_aside().unwrap_or_else(|e| {
+        tracing::warn!("the accounts folder could not be looked at for damaged files: {e}");
+        Vec::new()
+    });
+    if let Some(last) = kept.last() {
+        let files: Vec<&str> = kept.iter().map(|k| k.file.as_str()).collect();
+        let what = if last.file.starts_with("accounts/sessions") {
+            "The list of signed-in devices was damaged, so some devices, or all of them, had to sign in again."
+        } else {
+            "The end of the list of accounts was damaged or cut short. What the account files prove was written again. \
+             If an account was changed just before, look at its role and its cars."
+        };
+        out.push(Notice {
+            code: "accounts_damaged",
+            level: "warning",
+            message: format!(
+                "{what} A power cut or a failing disk can do this. The damaged file is kept in the data folder: {}. \
+                 Delete it once you no longer need it, and this notice goes.",
+                files.join(", ")
+            ),
+            since_ms: Some(last.at_ms),
+            fix_link: None,
+            detail: Some(json!({ "files": kept })),
+        });
+    }
+    let parts = app.accounts.audit().damaged().unwrap_or_else(|e| {
+        tracing::warn!("a file of the audit log could not be looked at for damage: {e}");
+        Vec::new()
+    });
+    if !parts.is_empty() {
+        let said: Vec<String> = parts.iter().map(|p| format!("{} ({})", p.file, p.why)).collect();
+        out.push(Notice {
+            code: "audit_damaged",
+            level: "error",
+            message: format!(
+                "The audit log does not read whole: {}. The entries that read are still listed, nothing was deleted, \
+                 and new entries go to a new file. A power cut can damage the end of a file; damage before its end is \
+                 a failing disk, or someone changed the file.",
+                said.join(", ")
+            ),
+            since_ms: parts.iter().filter_map(|p| p.since_ms).max(),
+            fix_link: None,
+            detail: Some(json!({ "files": parts })),
+        });
+    }
+    out
 }
 
 /// A plain export's restore is said this long after it.

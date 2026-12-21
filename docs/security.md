@@ -109,6 +109,14 @@
   a key that signed some of the car key's logs can be trusted. Deleted, swapped or reordered logs show in the
   chain. A log without a signature from a paired car is not used either, unless an admin says so for that log,
   their password asked again, never for a badly signed one ([Pairing and the owner's word](#pairing-and-the-owners-word)).
+- **A trimmed log is never called the signed original.** With *trimming old CAN logs* on (off by default; Settings →
+  Server and access, an admin who sees every car, their password asked again), a verified log over 30 days old (or the
+  days set there) loses the messages Sentry Mate can't identify, for good. The result of its check, the SHA-256 and
+  length it was signed with, its sidecar and its place in the chain are kept, so nothing calls it damaged, missing or
+  forged later, and the same log sent again is "here already". But its signature can't be checked against what is
+  left: the list of logs, every download (`….trimmed.log.xz`, and the first line of its text) and `log export` say that
+  it was trimmed. Only the server itself marks a log so: the note is written inside the sealed file, and an upload
+  that starts like one is refused (`422 bad_log`).
 - **Encryption at rest, in Rust.** One random data key seals the contents of everything stored (logs, sidecars,
   uploads still arriving, trust records, tokens, the TLS key) with XChaCha20-Poly1305, in 64 KiB chunks, each file
   with its own key (HKDF-SHA256) and its path bound in, so a file that is changed, cut short, or moved under another
@@ -655,7 +663,8 @@ keeps it safe:
 
 ## When a log fails its check
 
-Every log is kept as uploaded, whatever its check says. Each gets one of these results:
+Every log is kept as uploaded, whatever its check says, unless you turn on trimming old CAN logs, and then only
+verified logs over 30 days old are trimmed: one that failed, isn't signed or waits stays whole. Each gets one of these results:
 
 | Result | When |
 |---|---|

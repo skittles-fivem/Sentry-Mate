@@ -50,8 +50,8 @@ LIVE_TYRE_KEYS = ("tyres_kpa", "tyres_c")
 LIVE_CHARGE_KEYS = ("status", "plugged", "kind", "power_kw", "volts_v", "amps_a", "phases", "pilot_a", "limit_source",
                     "limit_pct")
 # the flags the car sends (not battery_health_test, reduced_range); `doors` is { fl, fr, rl, rr }
-LIVE_FLAG_KEYS = ("sentry", "sentry_event_guess", "service_mode", "user_present", "keep_climate", "climate",
-                  "battery_preconditioning", "keep_warm", "accessory_power", "power_state", "parking_brake",
+LIVE_FLAG_KEYS = ("sentry", "sentry_event_guess", "service_mode", "service_mode_plus", "user_present", "keep_climate",
+                  "climate", "battery_preconditioning", "keep_warm", "accessory_power", "power_state", "parking_brake",
                   "tow_mode", "trailer", "lights", "turn_left", "turn_right", "trunk", "frunk", "charge_port_open", "display_on")
 DOORS = ("fl", "fr", "rl", "rr")
 

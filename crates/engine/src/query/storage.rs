@@ -62,10 +62,10 @@ fn classify(parts: &[&str]) -> Option<(String, &'static str, String)> {
         ["can", _, sub, ..] if *sub == ingest::store::UPLOADING && parts.len() > 3 => {
             c("logs.uploading", "logs", "Uploads still arriving")
         }
-        ["can", _, _] if name.ends_with(".log.xz") => c("logs.raw", "logs", "CAN logs as uploaded (signed originals)"),
+        ["can", _, _] if name.ends_with(".log.xz") => c("logs.raw", "logs", "CAN logs"),
         ["can", _, _] if name.ends_with(".log.xz.json") => c("logs.sidecars", "logs", "Their sidecars as uploaded"),
         ["can", _, sub, _] if *sub == ingest::store::PACKS && name.ends_with(".pack") => {
-            c("logs.packs", "logs", "CAN logs and sidecars as uploaded, packed by day")
+            c("logs.packs", "logs", "CAN logs and sidecars, packed by day")
         }
         ["can", ..] => c("logs.ledger", "logs", "Check results and counts of the logs"),
         ["db", "cars", _, "seg", series, _] => {

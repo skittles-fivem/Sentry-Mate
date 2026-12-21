@@ -575,6 +575,18 @@ impl Vault {
     pub fn records_read(&self, path: &Path, label: &str) -> Result<RecordsReader, Error> {
         RecordsReader::open(self, label, path)
     }
+
+    /// Looks at the growing sealed file at `path` before anything opens it to add to it: hands each record that opens,
+    /// up to the first that does not, to `each`, and says in what state the file is. Read only: never made, cut or
+    /// changed. The file is read into memory whole. A missing file is an error of kind `NotFound`.
+    pub fn examine_records(
+        &self,
+        path: &Path,
+        label: &str,
+        each: impl FnMut(&[u8]),
+    ) -> Result<records::Condition, Error> {
+        records::examine(self, label, path, each)
+    }
 }
 
 impl Drop for Vault {

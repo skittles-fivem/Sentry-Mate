@@ -74,12 +74,12 @@ initFrame();
 watchTables();
 markScrolling(); // data-scrolling: app.css pauses the endless pulses while the page scrolls
 startRouter();
-// (after the router: the first page's module and style sheet are asked for before these 155 KB)
-// every face of the pack's fonts, loading from the start: a weight first used deep in a page (a bold figure, a
+// (after the router: the first page's module and style sheet are asked for before these)
+// the faces of the pack's fonts, loading from the start: a weight first used deep in a page (a bold figure, a
 // mono value) is in before that page says it is ready, so text never re-flows under the reader when it swaps in
+// (but the light display face, which three pages draw with: the router loads it as one of them is opened)
 if (document.fonts?.load) {
-  for (const f of ['400 1em "SM Inter"', '500 1em "SM Inter"', '600 1em "SM Inter"', '300 1em "SM Inter Display"',
-    '500 1em "SM Inter Display"', '600 1em "SM Inter Display"', '400 1em "SM JetBrains Mono"']) document.fonts.load(f).catch(() => {});
+  for (const f of ['400 1em "SM Inter"', '500 1em "SM Inter"', '600 1em "SM Inter"', '500 1em "SM Inter Display"', '600 1em "SM Inter Display"', '400 1em "SM JetBrains Mono"']) document.fonts.load(f).catch(() => {});
 }
 
 // once the first page is ready (at most FIRST_PAGE_MS): the next load draws from what the service worker keeps.

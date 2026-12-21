@@ -11,7 +11,7 @@
 
 use crate::records::{self, CarMeta, DAY_MS};
 use crate::{Engine, Result, lock};
-use model::{CarId, HealthTest, Input, Sample, Stream};
+use model::{CarId, HealthTest, Input, Sample};
 use std::collections::BTreeMap;
 use timeline::health_test::{BLIP_LEAD_MS, Detector, Rules, might_start};
 
@@ -32,7 +32,6 @@ impl Engine {
     /// The live inputs' samples of `[from, to)` made one in the car's order, as a window's timeline is built from them
     /// (SMO's from the kept days): the Tesla API, TeslaFi and TeslaMate carry a test on while the CAN data is silent.
     fn fused_points(&self, car: CarId, from: u64, to: u64) -> Result<Vec<Sample>> {
-        let db = &self.inner.db;
         let fp = &self.inner.opts.fuse;
         let order = self.source_order(car);
         let mut by = Vec::new();
@@ -41,8 +40,7 @@ impl Engine {
             let (lo, hi) = (from.saturating_sub(m), to.saturating_add(m));
             let pts = match input {
                 Input::Smo => self.smo_points(car, lo, hi)?,
-                Input::TeslamateLocal => Engine::teslamate_points(db, car, lo, hi)?,
-                _ => db.read_points::<Sample>(car, Stream::from(input), lo, hi)?,
+                _ => self.input_points(car, input, lo, hi)?,
             };
             by.push((pts, input));
         }

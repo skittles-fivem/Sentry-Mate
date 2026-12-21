@@ -12,13 +12,15 @@
 // pages/settings-server-move.js) with Storage beside it: the space on disk by kind and what compaction saved
 // (GET /system/storage/detail), with "Compact now" (POST /system/storage/compact; a pass's progress follows
 // `job` events of kind compaction and `storage` events: live events, polling only while the live stream is
-// down), and the full rebuild of every car with its automatic run on a new server
+// down) and the trimming of old CAN logs (off by default; PATCH /settings can_trim with the password asked again,
+// its state from the detail and `job` events of kind can_trim), and the full rebuild of every car with its automatic run on a new server
 // version (pages/full-rebuild.js); every section is open (none folded), each kept dense. Explanations are behind an
 // "i" or a hover title. Changes are saved through the API with the object's version; a short note
 // confirms each one.
 
 import { h, replace, setVars } from '../shared/dom.js';
 import { compactionProgress, laterCompaction } from '../shared/compaction.js';
+import { TRIM_LABEL, TRIM_ABOUT, TRIM_MIN_DAYS, TRIM_DAYS_WRONG, trimLine, trimWhole, trimDays, trimRemovesMore, trimAsk } from '../shared/cantrim.js';
 import * as state from '../shared/state.js';
 import { shownZone, getAccountZone } from '../shared/time.js';
 import { format } from '../shared/units.js';
@@ -44,7 +46,7 @@ import { serverUpdates, RELEASE_OFF_TEXT } from '../shared/release.js';
 import { cover } from '../shared/dom.js';
 import { movePanel, showRecoveryKey, newRecoveryKey, markKeySaved, askPassword } from './settings-server-move.js';
 import { fullRebuild } from './full-rebuild.js';
-import { follow, jobOf } from '../shared/live.js';
+import { follow, jobOf, setText, setAttr } from '../shared/live.js';
 import { morphChildren } from '../core/morph.js';
 import { CC_SETTINGS, CC_OWN, CC_RISK, CC_PI, ccAccountPath, ccInUse } from '../shared/carcontrol.js';
 import { pageInfo } from '../core/pages.js';
@@ -124,7 +126,7 @@ export async function mount(ctx) {
   const admin = ctx.admin;
   const me = ctx.me || {};
   const query = ctx.query || {};
-  const S = { twoStep: null, policy: null, settings: null, network: null, notices: [], accounts: [], cars: [], sessions: [], trips: [], carCommands: null, controlUsed: false, storage: null, storageErr: null, about: null, release: null };
+  const S = { twoStep: null, policy: null, settings: null, network: null, notices: [], accounts: [], cars: [], sessions: [], trips: [], carCommands: null, controlUsed: false, storage: null, storageErr: null, trim: null, about: null, release: null };
 
   async function loadAccounts() { S.accounts = admin ? await ctx.api.list('accounts', { limit: 500 }).all({ max: 5000 }) : []; }
   async function loadSessions() { S.sessions = await ctx.api.list('me/sessions', { limit: 500 }).all({ max: 5000 }); }
@@ -962,7 +964,7 @@ export async function mount(ctx) {
   const storCsv = csvButton({ onClick: () => downloadCsv(csvFilename('sentry-mate', 'storage on disk'), S.storage?.categories || [], [
     { label: 'What', value: (c) => c.label }, { label: 'Kind', value: (c) => groupWord(c.group) }, { label: 'Key', value: (c) => c.key },
     { label: 'Files', value: (c) => c.files }, { label: 'Size (bytes)', value: (c) => c.bytes }, { label: 'On disk (bytes)', value: (c) => c.disk_bytes }]) });
-  const LOSSLESS = 'Compaction packs data that is no longer written, losslessly: every value stays readable exactly, and the logs\' signed originals are kept byte for byte.';
+  const LOSSLESS = 'Compaction packs data that is no longer written, losslessly: every value stays readable exactly, and the logs\' signed originals are kept byte for byte (unless you trim old logs).';
   const storTip = h('span', { class: 'st-tip', title: LOSSLESS, 'aria-label': LOSSLESS, role: 'img' }, icon('info', 'ico--sm'));
   // the progress row: one box of fixed size, the same idle or running (nothing below it moves); its parts
   // stay and only their words change
@@ -984,10 +986,25 @@ export async function mount(ctx) {
     leadKind = kind;
     replace(prog.lead, kind === 'run' ? h('span', { class: 'mv-spin', 'aria-hidden': 'true' }) : icon(kind === 'bad' ? 'warn' : 'info', 'ico--sm'));
   }
+  // trimming old CAN logs: the days (sent when it is turned on, or at once while it is on) and the switch, and one line
+  // of fixed height with how it stands (shared/cantrim.js); the logs kept whole and why are behind the "i"
+  const trimNow = () => S.settings?.can_trim || { enabled: false, days: TRIM_MIN_DAYS };
+  const trimDaysIn = h('input', { class: 'input input--sm st-trim-in', type: 'text', inputmode: 'numeric', maxlength: '5', id: 'ss-trim-days', autocomplete: 'off', onchange: () => trimDaysTyped() });
+  const trimState = h('label', { for: 'ss-trim' });
+  const trimInput = h('input', { type: 'checkbox', id: 'ss-trim', role: 'switch', 'aria-label': TRIM_LABEL, onchange: () => trimSwitched() });
+  const trimWholeEl = h('span', { class: 'st-trim-whole' });
+  const trimTip = tip(h('span', null, TRIM_ABOUT, ' ', trimWholeEl), TRIM_LABEL);
+  const trimText = h('p', { class: 'st-trim-line' });
+  const trimRow = h('div', { class: 'st-trim', id: 'trim' },
+    h('span', { class: 'st-trim-label' }, TRIM_LABEL, trimTip),
+    h('span', { class: 'st-trim-set' },
+      h('label', { class: 'st-trim-days', for: 'ss-trim-days' }, 'Older than ', trimDaysIn, ' days'),
+      h('span', { class: 'switch-row switch-row--inline' }, h('span', { class: 'switch' }, trimInput, h('i', { 'aria-hidden': 'true' })), trimState)),
+    trimText);
   // the server's storage is every car's: for an admin who sees every car only (the server answers 403 to another)
   const everyCar = admin && ctx.me?.cars === 'all';
   const storagePanel = everyCar ? panel({ title: 'Storage', icon: 'server', pad: true, cls: 'st', id: 'storage', side: h('span', { class: 'row st-side' }, storCsv, compactBtn) },
-    storFigs, storList, storLine) : null;
+    storFigs, storList, storLine, trimRow) : null;
   const fig = (label, value, title = null) => h('div', { class: 'st-fig', title }, h('dt', null, label), h('dd', null, value));
   let groupsSig = null;
   function paintGroups(force = true) {
@@ -1075,13 +1092,101 @@ export async function mount(ctx) {
     if (how === 'event' && storLive) storLive.refresh().then(endNote, endNote);
     else endNote();
   }
+  // the setting as it is saved (not touched while a new value is on its way)
+  function paintTrimSet() {
+    const { enabled, days } = trimNow();
+    trimInput.checked = enabled;
+    trimState.textContent = enabled ? 'On' : 'Off';
+    trimDaysIn.value = String(days);
+  }
+  // how it stands, from the detail or an event: only the texts that changed are written
+  function paintTrim() {
+    const line = trimLine(S.trim, { bytes });
+    setText(trimText, line);
+    setAttr(trimText, 'title', line);
+    const whole = trimWhole(S.trim);
+    if (setText(trimWholeEl, whole)) setAttr(trimTip.querySelector('.tip-btn'), 'title', [TRIM_ABOUT, whole].filter(Boolean).join(' '));
+  }
+  let trimBusy = false;
+  // want: { enabled, days }. More to be removed than now: the server asks for the password, and so does the page, with
+  // what is lost in plain words
+  async function saveTrim(want) {
+    if (trimBusy) return;
+    trimBusy = true;
+    const send = async (cred) => {
+      try {
+        return await ctx.api.patch('settings', { version: S.settings.version, can_trim: want, ...cred });
+      } catch (e) {
+        if (e.status !== 409) throw e;
+        S.settings = await ctx.api.get('settings').catch(() => S.settings);
+        if (ctx.alive()) flash('Someone else changed the server settings meanwhile; this page shows theirs now. Try again.', { kind: 'info' });
+        return false;
+      }
+    };
+    let out = null;
+    try {
+      if (trimRemovesMore(trimNow(), want)) {
+        paintTrimSet(); // (as it is saved until the server says otherwise)
+        out = await askPassword(ctx, {
+          title: `Trim CAN logs older than ${format(want.days, 'count')} days?`,
+          intro: h('div', { class: 'st-trim-ask' }, trimAsk(want.days).map((p) => h('p', null, p.strong ? [h('b', null, p.strong), ' '] : null, p.text))),
+          submit: 'Trim old logs', danger: true,
+          run: async (cred) => {
+            try {
+              return await send({ confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) });
+            } catch (e) {
+              if (e.code === 'password_needed') e.code = 'wrong_password';
+              else if (e.code === 'wrong_code') e.code = 'wrong_two_step';
+              throw e;
+            }
+          },
+        });
+      } else {
+        trimInput.disabled = trimDaysIn.disabled = true;
+        out = await send({});
+      }
+    } catch (e) {
+      if (ctx.alive()) flash(`Could not save: ${errText(e)}`, { kind: 'error' });
+    } finally { trimBusy = false; trimInput.disabled = trimDaysIn.disabled = false; }
+    if (!ctx.alive()) return;
+    if (out) {
+      S.settings = out;
+      const { enabled, days } = trimNow();
+      // until the server's next word of it
+      S.trim = { ...(S.trim || {}), enabled, days, why: null, state: enabled ? 'waiting' : 'off', ...(enabled ? { left_logs: null, left_bytes: null, finished_ms: null } : {}) };
+      flash(enabled ? `Trimming CAN logs older than ${format(days, 'count')} days.` : 'Trimming is off. Logs already trimmed stay trimmed.');
+      if (storLive && !storLive.live) storLive.refresh();
+    }
+    paintTrimSet(); paintTrim();
+  }
+  function trimSwitched() {
+    const enabled = trimInput.checked;
+    const days = trimDays(trimDaysIn.value) ?? trimNow().days;
+    saveTrim(enabled ? { enabled, days } : { enabled });
+  }
+  function trimDaysTyped() {
+    const days = trimDays(trimDaysIn.value);
+    if (days == null) {
+      trimDaysIn.value = String(trimNow().days);
+      flash(TRIM_DAYS_WRONG, { kind: 'error' });
+    } else {
+      trimDaysIn.value = String(days);
+      if (trimNow().enabled && days !== trimNow().days) saveTrim({ enabled: true, days });
+    }
+  }
+  let trimWords = 0; // `job` events of it so far: a detail read begun before one is older than it
   let storLive = null;
   let storFirst = null;
   const storReady = storagePanel ? new Promise((res) => { storFirst = res; }) : null;
   if (storagePanel) {
     storLive = follow(ctx.api, {
       type: 'job', match: jobOf('compaction'), pick: (d) => laterCompaction(S.storage?.compaction, d.status), // (a failed pass keeps its reason)
-      load: () => ctx.api.get('system/storage/detail'),
+      load: async () => {
+        const began = trimWords;
+        const d = await ctx.api.get('system/storage/detail');
+        if (trimWords === began && ctx.alive()) { S.trim = d?.can_trim || null; paintTrim(); }
+        return d;
+      },
       // (a `job` event that comes in while the detail is read — one comes with the stream's first words — has the pass
       // only, the detail the categories too: the read is kept, the pass as the event says it unless the read has how it failed)
       overtaken: (detail, pass) => ({ ...detail, compaction: laterCompaction(detail.compaction, pass) }),
@@ -1095,7 +1200,17 @@ export async function mount(ctx) {
       onError: (e) => {
         if (!ctx.alive()) return;
         if (S.storage) storPollErr = e; else { S.storageErr = e; paintGroups(false); }
-        paintStorage(); storFirst();
+        paintStorage(); paintTrim(); storFirst();
+      },
+    });
+    // (no read of its own: the detail has it, read above at the start, after a reconnect and while the stream is down)
+    follow(ctx.api, {
+      type: 'job', match: jobOf('can_trim'), pick: (d) => d.status,
+      onValue: (v) => {
+        if (!ctx.alive() || !v) return;
+        trimWords++;
+        S.trim = v;
+        paintTrim();
       },
     });
     // the free space and the pass's state also come with the server's storage figures (no categories)
@@ -1123,7 +1238,7 @@ export async function mount(ctx) {
     // with the live stream down, the fallback reads start now (2 s apart while the pass runs)
     if (storLive && !storLive.live) storLive.refresh();
   }
-  if (storagePanel) { paintGroups(); paintStorage(); }
+  if (storagePanel) { paintGroups(); paintStorage(); paintTrimSet(); }
 
   /* ---------------------------------------------------------------- moving to another server (an admin who sees every car) */
   // (a move code or an export file takes every car's history: the server answers 403 to an admin of some cars)

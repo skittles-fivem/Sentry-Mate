@@ -90,6 +90,37 @@ export function warmModules(loaders, { timeoutMs = 3000, afterMs = 2000 } = {}) 
 }
 
 /**
+ * The chunks each page needs beside its module, as the server names them for a bundled pack
+ * (<meta name="sentry-mate-page-files">: "<hash> <hash>;<page id> <place> <place>;..."): page id -> paths in the pack.
+ * Without the meta (the sources, an uploaded pack) there are none: the module names what it needs once it is in.
+ */
+export function pageParts(text = globalThis.document?.querySelector?.('meta[name="sentry-mate-page-files"]')?.content) {
+  const [first, ...pages] = String(text || '').split(';');
+  const chunks = first.split(' ');
+  const out = new Map();
+  for (const p of pages) {
+    const [id, ...places] = p.split(' ');
+    out.set(id, places.map((i) => chunks[i]).filter((c) => /^[\w-]+$/.test(c || '')).map((c) => `core/c-${c}.js`));
+  }
+  return out;
+}
+
+/** Ask for modules the page being opened is about to import, each once (<link rel="modulepreload">). */
+export function preloadModules(hrefs) {
+  const d = globalThis.document;
+  for (const href of hrefs) {
+    if (asked.has(href)) continue;
+    asked.add(href);
+    const l = d.createElement('link');
+    l.rel = 'modulepreload';
+    // (the import itself says what fails)
+    l.href = href;
+    d.head.append(l);
+  }
+}
+const asked = new Set();
+
+/**
  * A page's own style sheet (<link data-page-css="id">). Once loaded it stays in the document: on (media all)
  * while its page is shown, off (media "not all") otherwise, so coming back needs no request and applies at
  * once. on: false loads it off (a page warmed ahead). Resolves once it has loaded (or failed: it is then asked for

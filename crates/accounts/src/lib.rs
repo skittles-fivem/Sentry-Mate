@@ -34,7 +34,7 @@ mod store;
 pub mod throttle;
 pub mod totp;
 
-pub use audit::{Audit, Entry, Page};
+pub use audit::{Audit, DamagedPart, Entry, Page};
 pub use error::{Error, Result};
 pub use model::CarId;
 pub use net::{is_local, parse_address};
@@ -160,6 +160,15 @@ pub struct AccountView {
     pub created_ms: u64,
     /// It has no password (it came with a plain export's restore): it can't sign in until an admin sets one.
     pub password_needed: bool,
+}
+
+/// A damaged file of the accounts folder, kept aside when the server started without what did not read of it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct KeptAside {
+    /// The file, under the data folder (`accounts/sessions.journal.damaged-<ms>`).
+    pub file: String,
+    /// When it was kept, ms since 1970 UTC.
+    pub at_ms: u64,
 }
 
 /// A new account.
@@ -388,6 +397,8 @@ pub struct Accounts {
     right: Mutex<HashMap<String, (u64, u32)>>,
     /// Sign-ins under way from home, and from outside.
     signing_in: [Arc<AtomicUsize>; 2],
+    /// What was done about damaged files when this was opened, in words.
+    mended: Vec<String>,
 }
 
 fn name_key(name: &str) -> String {
@@ -652,11 +663,39 @@ impl Accounts {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
         let now = (options.clock)();
-        let mut index = Index::open(&vault, &dir.join("index.journal"))?;
         let files = Files::new(dir.clone(), vault.clone());
-        // (the next start tries again if this can't be read or written)
+        let index_file = dir.join("index.journal");
+        let sessions_file = dir.join("sessions.journal");
+        // (what can't be read shows nothing)
+        let first_setup_cut = || {
+            sessions::never_any(&vault, &sessions_file).unwrap_or(false) && audit.only_a_setup_code().unwrap_or(false)
+        };
+        let cut = store::mend_index(&vault, &files, &index_file, now, first_setup_cut)?;
+        let mut index = Index::open(&vault, &index_file)?;
+        let mut mended = Vec::new();
+        if let Some(store::Mended { account, kept }) = cut {
+            let kept = kept.display();
+            match account {
+                Some(s) => {
+                    mended.push(format!(
+                        "The end of the list of accounts did not read. The files of {} prove what was lost, and it is \
+                         written again. A copy of the damaged file is kept: {kept}",
+                        account_target(s.id)
+                    ));
+                    index.put(&vault, s)?;
+                }
+                None => mended.push(format!(
+                    "The last change in the list of accounts is cut short and was left out, as one that was never \
+                     finished. If an account was changed just before, look at its role and its cars. A copy of the \
+                     file is kept: {kept}"
+                )),
+            }
+        }
+        // (the next start tries again if these can't be read or written)
+        let _ = store::follow_the_files(&mut index, &files, &vault);
         let _ = keep_a_full_admin(&mut index, &files, &vault, &audit);
-        let sessions = Sessions::open(vault.clone(), &dir.join("sessions.journal"), now)?;
+        let sessions = Sessions::open(vault.clone(), &sessions_file, now)?;
+        mended.extend(sessions.mended.clone());
         let policy = match vault.read_file(&dir.join("policy.sealed"), "accounts/policy")? {
             Some(raw) => serde_json::from_slice(&raw).map_err(error::corrupt)?,
             None => TwoStepPolicy::default(),
@@ -679,6 +718,7 @@ impl Accounts {
             checking: Checking::default(),
             right: Mutex::new(HashMap::new()),
             signing_in: Default::default(),
+            mended,
         })
     }
 
@@ -792,6 +832,27 @@ impl Accounts {
         summary: &str,
     ) -> Result<()> {
         self.record(who, client, action, &format!("[{}] {summary}", target.replace(']', ")")))
+    }
+
+    /// What was done about damaged files of the accounts folder when it was opened, in words (for the server's log).
+    pub fn mended(&self) -> &[String] {
+        &self.mended
+    }
+
+    /// The damaged files kept aside in the accounts folder, now, oldest first: they stay until the owner deletes them.
+    pub fn kept_aside(&self) -> Result<Vec<KeptAside>> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(&self.dir)? {
+            let name = e?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some((_, at)) = name.split_once(journal::DAMAGED)
+                && let Ok(at_ms) = at.parse()
+            {
+                out.push(KeptAside { file: format!("accounts/{name}"), at_ms });
+            }
+        }
+        out.sort_by(|a, b| (a.at_ms, &a.file).cmp(&(b.at_ms, &b.file)));
+        Ok(out)
     }
 
     /// The server's audit log.

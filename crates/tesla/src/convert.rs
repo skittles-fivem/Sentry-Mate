@@ -37,6 +37,8 @@ pub struct ApiMeta {
     pub scheduled_charging_start_ms: Option<u64>,
     pub locked: Option<bool>,
     pub sentry_mode: Option<bool>,
+    pub service_mode: Option<bool>,
+    pub service_mode_plus: Option<bool>,
     pub user_present: Option<bool>,
     pub climate_on: Option<bool>,
     pub preconditioning: Option<bool>,
@@ -238,6 +240,8 @@ pub fn reading(v: &Value, now_ms: u64) -> Reading {
             .map(|t| t * 1000),
         locked: b(v, "vehicle_state", "locked"),
         sentry_mode: b(v, "vehicle_state", "sentry_mode"),
+        service_mode: b(v, "vehicle_state", "service_mode"),
+        service_mode_plus: b(v, "vehicle_state", "service_mode_plus"),
         user_present: b(v, "vehicle_state", "is_user_present"),
         climate_on: b(v, "climate_state", "is_climate_on"),
         preconditioning: b(v, "climate_state", "is_preconditioning"),
@@ -369,6 +373,23 @@ mod tests {
         let o = reading(&none, 0).meta.off_can;
         assert_eq!((o.update_status.as_deref(), o.update_version), (Some(""), None));
         assert!(reading(&json!({}), 0).meta.off_can.is_empty());
+    }
+
+    #[test]
+    fn service_mode_and_service_mode_plus_are_read_only_when_sent() {
+        let modes = |state: Value| {
+            let m = reading(&json!({ "vehicle_state": state }), 5).meta;
+            (m.service_mode, m.service_mode_plus)
+        };
+        assert_eq!(modes(json!({"service_mode": true, "service_mode_plus": true})), (Some(true), Some(true)));
+        assert_eq!(modes(json!({"service_mode": true, "service_mode_plus": false})), (Some(true), Some(false)));
+        assert_eq!(modes(json!({"service_mode": false, "service_mode_plus": false})), (Some(false), Some(false)));
+        // absent, or null: no reading, never off
+        assert_eq!(modes(json!({"locked": true})), (None, None));
+        assert_eq!(modes(json!({"service_mode": null, "service_mode_plus": null})), (None, None));
+        // an answer kept by an older server has neither
+        let old: ApiMeta = serde_json::from_value(json!({"at_ms": 5, "sentry_mode": true})).unwrap();
+        assert_eq!((old.sentry_mode, old.service_mode, old.service_mode_plus), (Some(true), None, None));
     }
 
     #[test]

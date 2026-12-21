@@ -14,6 +14,11 @@
 
 use model::VinInfo;
 
+/// The message a Model 3 or Y (and a 2021+ Model S or X) sends its VIN in.
+pub const VIN_3Y: u32 = 0x405;
+/// The message a Model S or X from before the 2021 refresh sends it in.
+pub const VIN_LEGACY: u32 = 0x508;
+
 /// The model year a VIN's 10th character stands for (2010 to 2039): `L` 2020, `M` 2021, `N` 2022, `P` 2023, `R`
 /// 2024, `S` 2025, `T` 2026, `V` 2027 ... (the built-in table, [`model::vehicle::year_of`]).
 pub fn year_of(code: char) -> Option<u16> {
@@ -56,14 +61,14 @@ impl VinCollector {
         }
         let chars = |from: usize, to: usize| -> String { data[from..=to].iter().map(|&c| char::from(c)).collect() };
         let (which, page, text) = match id {
-            0x405 => {
+            VIN_3Y => {
                 if data[0] & 0xF0 != 0x10 || data[0] & 0x0F > 2 {
                     return None;
                 }
                 let page = usize::from(data[0] & 0x0F);
                 (0, page, if page == 0 { chars(5, 7) } else { chars(1, 7) })
             }
-            0x508 => {
+            VIN_LEGACY => {
                 if data[0] > 2 {
                     return None;
                 }

@@ -915,3 +915,69 @@ async fn while_renewed_tokens_cannot_be_saved_nothing_is_asked_of_tesla() {
     assert_eq!(r.store.get("ta1").unwrap().state, AccountState::Ok);
     assert!(!r.tesla.calls("list").is_empty());
 }
+
+/// A made-up record of the stream that goes with [`parked_data`]'s car.
+fn record(t_ms: u64) -> model::Sample {
+    model::Sample {
+        t_ms,
+        speed_kmh: Some(50.0),
+        soc: Some(70.0),
+        lat: Some(12.5),
+        lon: Some(-45.25),
+        odometer_km: Some(1_609.4),
+        range_km: Some(322.0),
+        ..model::Sample::default()
+    }
+}
+
+#[tokio::test]
+async fn records_that_cannot_be_the_cars_are_left_out_and_close_the_stream_for_a_while() {
+    let mut r = rig(Some(Match::Car { car: 7 }), tesla::Cadence::default());
+    let mut d = parked_data();
+    d["drive_state"]["shift_state"] = json!("D");
+    d["drive_state"]["speed"] = json!(30);
+    r.tesla.set(|w| {
+        w.state = Some(CarState::Online);
+        w.data = Some(d);
+    });
+    r.run(2 * MIN).await;
+    let send = |r: &Rig, s: model::Sample| {
+        r.streams.0.lock().unwrap().last().unwrap().1.send(StreamEvent::Samples(vec![s])).unwrap();
+    };
+    let stored = |r: &Rig, t: u64| {
+        let points = r.sink.points.lock().unwrap();
+        points.iter().any(|(_, s, f)| f.is_empty() && s.iter().any(|x| x.t_ms == t))
+    };
+    // each possible by itself, none this car's: far away, another battery %, another odometer, another day
+    let t = T0 + 2 * MIN;
+    let not_its = [
+        model::Sample { lat: Some(71.0), lon: Some(12.5), ..record(t + 1_000) },
+        model::Sample { soc: Some(7.0), ..record(t + 1_000) },
+        model::Sample { odometer_km: Some(12.5), ..record(t + 1_000) },
+        record(t + 86_400_000),
+    ];
+    for s in &not_its {
+        send(&r, s.clone());
+    }
+    send(&r, record(t + 2_000));
+    r.run(2 * MIN + 5_000).await;
+    assert!(stored(&r, t + 2_000), "the car's own record is kept");
+    assert!(!stored(&r, t + 1_000) && !stored(&r, t + 86_400_000));
+    assert!(r.p.status().cars[0].streaming, "four in a row, then a good one: the stream goes on");
+    // five in a row: polling alone, for ten minutes
+    for _ in 0..5 {
+        send(&r, not_its[1].clone());
+    }
+    r.run(3 * MIN).await;
+    assert!(!r.p.status().cars[0].streaming);
+    r.run(12 * MIN).await;
+    assert_eq!(r.streams.0.lock().unwrap().len(), 1);
+    let looks = r.tesla.calls("data+location");
+    assert!(looks.windows(2).all(|w| w[1] - w[0] == 2_500), "polling goes on as before: {looks:?}");
+    r.run(13 * MIN).await;
+    assert_eq!(r.streams.0.lock().unwrap().len(), 2, "tried again");
+    // a stream that ended for its layout rests as long
+    r.streams.0.lock().unwrap()[1].1.send(StreamEvent::Ended(tesla::stream::BAD_RECORDS)).unwrap();
+    r.run(22 * MIN).await;
+    assert_eq!(r.streams.0.lock().unwrap().len(), 2);
+}

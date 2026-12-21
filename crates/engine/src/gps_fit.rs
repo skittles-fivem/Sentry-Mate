@@ -37,8 +37,8 @@
 //!
 //! The positions are read a day at a time through [`Positions`]: the engine's own db inside the server, or
 //! [`db::Reader`] beside it, where a day the server keeps changing is skipped ([`db::DayRead::Changing`]) and
-//! counted. Stored logs are only ever added whole (a finished log, then moved into its day's pack, never changed),
-//! so they are read as they are; one that won't read is skipped and counted too.
+//! counted. Stored logs are only ever added whole (a finished log, then moved into its day's pack; one trimmed
+//! later keeps every GPS frame), so they are read as they are; one that won't read is skipped and counted too.
 //!
 //! **In the server** ([`Engine::gps_fit_start`]): a background job per car, one fit at a time, with its progress
 //! ([`FitStatus`]); kept in memory until the next fit of the car or a restart.
@@ -1642,7 +1642,14 @@ impl Positions for Live<'_> {
 
     fn day(&self, stream: Stream, day_ms: u64, from: u64, to: u64) -> db::DayRead<Sample> {
         let (a, b) = (from.max(day_ms), to.min(day_ms + db::DAY_MS));
-        match self.e.db().read_points::<Sample>(self.car, stream, a, b) {
+        let read = || -> crate::Result<Vec<Sample>> {
+            let mut points = self.e.db().read_points::<Sample>(self.car, stream, a, b)?;
+            // (nor the seconds found to be no reading of the car: a fit takes these positions for the truth)
+            let out = self.e.stream_out(self.car, stream)?;
+            points.retain(|p| !out.has(p.t_ms));
+            Ok(points)
+        };
+        match read() {
             Ok(p) => db::DayRead::Read(p),
             Err(e) => db::DayRead::Changing(e.to_string()),
         }

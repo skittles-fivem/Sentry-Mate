@@ -60,6 +60,7 @@ pub(crate) enum Field {
     Heading,
     Sentry,
     Service,
+    ServicePlus,
     Display,
     KeepClimate,
     DoorFl,
@@ -335,6 +336,7 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::Heading, "UI_gpsVehicleHeading", Number(Q::Angle, 0.0, 360.0)),
     (F::Sentry, "UIsentryMode284", Flag),
     (F::Service, "UIserviceMode284", Flag),
+    (F::ServicePlus, "UIserviceModePlus284", Flag),
     // 0x00C (UI_status), else 0x353 (the older UI_status, with a signal of the same name): a car that sends only one
     // of them still says whether its screen is on
     (F::Display, "UI_displayOn_00C", Flag),

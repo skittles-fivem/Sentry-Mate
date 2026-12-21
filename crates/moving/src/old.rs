@@ -798,6 +798,12 @@ impl Offer {
         lock(&self.paused).is_some()
     }
 
+    /// Whether a new server claimed the move code: it copies this data now, or carries on later. (A record that doesn't
+    /// read counts as one: whatever would change the data for good waits then.)
+    pub fn copying(&self) -> bool {
+        read::<CodeRecord>(&self.data, &self.vault, CODE).map_or(true, |c| c.is_some_and(|c| c.claimed.is_some()))
+    }
+
     /// Follows the moved state: `true` once moved, `false` again after `move undo`.
     pub fn watch(&self) -> watch::Receiver<bool> {
         self.moved.subscribe()

@@ -77,7 +77,7 @@ use std::time::{Duration, Instant};
 use vault::{Kdf, Vault};
 
 /// This version as a move or an export says it (an import refuses an export from a newer one): the crate's alone,
-/// without the image build's part `--version` shows. It is raised with `moving::DATA_FORMAT` (see there).
+/// without the image build's part `--version` shows. (What tells what an older build can read is `moving::DATA_FORMAT`.)
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The web UI's port by default (beside the upload port, 10100; Sentry Six Manager's are 9000 and 10000).
 const WEB_PORT: u16 = web::PORT;
@@ -246,6 +246,11 @@ enum DevCmd {
         /// when left out. 360 gives about 22,000 logs in 30 days.
         #[arg(long)]
         awake_min: Option<u32>,
+        /// What each car's odometer reads before its first drive (km). For a car that gets `dev history` after it:
+        /// where that history ends (it prints it; 60000 is above the default one's end), or the server takes the
+        /// imported drives, which then read higher than the car's own later ones, for another car's.
+        #[arg(long, conflicts_with = "awake_min")]
+        odometer: Option<u32>,
     },
     /// A long made-up history for the first car (or a new one): a TeslaMate import of about a year (about 3 million
     /// positions), a TeslaFi import, and TeslaFi's API, local TeslaMate and the Tesla API as live inputs over its
@@ -658,7 +663,16 @@ async fn run(cli: Cli, mounts: bool) -> Result<ExitCode, Box<dyn std::error::Err
         Cmd::Log { cmd: LogCmd::Export { name } } => {
             let store = Store::new(can_dir(&data), Arc::new(Vault::open(&data, &keys)?));
             match store.read(&name).await? {
-                Some(bytes) => std::io::stdout().lock().write_all(&bytes)?,
+                Some(bytes) => {
+                    if store.trimmed(&name)?.is_some() {
+                        let base = name.strip_suffix(".log.xz").unwrap_or(&name);
+                        eprintln!(
+                            "{name} was trimmed: messages Sentry Mate can't identify were removed, so this is not the \
+                             signed original (call the file {base}.trimmed.log.xz)"
+                        );
+                    }
+                    std::io::stdout().lock().write_all(&bytes)?;
+                }
                 None => {
                     eprintln!("no stored file {name}");
                     return Ok(ExitCode::FAILURE);
@@ -693,15 +707,25 @@ async fn run(cli: Cli, mounts: bool) -> Result<ExitCode, Box<dyn std::error::Err
         Cmd::Move { cmd } => return move_cmd(&data, &keys, cli.upload_port, cmd).await,
         #[cfg(feature = "dev-seed")]
         Cmd::Dev {
-            cmd: DevCmd::Seed { days, cars, seed, light, clean, candump, with_real_cars, start, awake_min },
+            cmd: DevCmd::Seed { days, cars, seed, light, clean, candump, with_real_cars, start, awake_min, odometer },
         } => {
             let v = Arc::new(Vault::open(&data, &keys)?);
             refuse_writes(&data, &v)?;
             let store = Store::new(can_dir(&data), v.clone());
             let judge = Judge::new(store.clone());
             let tokens = Tokens::open(tokens_file(&data), v.clone()).await?;
-            let o =
-                seed::Options { days, cars, seed, light, clean, candump, with_real_cars, start_ms: start, awake_min };
+            let o = seed::Options {
+                days,
+                cars,
+                seed,
+                light,
+                clean,
+                candump,
+                with_real_cars,
+                start_ms: start,
+                awake_min,
+                odometer_km: odometer,
+            };
             // each file's writes go through the data folder's gate, as an upload's chunk does (an export or a move
             // started meanwhile waits for one file, not for the whole run)
             let gate = gate::Gate::open(&data)?;
@@ -736,7 +760,7 @@ async fn run(cli: Cli, mounts: bool) -> Result<ExitCode, Box<dyn std::error::Err
             };
             let t = Instant::now();
             let c = history::run(&engine, &o).await?;
-            println!("{c:?} in {:.1} s", t.elapsed().as_secs_f64());
+            println!("{c:?} in {:.1} s; its odometer ends at {:.0} km", t.elapsed().as_secs_f64(), o.end_odometer_km());
         }
         #[cfg(feature = "dev-seed")]
         Cmd::Dev { cmd: DevCmd::Storage { compact } } => {
@@ -783,6 +807,11 @@ fn read_named(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("can't read {}: {e}", path.display()))
 }
 
+/// Whether a file is a trimmed log as Sentry Mate hands it out.
+fn is_trimmed_name(file: &Path) -> bool {
+    file.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".trimmed.log.xz"))
+}
+
 fn log_cmd(cmd: LogCmd) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cmd {
         LogCmd::Candump { file } => {
@@ -798,6 +827,10 @@ fn log_cmd(cmd: LogCmd) -> Result<ExitCode, Box<dyn std::error::Error>> {
             eprintln!("{}: {} lines, {} long lines skipped{cut}", s.format.name(), s.lines, s.skipped_long_lines);
         }
         LogCmd::Check { file, sidecar } => {
+            if is_trimmed_name(&file) {
+                println!("trimmed by Sentry Mate: this is not the signed original, so its signature can't be checked");
+                return Ok(ExitCode::FAILURE);
+            }
             let bytes = read_named(&file)?;
             let side_path = sidecar.unwrap_or_else(|| PathBuf::from(format!("{}.json", file.display())));
             let side: serde_json::Value = serde_json::from_slice(&read_named(&side_path)?)
@@ -4537,6 +4570,17 @@ mod tests {
         drop(stop);
         inst.housekeeping.abort();
         inst.ticker.abort();
+    }
+
+    /// A trimmed log is not checked as the signed one: it is said what it is, and that is no success.
+    #[test]
+    fn a_trimmed_log_is_not_checked_as_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("abc123_20260101T000000Z_1.trimmed.log.xz");
+        assert!(is_trimmed_name(&file) && !is_trimmed_name(Path::new("abc123_20260101T000000Z_1.log.xz")));
+        std::fs::write(&file, b"made up").unwrap();
+        // (its sidecar is not even looked for)
+        assert_eq!(log_cmd(LogCmd::Check { file, sidecar: None }).unwrap(), ExitCode::FAILURE);
     }
 
     #[test]
