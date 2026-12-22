@@ -890,6 +890,18 @@ impl Table {
     }
 }
 
+/// The wanted signals ([`Table::by_message`]) of each message by its 11-bit id, made once per DBC set: every frame a
+/// sample may be made of is looked up here first. (An id over 11 bits is looked up in the table itself.)
+pub(crate) fn wanted_by_low_id(profile: dbc::Profile) -> &'static [Option<&'static [Wanted]>] {
+    static TESLA_3Y: OnceLock<Vec<Option<&'static [Wanted]>>> = OnceLock::new();
+    static SX_LEGACY: OnceLock<Vec<Option<&'static [Wanted]>>> = OnceLock::new();
+    let made = match profile {
+        dbc::Profile::Tesla3Y => &TESLA_3Y,
+        dbc::Profile::TeslaSxLegacy => &SX_LEGACY,
+    };
+    made.get_or_init(|| (0..0x800).map(|id| table(profile).by_message.get(&id).map(Vec::as_slice)).collect())
+}
+
 /// The table of a DBC set, made once.
 pub(crate) fn table(profile: dbc::Profile) -> &'static Table {
     static TESLA_3Y: OnceLock<Table> = OnceLock::new();
@@ -904,6 +916,20 @@ pub(crate) fn table(profile: dbc::Profile) -> &'static Table {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn the_wanted_signals_by_low_id_are_the_tables() {
+        for profile in [dbc::Profile::Tesla3Y, dbc::Profile::TeslaSxLegacy] {
+            let (t, low) = (table(profile), wanted_by_low_id(profile));
+            assert_eq!(low.len(), 0x800);
+            for (id, ws) in low.iter().enumerate() {
+                let want = t.by_message.get(&(id as u32));
+                assert_eq!(ws.map(<[Wanted]>::as_ptr), want.map(|w| w.as_ptr()), "{} {id:03X}", profile.name());
+                assert_eq!(ws.map(<[Wanted]>::len), want.map(Vec::len));
+            }
+            assert!(low.iter().flatten().count() > 10);
+        }
+    }
 
     #[test]
     fn every_model_3_y_signal_is_in_its_set_with_a_known_unit() {

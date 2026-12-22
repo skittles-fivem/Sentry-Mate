@@ -35,6 +35,7 @@ function startServer() {
       res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
       return res.end(REGISTER);
     }
+    if (p === '/api/v1/me/preferences') { req.resume(); res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end('{}'); }
     if (p === '/original') { res.writeHead(303, { Location: '/', 'Cache-Control': 'no-store' }); return res.end(); }
     if (p.includes('.')) { res.writeHead(404); return res.end(); }
     state.pages += 1;
@@ -115,6 +116,27 @@ test('a kept page is drawn offline as often as it is opened; the worker never le
     }
     assert.equal(await registrations(page), 1);
     assert.ok((await caches(page)).includes('sm-shell-v2'));
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});
+
+test('the car opened last, saved on its own, leaves the kept page; another preference drops it', { skip: !playwright && 'Playwright is not installed', timeout: 60000 }, async () => {
+  const { server, port } = await startServer();
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto(`http://127.0.0.1:${port}/`);
+    await controlled(page);
+    const patch = (body) => page.evaluate(async (b) => (await fetch('/api/v1/me/preferences', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) })).status, body);
+    for (const [body, stays] of [[{ last_car: 'c2' }, true], [{ units: { distance: 'mi' } }, false], [{ ui_pack: 'other' }, false]]) {
+      await warm(page);
+      assert.ok((await caches(page)).includes('sm-shell-v2'), 'kept before');
+      assert.equal(await patch(body), 200);
+      assert.equal((await caches(page)).includes('sm-shell-v2'), stays, JSON.stringify(body));
+    }
   } finally {
     await browser.close();
     server.close();

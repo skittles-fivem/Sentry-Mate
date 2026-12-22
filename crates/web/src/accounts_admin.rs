@@ -139,17 +139,23 @@ fn load(app: &AppState, id: AccountId) -> ApiResult<(AccountView, CarAccess)> {
     Ok((a, cars))
 }
 
-/// Whether `v` may know of an account that sees `cars`: an admin who sees every car each one, an admin of some cars
-/// one that sees only cars they see (another account's list would name cars they do not see, and one that sees
-/// every car is not theirs to know of or change). Any other answers as one that does not exist.
-pub(crate) fn account_seen(v: &Viewer, cars: &CarAccess) -> bool {
-    v.sees_every_car() || matches!(cars, CarAccess::Only(set) if set.iter().all(|c| v.sees(*c)))
+/// Whether `v` may know of the account `id`, which sees `cars` ([`accounts::Accounts::cars_known`]; `None`: its list of
+/// cars is missing): an admin who sees every car each one, an admin of some cars their own and one that sees only cars
+/// they see (another account's list would name cars they do not see, and one that sees every car, or whose cars are not
+/// known, is not theirs to know of or change). Any other answers as one that does not exist.
+pub(crate) fn account_seen(v: &Viewer, id: AccountId, cars: Option<&CarAccess>) -> bool {
+    v.sees_every_car() || id == v.id() || matches!(cars, Some(CarAccess::Only(set)) if set.iter().all(|c| v.sees(*c)))
+}
+
+/// [`account_seen`], the account's cars read now (`false` when they can't be).
+fn seen_now(app: &AppState, v: &Viewer, id: AccountId) -> bool {
+    app.accounts.cars_known(id).is_ok_and(|cars| account_seen(v, id, cars.as_ref()))
 }
 
 /// Account `id` for `v` ([`account_seen`]): `404 no_such_account` as for one that does not exist.
 pub(crate) fn seen_account(app: &AppState, v: &Viewer, id: AccountId) -> ApiResult<()> {
     // (asked first: an id that is no account reads no file)
-    if app.accounts.account(id).is_some() && app.accounts.car_access(id).is_ok_and(|cars| account_seen(v, &cars)) {
+    if app.accounts.account(id).is_some() && seen_now(app, v, id) {
         Ok(())
     } else {
         Err(ApiError::not_found("no_such_account"))
@@ -193,15 +199,14 @@ async fn list(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRes
             let end = raw.len() < chunk;
             for a in &raw {
                 from = Some(a.name.clone());
-                let cars = app.accounts.car_access(a.id)?;
-                if !account_seen(&v, &cars) {
+                if !account_seen(&v, a.id, app.accounts.cars_known(a.id)?.as_ref()) {
                     continue;
                 }
                 if items.len() == limit {
                     more = true;
                     break 'read;
                 }
-                items.push(account_json(app, a, &cars));
+                items.push(account_json(app, a, &app.accounts.car_access(a.id)?));
                 last_name = Some(a.name.clone());
             }
             if end {
@@ -289,6 +294,7 @@ async fn create(
     let out = app
         .blocking_writes(move |app| {
             let _writer = control::account_changing(app)?;
+            let one = one_change(app, &v2)?;
             let new = NewAccount { name: &name, password: &password, role, cars };
             let a = app.accounts.create_account(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), new).map_err(
                 |e| match e {
@@ -298,6 +304,7 @@ async fn create(
                     e => e.into(),
                 },
             )?;
+            drop(one);
             control::account_changed(app, &v2, a.id, None);
             let cars = app.accounts.car_access(a.id)?;
             Ok(account_json(app, &a, &cars))
@@ -346,8 +353,18 @@ fn tokens_left_by(app: &AppState, v: &Viewer, a: &AccountView) -> Vec<Value> {
     out
 }
 
-/// Held while an account change is compared with its version and made.
+/// Held while an account change is compared with its version and made ([`one_change`]).
 static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// One change of the accounts or their rule at a time, made by who `v` still is: the guard looked at their session,
+/// role and cars before the body came, and that may have taken its time ([`control::unchanged`]). Asked once per
+/// request, not before each step of it (an admin may change their own cars, role and password in one). Taken after
+/// [`control::account_changing`], and let go before [`control::account_changed`] and [`control::account_removed`].
+fn one_change(app: &AppState, v: &Viewer) -> ApiResult<std::sync::MutexGuard<'static, ()>> {
+    let one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+    control::unchanged(app, v)?;
+    Ok(one)
+}
 
 async fn patch(
     State(app): State<AppState>,
@@ -390,7 +407,7 @@ async fn patch(
         let _writer = control::account_changing(app)?;
         // one change at a time: the version is compared and the change made under one lock, so of two changes
         // sent with the same version one wins and the other gets 409
-        let one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+        let one = one_change(app, &v2)?;
         let (a, now_cars) = load(app, id)?;
         let current = version_of(&a, &now_cars);
         if version != current {
@@ -500,8 +517,12 @@ async fn remove(
     let left = app
         .blocking_writes(move |app| {
             let _writer = control::account_changing(app)?;
+            let one = one_change(app, &v2)?;
+            // (its cars may be others than when this was asked for)
+            seen_account(app, &v2, id)?;
             let was = app.accounts.account(id);
             app.accounts.remove_account(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), id)?;
+            drop(one);
             app.events.publish(Event::SessionsEnded { account: id });
             control::account_removed(app, &v2, id);
             app.prefs.remove(id)?;
@@ -534,6 +555,9 @@ async fn two_step_off(
     let v2 = v.clone();
     let out = app
         .blocking_writes(move |app| {
+            let _one = one_change(app, &v2)?;
+            // (its cars may be others than when this was asked for)
+            seen_account(app, &v2, id)?;
             app.accounts.disable_two_step(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), id)?;
             let (a, cars) = load(app, id)?;
             Ok(Json(account_json(app, &a, &cars)))
@@ -568,6 +592,7 @@ async fn put_policy(
     let v2 = v.clone();
     let policy = app
         .blocking_writes(move |app| {
+            let _one = one_change(app, &v2)?;
             let confirm = Confirm::new(&confirm, code.as_deref());
             Ok(app.accounts.change_two_step_policy(v2.signed_in(), confirm, everyone, outside)?)
         })
@@ -610,7 +635,7 @@ async fn audit(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRe
             let mut names = std::collections::HashSet::new();
             let mut targets = std::collections::HashSet::new();
             for a in app.accounts.list(None, usize::MAX - 1) {
-                if app.accounts.car_access(a.id).is_ok_and(|cars| account_seen(&v, &cars)) {
+                if seen_now(app, &v, a.id) {
                     targets.insert(format!("account:a{}", a.id));
                     names.insert(a.name);
                 }

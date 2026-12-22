@@ -17,6 +17,7 @@ import { statePill, STATES, ago, agoEl, carMeta, when, dur, batteryNow } from '.
 import { getPrefs, savePrefs, onPrefs, isAdmin } from '../core/prefs.js';
 import { flash } from '../core/flash.js';
 import { srcMark } from '../core/source.js';
+import { FLEET_FIRST_DIR as FIRST_DIR, FLEET_PAGE, fleetFilters, fleetQuery, fleetTopReads } from '../core/first-reads.js';
 
 export const id = 'fleet';
 export const css = true;
@@ -24,9 +25,11 @@ export const title = () => 'All cars';
 
 // the list and the counts follow the cars at most this often
 const REFRESH_MS = 10000;
-// an answer just checked is taken again for this long (shared/api.js WARM_MS); when this page was last left
+// an answer just checked is taken again for this long (shared/api.js WARM_MS); when this page was last left, and when
+// its first answers were last read ahead (by the router, core/first-reads.js)
 const KEPT_MS = 10000;
-let leftAt = -Infinity;
+let leftAt = -Infinity, aheadAt = -Infinity;
+export const prefetch = () => { aheadAt = performance.now(); };
 
 const SORTS = [['custom', 'Your order'], ['last_activity', 'Last activity'], ['name', 'Name'], ['soc', 'Battery']];
 const TYRE = { fl: 'Front left', fr: 'Front right', rl: 'Rear left', rr: 'Rear right' };
@@ -73,12 +76,9 @@ export async function mount(ctx) {
   const prefs = getPrefs() || {};
   let pinned = [...(prefs.pinned_cars || [])];
   const q = ctx.query;
-  let sort = SORTS.some(([v]) => v === q.sort) ? q.sort : (pinned.length || (prefs.car_order || []).length ? 'custom' : 'last_activity');
-  let stateFilter = ['driving', 'charging', 'parked', 'asleep', 'unknown'].includes(q.state) ? q.state : '';
-  const search = q.search || '';
   // the order: the Order menu picks what to sort by, a column header too (and flips the direction)
-  const FIRST_DIR = { custom: 'asc', name: 'asc', soc: 'desc', last_activity: 'desc' };
-  let dir = (q.dir === 'asc' || q.dir === 'desc') && sort !== 'custom' ? q.dir : FIRST_DIR[sort];
+  const { search, ...first } = fleetFilters(q, prefs);
+  let { sort, dir, state: stateFilter } = first;
   const COL_OF = { name: 'name', soc: 'soc', last_activity: 'age' };
   const SORT_OF = { name: 'name', soc: 'soc', age: 'last_activity' };
   const headSort = () => (COL_OF[sort] ? { key: COL_OF[sort], dir } : null);
@@ -104,7 +104,7 @@ export async function mount(ctx) {
   const soldCell = (c) => h('span', { class: 'faint' }, '—');
 
   // the list
-  const params = () => ({ search: searchIn.value.trim() || null, state: stateFilter || null, sort, dir });
+  const params = () => fleetQuery({ search: searchIn.value, state: stateFilter, sort, dir });
   const searchIn = h('input', { class: 'input', type: 'search', placeholder: 'Search name, model or VIN prefix', value: search, 'aria-label': 'Search cars' });
   const stateSel = h('select', { class: 'select', 'aria-label': 'State' },
     h('option', { value: '' }, 'All states'), Object.entries(STATES).map(([k, v]) => h('option', { value: k, selected: k === stateFilter }, v.label)));
@@ -194,7 +194,7 @@ export async function mount(ctx) {
     { key: 'pin', label: 'Order', cls: 'col-pin', csv: false, render: pinBtn },
   ];
   const table = dataTable(ctx, {
-    title: 'Cars', icon: 'car', path: 'cars', params: params(), columns, limit: 50, csvName: 'cars', sort: headSort(), keepSort: false,
+    title: 'Cars', icon: 'car', path: 'cars', params: params(), columns, limit: FLEET_PAGE, csvName: 'cars', sort: headSort(), keepSort: false,
     onSort: (sNow) => {
       sort = SORT_OF[sNow.key]; dir = sNow.dir;
       sortSel.value = sort;
@@ -260,12 +260,9 @@ export async function mount(ctx) {
 
   // namesFresh: after a 'fleet' event (car added, removed or renamed) the names are asked again, not cached
   async function loadTop(namesFresh = false) {
-    const [s, at, setup] = await Promise.all([
-      ctx.api.get('fleet/summary'),
-      // a failed read is said in the panel, never shown as fewer cars that need a look
-      ctx.api.page('fleet/attention', {}, { limit: 8 }).catch((e) => ({ items: [], next: null, failed: e })),
-      isAdmin() ? ctx.api.get('setup/status').catch(() => null) : Promise.resolve(null),
-    ]);
+    const [counts, look, setUp] = fleetTopReads(ctx);
+    // a failed read is said in the panel, never shown as fewer cars that need a look
+    const [s, at, setup] = await Promise.all([counts, look.catch((e) => ({ items: [], next: null, failed: e })), setUp.catch(() => null)]);
     if (!ctx.alive()) return;
     lastSummary = s;
     paintBoard(s);
@@ -286,8 +283,9 @@ export async function mount(ctx) {
       h('div', { class: 'head-stat' }, h('dt', null, 'Charging now'), h('dd', null, formatNumber(s.by_state?.charging || 0))));
 
     if (at.items.length || fixes.length || at.failed) {
-      const names = new Map();
-      await Promise.all([...new Set(at.items.map((a) => a.car))].map(async (cid) => {
+      // an item brings its car's name; one that does not (a kept answer from before it did) has it looked up
+      const names = new Map(at.items.filter((a) => a.name != null).map((a) => [a.car, a.name || 'Unnamed car']));
+      await Promise.all([...new Set(at.items.map((a) => a.car))].filter((cid) => !names.has(cid)).map(async (cid) => {
         try { names.set(cid, (await ctx.api.get(`cars/${encodeURIComponent(cid)}`, null, namesFresh ? {} : { maxAgeMs: 60000 })).name); } catch { names.set(cid, null); }   // said as not loaded below, not by its id
       }));
       if (!ctx.alive()) return;
@@ -338,7 +336,7 @@ export async function mount(ctx) {
       try { await loadTop(fleet); } catch { /* the next event tries again */ }
       if (!ctx.alive()) return;
       // quiet: the rows stay on screen until the new first page is in (no grey blink every 10 s)
-      if (fleet || table.rows().length <= 50) table.reload(params(), { quiet: true });
+      if (fleet || table.rows().length <= FLEET_PAGE) table.reload(params(), { quiet: true });
     }, ms);
   };
   ctx.events(['fleet', 'now'], (ev) => {
@@ -347,9 +345,9 @@ export async function mount(ctx) {
     if (isFleet) { fleetSeen = true; clearTimeout(pending); }
     refreshIn(isFleet ? 300 : REFRESH_MS);
   });
-  // opened again moments after it was left: its first answers may be the ones from then, and what changed in between
-  // was sent while nobody listened here
-  if (performance.now() - leftAt < KEPT_MS) refreshIn(REFRESH_MS);
+  // opened again moments after it was left, or on answers read ahead: they may be the ones from then, and what changed in
+  // between was sent while nobody listened here
+  if (performance.now() - Math.max(leftAt, aheadAt) < KEPT_MS) refreshIn(REFRESH_MS);
   ctx.onCleanup(() => clearTimeout(pending));
   // (as its requests are cancelled: a live refresh cleans the old page up only once the new one is on screen, and the new
   // one has to know that a change the old one heard, and had not read yet, may be missing in what it reads)

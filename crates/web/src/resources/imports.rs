@@ -4,7 +4,7 @@
 //! the CSV's header, [`import::teslafi::sniff`]); and Sentry Six Manager's CAN export (`kind: "sentry_manager_can"`,
 //! the `.zip` of its `GET /api/can/export/bundle`): the car's own signed CAN Bridge logs, each checked, stored and
 //! judged as an upload is ([`engine::query::can_import`]); its cars follow from the logs' car keys, so it has no cars
-//! to match.
+//! to match. The first signed log of a car key is taken only from an account that sees the key's car ([`may_pair`]).
 //!
 //! 1. **Upload**: `POST /imports` `{ name, bytes_total, compression? }` (or an `Upload-Length` header) answers 201
 //!    with the job, `upload_url` and `chunk_max_bytes`; each `PATCH /imports/{import}` is the next chunk
@@ -447,6 +447,10 @@ struct Job {
     /// keeps seeing their own import, whatever cars its rows went to ([`import_seen`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     by: Option<accounts::AccountId>,
+    /// The account that last started a CAN import by hand (`None`: not started, or by an older server). Not in the
+    /// view: what the run may pair is asked of it, also once a restart cut it off ([`may_pair`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_by: Option<accounts::AccountId>,
 }
 
 /// The version of TeslaFi's matching (whole VINs; rows without a VIN only where they plainly carry on): a done import
@@ -672,7 +676,7 @@ fn load(app: &AppState, all: &Imports) -> ApiResult<()> {
     }
     if let Some(e) = engine {
         for id in resume {
-            if let Err(x) = start_can(app, all, e.clone(), &id, "importing") {
+            if let Err(x) = start_can(app, all, e.clone(), &id, "importing", None) {
                 restart_failed(app, all, &id, "import", &x.message);
             }
         }
@@ -966,6 +970,7 @@ async fn create(
             resumes: 0,
             active_ms: now,
             by: Some(by),
+            started_by: None,
         };
         save(app, &j)?;
         st.jobs.insert(j.id.clone(), j.clone());
@@ -1423,11 +1428,23 @@ fn spool_of(app: &AppState, id: &str) -> PathBuf {
     folder(app, id).join("spool")
 }
 
+/// What a CAN import of the account `who` may pair ([`can::Pass::may_pair`]): the keys of the cars it sees as an
+/// admin, asked anew for each key, so a right taken away (or the account) counts at once. `None` for an import of a
+/// server that did not keep the account: it pairs as it did there.
+fn may_pair(app: &AppState, who: Option<accounts::AccountId>) -> Option<can::MayPair> {
+    let (id, app) = (who?, app.clone());
+    Some(Arc::new(move |car: model::CarId| {
+        app.accounts.account(id).is_some_and(|a| a.role == accounts::Role::Admin)
+            && app.accounts.car_access(id).is_ok_and(|cars| cars.allows(car))
+    }))
+}
+
 /// Starts the check of a whole upload in the background.
 fn spawn_check(app: &AppState, id: &str) -> ApiResult<()> {
     let all = imports(app)?;
     let e = app.service::<Engine>()?;
-    let (compression, parts) = all.lock().jobs.get(id).map(|j| (j.compression.clone(), j.parts())).unwrap_or_default();
+    let (compression, parts, by) =
+        all.lock().jobs.get(id).map(|j| (j.compression.clone(), j.parts(), j.by)).unwrap_or_default();
     let live = Live::new(2);
     all.lock().live.insert(id.to_string(), live.clone());
     let (app, id) = (app.clone(), id.to_string());
@@ -1503,6 +1520,7 @@ fn spawn_check(app: &AppState, id: &str) -> ApiResult<()> {
                     spool: spool_of(&app, &id),
                     gate: None,
                     stop: live.stop.clone(),
+                    may_pair: may_pair(&app, by),
                     ..can::Pass::default()
                 };
                 Outcome::Can(can::guarded(|| {
@@ -1881,7 +1899,7 @@ async fn start(
         }
         if j.is_can() {
             drop(st);
-            let j = start_can(app, all, e, &id, "ready")?;
+            let j = start_can(app, all, e, &id, "ready", Some(seer.id()))?;
             return Ok((view_of(all, &seer, &j), j.name));
         }
         // (a match to a car this account does not see is none to it: it chooses one, or an admin who sees that car
@@ -2060,8 +2078,16 @@ fn startable(st: &Jobs, j: &Job, was: &str) -> ApiResult<()> {
 }
 
 /// Pass 2 of a CAN export: each log checked, stored and judged as an upload is (a run started again skips what an
-/// earlier one stored). `was`: `ready` for a start by hand, `importing` for one a restart cut off.
-fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, id: &str, was: &str) -> ApiResult<Job> {
+/// earlier one stored). `was`: `ready` for a start by hand (by the account `starter`), `importing` for one a restart
+/// cut off.
+fn start_can(
+    app: &AppState,
+    all: &Imports,
+    e: Arc<Engine>,
+    id: &str,
+    was: &str,
+    starter: Option<accounts::AccountId>,
+) -> ApiResult<Job> {
     let all2 = imports(app)?;
     if all.fail_starts.load(Ordering::SeqCst) {
         return Err(ApiError::server("saving the import: refused for the test"));
@@ -2076,6 +2102,9 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, id: &str, was: &str)
             j.resumes = 0;
             j.active_ms = app.now();
         }
+        if starter.is_some() {
+            j.started_by = starter;
+        }
         j.status = "importing".into();
         j.pass = 2;
         j.error = None;
@@ -2087,6 +2116,7 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, id: &str, was: &str)
     };
     tracing::info!("import {}: CAN import started (resumed {} times)", j.id, j.resumes);
     let (app2, id2) = (app.clone(), j.id.clone());
+    let may_pair = may_pair(app, j.started_by.or(j.by));
     spawn_watchdog(app, &all2, &j.id);
     tokio::task::spawn_blocking(move || {
         let gate = all2.gate.get().cloned();
@@ -2096,6 +2126,7 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, id: &str, was: &str)
             gate: gate.as_ref(),
             stop: live.stop.clone(),
             progress: live.progress.clone().unwrap_or_default(),
+            may_pair,
             ..can::Pass::default()
         };
         let mut open = im::counted(opener(&app2, &id2), live.read.clone(), live.stop.clone());

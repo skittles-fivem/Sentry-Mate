@@ -100,6 +100,8 @@ fn the_script_keeps_to_its_rules() {
         "if (req.method === 'DELETE' && path === '/api/v1/session') {\n      \
          event.waitUntil(clear({ files: true }));\n      return;\n",
         "path === '/api/v1/me/preferences'",
+        // the car opened last, saved on its own, keeps the page and the answers
+        "if (req.method === 'PATCH' && path === PREFS && await lastCarOnly(req)) {",
         "path.startsWith('/api/v1/ui-packs/')",
         "if (type === 'sentry-mate:clear') event.waitUntil(clear({ files: true })",
     ] {

@@ -1749,6 +1749,10 @@ pub struct ChargeDetail {
     pub charge: ChargeView,
     pub prev: Option<String>,
     pub next: Option<String>,
+    /// The newest drive that started before the charge.
+    pub drive_before: Option<String>,
+    /// The first drive that started after the charge ended (null while it goes on, and until there is one).
+    pub drive_after: Option<String>,
     pub cost_breakdown: Breakdown,
     pub manual_cost: Option<ManualCost>,
     /// The grid energy the charge keeps (measured, or a DC charge's import's), which a typed cost's `grid` basis is
@@ -1958,7 +1962,27 @@ pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
     v.has_gaps = !gaps.is_empty();
     v.flags.gap_ms = covered_ms(&gaps);
     let energy_grid_kept_kwh = r(ch.energy_used_kwh, 3);
-    Ok(ChargeDetail { charge: v, prev, next, cost_breakdown, manual_cost, energy_grid_kept_kwh, gaps, invoices })
+    // the drives around it, as the timeline lists them: by their start, nothing that starts after now
+    let drive = |a: u64, b: u64, newest: bool| -> QResult<Option<String>> {
+        Ok(super::parked::first_of::<Drive>(e, car, a, b, &shown, newest)?.map(|d| d.id.to_string()))
+    };
+    let drive_before = drive(0, v.start_ms, true)?;
+    let drive_after = match v.end_ms {
+        Some(end) => drive(end, crate::now_ms().saturating_add(1), false)?,
+        None => None,
+    };
+    Ok(ChargeDetail {
+        charge: v,
+        prev,
+        next,
+        drive_before,
+        drive_after,
+        cost_breakdown,
+        manual_cost,
+        energy_grid_kept_kwh,
+        gaps,
+        invoices,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2044,6 +2068,64 @@ fn sample_field(f: &str) -> Option<&'static str> {
 pub fn curve(e: &Engine, car: CarId, id: u64, fields: &[&str], max_points: Option<usize>) -> QResult<Scoped<Curve>> {
     let c = car_of(e, car)?;
     let ch: Charge = e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_charge"))?;
+    let (fields, max) = curve_asked(fields, max_points)?;
+    Ok(scoped(&c, charge_curve(e, &ch, &fields, max)?))
+}
+
+/// The most curves [`curves`] gives at once, and how many without `last`.
+pub const MAX_CURVES: usize = 20;
+const DEFAULT_CURVES: usize = 10;
+/// How long before a period a charge may have begun and still reach into it: a slow one takes days.
+const CURVES_LOOKBACK_MS: u64 = 7 * 86_400_000;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChargeCurve {
+    pub charge: String,
+    pub curve: Curve,
+}
+
+/// The curves of the newest charges that reach into a period, newest first.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Curves {
+    pub items: Vec<ChargeCurve>,
+}
+
+/// `/cars/{car}/charging-stats/curves`: the curves of the newest `last` charges (default 10, at most [`MAX_CURVES`])
+/// that reach into the period: ended after its start, or still going on, and started before its end (at most a week
+/// before its start). Each curve is the one [`curve`] gives for the charge.
+pub fn curves(
+    e: &Engine,
+    car: CarId,
+    period: &Period,
+    fields: &[&str],
+    max_points: Option<usize>,
+    last: Option<usize>,
+) -> QResult<Scoped<Curves>> {
+    let c = car_of(e, car)?;
+    let (a, b) = period.bounds()?;
+    let (fields, max) = curve_asked(fields, max_points)?;
+    let last = last.unwrap_or(DEFAULT_CURVES);
+    if !(1..=MAX_CURVES).contains(&last) {
+        return Err(QueryError::bad("last", &format!("1 to {MAX_CURVES}")));
+    }
+    let live = ctx(e, &c)?.live;
+    let shown = Shown::new(e, car, None)?;
+    let mut picked: Vec<Charge> = Vec::new();
+    each::<Charge>(e, car, a.saturating_sub(CURVES_LOOKBACK_MS), b, None, &shown, true, |ch| {
+        if ch.end_ms > a || live == Some(ch.id) {
+            picked.push(ch);
+        }
+        Ok(picked.len() < last)
+    })?;
+    let mut items = Vec::with_capacity(picked.len());
+    for ch in &picked {
+        items.push(ChargeCurve { charge: ch.id.to_string(), curve: charge_curve(e, ch, &fields, max)? });
+    }
+    Ok(scoped(&c, Curves { items }))
+}
+
+/// The fields and the most points asked of a curve, checked (with neither: the default ones, 4000).
+fn curve_asked<'a>(fields: &[&'a str], max_points: Option<usize>) -> QResult<(Vec<&'a str>, usize)> {
     let max = max_points.unwrap_or(4000);
     if !(2..=20_000).contains(&max) {
         return Err(QueryError::bad("max_points", "2 to 20000"));
@@ -2052,7 +2134,13 @@ pub fn curve(e: &Engine, car: CarId, id: u64, fields: &[&str], max_points: Optio
     if let Some(bad) = fields.iter().find(|f| !CURVE_FIELDS.contains(f)) {
         return Err(QueryError::bad("fields", &format!("{bad} is not a curve field")));
     }
-    let pts = costs::curve_of(e, car, &ch)?;
+    Ok((fields, max))
+}
+
+/// The curve of a charge ([`curve`]), its fields and points already checked ([`curve_asked`]).
+fn charge_curve(e: &Engine, ch: &Charge, fields: &[&str], max: usize) -> QResult<Curve> {
+    let car = ch.car;
+    let pts = costs::curve_of(e, car, ch)?;
     // seconds a point stands for, from the curve's span: at most `max` buckets from its first point
     let t0 = pts.first().map_or(0, |p| p.t_ms);
     let span_s = pts.last().map_or(0, |p| p.t_ms.saturating_sub(t0)) / 1000 + 1;
@@ -2094,10 +2182,10 @@ pub fn curve(e: &Engine, car: CarId, id: u64, fields: &[&str], max_points: Optio
         }
     }
     // (the kind as listed: an inferred DC charge has DC columns too)
-    let kind = kind_of(&ch, &e.places()).kind;
+    let kind = kind_of(ch, &e.places()).kind;
     let (ac, dc) = (kind == Some(ChargeKind::Ac), kind == Some(ChargeKind::Dc));
     let mut values = BTreeMap::new();
-    for f in &fields {
+    for f in fields {
         if WORD_FIELDS.contains(f) {
             // what sets the current (`station`, `cable`, `car`, `setting`): not decoded into the charge points yet,
             // so null at every point, as for a car that does not say
@@ -2136,7 +2224,7 @@ pub fn curve(e: &Engine, car: CarId, id: u64, fields: &[&str], max_points: Optio
         values.insert((*f).to_string(), Column::Numbers(col));
     }
     let kind = kind.map(kind_word);
-    Ok(scoped(&c, Curve { charge: ch.id.to_string(), kind, t_ms, values, step_ms: step }))
+    Ok(Curve { charge: ch.id.to_string(), kind, t_ms, values, step_ms: step })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2993,6 +3081,35 @@ mod tests {
 
     fn made() -> usize {
         DC_POINTS_MADE.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn the_curves_of_a_period_are_those_of_its_newest_charges_each_as_read_alone() {
+        let (e, car, other, _dir) = two_cars();
+        let from = T0 + 10 * DAY_MS;
+        dc_charge(&e, car, from - DAY_MS, 90.0); // over before the period
+        let into = dc_charge(&e, car, from - 10 * 60_000, 100.0); // began before it, ended in it
+        let first = dc_charge(&e, car, from + DAY_MS, 110.0);
+        let last = dc_charge(&e, car, from + 2 * DAY_MS, 120.0);
+        dc_charge(&e, car, from + 5 * DAY_MS, 130.0); // after it
+        dc_charge(&e, other, from + DAY_MS, 140.0); // the other car's
+        let per = Period::new(Some(from), Some(from + 3 * DAY_MS));
+        let fields = ["power_kw", "volts_v"];
+        let ids = |c: &Curves| c.items.iter().map(|i| i.charge.clone()).collect::<Vec<_>>();
+
+        let all = curves(&e, car, &per, &fields, Some(10), None).unwrap().body;
+        assert_eq!(ids(&all), [last.id.to_string(), first.id.to_string(), into.id.to_string()]);
+        for (i, ch) in all.items.iter().zip([&last, &first, &into]) {
+            assert_eq!(i.curve, curve(&e, car, ch.id, &fields, Some(10)).unwrap().body);
+        }
+        let two = curves(&e, car, &per, &fields, Some(10), Some(2)).unwrap().body;
+        assert_eq!(two.items, all.items[..2]);
+        // the rules of one curve hold here too
+        assert!(curves(&e, car, &per, &["nope"], None, None).is_err());
+        assert!(curves(&e, car, &per, &fields, Some(1), None).is_err());
+        assert!(curves(&e, car, &per, &fields, None, Some(0)).is_err());
+        assert!(curves(&e, car, &per, &fields, None, Some(MAX_CURVES + 1)).is_err());
+        assert!(curves(&e, 999, &per, &fields, None, None).is_err());
     }
 
     #[test]

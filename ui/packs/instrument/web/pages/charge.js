@@ -29,6 +29,7 @@ import { loadUPlot, mountPlot, timeAxis, valueAxis, colors, areaFill, hexA, char
 import { rpx } from '../core/display.js';
 import { srcMark, isImported, apiOnly, hasKind } from '../core/source.js';
 import { costFromWords, feeLabel, invoiceSourceLabel, chargeInvoicePdfUrl, taxOf, taxNoteWords } from '../shared/invoices.js';
+import { firstReads, chargeRead, chargeCurveRead, CHARGE_FIELDS as FIELDS } from '../core/first-reads.js';
 
 export const id = 'charge';
 export const css = true;
@@ -47,8 +48,6 @@ const LIMIT_WORDS = {
   station: "the charging station's pilot signal", cable: 'the cable', car: "the car's own maximum", setting: 'the current set on the screen',
 };
 const KIND_WORDS = { ac: 'AC charge', dc: 'Fast charge (DC)' };
-const FIELDS = ['power_kw', 'ac_line_kw', 'soc_pct', 'usable_soc_pct', 'range_km', 'battery_c', 'outside_c', 'heater_kw',
-  'ac_volts_v', 'ac_amps_a', 'pilot_a', 'phases', 'limit_source', 'dc_volts_v', 'dc_amps_a', 'volts_v', 'amps_a'];
 
 const placeLabel = (c) => chargerLocation(c.place?.name || c.address?.short) || spotText(c) || 'Unnamed spot';
 const placeHref = (c) => (c.place?.id ? state.buildUrl('places', { query: { place: c.place.id } })
@@ -62,8 +61,12 @@ function rateText(v, kind, currency) {
   return format(v, kind, { currency, digits: clamp(dec, 2, 5) });
 }
 
-// the first drive after t. The timeline is newest first, so within a window the last row of the last page
-// is the oldest; the window widens (3 days, a month, a year, then up to now) until a drive turns up.
+// The charge names the drives around it; these two read them from the timeline where it does not (a kept answer from
+// before it did). The one before t: the timeline is newest first, so its first row before t is it, however long the car
+// stood. The one after t: within a window the last row of the last page is the oldest; the window widens (3 days, a
+// month, a year, then up to now) until a drive turns up.
+const driveBeforeOf = (ctx, cid, t) => ctx.api.get(`cars/${encodeURIComponent(cid)}/timeline`, { to_ms: t, kinds: 'drive', limit: 1 })
+  .then((r) => r?.items?.[0]?.ref?.drive || null, () => null);
 async function driveAfterOf(ctx, cid, t) {
   const now = ctx.api.now();
   try {
@@ -85,19 +88,31 @@ async function driveAfterOf(ctx, cid, t) {
   return null;
 }
 
+// (the page's first reads are in core/first-reads.js: the charge and its curve)
+export async function prefetch(ctx) {
+  await Promise.all([firstReads('charge', ctx), Promise.resolve().then(loadUPlot).catch(() => null)]);
+}
+
 export async function mount(ctx) {
   const { car, tz } = ctx;
   const cid = car.id, chid = ctx.state.charge;
   const base = `cars/${encodeURIComponent(cid)}/charges/${encodeURIComponent(chid)}`;
   let c = null;
   // a charge still going: build again when it ends. Heard from before the charge is read: the stream sends a change
-  // once, so one that comes while the page loads builds it again once it is ready
+  // once, so one that comes while the page loads is kept for when its answers are in (a finished charge's too: its
+  // curve may have been read just before its end was stored)
   let changed = false;
   const stop = ctx.events('rows', (ev) => {
     if (ev.data?.car !== cid || !(ev.data.kinds || []).includes('charges')) return;
-    if (c) ctx.refresh(); else changed = true;
+    if (c?.flags?.in_progress) ctx.refresh(); else changed = true;
   });
-  try { c = await ctx.api.get(base); } catch (e) {
+  // the charge, its curve and uPlot, all asked for at once (uPlot with the data, so the charts are drawn with the page:
+  // their space never opens up later). A read that failed is said as that, never shown as "no curve was recorded" or
+  // "no price"
+  let curveErr = null, placeErr = null;
+  const rest = Promise.all([chargeCurveRead(ctx).catch((e) => { curveErr = e; return null; }), loadUPlot()]);
+  rest.catch(() => {}); // (awaited once the charge is in: a charge that is not there is what the page says first)
+  try { c = await chargeRead(ctx); } catch (e) {
     if (e.status === 404) {
       e.message = `There is no charge with this number for ${car.name}. It may have been rebuilt under a new number, or it belongs to a car your account may not see; find it on Charges.`;
     }
@@ -106,8 +121,7 @@ export async function mount(ctx) {
   }
   if (!ctx.alive()) return;
   const live = !!c.flags?.in_progress;
-  if (!live) stop(); // a finished charge is not built again
-  else if (changed) ctx.refresh(); // (once this page is ready and on screen)
+  if (live && changed) ctx.refresh(); // (once this page is ready and on screen)
   const t0 = c.start_ms, t1 = c.end_ms ?? ctx.api.now();
   const dc = c.kind === 'dc', ac = c.kind === 'ac';
   // where the data came from: SMO measures; the Tesla API alone and an import only estimate the energy
@@ -117,20 +131,22 @@ export async function mount(ctx) {
   const estWord = apiAlone ? 'estimated from the Tesla API\'s readings' : 'estimated (imported)';
   const notIn = apiAlone ? 'Not from the Tesla API' : 'Not in imported history';
 
-  // a read that failed is said as that, never shown as "no curve was recorded" or "no price"
-  let curveErr = null, placeErr = null;
-  const [curve, place, around, typical] = await Promise.all([
-    ctx.api.get(`${base}/curve`, { fields: FIELDS.join(','), max_points: 4000 }).catch((e) => { curveErr = e; return null; }),
-    c.place?.id ? ctx.api.get(`places/${encodeURIComponent(c.place.id)}`).catch((e) => { placeErr = e; return null; }) : null,
-    Promise.all([
-      // the timeline is newest first: the first row before the charge is the drive before, however long the car stood
-      ctx.api.get(`cars/${encodeURIComponent(cid)}/timeline`, { to_ms: t0, kinds: 'drive', limit: 1 }).catch(() => null),
-      live ? null : driveAfterOf(ctx, cid, t1),
-    ]),
+  const [curveRead, place, driveBefore, driveAfter, typical] = await Promise.all([
+    rest,
+    // the charge brings its place's price and zone; the place itself is read only where it does not
+    'place_price' in c ? { price: c.place_price, time_zone: c.place_time_zone }
+      : c.place?.id ? ctx.api.get(`places/${encodeURIComponent(c.place.id)}`).catch((e) => { placeErr = e; return null; }) : null,
+    'drive_before' in c ? c.drive_before : driveBeforeOf(ctx, cid, t0),
+    'drive_after' in c ? c.drive_after : live ? null : driveAfterOf(ctx, cid, t1),
     dc ? ctx.api.get(`cars/${encodeURIComponent(cid)}/charging-stats/dc-curve`, { from_ms: t0 - 365 * DAY, to_ms: t1 + 1 }).catch(() => null) : null,
-    // uPlot loads with the data, so the charts are drawn with the page (their space never opens up later)
-    loadUPlot(),
   ]);
+  let curve = curveRead[0];
+  if (!live) {
+    stop(); // a finished charge is not built again
+    // it was stored while the page read: its curve may lack its end, so it is read again (if that fails, the page keeps
+    // what it has)
+    if (changed) curve = await chargeCurveRead(ctx, { fresh: true }).then((v) => { curveErr = null; return v; }, () => curve);
+  }
   if (!ctx.alive()) return;
 
   const day = dayKey(t0, tz);
@@ -138,8 +154,6 @@ export async function mount(ctx) {
   ctx.setTitle(`Charge ${when}`);
   ctx.setCrumbs([{ label: 'All cars', href: '/' }, { label: car.name, href: ctx.link('car') }, { label: 'Charges', href: ctx.link('charges') }, { label: when }]);
 
-  const driveBefore = around[0]?.items?.[0]?.ref?.drive || null;
-  const driveAfter = around[1] || null;
   const backHref = ctx.link('charges');
   const back = h('a', {
     class: 'back', href: backHref, cover: 'web.charge-cost.back',

@@ -25,7 +25,7 @@ import { windowList, dayJumpMs } from '../shared/vlist.js';
  *   sort: { key, dir: 'asc' | 'desc' }, the first order (key: a column key)
  *   keepSort,                           false: a live update does not give the table the reader's order back
  *   onSort(sort),                      called when the person sorts by a header ({ key, dir })
- *   rowHref(row),                       a row opens this page
+ *   rowHref(row),                       a row opens this page (its data-href: a press warms the page, shared/prefetch.js)
  *   rowClass(row),                      more classes for a row (a string, or null)
  *   rowTitle(row),                      the row's hover title (e.g. where its data came from), or null
  *   empty(),                            what to show when there are no rows (say why)
@@ -186,7 +186,7 @@ export function dataTable(ctx, opts) {
 
   function rowEl(r) {
     const href = rowHref ? rowHref(r) : null;
-    const tr = h('tr', { class: [href && 'is-link', opts.rowClass?.(r)], title: opts.rowTitle?.(r) || null }, columns.map((c) => h('td', { class: [c.num && 'is-num', c.cls], dataset: { label: labelText(c) || null } }, c.render ? c.render(r) : r[c.key] ?? '—')));
+    const tr = h('tr', { class: [href && 'is-link', opts.rowClass?.(r)], title: opts.rowTitle?.(r) || null, dataset: { href } }, columns.map((c) => h('td', { class: [c.num && 'is-num', c.cls], dataset: { label: labelText(c) || null } }, c.render ? c.render(r) : r[c.key] ?? '—')));
     if (href) {
       tr.addEventListener('click', (e) => {
         if (e.defaultPrevented || e.target.closest('a, button, input, select, label')) return;
@@ -516,7 +516,7 @@ export function windowTable(ctx, opts) {
 
   function rowEl(r, i) {
     const href = rowHref ? rowHref(r) : null;
-    const tr = h('tr', { class: [href && 'is-link', opts.rowClass?.(r)], 'aria-rowindex': String(i + 2), dataset: { vlRow: String(i) } },
+    const tr = h('tr', { class: [href && 'is-link', opts.rowClass?.(r)], 'aria-rowindex': String(i + 2), dataset: { vlRow: String(i), href } },
       columns.map((c) => h('td', { class: [c.num && 'is-num', c.cls], dataset: { label: labelText(c) || null } }, c.render ? c.render(r) : r[c.key] ?? '—')));
     if (href) {
       tr.addEventListener('click', (e) => {

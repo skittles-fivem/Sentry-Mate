@@ -15,9 +15,9 @@
 //      data, or ctx.fail(err) when it cannot load. See core/README.md for ctx.
 // Leaving a page cancels everything it started (ctx.api, ctx.on, ctx.every, ctx.events, ctx.onCleanup).
 //
-// Fast page changes: a link under the pointer (or touched, or focused) gets its page ready ahead (warm():
-// the module, the chart library, the car and, beside the module, the page's first reads, see core/first-reads.js and
-// prefetch() in core/README.md), as the first page of a visit does; and once the first
+// Fast page changes: a link under the pointer (or touched, or focused; a table's row or a period, as it is pressed)
+// gets its page ready ahead (warm(): the module, the chart library, the car and, beside the module, the page's first
+// reads, see core/first-reads.js and prefetch() in core/README.md), as the first page of a visit does; and once the first
 // page is drawn the main sections' modules load while the browser is idle. A page that may show kept answers
 // (not the settings forms) takes them at once for its first reads; <html data-stale> marks them until they
 // are checked, and a page whose answers changed is built again in place, like a live refresh.

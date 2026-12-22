@@ -445,9 +445,23 @@ pub const INTERNAL_SERIES: [&str; 3] = ["GPSLatitude04F", "GPSLongitude04F", "GP
 /// A car bus's 0x04F this recent wins over the internal one (ms).
 pub const INTERNAL_YIELD_MS: f64 = 2500.0;
 
+/// A set's messages by their 11-bit id, made once per set: every frame decoded is looked up here first. (An id over
+/// 11 bits is looked up in the set itself.)
+fn by_low_id(profile: Profile) -> &'static [Option<&'static Message>] {
+    static TESLA_3Y: OnceLock<Vec<Option<&'static Message>>> = OnceLock::new();
+    static SX_LEGACY: OnceLock<Vec<Option<&'static Message>>> = OnceLock::new();
+    let made = match profile {
+        Profile::Tesla3Y => &TESLA_3Y,
+        Profile::TeslaSxLegacy => &SX_LEGACY,
+    };
+    made.get_or_init(|| (0..0x800).map(|id| profile.dbc().messages.get(&id)).collect())
+}
+
 /// Decodes one log's frames (one decoder per log, as Sentry Six Manager does).
 pub struct Decoder {
     dbc: &'static Dbc,
+    /// [`by_low_id`] of the set.
+    low: &'static [Option<&'static Message>],
     buses: BTreeMap<String, String>,
     internal: Vec<String>,
     /// When a car bus last sent [`INTERNAL_MESSAGE`] (ms).
@@ -481,6 +495,7 @@ impl Decoder {
     pub fn new(profile: Profile, sidecar: &serde_json::Value) -> Decoder {
         Decoder {
             dbc: profile.dbc(),
+            low: by_low_id(profile),
             buses: bus_map(sidecar, profile),
             internal: internal_buses(sidecar),
             car_sent: None,
@@ -510,7 +525,10 @@ impl Decoder {
     /// [`INTERNAL_SERIES`] count). Every frame of a log goes through here, in order: the car's own position frames
     /// are noted.
     pub fn message(&mut self, frame: &logfmt::Frame) -> Option<(&'static Message, bool)> {
-        let msg = self.dbc.messages.get(&frame.id)?;
+        let msg = match self.low.get(frame.id as usize) {
+            Some(m) => (*m)?,
+            None => self.dbc.messages.get(&frame.id)?,
+        };
         let role = match self.roles.iter().find(|(bus, _)| *bus == frame.bus) {
             Some((_, role)) => role,
             None => {
@@ -556,6 +574,35 @@ impl Decoder {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
     use super::*;
+
+    /// The messages by 11-bit id are the set's own, each id's; a longer id is still looked up in the set.
+    #[test]
+    fn the_messages_by_low_id_are_the_sets() {
+        for profile in [Profile::Tesla3Y, Profile::TeslaSxLegacy] {
+            let dbc = profile.dbc();
+            let low = by_low_id(profile);
+            assert_eq!(low.len(), 0x800);
+            for id in 0..0x800u32 {
+                let (a, b) = (low[id as usize], dbc.messages.get(&id));
+                assert!(a.map(std::ptr::from_ref) == b.map(std::ptr::from_ref), "{} {id:03X}", profile.name());
+            }
+            let in_low = low.iter().flatten().count();
+            assert_eq!(in_low, dbc.messages.keys().filter(|id| **id < 0x800).count());
+            // through the decoder, on the message's own bus
+            let mut read = 0;
+            for id in (0..0x1000u32).chain([0x1800_0257, 0x1FFF_FFFF, u32::MAX]) {
+                let bus = dbc.messages.get(&id).map_or("VehicleBus", |m| m.bus.as_str());
+                let word = bus.strip_suffix("Bus").unwrap_or(bus);
+                let mut d = Decoder::new(profile, &serde_json::json!({ "bus": { "can0": word } }));
+                let want = dbc.messages.get(&id).filter(|m| d.is_bus(0, &m.bus)).map(|m| (m.id, false));
+                let f = logfmt::Frame { time_us: 1, bus: 0, id, extended: id > 0x7FF, len: 8, data: [0; 64] };
+                let got = d.message(&f).map(|(m, internal)| (m.id, internal));
+                assert_eq!(got, want, "{} {id:X}", profile.name());
+                read += u32::from(got.is_some());
+            }
+            assert!(read > 10, "{read}");
+        }
+    }
 
     /// Tow mode (0x293 `UI_trailerMode`, bit 12) and the trailer's wiring (0x3E2 `VCLEFT_trailerDetected`, bits
     /// 46-47) read from made-up payloads.

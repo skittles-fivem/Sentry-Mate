@@ -15,7 +15,7 @@ const MAX_KEYS: u64 = 65_536;
 const MAX_KEY_BYTES: u64 = 64;
 const MAX_DATA: u8 = 64;
 const MAX_NOTE: u64 = 65_536;
-const MAX_TIME_US: i128 = 999_999_999_999_999_999;
+const MAX_TIME_US: i64 = 999_999_999_999_999_999;
 /// Frames one body may hold. The bridge closes a log at 48 MB of body, and a real frame takes 10 bytes or more
 /// (a time, a key, a length and its data), so a real log holds under 5 million.
 pub const MAX_FRAMES: u64 = 8_000_000;
@@ -52,6 +52,20 @@ impl<'a> Reader<'a> {
             }
             shift += 7;
         }
+    }
+
+    /// A varint of at most eight bytes, in one go: nearly all of them. `None` when it is longer or the body ends
+    /// first (nothing is read then: [`Reader::varint`] says which).
+    fn short_varint(&mut self) -> Option<u64> {
+        let mut v = 0u64;
+        for (i, &c) in self.body[self.pos..].iter().take(8).enumerate() {
+            v |= u64::from(c & 0x7f) << (7 * i);
+            if c & 0x80 == 0 {
+                self.pos += i + 1;
+                return Some(v);
+            }
+        }
+        None
     }
 
     /// Varints used for counts and indexes: at most eight bytes.
@@ -103,13 +117,27 @@ pub fn decode(body: &[u8], mut on_line: impl FnMut(&[u8])) -> Result<(), Error> 
 }
 
 /// One time of the times column: the running time `t` moved by the zigzag delta read, checked.
-fn next_time(r: &mut Reader<'_>, t: &mut i128) -> Result<u64, Error> {
-    let z = r.varint()?;
-    let half = i128::try_from(z >> 1).map_err(|_| Error::Malformed("time out of range"))?;
+fn next_time(r: &mut Reader<'_>, t: &mut i64) -> Result<u64, Error> {
+    let Some(z) = r.short_varint() else { return next_time_long(r, t) };
+    // (at most 56 bits, and `t` is within MAX_TIME_US: no overflow)
+    let half = (z >> 1) as i64;
     *t += if z & 1 == 1 { -(half + 1) } else { half };
     if !(0..=MAX_TIME_US).contains(t) {
         return Err(Error::Malformed("time out of range"));
     }
+    Ok(*t as u64)
+}
+
+/// [`next_time`] of a delta over eight bytes long, or one the body ends in: in wide numbers.
+#[cold]
+fn next_time_long(r: &mut Reader<'_>, t: &mut i64) -> Result<u64, Error> {
+    let z = r.varint()?;
+    let half = i128::try_from(z >> 1).map_err(|_| Error::Malformed("time out of range"))?;
+    let wide = i128::from(*t) + if z & 1 == 1 { -(half + 1) } else { half };
+    *t = i64::try_from(wide)
+        .ok()
+        .filter(|t| (0..=MAX_TIME_US).contains(t))
+        .ok_or(Error::Malformed("time out of range"))?;
     Ok(*t as u64)
 }
 
@@ -137,12 +165,15 @@ fn next_note<'a>(r: &mut Reader<'a>, last: &mut u64) -> Result<(u64, &'a [u8]), 
 /// early when `on_line` returns false. `Ok(false)`: stopped early.
 pub fn decode_until(body: &[u8], max_frames: u64, mut on_line: impl FnMut(&[u8]) -> bool) -> Result<bool, Error> {
     let mut line = Vec::with_capacity(160);
-    parts_until(body, max_frames, |p| match p {
+    let every = |_: &[u8]| None;
+    parts_until(body, max_frames, every, |p| match p {
         Part::Note(l) => on_line(l),
         Part::Frame { time_us, text, data, .. } => {
             frame_line(&mut line, time_us, text, data);
             on_line(&line)
         }
+        // (no key is left out)
+        Part::LeftOut { .. } => true,
     })
 }
 
@@ -153,6 +184,9 @@ pub(crate) enum Part<'a> {
     /// A frame: its time, its key (`can0 123`: the interface and the id, as the line has them; `key` is its place
     /// among the body's keys) and its data.
     Frame { time_us: u64, key: usize, text: &'a [u8], data: &'a [u8] },
+    /// A frame of a key the caller leaves out: its time, the interface the caller gave for the key, the key and how
+    /// many bytes of data it has.
+    LeftOut { time_us: u64, bus: u8, text: &'a [u8], len: usize },
 }
 
 /// The candump line of a frame: `(seconds.microseconds) key#DATA`.
@@ -170,19 +204,26 @@ pub(crate) fn frame_line(line: &mut Vec<u8>, time_us: u64, key: &[u8], data: &[u
     }
 }
 
-/// How long [`frame_line`]'s line is.
-pub(crate) fn frame_line_len(time_us: u64, key: &[u8], data: &[u8]) -> usize {
+/// How long [`frame_line`]'s line is, of a frame with `len` bytes of data.
+pub(crate) fn frame_line_len(time_us: u64, key: &[u8], len: usize) -> usize {
     let mut secs = time_us / 1_000_000;
     let mut digits = 1;
     while secs >= 10 {
         secs /= 10;
         digits += 1;
     }
-    1 + digits + 9 + key.len() + 1 + 2 * data.len()
+    1 + digits + 9 + key.len() + 1 + 2 * len
 }
 
 /// [`decode_until`] before the frames are put back into text: every line in order, a frame as its parts.
-pub(crate) fn parts_until(body: &[u8], max_frames: u64, mut on: impl FnMut(Part<'_>) -> bool) -> Result<bool, Error> {
+/// `left_out` is asked once for each key that has frames: `Some(interface)` when nobody reads them. Those come as
+/// [`Part::LeftOut`], their data checked as any other's but never put together.
+pub(crate) fn parts_until(
+    body: &[u8],
+    max_frames: u64,
+    left_out: impl Fn(&[u8]) -> Option<u8>,
+    mut on: impl FnMut(Part<'_>) -> bool,
+) -> Result<bool, Error> {
     if !is_columns(body) {
         return Err(Error::Malformed("not a columns log"));
     }
@@ -215,7 +256,7 @@ pub(crate) fn parts_until(body: &[u8], max_frames: u64, mut on: impl FnMut(Part<
 
     // the times are checked now and read again as the lines go out
     let times_at = r.pos;
-    let mut t: i128 = 0;
+    let mut t = 0i64;
     for _ in 0..frames {
         next_time(&mut r, &mut t)?;
     }
@@ -259,9 +300,34 @@ pub(crate) fn parts_until(body: &[u8], max_frames: u64, mut on: impl FnMut(Part<
         return Err(Error::Malformed("data cut off"));
     }
     let mut data = vec![0u8; total];
+    let mut left = vec![None::<u8>; key_count];
     for k in 0..key_count {
         let group = &order[start[k]..start[k + 1]];
-        let longest = group.iter().map(|&f| lens[f as usize]).max().unwrap_or(0);
+        if group.is_empty() {
+            continue;
+        }
+        let (mut shortest, mut longest, mut sum) = (MAX_DATA, 0u8, 0usize);
+        for &f in group {
+            let n = lens[f as usize];
+            (shortest, longest, sum) = (shortest.min(n), longest.max(n), sum + usize::from(n));
+        }
+        left[k] = left_out(keys[k]);
+        if left[k].is_some() {
+            r.bytes(sum)?;
+            continue;
+        }
+        if shortest == longest {
+            // every column has a byte of every frame (nearly every message is always as long): frame by frame
+            let columns = r.bytes(sum)?;
+            for (i, &f) in group.iter().enumerate().take(sum) {
+                let a = at[f as usize] as usize;
+                let own = columns[i..].iter().step_by(group.len());
+                for (to, &b) in data[a..a + usize::from(longest)].iter_mut().zip(own) {
+                    *to = b;
+                }
+            }
+            continue;
+        }
         for j in 0..longest {
             for &f in group {
                 if lens[f as usize] > j {
@@ -279,7 +345,7 @@ pub(crate) fn parts_until(body: &[u8], max_frames: u64, mut on: impl FnMut(Part<
     let mut notes = (0..note_count).map(|_| next_note(&mut nr, &mut last_note));
     let mut note = notes.next().transpose()?;
     let (mut tr, mut kr) = (Reader { body, pos: times_at }, Reader { body, pos: keys_at });
-    let mut t: i128 = 0;
+    let mut t = 0i64;
     for f in 0..=frames {
         while let Some((_, text)) = note.filter(|n| n.0 == f as u64) {
             if !on(Part::Note(text)) {
@@ -292,8 +358,12 @@ pub(crate) fn parts_until(body: &[u8], max_frames: u64, mut on: impl FnMut(Part<
         }
         let time_us = next_time(&mut tr, &mut t)?;
         let k = next_key(&mut kr, key_count)?;
-        let a = at[f] as usize;
-        if !on(Part::Frame { time_us, key: k, text: keys[k], data: &data[a..a + usize::from(lens[f])] }) {
+        let (a, n) = (at[f] as usize, usize::from(lens[f]));
+        let part = match left[k] {
+            Some(bus) => Part::LeftOut { time_us, bus, text: keys[k], len: n },
+            None => Part::Frame { time_us, key: k, text: keys[k], data: &data[a..a + n] },
+        };
+        if !on(part) {
             return Ok(false);
         }
     }

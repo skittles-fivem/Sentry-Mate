@@ -160,6 +160,16 @@ def _charge(req):
     return h, c
 
 
+def _place_price(req, row):
+    """The price in force and the zone of the charge's place, as GET /places/{place} gives them; nothing without a
+    place or with one the account does not see."""
+    from . import places
+    p = place_obj(req.app, row["place"]["id"]) if row["place"] else None
+    if p is None or not places._visible(req, p, places.place_counts(req)):
+        return {}
+    return {"place_price": placing.price_on(p, req.now), "place_time_zone": p.get("time_zone")}
+
+
 def get_charge(req):
     h, c = _charge(req)
     row = cached_charge_row(req, h, c)
@@ -168,6 +178,11 @@ def get_charge(req):
     i = ids.index(c.id) if c.id in ids else None
     row["prev"] = ids[i - 1] if i else None
     row["next"] = ids[i + 1] if i is not None and i + 1 < len(ids) else None
+    # the drives around it, by their start, as the timeline lists them
+    drives = sorted((d for d in h.drives if d.start <= req.now and h.shown(d)), key=lambda d: d.start)
+    end = row["end_ms"]
+    row["drive_before"] = next((d.id for d in reversed(drives) if d.start < row["start_ms"]), None)
+    row["drive_after"] = None if end is None else next((d.id for d in drives if d.start >= end), None)
     row["cost_breakdown"] = row.pop("_breakdown")
     gaps = [{"start_ms": a, "end_ms": b, "kind": k} for a, b, k in c.gaps]
     if c.cut_ms is not None:
@@ -178,11 +193,12 @@ def get_charge(req):
     row["energy_grid_kept_kwh"] = r(kept, 3)
     row["invoices"] = invoices.refs(req.app, c.id, row["manual_cost"] is not None)
     row["wall_connector"] = wall_connector.wall_of_charge(req.app, req.car, c, row, req.now)
+    if req.method == "GET":
+        row.update(_place_price(req, row))
     return row
 
 
-def get_curve(req):
-    h, c = _charge(req)
+def _curve(req, c):
     fields = req.list_param("fields", CURVE_FIELDS) or ["power_kw", "soc_pct", "volts_v", "amps_a", "battery_c"]
     end = min(req.now, c.data_end)
     span = max(1000, end - c.start)
@@ -198,8 +214,30 @@ def get_curve(req):
         for f in fields:
             cols[f].append(None if v is None else v.get(f))
         t += step
-    return {"car": req.car, "time_zone": req.tz(), "charge": c.id, "kind": c.ckind, "t_ms": t_ms, "values": cols,
-            "step_ms": step}
+    return {"charge": c.id, "kind": c.ckind, "t_ms": t_ms, "values": cols, "step_ms": step}
+
+
+def get_curve(req):
+    _, c = _charge(req)
+    return {"car": req.car, "time_zone": req.tz(), **_curve(req, c)}
+
+
+def get_curves(req):
+    """The curves of the newest charges that reach into the period, newest first (as many as `last`)."""
+    a, b = req.period()
+    last = req.int_param("last", 10, 1, 20)
+    h = req.history()
+
+    def reaches(c):
+        if in_progress(c, req.now):  # (one the history has no row of yet, --provisional, has no curve)
+            return not req.app.cfg.provisional
+        return c.data_end > a
+
+    # (a slow one may have begun days before the period)
+    rows = [c for c in _charges_of(req, h, a - 7 * DAY, b) if reaches(c)] if h else []
+    rows.sort(key=lambda c: c.start, reverse=True)
+    items = [{"charge": c.id, "curve": _curve(req, c)} for c in rows[:last]]
+    return {"car": req.car, "time_zone": req.tz(), "items": items}
 
 
 def put_cost(req):
@@ -499,5 +537,6 @@ def register(router):
     router.add("/api/v1/charging-stats", GET=charging_stats)
     router.add("/api/v1/cars/{car}/charging-stats", GET=charging_stats)
     router.add("/api/v1/charging-stats/places", GET=charging_places)
+    router.add("/api/v1/cars/{car}/charging-stats/curves", GET=get_curves)
     router.add("/api/v1/cars/{car}/charging-stats/dc-curve", GET=dc_curve)
 

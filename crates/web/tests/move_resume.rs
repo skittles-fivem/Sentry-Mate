@@ -138,9 +138,16 @@ async fn a_stopped_move_carries_on_and_finishes_with_the_recovery_key() {
     let started = job["started_ms"].clone();
     // the old server's notice: a new server copies it
     let now = k.s.clock_ms.load(std::sync::atomic::Ordering::Relaxed);
-    let n = web::resources::notices::move_notices(&old.data, &old.vault, now, false);
+    let n = web::resources::notices::move_notices(&old.data, &old.vault, now, false, true);
     assert_eq!(n.iter().map(|n| n.code).collect::<Vec<_>>(), ["moving"]);
     assert!(n[0].message.contains("127.0.0.1"), "{:?}", n[0]);
+    // an admin of some cars is told of the copy, not of the other server's address
+    for paused in [false, true] {
+        let n = web::resources::notices::move_notices(&old.data, &old.vault, now, paused, false);
+        assert_eq!(n.iter().map(|n| n.code).collect::<Vec<_>>(), ["moving"]);
+        let said = serde_json::to_string(&n).unwrap();
+        assert!(said.contains("Another server is copying") && !said.contains("127.0.0.1"), "{said}");
+    }
 
     // cancelled on the old server: the run stops, the job is stopped
     moving::old::cancel(&old.data, &old.vault).unwrap();
@@ -249,6 +256,7 @@ async fn a_moved_server_reads_but_takes_no_changes() {
     let k = kit(true).await;
     let mut admin = k.s.admin().await;
     let mut watch = k.s.watch(&mut admin, &[]).await;
+    let mut some = k.s.admin_of(&mut admin, &[]).await;
     let n = admin.get("/api/v1/notices").await.json();
     assert!(notice(&n, "move_code_waiting").is_none() && notice(&n, "moved").is_none(), "{n}");
 
@@ -264,6 +272,10 @@ async fn a_moved_server_reads_but_takes_no_changes() {
     assert_eq!(watch.get("/api/v1/system/move").await.status, 403);
     let n = watch.get("/api/v1/notices").await.json();
     assert!(notice(&n, "move_code_waiting").is_none(), "{n}");
+    // and of an admin who sees every car: the code is theirs to use
+    assert_eq!(some.get("/api/v1/system/move").await.status, 403);
+    let n = some.get("/api/v1/notices").await.json();
+    assert!(notice(&n, "move_code_waiting").is_none(), "{n}");
 
     // moved: the new server is switching
     let v = k.s.app.vault.clone();
@@ -277,6 +289,13 @@ async fn a_moved_server_reads_but_takes_no_changes() {
     assert!(notice(&n, "move_code_waiting").is_none(), "{n}");
     let n = watch.get("/api/v1/notices").await.json();
     assert!(notice(&n, "moved").is_none() && notice(&n, "moving").is_none(), "{n}");
+    // an admin of some cars: that it moved and takes no uploads, not where to
+    let r = some.get("/api/v1/notices").await;
+    assert!(!r.text().contains("192.0.2.5"), "{}", r.text());
+    let n = r.json();
+    let mv = notice(&n, "moved").unwrap_or_else(|| panic!("{n}"));
+    assert!(mv["message"].as_str().unwrap().contains("moved to a new server. It takes no uploads."), "{mv}");
+    assert!(mv["detail"].get("to").is_none() && mv["detail"]["at_ms"].is_u64(), "{mv}");
 
     // every change answers 409 moved, for every role, reading still works
     for (method, path, body) in [
@@ -312,6 +331,8 @@ async fn a_moved_server_reads_but_takes_no_changes() {
     let mv = notice(&n, "moved").unwrap_or_else(|| panic!("{n}"));
     assert!(mv["message"].as_str().unwrap().contains("turn it off"), "{mv}");
     assert!(mv["detail"]["switched_ms"].is_u64(), "{mv}");
+    let r = some.get("/api/v1/notices").await;
+    assert!(r.text().contains("turn it off") && !r.text().contains("192.0.2.5"), "{}", r.text());
 
     // undo from the web: changes are taken again
     let r = admin.post("/api/v1/system/move/undo", json!({ "password": ADMIN_PASSWORD, "confirm": true })).await;
@@ -324,6 +345,28 @@ async fn a_moved_server_reads_but_takes_no_changes() {
     let r = admin.patch("/api/v1/settings", json!({})).await;
     assert_ne!(r.code(), Some("moved".into()), "{}", r.text());
     assert!(audit_codes(&k).contains("move-undone"));
+}
+
+/// What a restore from an export without encryption left out names what was set up for every car: said to an admin who
+/// sees every car only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_plain_restore_left_out_is_said_to_an_admin_of_every_car_only() {
+    let k = kit(false).await;
+    let mut admin = k.s.admin().await;
+    let mut some = k.s.admin_of(&mut admin, &[]).await;
+    let note = json!({ "export_id": "made-up", "made_ms": 1, "app": "0.0.0", "files": 1, "bytes": 1,
+                       "at_ms": k.s.clock_ms.load(std::sync::atomic::Ordering::Relaxed),
+                       "kind": moving::plain::KIND, "add_again": ["Made-up integration: its token"] });
+    let file = format!(".move/{}", moving::import::IMPORTED);
+    std::fs::create_dir_all(k.data.join(".move")).unwrap();
+    k.s.app.vault.write_file(&k.data.join(&file), &file, note.to_string().as_bytes()).unwrap();
+    let n = admin.get("/api/v1/notices").await.json();
+    let p = notice(&n, "plain_restore_add_again").unwrap_or_else(|| panic!("{n}"));
+    assert_eq!(p["detail"]["items"], json!(["Made-up integration: its token"]));
+    let r = some.get("/api/v1/notices").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(notice(&r.json(), "plain_restore_add_again").is_none(), "{}", r.text());
+    assert!(!r.text().contains("Made-up integration"), "{}", r.text());
 }
 
 /// A change is counted among the web side's writes while its handler has not begun to write yet: the move's end waits

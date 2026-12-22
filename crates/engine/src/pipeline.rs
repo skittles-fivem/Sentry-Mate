@@ -243,6 +243,27 @@ impl Engine {
         Ok(list.into_iter().find(|t| t.vehicle_key.as_deref() == Some(key)))
     }
 
+    /// The car the upload token tied to a key no car has yet gives it, as [`Engine::car_of_key`] decides: the car the
+    /// token was made for on that car's page, else (with [`NewKeys::OnlyCarElseWait`]) the one its name is of. `None`:
+    /// no such token or car, or a key that waits for an admin whatever its token.
+    pub(crate) fn token_car(&self, key: &str) -> Result<Option<CarId>> {
+        let db = &self.inner.db;
+        if records::waiting_keys(db)?.get(key).is_some_and(|w| w.held) {
+            return Ok(None);
+        }
+        let Some(token) = self.token_of(key)? else { return Ok(None) };
+        let named = records::token_cars(db)?.get(&token.id).copied();
+        if let Some(c) = named
+            && db.car(c)?.is_some()
+        {
+            return Ok(Some(c));
+        }
+        match self.inner.opts.new_keys {
+            NewKeys::OnlyCarElseWait => self.car_by_token_name(&token.car),
+            NewKeys::NewCar | NewKeys::Wait => Ok(None),
+        }
+    }
+
     /// The VIN in the frames of a key's first usable logs (the first [`VIN_LOGS`] looked at), when one names it.
     pub(crate) fn key_vin(&self, key: &str) -> Result<Option<VinInfo>> {
         let book = self.inner.judge.book_here(key);

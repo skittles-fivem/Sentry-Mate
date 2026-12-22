@@ -67,6 +67,18 @@ for (const pack of BUILTIN_PACKS) {
       assert.match(texts[1], /^No upload for 2\sdays\. The CAN Bridge may be off or out of range\.$/);
       assert.equal(texts[2], 'No upload for a long time. The CAN Bridge may be off or out of range.');
       for (const t of texts) assert.doesNotMatch(t, /No upload for \d+\smin/);
+
+      // an item brings its car's name: it is on the row, and no car is read for it
+      items.forEach((it, i) => { it.name = i ? `Made-up car ${i}` : ''; });
+      const read = [];
+      page.on('request', (r) => { const p = new URL(r.url()).pathname; if (/^\/api\/v1\/cars\/[^/]+$/.test(p)) read.push(p); });
+      await page.reload();
+      await page.waitForFunction(() => document.documentElement.dataset.ready === 'fleet' && document.querySelectorAll('.attn-row .attn-text').length >= 3, null, { timeout: 30000 });
+      const rows = await page.evaluate(() => [...document.querySelectorAll('.attn-row')].map((e) => e.textContent).slice(0, 3));
+      assert.match(rows[0], /Unnamed car/);
+      assert.match(rows[1], /Made-up car 1/);
+      assert.match(rows[2], /Made-up car 2/);
+      assert.deepEqual(read, [], 'no car read for its name');
       assert.deepEqual(errors, []);
     } finally {
       await browser.close();

@@ -621,6 +621,8 @@ fn summary_of(e: &Engine, all: &[FleetEntry]) -> QResult<FleetSummary> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Attention {
     pub car: CarRef,
+    /// The name of the car, as `/cars` gives it (empty for one without).
+    pub name: String,
     pub code: &'static str,
     pub since_ms: Option<u64>,
     pub detail: serde_json::Value,
@@ -693,7 +695,13 @@ fn attention_part(e: &Engine, part: &[FleetEntry], now: u64) -> QResult<Vec<Atte
         let meta = listed_meta(e, x.car.id)?;
         let o = listed_owner(e, x.car.id)?;
         for a in attention_with(e, x, &meta, &o, now, Reads::Listed)? {
-            items.push(Attention { car: CarRef(x.car.id), code: a.code, since_ms: a.since_ms, detail: a.detail });
+            items.push(Attention {
+                car: CarRef(x.car.id),
+                name: x.car.name.clone(),
+                code: a.code,
+                since_ms: a.since_ms,
+                detail: a.detail,
+            });
         }
     }
     Ok(items)

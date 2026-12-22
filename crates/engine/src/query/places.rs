@@ -18,7 +18,7 @@ use crate::records;
 use crate::{Engine, costs, now_ms, tz};
 use model::{CarId, Charge, Drive, Place, PlaceId, PlaceKind, PricePlan, Source};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::broadcast;
 
@@ -77,12 +77,12 @@ pub struct PlaceView {
     pub lon: f64,
     pub radius_m: f64,
     pub time_zone: Option<String>,
-    /// The price in force today (a typed one, else one from invoices).
+    /// The price in force today (a typed one, else one from invoices the asker may be told of).
     pub price: Option<Price>,
     /// Who set the price in force today: `typed`, or `invoice` (worked out from Supercharger invoices); null with
     /// no price.
     pub price_source: Option<PriceSource>,
-    /// Every dated price, oldest first.
+    /// Every dated price the asker may be told of, oldest first.
     pub prices: Vec<DatedPrice>,
     pub counts: Counts,
     pub last_visit_ms: Option<u64>,
@@ -217,10 +217,43 @@ pub(crate) fn today(time_zone: Option<&str>) -> String {
 /// Most dated prices a place may have.
 pub const MAX_PRICES: usize = 50;
 
-pub(crate) fn view(p: &Place, places: &Places, counts: Counts, last: Option<u64>) -> PlaceView {
+/// The asker's cars when there are others they do not see (`None`: they see every car).
+fn some_cars(e: &Engine, who: &Asker) -> QResult<Option<HashSet<CarId>>> {
+    let mine: HashSet<CarId> = who.cars.iter().copied().collect();
+    Ok((!super::all_cars(e)?.iter().all(|c| mine.contains(c))).then_some(mine))
+}
+
+/// What an asker may be told of the places' invoice prices: an invoice price tells that a car charged there, when,
+/// and at what price, so one that rests on a session of a car they do not see is not listed to them.
+struct PriceSight {
+    /// [`some_cars`].
+    mine: Option<HashSet<CarId>>,
+    /// The places where a car of theirs charged: there they are told the price in force, which their own charges are
+    /// costed at.
+    charged: HashSet<PlaceId>,
+}
+
+impl PriceSight {
+    /// `counts`: over all of the asker's cars (not needed of one who sees every car).
+    fn new(mine: Option<HashSet<CarId>>, counts: Option<&ByPlace>) -> PriceSight {
+        let charged = counts.into_iter().flatten().filter(|(_, (c, _))| c.charges > 0).map(|(id, _)| *id).collect();
+        PriceSight { mine, charged }
+    }
+}
+
+fn view(e: &Engine, p: &Place, places: &Places, sight: &PriceSight, counts: Counts, last: Option<u64>) -> PlaceView {
     let extra = places.extra(p.id);
     let day = today(extra.and_then(|x| x.time_zone.as_deref()));
-    let in_force = places.price_on(p.id, &day);
+    let mut in_force = places.price_on(p.id, &day);
+    let mut prices = places.prices(p.id).to_vec();
+    if let Some(mine) = &sight.mine
+        && !e.invoice_prices_only_of(p.id, &prices, mine)
+    {
+        prices.retain(|d| d.source != PriceSource::Invoice);
+        if !sight.charged.contains(&p.id) {
+            in_force = in_force.filter(|d| d.source != PriceSource::Invoice);
+        }
+    }
     PlaceView {
         id: place_ref(p.id),
         name: p.name.clone(),
@@ -231,7 +264,7 @@ pub(crate) fn view(p: &Place, places: &Places, counts: Counts, last: Option<u64>
         time_zone: extra.and_then(|x| x.time_zone.clone()),
         price: in_force.map(|d| d.price.clone()),
         price_source: in_force.map(|d| d.source),
-        prices: places.prices(p.id).to_vec(),
+        prices,
         counts,
         last_visit_ms: last,
         address: extra
@@ -483,14 +516,51 @@ fn sees(e: &Engine, who: &Asker, id: PlaceId) -> QResult<bool> {
     Ok(seen(e, who, &counts(e, &who.cars)?)?.is_none_or(|ids| ids.contains(&id)))
 }
 
+/// What a charge's page needs of its place: the price in force today and the place's zone, as [`place`] gives them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChargePlacePrice {
+    pub place_price: Option<Price>,
+    pub place_time_zone: Option<String>,
+}
+
+/// The price and the zone of the place (`p<n>`) charge `id` of one of the asker's cars is listed at; `None` when they
+/// do not see that place, by the very rule of [`place`].
+pub fn price_for_charge(
+    e: &Engine,
+    who: &Asker,
+    car: CarId,
+    id: u64,
+    place: &str,
+) -> QResult<Option<ChargePlacePrice>> {
+    let pl = e.places();
+    let Some(p) = super::parse_place(place).and_then(|n| pl.get(n)) else { return Ok(None) };
+    // a shown charge that stands at the place is itself what makes it theirs: no count over their cars' history then
+    let here = || -> QResult<bool> {
+        let Some(ch) = e.db().get::<Charge>(car, id)? else { return Ok(false) };
+        let at = ch.position.as_ref().and_then(|x| pl.place_at(x.lat, x.lon)).map(|x| x.id);
+        Ok(who.cars.contains(&car)
+            && at == Some(p.id)
+            && Shown::new(e, car, None)?.keep(ch.source, ch.inputs, ch.start_ms))
+    };
+    if !who.every_place && !here()? && !sees(e, who, p.id)? {
+        return Ok(None);
+    }
+    let time_zone = pl.extra(p.id).and_then(|x| x.time_zone.clone());
+    let place_price = pl.price_on(p.id, &today(time_zone.as_deref())).map(|d| d.price.clone());
+    Ok(Some(ChargePlacePrice { place_price, place_time_zone: time_zone }))
+}
+
 /// `/places`: every place the asker sees, with counts for their cars (or `q.car`'s alone).
 pub fn places(e: &Engine, who: &Asker, q: &PlacesQuery, paging: &Paging) -> QResult<List<PlaceView>> {
     let pl = e.places();
     if q.car.is_some_and(|c| !who.cars.contains(&c)) {
         return Err(QueryError::NoSuchCar);
     }
-    // (who sees every place needs no counts over every car to tell which are theirs)
-    let all_counts = if who.every_place && q.car.is_some() { None } else { Some(counts(e, &who.cars)?) };
+    let mine = some_cars(e, who)?;
+    // (who sees every place and every car needs no counts over every car to tell what is theirs)
+    let whole = who.every_place && mine.is_none();
+    let all_counts = if whole && q.car.is_some() { None } else { Some(counts(e, &who.cars)?) };
+    let sight = PriceSight::new(mine, all_counts.as_ref());
     let shown_ids = match &all_counts {
         Some(c) => seen(e, who, c)?,
         None => None,
@@ -520,7 +590,7 @@ pub fn places(e: &Engine, who: &Asker, q: &PlacesQuery, paging: &Paging) -> QRes
         .filter(|p| kind.is_none_or(|k| pl.kind_word(p) == k))
         .map(|p| {
             let (c, last) = counts.get(&p.id).cloned().unwrap_or_default();
-            view(p, &pl, c, last)
+            view(e, p, &pl, &sight, c, last)
         })
         .collect();
     let sort = q.sort.as_deref().unwrap_or("name");
@@ -578,8 +648,9 @@ pub fn place(e: &Engine, who: &Asker, id: PlaceId) -> QResult<PlaceView> {
     if seen(e, who, &counts)?.is_some_and(|ids| !ids.contains(&id)) {
         return Err(QueryError::NotFound("no_such_place"));
     }
+    let sight = PriceSight::new(some_cars(e, who)?, Some(&counts));
     let (c, last) = counts.remove(&id).unwrap_or_default();
-    Ok(view(p, &pl, c, last))
+    Ok(view(e, p, &pl, &sight, c, last))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -627,9 +698,10 @@ pub fn at(e: &Engine, who: &Asker, lat: f64, lon: f64) -> QResult<At> {
             radius_m: p.radius_m,
         })
         .collect();
+    let sight = PriceSight::new(some_cars(e, who)?, Some(&counts));
     let place = near.first().map(|(p, _)| {
         let (c, last) = counts.get(&p.id).cloned().unwrap_or_default();
-        view(p, &pl, c, last)
+        view(e, p, &pl, &sight, c, last)
     });
     Ok(At { lat, lon, place, candidates, rule: "nearest_centre", address: None })
 }

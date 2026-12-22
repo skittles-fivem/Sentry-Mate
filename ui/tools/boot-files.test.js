@@ -144,6 +144,10 @@ test('the first reads bring only units and time into the core', async () => {
   const groups = /const GROUPS = \[([\s\S]*?)\r?\n\];/.exec(fs.readFileSync(path.join(WEB, 'pages', 'statistics.js'), 'utf8'))[1];
   const ids = /const GROUP_IDS = \[([^\]]*)\]/.exec(src)[1];
   assert.deepEqual([...groups.matchAll(/^ {2}\['(\w+)'/gm)].map((m) => m[1]), [...ids.matchAll(/'(\w+)'/g)].map((m) => m[1]));
+  // Timeline's kinds of entry the same way
+  const looks = /const KIND = \{([\s\S]*?)\r?\n\};/.exec(fs.readFileSync(path.join(WEB, 'pages', 'timeline.js'), 'utf8'))[1];
+  const kinds = /const TIMELINE_KINDS = \[([^\]]*)\]/.exec(src)[1];
+  assert.deepEqual([...looks.matchAll(/^ {2}(\w+): \{/gm)].map((m) => m[1]), [...kinds.matchAll(/'(\w+)'/g)].map((m) => m[1]));
 });
 
 test('a page\'s first reads go out once for one ctx, and a page with none has none', async () => {

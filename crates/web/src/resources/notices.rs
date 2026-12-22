@@ -70,13 +70,17 @@ async fn list(State(app): State<AppState>, v: crate::Viewer, q: crate::Params) -
             if !(v.is_admin() && v.sees_every_car()) {
                 out.retain(|n| !KEY_NOTICES.contains(&n.code));
             }
-            // the move is for admins only, like `/system/move`: its codes, addresses and times
+            // the move, for admins only: who sees every car reads it as `/system/move` tells it, an admin of some
+            // cars only that this server is copied or takes no uploads any more
             if v.is_admin()
                 && let Ok(site) = crate::moving::site(app)
             {
                 let paused = app.service::<moving::old::Offer>().is_ok_and(|o| o.is_paused());
-                out.extend(move_notices(&site.data, &app.vault, now, paused));
-                out.extend(plain_restore_notice(&site.data, &app.vault, now));
+                out.extend(move_notices(&site.data, &app.vault, now, paused, v.sees_every_car()));
+                // (it names what was set up for every car)
+                if v.sees_every_car() {
+                    out.extend(plain_restore_notice(&site.data, &app.vault, now));
+                }
             }
             // the Tesla and TeslaFi accounts and the local TeslaMate are for admins who see every car only: a notice
             // names an account or connection that reads cars an admin of some cars may not see, and its activity
@@ -130,28 +134,36 @@ fn cars_named(n: &Notice) -> Vec<model::CarId> {
 }
 
 /// The notices of this server's side of a move: a move code waiting (`move_code_waiting`), a new server copying
-/// (`moving`), the data moved away (`moved`). `paused`: the uploads wait for the last round now.
-pub fn move_notices(data: &Path, vault: &vault::Vault, now_ms: u64, paused: bool) -> Vec<Notice> {
+/// (`moving`), the data moved away (`moved`). `paused`: the uploads wait for the last round now. `every_car`: for an
+/// admin who sees every car; one of some cars is told of a copy going on and of data moved away, with no address of
+/// the other server, and of no code (it is not theirs to use).
+pub fn move_notices(data: &Path, vault: &vault::Vault, now_ms: u64, paused: bool, every_car: bool) -> Vec<Notice> {
     let Ok(st) = moving::old::status(data, vault) else { return Vec::new() };
     let link = Some(Cow::Borrowed("/settings/server#move"));
     if let Some(m) = &st.moved {
         let done = m.switched_ms.is_some();
         let words = if done { "You can turn it off." } else { "Keep it on until the new server says it took over." };
+        let to = if every_car { m.to.as_str() } else { "a new server" };
+        let mut detail = json!({ "at_ms": m.at_ms, "switched_ms": m.switched_ms });
+        if every_car {
+            detail["to"] = json!(m.to);
+        }
         return vec![Notice {
             code: "moved",
             level: "warning",
-            message: format!("This server's data moved to {}. It takes no uploads. {words}", m.to),
+            message: format!("This server's data moved to {to}. It takes no uploads. {words}"),
             since_ms: Some(m.at_ms),
             fix_link: link.clone(),
-            detail: Some(json!({ "to": m.to, "at_ms": m.at_ms, "switched_ms": m.switched_ms })),
+            detail: Some(detail),
         }];
     }
     let Some(c) = &st.code else { return Vec::new() };
     if let Some(cl) = &c.claimed {
+        let from = if every_car { cl.from.as_str() } else { "Another server" };
         let message = if paused {
-            format!("{} is copying the last changes of this server: uploads wait a few seconds. Keep it on.", cl.from)
+            format!("{from} is copying the last changes of this server: uploads wait a few seconds. Keep it on.")
         } else {
-            format!("{} is copying this server. Keep it on.", cl.from)
+            format!("{from} is copying this server. Keep it on.")
         };
         return vec![Notice {
             code: "moving",
@@ -162,7 +174,7 @@ pub fn move_notices(data: &Path, vault: &vault::Vault, now_ms: u64, paused: bool
             detail: None,
         }];
     }
-    if c.expires_ms <= now_ms {
+    if c.expires_ms <= now_ms || !every_car {
         return Vec::new();
     }
     vec![Notice {

@@ -320,8 +320,26 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
     let ac = at_home[0];
     let id = ac["id"].as_str().unwrap().to_string();
     let d = ok(&mut admin, &format!("/api/v1/cars/{a}/charges/{id}")).await;
-    for key in CHARGE_KEYS.iter().chain(&["prev", "next", "cost_breakdown", "gaps", "manual_cost"]) {
+    let more = ["prev", "next", "drive_before", "drive_after", "cost_breakdown", "gaps", "manual_cost"];
+    for key in CHARGE_KEYS.iter().chain(&more) {
         assert!(d.get(*key).is_some(), "{key}: {d}");
+    }
+    // its place's price and zone, as the place itself gives them; a charge without a place has neither field
+    let home = ok(&mut admin, &format!("/api/v1/places/{}", k.home)).await;
+    assert_eq!(home["price"]["currency"], "EUR", "{home}");
+    assert_eq!((&d["place_price"], &d["place_time_zone"]), (&home["price"], &home["time_zone"]), "{d}");
+    // and, for every charge, the drives the timeline lists around it (newest first there)
+    let line = format!("/api/v1/cars/{a}/timeline?kinds=drive&limit=500");
+    for it in &items {
+        let one = ok(&mut admin, &format!("/api/v1/cars/{a}/charges/{}", it["id"].as_str().unwrap())).await;
+        assert_eq!(one.get("place_price").is_some(), !it["place"].is_null(), "{one}");
+        let before = ok(&mut admin, &format!("{line}&to_ms={}", it["start_ms"])).await;
+        assert_eq!(one["drive_before"], before["items"][0]["ref"]["drive"], "{one}");
+        if it["end_ms"].is_u64() {
+            let after = ok(&mut admin, &format!("{line}&from_ms={}", it["end_ms"])).await;
+            let next = after["items"].as_array().unwrap().last().map_or(Value::Null, |x| x["ref"]["drive"].clone());
+            assert_eq!(one["drive_after"], next, "{one}");
+        }
     }
     let bd = &d["cost_breakdown"];
     assert_eq!(bd["mode"], "tariff", "{bd}");
@@ -365,6 +383,25 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
     assert_eq!(csv.status, 200, "{}", csv.text());
     for bad in ["fields=nope", "max_points=1", "max_points=20001"] {
         assert_eq!(code(&mut admin, &format!("/api/v1/cars/{a}/charges/{id}/curve?{bad}")).await.0, 400, "{bad}");
+    }
+
+    // the curves of the newest charges in one answer: each as its own read gives it
+    let many = format!("/api/v1/cars/{a}/charging-stats/curves");
+    let ask = "fields=power_kw,soc_pct&max_points=50";
+    let got = ok(&mut admin, &format!("{many}?{ask}&last=2")).await;
+    assert_eq!(got["car"], json!(a));
+    let newest: Vec<&Value> = items.iter().take(2).map(|c| &c["id"]).collect();
+    assert_eq!(got["items"].as_array().unwrap().iter().map(|i| &i["charge"]).collect::<Vec<_>>(), newest);
+    for i in got["items"].as_array().unwrap() {
+        let id = i["charge"].as_str().unwrap();
+        let mut one = ok(&mut admin, &format!("/api/v1/cars/{a}/charges/{id}/curve?{ask}")).await;
+        let own = one.as_object_mut().unwrap();
+        own.remove("car");
+        own.remove("time_zone");
+        assert_eq!(i["curve"], one);
+    }
+    for bad in ["last=0", "last=21", "fields=nope", "max_points=1"] {
+        assert_eq!(code(&mut admin, &format!("{many}?{bad}")).await.0, 400, "{bad}");
     }
 
     // a typed cost: an admin's change, with the CSRF header, kept as entered
@@ -566,6 +603,7 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
         format!("/api/v1/cars/{b}/charges/{bid}"),
         format!("/api/v1/cars/{b}/charges/{bid}/curve"),
         format!("/api/v1/cars/{b}/charging-stats"),
+        format!("/api/v1/cars/{b}/charging-stats/curves"),
         format!("/api/v1/cars/{b}/charging-stats/dc-curve"),
         format!("/api/v1/charges?cars={b}"),
         format!("/api/v1/charging-stats?cars={b}"),
@@ -576,7 +614,10 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
         assert_eq!(hidden, (404, Some("no_such_car".into())), "{p}");
         assert_eq!(hidden, unknown, "{p}");
     }
-    assert_eq!(code(&mut watch, &format!("/api/v1/cars/{a}/charges/{id}")).await.0, 200);
+    // the charge's place, to the same account: what it may read of the place itself
+    let seen = ok(&mut watch, &format!("/api/v1/cars/{a}/charges/{id}")).await;
+    let home = ok(&mut watch, &format!("/api/v1/places/{}", k.home)).await;
+    assert_eq!((&seen["place_price"], &seen["place_time_zone"]), (&home["price"], &home["time_zone"]), "{seen}");
     let r = watch.put(&cost, body.clone()).await;
     assert_eq!(r.status, 403, "{}", r.text());
     assert_eq!(watch.delete(&cost, json!({})).await.status, 403);

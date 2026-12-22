@@ -31,7 +31,7 @@ import { openPeriodPicker } from '../core/period.js';
 import { rpx } from '../core/display.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { srcMark, srcText, inputsLine } from '../core/source.js';
-import { firstReads, nowRead, settingsRead, todayRead, windowReads } from '../core/first-reads.js';
+import { firstReads, nowRead, settingsRead, todayRead, windowReads, chartCurveRead, CURVES_SHOWN } from '../core/first-reads.js';
 import { dataNote } from '../shared/teslafi-data.js';
 import { vehicleInfoPanel } from './vehicle-info.js';
 import { batteryRange, batteryHigh, coldSpell, snowVariant, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS, BATTERY_RANGE, SUPERCHARGE_BAND } from './battery-temp.js';
@@ -213,14 +213,19 @@ function gauge(socPct, limit, tone) {
 // the charging chart: the charges that reach into the period, and the curves of the last 10 of them
 // (a charge under way the history has no row of yet has no curve to read: left out)
 const chargesIn = (items, from, to) => historyRows(items).filter((c) => (c.end_ms ?? to) > from);
-const curveReads = (ctx, charges) => [...charges].sort((a, b) => a.start_ms - b.start_ms).slice(-10)
-  .map((c) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/charges/${encodeURIComponent(c.id)}/curve`, { fields: 'power_kw,volts_v,amps_a,heater_kw,dc_volts_v,dc_amps_a', max_points: 400 }));
+// all: the period's curves in one answer (null: it failed, or the server has none to give); a charge listed that is not
+// in it (one that came in between the two answers, say) has its curve read by itself
+const curveReads = (ctx, charges, all) => {
+  const have = new Map((all?.items || []).map((x) => [String(x.charge), x.curve]));
+  return [...charges].sort((a, b) => a.start_ms - b.start_ms).slice(-CURVES_SHOWN)
+    .map((c) => (have.has(String(c.id)) ? Promise.resolve(have.get(String(c.id))) : chartCurveRead(ctx, c.id)));
+};
 const trailRead = (ctx, driveId) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/drives/${encodeURIComponent(driveId)}/track`, { simplify_m: 5 });
 export async function prefetch(ctx) {
   const lib = Promise.resolve().then(loadUPlot).catch(() => null);
-  const { now: n, charges, from, to } = await firstReads('car', ctx);
+  const { now: n, charges, curves, from, to } = await firstReads('car', ctx);
   await Promise.all([
-    lib, ...curveReads(ctx, chargesIn(charges?.items || [], from, to)),
+    lib, ...curveReads(ctx, chargesIn(charges?.items || [], from, to), curves),
     trailDriveId(n) ? trailRead(ctx, trailDriveId(n)) : null,
   ]);
 }
@@ -1017,11 +1022,15 @@ export async function mount(ctx) {
     const reads = windowReads(ctx, p);
     // a read that failed is said as that, never shown as "there is none"
     let chargesErr = null;
-    const [stats, series, act, charges] = await Promise.all([reads[0].catch((e) => { if (quiet) throw e; return null; }), reads[1], reads[2], reads[3].catch((e) => { if (quiet) throw e; chargesErr = e; return { items: [] }; })]);
+    const [stats, series, act, charges, all] = await Promise.all([
+      reads[0].catch((e) => { if (quiet) throw e; return null; }), reads[1], reads[2],
+      reads[3].catch((e) => { if (quiet) throw e; chargesErr = e; return { items: [] }; }),
+      reads[4].catch(() => null), // (without it each charge's curve is read by itself)
+    ]);
     if (!ctx.alive()) return;
     const inPeriod = chargesIn(charges.items, from, to);
     let curveErr = null;
-    const curves = await Promise.all(curveReads(ctx, inPeriod).map((c) => c.catch((e) => { if (quiet) throw e; curveErr = e; return null; })));
+    const curves = await Promise.all(curveReads(ctx, inPeriod, all).map((c) => c.catch((e) => { if (quiet) throw e; curveErr = e; return null; })));
     if (!ctx.alive()) return;
     const draw = { plots: {}, legends: [] }; // (this drawing's charts and chips: the ones on screen keep theirs until the swap)
     if (p !== ctx.period) ctx.movePeriod(p); // (its data is in: the top bar's days and the charts change together)

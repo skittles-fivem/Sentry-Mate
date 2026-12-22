@@ -11,7 +11,7 @@
 
 use crate::signals::{
     BRICK_EXTREMES_MESSAGE, BRICK_VOLTAGES_MESSAGE, BrickSignals, CHARGE_STATUS, Field, KEEP_CLIMATE, Kind,
-    POWER_STATE, TRAILER, Table, charger_of, gear_of, table,
+    POWER_STATE, TRAILER, Table, Wanted, charger_of, gear_of, table, wanted_by_low_id,
 };
 use crate::vin::VinCollector;
 use model::{ChargeKind, Sample, SampleExtra, SocBasis, VinInfo};
@@ -108,6 +108,8 @@ struct SocCheck {
 #[derive(Debug)]
 pub struct SampleBuilder {
     table: &'static Table,
+    /// The table's wanted signals by 11-bit id ([`wanted_by_low_id`]).
+    low: &'static [Option<&'static [Wanted]>],
     /// The DBC set the table was made from.
     dbc: &'static dbc::Dbc,
     params: SampleParams,
@@ -147,6 +149,7 @@ impl SampleBuilder {
         let table = table(profile);
         SampleBuilder {
             table,
+            low: wanted_by_low_id(profile),
             dbc: profile.dbc(),
             params,
             slots: vec![None; table.cands.len()],
@@ -272,7 +275,11 @@ impl SampleBuilder {
                 _ => {}
             }
         }
-        let Some(wanted) = self.table.by_message.get(&msg.id) else { return };
+        let wanted = match self.low.get(msg.id as usize) {
+            Some(w) => *w,
+            None => self.table.by_message.get(&msg.id).map(Vec::as_slice),
+        };
+        let Some(wanted) = wanted else { return };
         let bytes = frame.payload();
         let mux_value = msg.mux_value(bytes);
         let no_speed = frame.id == GPS_SPEED_MESSAGE && !is_gps_speed(bytes);

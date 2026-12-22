@@ -3,7 +3,8 @@
 //! made-up logs signed by a made-up bridge key (one of them changed after it was signed) uploaded in chunks, told
 //! apart from a TeslaMate backup by its contents, checked (nothing stored, no cars to match), imported (the good logs
 //! stored and judged as uploads are, the changed one refused), and imported again (nothing doubled). A zip that is
-//! not a CAN export fails with a clear error.
+//! not a CAN export fails with a clear error. The first signed log of a car key is taken only from an admin who sees
+//! the key's car.
 
 use engine::Engine;
 use import::zip::ManagerZip;
@@ -11,14 +12,23 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
-use web::testkit::{Client, TestServer};
+use web::testkit::{ADMIN_PASSWORD, Client, TestServer};
 
 const KEY: &str = "abcdef012345";
 /// 2026-01-01T00:00:00Z.
 const T0_MS: u64 = 1_767_225_600_000;
 
+struct EngineCars(db::Db);
+
+impl web::CarDirectory for EngineCars {
+    fn exists(&self, car: model::CarId) -> bool {
+        self.0.car(car).ok().flatten().is_some()
+    }
+}
+
 struct Kit {
     s: TestServer,
+    db: db::Db,
     imports: Arc<web::resources::imports::Imports>,
     engine: Engine,
     store: ingest::Store,
@@ -35,43 +45,72 @@ async fn kit() -> Kit {
     let v = Arc::new(v);
     let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
     let store = ingest::Store::with_limits(data.join("can"), v, 0, 200_000, |_| u64::MAX);
-    let engine = Engine::new(db, store.clone(), engine::Options::default());
+    let engine = Engine::new(db.clone(), store.clone(), engine::Options::default());
     engine.start().unwrap();
-    let e2 = engine.clone();
+    let (e2, cars) = (engine.clone(), EngineCars(db.clone()));
     let imports = Arc::new(web::resources::imports::Imports::new());
     let gate = gate::Gate::memory();
     imports.set_gate(gate.clone());
     let i2 = imports.clone();
-    let s = TestServer::start_with(move |b| b.service(Arc::new(e2)).service(i2)).await;
-    Kit { s, imports, engine, store, gate, _dir: dir }
+    let s = TestServer::start_with(move |b| b.cars(Arc::new(cars)).service(Arc::new(e2)).service(i2)).await;
+    Kit { s, db, imports, engine, store, gate, _dir: dir }
+}
+
+/// A made-up car with these car keys, none of which has a signed log.
+fn new_car(k: &Kit, name: &str, keys: &[&str]) -> model::CarId {
+    let car = model::Car {
+        id: 0,
+        name: name.into(),
+        vehicle_keys: keys.iter().map(|k| k.to_string()).collect(),
+        preferred_key: None,
+        vin: None,
+        profile_setting: None,
+        time_zone: "UTC".into(),
+        time_zone_typed: Some(true),
+        efficiency_wh_km: None,
+        created_ms: 1,
+        inputs: Default::default(),
+    };
+    k.db.create_car(car).unwrap().id
 }
 
 /// `n` one-minute logs (a few made-up frames each), signed in order; the one at `tamper` changed after signing.
 fn export(n: u64, tamper: Option<usize>) -> (Vec<u8>, Vec<String>) {
-    let mut signer = synth::Signer::from_seed(b"web can import test");
+    export_of(KEY, b"web can import test", n, tamper)
+}
+
+/// The log of minute `i` of car key `key`, signed: its text, its name, its bytes and its sidecar.
+fn signed_log(signer: &mut synth::Signer, key: &str, i: u64) -> (String, String, Vec<u8>, Value) {
+    let start = T0_MS + i * 60_000;
+    let text = format!("# canbridge v1 app=test\n({}.010000) can0 118#0000000000000000\n", start / 1000);
+    let xz = synth::xz::pack(text.as_bytes(), 1).unwrap();
+    let name = format!("{key}_20260101T00{i:02}00Z_{}.log.xz", i + 1);
+    let side = json!({ "format": "canbridge-candump-xz/1", "start_wall_ms": start, "end_wall_ms": start + 60_000,
+                       "closed_because": "rotate", "integrity": signer.sign(key, &name, &xz) });
+    (text, name, xz, side)
+}
+
+/// [`export`] of car key `key`, signed by the made-up bridge key of `seed`.
+fn export_of(key: &str, seed: &[u8], n: u64, tamper: Option<usize>) -> (Vec<u8>, Vec<String>) {
+    let mut signer = synth::Signer::from_seed(seed);
     let mut z = ManagerZip::new(Vec::new());
     let mut names = Vec::new();
     let mut listed = Vec::new();
     for i in 0..n {
-        let start = T0_MS + i * 60_000;
-        let text = format!("# canbridge v1 app=test\n({}.010000) can0 118#0000000000000000\n", start / 1000);
-        let mut xz = synth::xz::pack(text.as_bytes(), 1).unwrap();
-        let name = format!("{KEY}_20260101T00{i:02}00Z_{}.log.xz", i + 1);
-        let side = json!({ "format": "canbridge-candump-xz/1", "start_wall_ms": start, "end_wall_ms": start + 60_000,
-                           "closed_because": "rotate", "integrity": signer.sign(KEY, &name, &xz) });
+        let (text, name, mut xz, side) = signed_log(&mut signer, key, i);
         if tamper == Some(i as usize) {
             let at = xz.len() / 2;
             xz[at] ^= 1;
         }
-        z.entry(&format!("{KEY}/{name}"), &xz).unwrap();
-        z.entry(&format!("{KEY}/{name}.json"), &serde_json::to_vec_pretty(&side).unwrap()).unwrap();
-        z.entry(&format!("{KEY}/{}", name.strip_suffix(".xz").unwrap()), text.as_bytes()).unwrap();
+        z.entry(&format!("{key}/{name}"), &xz).unwrap();
+        z.entry(&format!("{key}/{name}.json"), &serde_json::to_vec_pretty(&side).unwrap()).unwrap();
+        z.entry(&format!("{key}/{}", name.strip_suffix(".xz").unwrap()), text.as_bytes()).unwrap();
         listed.push(json!({ "name": name, "startedAt": "2026-01-01T00:00:00.000Z", "bytes": xz.len(),
                             "sidecar": true, "format": "canbridge-candump-xz/1", "check": "verified" }));
         names.push(name);
     }
     z.entry("ids.csv", b"bus,id_hex,message,unknown,frames,hz,first_seen_utc,last_seen_utc,minutes_seen\r\n").unwrap();
-    let manifest = json!({ "vehicleKey": KEY, "from": "2026-01-01T00:00:00.000Z", "to": "2026-01-01T01:00:00.000Z",
+    let manifest = json!({ "vehicleKey": key, "from": "2026-01-01T00:00:00.000Z", "to": "2026-01-01T01:00:00.000Z",
                            "madeAt": "2026-01-02T00:00:00.000Z", "logs": listed, "ids": { "count": 0, "unknown": 0 },
                            "note": "made-up" });
     z.entry("manifest.json", serde_json::to_string_pretty(&manifest).unwrap().as_bytes()).unwrap();
@@ -166,6 +205,155 @@ async fn a_manager_can_export_is_checked_imported_and_never_doubled() {
     assert_eq!(again["report"]["logs"]["imported"], 0, "{:#}", again["report"]);
     assert_eq!(again["report"]["logs"]["already_here"], 4);
     assert_eq!(k.store.log_count(KEY).await.unwrap(), 4);
+}
+
+/// Uploads the zip as `up`, starts it as `run` and waits for its end: the check's report, the run's, and all that the
+/// starter reads of the import.
+async fn import_as(up: &mut Client, run: &mut Client, zip: &[u8]) -> (Value, Value, String) {
+    let id = upload(up, "can-made-up.zip", zip, 1 << 20).await;
+    let checked = wait_for(up, &id, "ready").await["report"].clone();
+    let r = run.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let done = wait_for(run, &id, "done").await;
+    (checked, done["report"].clone(), done.to_string())
+}
+
+/// `(imported, refused for want of an admin who sees the key's car)` of a run's report.
+fn taken(rep: &Value) -> (Option<u64>, u64) {
+    (rep["logs"]["imported"].as_u64(), rep["refused"]["needs_every_car_admin"].as_u64().unwrap_or(0))
+}
+
+/// The key with which a car key is paired (its fingerprint).
+async fn pin(k: &Kit, key: &str) -> Option<String> {
+    k.engine.judge().summary(key).await.and_then(|s| s.pin).map(|p| p.fingerprint)
+}
+
+/// An admin of some cars brings no first signed log for the key of a car they do not see: nothing is stored or
+/// paired, the answer names no such car, and the car's own bridge pairs the key with its next upload. Once paired,
+/// they import the bridge's genuine logs as anyone does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_signed_log_of_a_hidden_cars_key_is_refused_to_an_admin_of_some_cars() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let (mine, hidden) = (new_car(&k, "Mine", &[]), new_car(&k, "Unseen", &[KEY]));
+    let mut some = k.s.admin_of(&mut admin, &[mine]).await;
+    let (zip, names) = export_of(KEY, b"made-up other key", 2, None);
+    let id = upload(&mut some, "can-made-up.zip", &zip, 1 << 20).await;
+    let ready = wait_for(&mut some, &id, "ready").await;
+    assert_eq!(ready["report"]["logs"]["to_import"], 0, "{ready:#}");
+    assert_eq!(ready["report"]["refused"], json!({ "needs_every_car_admin": 2 }), "{ready:#}");
+    let r = some.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let done = wait_for(&mut some, &id, "done").await;
+    assert_eq!(taken(&done["report"]), (Some(0), 2), "{done:#}");
+    assert_eq!(done["report"]["refused_logs"][0]["name"], names[0]);
+    for said in [ready.to_string(), done.to_string()] {
+        assert!(!said.contains(&format!("\"c{hidden}\"")) && !said.contains("Unseen"), "{said}");
+    }
+    assert!(names.iter().all(|n| !k.store.exists(n)), "nothing is stored");
+    assert_eq!(pin(&k, KEY).await, None);
+
+    // the car's bridge uploads its next log: verified, and the key paired with its signing key
+    let mut bridge = synth::Signer::from_seed(b"made-up bridge");
+    let (_, name, xz, side) = signed_log(&mut bridge, KEY, 0);
+    let side = serde_json::to_vec(&side).unwrap();
+    for (n, b) in [(name.clone(), xz), (format!("{name}.json"), side)] {
+        let (len, sha) = (b.len() as u64, hex::encode(Sha256::digest(&b)));
+        k.store.receive(&n, b.into(), 0, len, &sha).await.unwrap();
+    }
+    let rec = k.engine.judge().arrived(&format!("{name}.json")).await.unwrap().unwrap();
+    assert_eq!(rec.status, ingest::judge::Status::Verified);
+    let paired = pin(&k, KEY).await;
+    assert!(paired.is_some());
+    // now the same admin imports its logs (the first is here), and none by another key
+    let (zip, _) = export_of(KEY, b"made-up bridge", 3, None);
+    let (_, rep, _) = import_as(&mut some.clone(), &mut some, &zip).await;
+    assert_eq!((taken(&rep), &rep["logs"]["already_here"]), ((Some(2), 0), &json!(1)), "{rep:#}");
+    assert_eq!(pin(&k, KEY).await, paired);
+}
+
+/// Who starts the import counts, not who uploaded it; and an admin of some cars pairs the keys of their own cars.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_signed_log_is_taken_from_an_admin_who_sees_the_keys_car() {
+    const OWN: &str = "0123456789ab";
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let mine = new_car(&k, "Mine", &[OWN]);
+    new_car(&k, "Unseen", &[KEY]);
+    let mut some = k.s.admin_of(&mut admin, &[mine]).await;
+    let (zip, names) = export(2, None);
+    let (checked, rep, _) = import_as(&mut some, &mut admin, &zip).await;
+    assert_eq!(checked["refused"]["needs_every_car_admin"], 2, "checked for who uploaded it: {checked:#}");
+    assert_eq!(taken(&rep), (Some(2), 0), "{rep:#}");
+    assert!(names.iter().all(|n| k.store.exists(n)));
+    assert!(pin(&k, KEY).await.is_some());
+
+    let (zip, _) = export_of(OWN, b"made-up own bridge", 2, None);
+    let (checked, rep, _) = import_as(&mut some.clone(), &mut some, &zip).await;
+    assert_eq!(checked["logs"]["to_import"], 2, "{checked:#}");
+    assert_eq!(taken(&rep), (Some(2), 0), "{rep:#}");
+    assert!(pin(&k, OWN).await.is_some());
+}
+
+/// An import cut by a restart goes on with what the account that started it may do then: a car taken off its list, or
+/// the account removed, and the car's key is paired no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_that_goes_on_after_a_restart_asks_again_what_its_starter_sees() {
+    for removed in [false, true] {
+        let k = kit().await;
+        let mut admin = k.s.admin().await;
+        let (mine, other) = (new_car(&k, "Mine", &[]), new_car(&k, "Other", &[KEY]));
+        let mut some = k.s.admin_of(&mut admin, &[mine, other]).await;
+        let (zip, names) = export(2, None);
+        let id = upload(&mut some, "can-made-up.zip", &zip, 1 << 20).await;
+        let ready = wait_for(&mut some, &id, "ready").await;
+        assert_eq!(ready["report"]["logs"]["to_import"], 2, "{ready:#}");
+        let pause = k.gate.pause(Duration::from_secs(5)).unwrap();
+        let r = some.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        at_the_gate(&mut some, &id).await;
+        let list = admin.get("/api/v1/accounts").await.json();
+        let fleet = list["items"].as_array().unwrap().iter().find(|a| a["name"] == "fleet").unwrap().clone();
+        let at = format!("/api/v1/accounts/{}", fleet["id"].as_str().unwrap());
+        let r = if removed {
+            admin.delete(&at, json!({ "confirm_password": ADMIN_PASSWORD })).await
+        } else {
+            let change = json!({ "version": fleet["version"], "cars": [web::ids::car(mine)],
+                                 "confirm_password": ADMIN_PASSWORD });
+            admin.patch(&at, change).await
+        };
+        assert_eq!(r.status, 200, "{}", r.text());
+        restart(&k).await;
+        drop(pause);
+        let done = wait_for(&mut admin, &id, "done").await;
+        assert_eq!(done["resumes"], 1, "{done:#}");
+        assert_eq!(taken(&done["report"]), (Some(0), 2), "removed: {removed}: {done:#}");
+        assert!(names.iter().all(|n| !k.store.exists(n)));
+        assert_eq!(pin(&k, KEY).await, None);
+    }
+}
+
+/// A new car key that would go to the only car here is not paired by an admin who does not see that car. With no car
+/// here it gets a car of its own, whoever imports it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_key_that_goes_to_a_hidden_only_car_is_refused_and_one_that_gets_a_new_car_is_taken() {
+    for hidden in [true, false] {
+        let k = kit().await;
+        let mut admin = k.s.admin().await;
+        let car = hidden.then(|| new_car(&k, "Unseen", &[]));
+        let mut some = k.s.admin_of(&mut admin, &[]).await;
+        let (zip, _) = export(2, None);
+        let (_, rep, said) = import_as(&mut some.clone(), &mut some, &zip).await;
+        if let Some(car) = car {
+            assert_eq!(taken(&rep), (Some(0), 2), "{rep:#}");
+            assert!(!said.contains(&format!("\"c{car}\"")) && !said.contains("Unseen"), "{said}");
+            assert_eq!(k.db.car_for_key(KEY).unwrap(), None);
+            assert_eq!(pin(&k, KEY).await, None);
+        } else {
+            assert_eq!(taken(&rep), (Some(2), 0), "{rep:#}");
+            assert!(k.db.car_for_key(KEY).unwrap().is_some());
+        }
+    }
 }
 
 /// Holds the runs that end until dropped (a test that fails lets them go on, so its runtime can end).

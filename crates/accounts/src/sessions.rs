@@ -528,6 +528,11 @@ impl Sessions {
         Ok((h, view))
     }
 
+    /// Whether a session (by its hash) is live at `now`. Only asked: it is not noted as used.
+    pub(crate) fn is_live(&self, h: &Hash, now: u64) -> bool {
+        self.lock().by_hash.get(h).is_some_and(|l| l.expires_ms() > now)
+    }
+
     /// Writes the "last seen" times gathered so far, and the ends that could not be written before.
     pub(crate) fn flush(&self) -> Result<()> {
         let mut st = self.lock();

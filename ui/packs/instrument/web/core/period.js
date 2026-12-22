@@ -86,8 +86,11 @@ const FIRST_DAY = '1970-01-02';
 function fill() {
   if (!cur) return;
   const { period, tz } = cur;
+  // the address state.setPeriod goes to: a press on the button warms the page with that period (shared/prefetch.js)
+  const { page, car, drive, charge, query } = state.current();
+  const hrefOf = (p) => (page && page !== 'not-found' ? state.buildUrl(page, { car, drive, charge, period: { preset: p }, query }) : null);
   const presets = h('div', { class: 'period-presets' }, PRESETS.map((p) => h('button', {
-    class: 'period-preset', type: 'button', 'aria-pressed': String(period.preset === p),
+    class: 'period-preset', type: 'button', 'aria-pressed': String(period.preset === p), dataset: { href: hrefOf(p) },
     onclick: () => { pop.hidePopover(); state.setPeriod({ preset: p }, { push: true, was: shown() }); },
   }, h('span', null, presetLabel(p)), h('span', { class: 'faint' }, SHORT[p]))));
 

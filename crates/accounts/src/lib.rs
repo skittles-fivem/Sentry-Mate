@@ -343,6 +343,13 @@ fn stamp(phc: &str) -> Stamp {
     Sha256::digest(phc.as_bytes()).into()
 }
 
+/// For a change of an account's own secrets, asked under its lock before anything is changed: its password is still
+/// the one that was checked. Else nothing is written: a password set meanwhile stays, and what it signed out changes
+/// nothing more.
+fn same_password(sec: &Secrets, checked: Stamp) -> Result<()> {
+    if stamp(&sec.password) == checked { Ok(()) } else { Err(Error::NotSignedIn) }
+}
+
 /// How long a password check waits for another one of the same account name to end.
 const ONE_AT_A_TIME_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -1544,9 +1551,10 @@ impl Accounts {
     // ---- asking for the password again
 
     /// Checks the acting account's own password again (throttled like a sign-in, by this session's own count:
-    /// [`Self::confirm_keys`]): the account, and whether its two-step sign-in is on. With `admin`, it must be an
-    /// admin whose two-step setup isn't pending.
-    fn confirm_own_password(&self, by: &SignedIn, password: &str, admin: bool) -> Result<(Summary, bool)> {
+    /// [`Self::confirm_keys`]): the account, whether its two-step sign-in is on, and the [`stamp`] of the hash the
+    /// password was checked against, for the change to compare when it is written. With `admin`, it must be an admin
+    /// whose two-step setup isn't pending.
+    fn confirm_own_password(&self, by: &SignedIn, password: &str, admin: bool) -> Result<(Summary, bool, Stamp)> {
         let s = self.summary(by.account.id).ok_or(Error::NotSignedIn)?;
         if admin && (s.role != Role::Admin || by.two_step_setup_only) {
             return Err(Error::NotAllowed);
@@ -1570,38 +1578,82 @@ impl Accounts {
         }
         self.throttle.success(&keys);
         let two_step = two_step || s.two_step;
-        Ok((s, two_step))
+        Ok((s, two_step, stamp(&phc)))
     }
 
-    /// [`Self::confirm_own_password`], and the account's two-step code when that is on (used up; once per request, see
-    /// [`CodeOnce`]).
-    fn confirm_actor(&self, by: &SignedIn, confirm: Confirm<'_>, admin: bool) -> Result<Summary> {
-        let (s, two_step) = self.confirm_own_password(by, confirm.password, admin)?;
-        let given = confirm.once.is_some_and(|o| o.0.load(Ordering::SeqCst));
-        if two_step && !given {
-            let keys = self.confirm_keys("confirm-code", by);
-            self.throttle.begin(&keys, self.now())?;
-            let used = match confirm.code {
-                Some(c) => self.use_code(&s, c, self.now())?,
-                None => None,
-            };
-            if used.is_none() {
-                let summary = "Typed a wrong two-step code to confirm a change.";
-                self.record_on(Some(&s.name), Some(&by.client), "confirm-failed", &account_target(s.id), summary)?;
-                return Err(Error::WrongCode);
-            }
-            self.throttle.success(&keys);
-            if let Some(o) = confirm.once {
-                o.0.store(true, Ordering::SeqCst);
-            }
+    /// [`Self::confirm_own_password`], and the account's two-step code when that is on ([`Self::confirm_code`]).
+    fn confirm_actor(&self, by: &SignedIn, confirm: Confirm<'_>, admin: bool) -> Result<(Summary, Stamp)> {
+        let (s, two_step, checked) = self.confirm_own_password(by, confirm.password, admin)?;
+        if two_step {
+            self.confirm_code(by, &s, confirm)?;
         }
-        Ok(s)
+        Ok((s, checked))
+    }
+
+    /// The two-step code of the acting account `s`, used up (once per request, see [`CodeOnce`]).
+    fn confirm_code(&self, by: &SignedIn, s: &Summary, confirm: Confirm<'_>) -> Result<()> {
+        if confirm.once.is_some_and(|o| o.0.load(Ordering::SeqCst)) {
+            return Ok(());
+        }
+        let keys = self.confirm_keys("confirm-code", by);
+        self.throttle.begin(&keys, self.now())?;
+        let used = match confirm.code {
+            Some(c) => self.use_code(s, c, self.now())?,
+            None => None,
+        };
+        if used.is_none() {
+            let summary = "Typed a wrong two-step code to confirm a change.";
+            self.record_on(Some(&s.name), Some(&by.client), "confirm-failed", &account_target(s.id), summary)?;
+            return Err(Error::WrongCode);
+        }
+        self.throttle.success(&keys);
+        if let Some(o) = confirm.once {
+            o.0.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// That the acting account's session is still live and its password still the one that was checked (`checked`),
+    /// else [`Error::NotSignedIn`]. Takes the account's lock: never called with another account's held.
+    fn still_signed_in(&self, by: &SignedIn, checked: Stamp) -> Result<()> {
+        let now = self.now();
+        if !self.sessions.is_live(&by.hash, now) {
+            return Err(Error::NotSignedIn);
+        }
+        match self.with_account(by.account.id, |l| Ok(stamp(&l.secrets.password) == checked)) {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(Error::NoSuchAccount) => Err(Error::NotSignedIn),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::still_signed_in`], and that the acting account is still an admin. Every admin's change asks it right
+    /// before it is written, after the last password was hashed and before it takes a lock: checking a password takes
+    /// its time, and the admin may be removed, demoted or given a new password meanwhile.
+    fn still_admin(&self, by: &SignedIn, checked: Stamp) -> Result<()> {
+        self.still_signed_in(by, checked)?;
+        match self.summary(by.account.id) {
+            Some(s) if s.role == Role::Admin => Ok(()),
+            Some(_) => Err(Error::NotAllowed),
+            None => Err(Error::NotSignedIn),
+        }
     }
 
     /// Asks for the password again (and the two-step code, when it is on) before something sensitive elsewhere
-    /// (the vault's recovery key, interfaces for everyone).
+    /// (the vault's recovery key, interfaces for everyone). What `by` may do was looked at when its request came in,
+    /// and a body may take its time after that: the session must still be live, and the account's role and cars those
+    /// `by` has. Asked before the code is used up.
     pub fn confirm(&self, by: &SignedIn, password: &str, code: Option<&str>) -> Result<()> {
-        self.confirm_actor(by, Confirm::new(password, code), false).map(|_| ())
+        let (s, two_step, checked) = self.confirm_own_password(by, password, false)?;
+        self.still_signed_in(by, checked)?;
+        let role = self.summary(s.id).ok_or(Error::NotSignedIn)?.role;
+        if by.account.role == Role::Admin && role != Role::Admin {
+            return Err(Error::NotAllowed);
+        }
+        if role != by.account.role || self.car_access(s.id)? != by.cars {
+            return Err(Error::ChangedMeanwhile);
+        }
+        if two_step { self.confirm_code(by, &s, Confirm::new(password, code)) } else { Ok(()) }
     }
 
     /// Asks for the password alone, whether or not two-step sign-in is on: only for a change that takes rights away
@@ -1673,7 +1725,7 @@ impl Accounts {
         confirm: impl Into<Confirm<'a>>,
         new: NewAccount<'_>,
     ) -> Result<AccountView> {
-        let actor = self.confirm_actor(by, confirm.into(), true)?;
+        let (actor, checked) = self.confirm_actor(by, confirm.into(), true)?;
         let name = valid_name(new.name)?;
         check_password(&name, new.password)?;
         if self.index().by_key.contains_key(&name_key(&name)) {
@@ -1683,6 +1735,7 @@ impl Accounts {
             let _pass = self.hasher.signed_in.enter()?;
             Zeroizing::new(self.hasher.hash(new.password)?)
         };
+        self.still_admin(by, checked)?;
         let s = self.insert(&name, &phc, new.role, new.cars)?;
         let details = format!("Added the account {} ({}, {}).", s.name, role_name(s.role), cars_words(s.cars));
         self.record_on(Some(&actor.name), Some(&by.client), "account-created", &account_target(s.id), &details)?;
@@ -1701,7 +1754,8 @@ impl Accounts {
     /// Removes an account and signs it out everywhere (admins; their password again). Never the last admin, nor the
     /// last who sees every car.
     pub fn remove_account<'a>(&self, by: &SignedIn, confirm: impl Into<Confirm<'a>>, target: AccountId) -> Result<()> {
-        let actor = self.confirm_actor(by, confirm.into(), true)?;
+        let (actor, checked) = self.confirm_actor(by, confirm.into(), true)?;
+        self.still_admin(by, checked)?;
         let slot = self.slot(target);
         let mut st = lock(&slot.state);
         let mut idx = self.index_mut();
@@ -1729,7 +1783,8 @@ impl Accounts {
         target: AccountId,
         role: Role,
     ) -> Result<()> {
-        let actor = self.confirm_actor(by, confirm.into(), true)?;
+        let (actor, checked) = self.confirm_actor(by, confirm.into(), true)?;
+        self.still_admin(by, checked)?;
         let mut idx = self.index_mut();
         let mut s = idx.by_id.get(&target).cloned().ok_or(Error::NoSuchAccount)?;
         if s.role == role {
@@ -1744,7 +1799,8 @@ impl Accounts {
     }
 
     /// Sets a new password: one's own (with the current password), or anyone's for an admin (with the admin's own).
-    /// The account's other sessions are signed out; returns how many.
+    /// The account's other sessions are signed out; returns how many. One's own is set only over the password that was
+    /// typed: when another was set while this one was checked, that one stays ([`Error::NotSignedIn`]).
     pub fn set_password<'a>(
         &self,
         by: &SignedIn,
@@ -1753,15 +1809,21 @@ impl Accounts {
         new_password: &str,
     ) -> Result<usize> {
         let own = target == by.account.id;
-        let actor = self.confirm_actor(by, confirm.into(), !own)?;
+        let (actor, checked) = self.confirm_actor(by, confirm.into(), !own)?;
         let s = self.summary(target).ok_or(Error::NoSuchAccount)?;
         check_password(&s.name, new_password)?;
         let phc = {
             let _pass = self.hasher.signed_in.enter()?;
             self.hasher.hash(new_password)?
         };
+        if !own {
+            self.still_admin(by, checked)?;
+        }
         let now = self.now();
         self.change_secrets(target, |sec| {
+            if own {
+                same_password(sec, checked)?;
+            }
             sec.password = phc;
             sec.password_changed_ms = now;
             Ok(())
@@ -1792,7 +1854,8 @@ impl Accounts {
         target: AccountId,
         cars: Option<Vec<CarId>>,
     ) -> Result<()> {
-        let actor = self.confirm_actor(by, confirm.into(), true)?;
+        let (actor, checked) = self.confirm_actor(by, confirm.into(), true)?;
+        self.still_admin(by, checked)?;
         let access = CarAccess::from_list(cars);
         self.change_cars(&actor, by, target, |_| Ok(access))
     }
@@ -1807,7 +1870,8 @@ impl Accounts {
         add: &[CarId],
         remove: &[CarId],
     ) -> Result<()> {
-        let actor = self.confirm_actor(by, confirm.into(), true)?;
+        let (actor, checked) = self.confirm_actor(by, confirm.into(), true)?;
+        self.still_admin(by, checked)?;
         self.change_cars(&actor, by, target, |cars| match cars {
             CarAccess::All => Err(Error::BadInput("This account sees every car: give it a list of cars first.")),
             CarAccess::Only(set) => {
@@ -1850,9 +1914,20 @@ impl Accounts {
         self.record_on(Some(&actor.name), Some(&by.client), "cars-changed", &account_target(target), &details)
     }
 
-    /// Which cars an account sees.
+    /// Which cars an account sees: none while its list of cars is missing ([`Accounts::cars_known`]).
     pub fn car_access(&self, id: AccountId) -> Result<CarAccess> {
         self.with_account(id, |l| Ok(l.cars.access()))
+    }
+
+    /// Which cars an account is known to see, for who may know of it or change it: `None` while it is limited to some
+    /// cars whose list is missing ([`Accounts::cars_missing`]), which is not the same as an account given no car.
+    pub fn cars_known(&self, id: AccountId) -> Result<Option<CarAccess>> {
+        self.with_account(id, |l| {
+            Ok(match &l.cars {
+                Cars::Known(cars) => Some(cars.clone()),
+                Cars::Missing => None,
+            })
+        })
     }
 
     /// Chooses the interface (UI pack) for one's own account (`None`: the one chosen for everyone).
@@ -1902,7 +1977,7 @@ impl Accounts {
     /// Turns two-step sign-in on with the first code from the app (and the password again); returns the recovery
     /// codes, shown once.
     pub fn confirm_two_step(&self, by: &SignedIn, password: &str, code: &str) -> Result<RecoveryCodes> {
-        let s = self.confirm_actor(by, password.into(), false)?;
+        let (s, checked) = self.confirm_actor(by, password.into(), false)?;
         if s.two_step {
             return Err(Error::TwoStepOn);
         }
@@ -1914,6 +1989,7 @@ impl Accounts {
         let r = self.change_secrets_and(
             s.id,
             |sec| {
+                same_password(sec, checked)?;
                 let setup = sec.totp_setup.clone().ok_or(Error::TwoStepSetupExpired)?;
                 if now > setup.started_ms + TWO_STEP_SETUP_MS {
                     return Err(Error::TwoStepSetupExpired);
@@ -1958,7 +2034,7 @@ impl Accounts {
         target: AccountId,
     ) -> Result<()> {
         let own = target == by.account.id;
-        let actor = self.confirm_actor(by, confirm.into(), !own)?;
+        let (actor, checked) = self.confirm_actor(by, confirm.into(), !own)?;
         let s = self.summary(target).ok_or(Error::NoSuchAccount)?;
         if !s.two_step {
             return Err(Error::TwoStepOff);
@@ -1967,9 +2043,15 @@ impl Accounts {
         if own && (p.everyone || (p.outside && !by.client.local)) {
             return Err(Error::TwoStepKept);
         }
+        if !own {
+            self.still_admin(by, checked)?;
+        }
         self.change_secrets_and(
             target,
             |sec| {
+                if own {
+                    same_password(sec, checked)?;
+                }
                 sec.totp = None;
                 sec.totp_setup = None;
                 sec.recovery.clear();
@@ -1983,13 +2065,14 @@ impl Accounts {
 
     /// New recovery codes for one's own account (the old ones stop working), shown once.
     pub fn new_recovery_codes<'a>(&self, by: &SignedIn, confirm: impl Into<Confirm<'a>>) -> Result<RecoveryCodes> {
-        let s = self.confirm_actor(by, confirm.into(), false)?;
+        let (s, checked) = self.confirm_actor(by, confirm.into(), false)?;
         if !s.two_step {
             return Err(Error::TwoStepOff);
         }
         let salt = random::<16>()?;
         let (shown, kept) = new_recovery(&*salt)?;
         self.change_secrets(s.id, |sec| {
+            same_password(sec, checked)?;
             sec.recovery_salt = hex::encode(*salt);
             sec.recovery = kept;
             Ok(())
@@ -2028,7 +2111,8 @@ impl Accounts {
         everyone: Option<bool>,
         outside: Option<bool>,
     ) -> Result<TwoStepPolicy> {
-        let actor = self.confirm_actor(by, confirm.into(), true)?;
+        let (actor, checked) = self.confirm_actor(by, confirm.into(), true)?;
+        self.still_admin(by, checked)?;
         let mut p = self.policy.write().unwrap_or_else(|e| e.into_inner());
         let policy = TwoStepPolicy { everyone: everyone.unwrap_or(p.everyone), outside: outside.unwrap_or(p.outside) };
         if !actor.two_step && (policy.everyone || (policy.outside && !by.client.local)) {

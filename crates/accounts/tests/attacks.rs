@@ -102,6 +102,20 @@ fn on_thread<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'stat
         .unwrap()
 }
 
+/// The hook that runs `f` the first time `thread` reads the clock for the `nth` time; whether it ran.
+fn run_at(h: &Hooked, thread: &'static str, nth: u32, f: impl FnOnce(&Accounts) + Send + 'static) -> Arc<AtomicBool> {
+    let fired = Arc::new(AtomicBool::new(false));
+    let (acc, f, ran) = (h.weak(), Mutex::new(Some(f)), fired.clone());
+    h.set_hook(move |name, n| {
+        if name != thread || n != nth || ran.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let f = f.lock().unwrap().take().unwrap();
+        f(&acc.upgrade().unwrap());
+    });
+    fired
+}
+
 /// The hook that changes `victim`'s password (as the admin `by`) the first time `thread` reads the clock for the
 /// `nth` time.
 fn change_password_at(
@@ -112,17 +126,9 @@ fn change_password_at(
     victim: u64,
     new_password: &'static str,
 ) -> Arc<AtomicBool> {
-    let fired = Arc::new(AtomicBool::new(false));
-    let (acc, by, f) = (h.weak(), Mutex::new(Some(by)), fired.clone());
-    h.set_hook(move |name, n| {
-        if name != thread || n != nth || f.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let by = by.lock().unwrap().take().unwrap();
-        let acc = acc.upgrade().unwrap();
+    run_at(h, thread, nth, move |acc| {
         acc.set_password(&by, OWNER_PASSWORD, victim, new_password).unwrap();
-    });
-    fired
+    })
 }
 
 // ---------------------------------------------------------------- auth-1: a password change signs everyone out
@@ -207,6 +213,159 @@ fn a_code_given_while_the_password_changes_gets_no_session() {
         let kept = h.acc.authenticate(&ns.token, &client(HOME));
         panic!("a session made with the old password outlived the change (still signed in: {})", kept.is_ok());
     }
+}
+
+// ---------------------------------------------------------------- a change whose password check a reset overtakes
+
+impl Hooked {
+    /// Signed in at home, without two-step sign-in: the session's token and the account.
+    fn sign_in(&self, name: &str, password: &str) -> (String, SignedIn) {
+        let SignIn::Done(ns) = self.acc.sign_in(name, password, &client(HOME)).unwrap() else { panic!("{name}") };
+        (ns.token.to_string(), self.acc.authenticate(&ns.token, &client(HOME)).unwrap())
+    }
+}
+
+#[test]
+fn a_password_set_while_another_change_of_it_is_checked_stays() {
+    let h = Hooked::new(2);
+    let owner = h.owner();
+    let victim = h.add(&owner, "victim", "the old passphrase 1", Role::WatchOnly);
+    let (_, me) = h.sign_in("victim", "the old passphrase 1");
+    // the change reads the clock twice before its password check ends and once more after the new password is hashed
+    let fired = change_password_at(&h, "victim", 3, owner, victim, "the new passphrase 2");
+    let acc = h.acc.clone();
+    let r = on_thread("victim", move || acc.set_password(&me, "the old passphrase 1", victim, "one of my own 3"))
+        .join()
+        .unwrap();
+    h.clear_hook();
+    assert!(fired.load(Ordering::SeqCst));
+    assert!(matches!(r, Err(Error::NotSignedIn)), "{r:?}");
+    assert!(matches!(h.acc.sign_in("victim", "one of my own 3", &client(HOME)), Err(Error::WrongCredentials)));
+    h.sign_in("victim", "the new passphrase 2");
+}
+
+#[test]
+fn two_step_sign_in_is_not_turned_on_after_a_new_password_was_set() {
+    let h = Hooked::new(2);
+    let owner = h.owner();
+    let victim = h.add(&owner, "victim", "the old passphrase 1", Role::WatchOnly);
+    let (_, me) = h.sign_in("victim", "the old passphrase 1");
+    let code = code_at(&h.acc.start_two_step(&me).unwrap().secret, T0);
+    // the change reads the clock twice before its password check ends, for the code's count, and to look at the code
+    let fired = change_password_at(&h, "victim", 4, owner, victim, "the new passphrase 2");
+    let acc = h.acc.clone();
+    let r = on_thread("victim", move || acc.confirm_two_step(&me, "the old passphrase 1", &code).map(|_| ()))
+        .join()
+        .unwrap();
+    h.clear_hook();
+    assert!(fired.load(Ordering::SeqCst));
+    assert!(matches!(r, Err(Error::NotSignedIn)), "{r:?}");
+    assert!(!h.acc.account(victim).unwrap().two_step);
+    h.sign_in("victim", "the new passphrase 2");
+}
+
+#[test]
+fn two_step_sign_in_and_its_recovery_codes_stay_as_they_are_after_a_new_password_was_set() {
+    for off in [true, false] {
+        let h = Hooked::new(2);
+        let (owner, victim, _, codes) = two_step_victim(&h);
+        let waiting = |password: &str| match h.acc.sign_in("victim", password, &client(HOME)).unwrap() {
+            SignIn::NeedCode { pending, .. } => pending,
+            SignIn::Done(_) => panic!("two-step sign-in is on"),
+        };
+        let ns = h.acc.finish_sign_in(&waiting("the old passphrase 1"), &codes[0], &client(HOME)).unwrap();
+        let me = h.acc.authenticate(&ns.token, &client(HOME)).unwrap();
+        // (the fourth read of the clock is for the code, after the password check)
+        let fired = change_password_at(&h, "victim", 4, owner, victim, "the new passphrase 2");
+        let (acc, code) = (h.acc.clone(), codes[1].clone());
+        let r = on_thread("victim", move || {
+            let confirm = Confirm::new("the old passphrase 1", Some(&code));
+            if off {
+                acc.disable_two_step(&me, confirm, victim)
+            } else {
+                acc.new_recovery_codes(&me, confirm).map(|_| ())
+            }
+        })
+        .join()
+        .unwrap();
+        h.clear_hook();
+        assert!(fired.load(Ordering::SeqCst));
+        assert!(matches!(r, Err(Error::NotSignedIn)), "off {off}: {r:?}");
+        h.acc.finish_sign_in(&waiting("the new passphrase 2"), &codes[2], &client(HOME)).unwrap();
+    }
+}
+
+#[test]
+fn an_admin_whose_rights_ended_while_their_change_was_checked_adds_no_account() {
+    type End = fn(&Accounts, &SignedIn, u64) -> Result<(), Error>;
+    let ends: [(&str, End); 4] = [
+        ("removed", |acc, owner, id| acc.remove_account(owner, OWNER_PASSWORD, id)),
+        ("demoted", |acc, owner, id| acc.set_role(owner, OWNER_PASSWORD, id, Role::WatchOnly)),
+        ("reset", |acc, owner, id| acc.set_password(owner, OWNER_PASSWORD, id, "a passphrase set again").map(|_| ())),
+        ("signed out", |acc, owner, id| acc.revoke_sessions(owner, id, false).map(|_| ())),
+    ];
+    for (what, end) in ends {
+        let h = Hooked::new(2);
+        let owner = h.owner();
+        let second = h.add(&owner, "second", "a second admin's words", Role::Admin);
+        let (_, me) = h.sign_in("second", "a second admin's words");
+        // the change reads the clock twice before its password check ends, and once more before it is written
+        let fired = run_at(&h, "second", 3, move |acc| end(acc, &owner, second).unwrap());
+        let acc = h.acc.clone();
+        let r = on_thread("second", move || {
+            let n = NewAccount { name: "third", password: "a third admin's words", role: Role::Admin, cars: None };
+            acc.create_account(&me, "a second admin's words", n).map(|_| ())
+        })
+        .join()
+        .unwrap();
+        h.clear_hook();
+        assert!(fired.load(Ordering::SeqCst), "{what}");
+        let refused = match &r {
+            Err(Error::NotAllowed) => what == "demoted",
+            Err(Error::NotSignedIn) => what != "demoted",
+            _ => false,
+        };
+        assert!(refused, "{what}: {r:?}");
+        assert!(h.acc.account_named("third").is_none(), "{what}");
+    }
+}
+
+#[test]
+fn password_changes_one_after_the_other_keep_the_session_that_made_them() {
+    let h = Hooked::new(2);
+    let owner = h.owner();
+    let me = owner.account.id;
+    let (token, owner) = h.sign_in("owner", OWNER_PASSWORD);
+    h.acc.set_password(&owner, OWNER_PASSWORD, me, "the next passphrase 2").unwrap();
+    h.acc.set_password(&owner, "the next passphrase 2", me, "the one after it 3").unwrap();
+    h.acc.authenticate(&token, &client(HOME)).unwrap();
+    h.acc.confirm(&owner, "the one after it 3", None).unwrap();
+}
+
+/// What asks for the password again goes by the role, the cars and the session of now, before a code is used up.
+#[test]
+fn a_confirmation_goes_by_the_rights_of_now() {
+    let h = Hooked::new(2);
+    let owner = h.owner();
+    let words = "a second admin's words";
+    let second = h.add(&owner, "second", words, Role::Admin);
+    let (token, me) = h.sign_in("second", words);
+    let secret = h.acc.start_two_step(&me).unwrap().secret.to_string();
+    let codes = h.acc.confirm_two_step(&me, words, &code_at(&secret, T0)).unwrap().to_vec();
+    h.acc.confirm(&me, words, Some(&codes[0])).unwrap();
+    h.acc.set_cars(&owner, OWNER_PASSWORD, second, Some(vec![1])).unwrap();
+    let r = h.acc.confirm(&me, words, Some(&codes[1]));
+    assert!(matches!(r, Err(Error::ChangedMeanwhile)), "{r:?}");
+    let now = h.acc.authenticate(&token, &client(HOME)).unwrap();
+    h.acc.confirm(&now, words, Some(&codes[1])).unwrap();
+    h.acc.set_role(&owner, OWNER_PASSWORD, second, Role::WatchOnly).unwrap();
+    let r = h.acc.confirm(&now, words, Some(&codes[2]));
+    assert!(matches!(r, Err(Error::NotAllowed)), "{r:?}");
+    let now = h.acc.authenticate(&token, &client(HOME)).unwrap();
+    h.acc.confirm(&now, words, Some(&codes[2])).unwrap();
+    h.acc.revoke_sessions(&owner, second, false).unwrap();
+    let r = h.acc.confirm(&now, words, Some(&codes[3]));
+    assert!(matches!(r, Err(Error::NotSignedIn)), "{r:?}");
 }
 
 // ---------------------------------------------------------------- auth-3: the second factor guards every change

@@ -128,8 +128,9 @@ pub(super) fn signed_in_still(app: &AppState, v: &Viewer) -> ApiResult<()> {
 }
 
 /// That `v` is still signed in and has the role and the cars the guard found: a change is refused that was sent before
-/// it lost them. Called under the settings' lock.
-pub(super) fn unchanged(app: &AppState, v: &Viewer) -> ApiResult<()> {
+/// it lost them. Called right before the change is made: under the settings' lock here, under the accounts' own for a
+/// change of an account.
+pub(crate) fn unchanged(app: &AppState, v: &Viewer) -> ApiResult<()> {
     signed_in_still(app, v)?;
     let now = Person::of(app, v.id()).ok_or_else(ApiError::not_signed_in)?;
     if v.is_admin() && now.view.role != Role::Admin {
@@ -305,12 +306,18 @@ pub(super) struct Person {
     pub view: AccountView,
     id: String,
     cars: CarAccess,
+    /// `false`: its list of cars is missing, and `cars` is no car.
+    cars_known: bool,
 }
 
 impl Person {
     /// `None`: gone (or not readable now).
     pub fn of(app: &AppState, id: AccountId) -> Option<Person> {
-        Some(Person { view: app.accounts.account(id)?, id: ids::account(id), cars: app.accounts.car_access(id).ok()? })
+        let view = app.accounts.account(id)?;
+        let known = app.accounts.cars_known(id).ok()?;
+        let cars_known = known.is_some();
+        let cars = known.unwrap_or_else(|| CarAccess::from_list(Some(Vec::new())));
+        Some(Person { view, id: ids::account(id), cars, cars_known })
     }
 
     pub fn who(&self, car: CarId) -> Who<'_> {
@@ -319,7 +326,7 @@ impl Person {
 
     /// Whether `v` may know of it.
     pub fn known_to(&self, v: &Viewer) -> bool {
-        account_seen(v, &self.cars)
+        account_seen(v, self.view.id, self.cars_known.then_some(&self.cars))
     }
 }
 
@@ -403,7 +410,7 @@ fn view(app: &AppState, v: &Viewer) -> ApiResult<Json<Value>> {
     // (an admin of some cars is told of the accounts of their cars alone, and of the others only that there are some)
     let all = app.accounts.list(None, usize::MAX - 1);
     let (people, hidden): (Vec<Person>, Vec<Person>) =
-        all.iter().filter_map(|a| Person::of(app, a.id)).partition(|p| account_seen(v, &p.cars));
+        all.iter().filter_map(|a| Person::of(app, a.id)).partition(|p| p.known_to(v));
     let mut cars = Vec::with_capacity(seen.len());
     for car in &seen {
         let slug = ids::car(*car);
@@ -1203,7 +1210,7 @@ pub(crate) fn notices(app: &AppState, v: &Viewer) -> Vec<Notice> {
         if !who.admin || !who.sees {
             return None;
         }
-        let known = account_seen(v, &p.cars);
+        let known = p.known_to(v);
         let name = if known { p.view.name.as_str() } else { "Another admin" };
         Some(Notice {
             code: "car_control_admin_gained",

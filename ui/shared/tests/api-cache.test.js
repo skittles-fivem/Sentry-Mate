@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { createClient, NOW_HEADER, STALE_OK_HEADER, STALE_HEADER } from '../api.js';
-import { linkState, prefetchApi, pageParts, SIGNED_IN_KEY } from '../prefetch.js';
+import { linkState, watchLinks, prefetchApi, pageParts, SIGNED_IN_KEY } from '../prefetch.js';
 import { setAccountZone } from '../time.js';
 
 const tick = () => new Promise((r) => setImmediate(r));
@@ -567,6 +567,9 @@ test('Instrument\'s boot.js sends the session\'s and the car\'s reads only for a
   assert.deepEqual(run('/cars/c1/drives', false), []);
   assert.deepEqual(run('/settings/display', true), ['setup', 'me', 'me/preferences', 'notices']);
   assert.deepEqual(run('/cars/c1/drives', true), ['setup', 'me', 'me/preferences', 'notices', 'cars/c1', 'maps/config']);
+  // All cars: its counts and the cars that need a look, not the list (its order goes by the preferences)
+  assert.deepEqual(run('/', true), ['setup', 'me', 'me/preferences', 'notices', 'fleet/summary', 'fleet/attention?limit=8']);
+  assert.deepEqual(run('/', false), []);
 });
 
 test('prefetchApi makes the same requests as the page calls it stands for', async () => {
@@ -595,6 +598,73 @@ test('linkState: only links the router follows', () => {
   assert.equal(linkState(a('/cars/c1/drives', { target: '_blank' }), loc), null);
   assert.equal(linkState(a('/cars/c1/drives', { download: '' }), loc), null);
   assert.equal(linkState(a('/no/such/page/here'), loc), null);
+  // a row or a button that names its address
+  assert.equal(linkState({ dataset: { href: '/cars/c1/drives/d1' } }, loc).drive, 'd1');
+  assert.equal(linkState({ dataset: { href: '/cars/c1' } }, loc), null);
+  assert.equal(linkState({ dataset: {} }, loc), null);
+});
+
+// runs body with these globals in place of what is there
+async function withGlobals(values, body) {
+  const was = Object.keys(values).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  for (const [k, value] of Object.entries(values)) Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
+  try { await body(); } finally {
+    for (const [k, d] of was) { if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k]; }
+  }
+}
+
+test('linkState: the tab\'s period goes to the pages that share it, not to the Overview, which has its own', async () => {
+  const loc = { href: 'https://h/', origin: 'https://h', pathname: '/', search: '' };
+  await withGlobals({ sessionStorage: { getItem: () => '{"preset":"30d"}', setItem() {}, removeItem() {} } }, () => {
+    const to = (href) => linkState({ dataset: { href } }, loc).period;
+    assert.deepEqual(to('/cars/c1/drives'), { preset: '30d' });
+    assert.equal(to('/cars/c1'), null);
+    assert.deepEqual(to('/cars/c1?preset=7d'), { preset: '7d' });
+  });
+});
+
+test('watchLinks: a press on a row warms its page once: the mouse at once, a finger that stays; not a scroll, a link in the row, or with data saved', async () => {
+  const on = new Map();
+  const root = { addEventListener: (t, f) => on.set(t, f), removeEventListener: (t, f) => { if (on.get(t) === f) on.delete(t); } };
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const row = (href) => { const el = { dataset: { href } }; el.closest = () => el; return el; };
+  const link = { href: 'https://h/places', dataset: {}, closest: () => link }; // (inside a row: the nearest of what may be pressed)
+  const warmed = [];
+  const send = (type, target, more = {}) => on.get(type)({ target, isPrimary: true, button: 0, pointerType: 'touch', clientX: 10, clientY: 10, ...more });
+  const navigator = { connection: { saveData: false } };
+  await withGlobals({ navigator, location: { href: 'https://h/cars/c1/drives', origin: 'https://h', pathname: '/cars/c1/drives', search: '' } }, async () => {
+    const stop = watchLinks((s) => { warmed.push(s.drive); }, { root, pressMs: 30 });
+    const mouse = { pointerType: 'mouse' };
+    send('pointerdown', row('/cars/c1/drives/m'), mouse);
+    assert.deepEqual(warmed, ['m'], 'the mouse: at once');
+    send('pointerdown', row('/cars/c1/drives/m'), mouse);
+    send('pointerdown', row('/cars/c1/drives/right'), { ...mouse, button: 2 });
+    send('pointerdown', link, mouse);
+    send('pointerdown', row(undefined), mouse);
+    assert.deepEqual(warmed, ['m'], 'the same address again, another button, a link, a row that opens nothing');
+
+    send('pointerdown', row('/cars/c1/drives/t'));
+    send('pointermove', null, { clientY: 15 });
+    assert.deepEqual(warmed, ['m'], 'a finger may be about to scroll');
+    await wait(80);
+    assert.deepEqual(warmed, ['m', 't'], 'one that stays in place');
+
+    for (const [type, more] of [['pointermove', { clientY: 19 }], ['pointercancel', {}], ['pointerup', {}], ['pointerdown', { isPrimary: false }]]) {
+      send('pointerdown', row(`/cars/c1/drives/${type}`));
+      send(type, row(`/cars/c1/drives/${type}`), more);
+    }
+    await wait(80);
+    assert.deepEqual(warmed, ['m', 't'], 'a scroll, a tap that is over, a second finger');
+
+    navigator.connection.saveData = true;
+    send('pointerdown', row('/cars/c1/drives/saved'), mouse);
+    navigator.connection.saveData = false;
+    send('pointerdown', row('/cars/c1/drives/late'));
+    stop();
+    await wait(80);
+    assert.deepEqual(warmed, ['m', 't']);
+    assert.equal(on.size, 0, 'nothing is listened to any more');
+  });
 });
 
 test('an answer kept under one account time zone is never handed over under another, not even for a moment', async () => {

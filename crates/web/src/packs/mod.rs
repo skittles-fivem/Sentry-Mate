@@ -1132,9 +1132,12 @@ async fn upload(State(app): State<AppState>, Admin(v): Admin, req: Request) -> A
     reconfirm(&app, &v, None, &headers).await?;
     let zip_bytes = crate::ctx::read_body_within(req, MAX_ZIP_BYTES, UPLOAD_TIMEOUT).await?;
     let now = app.now();
+    let v2 = v.clone();
     let meta = app
         .blocking_writes(move |app| {
             let checked = check_zip(&zip_bytes)?;
+            // (the password was asked for before the zip came, which may take minutes)
+            crate::control::settings::unchanged(app, &v2)?;
             app.packs.install(checked, now)
         })
         .await?;

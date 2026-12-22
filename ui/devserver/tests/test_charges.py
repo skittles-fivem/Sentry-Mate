@@ -119,6 +119,39 @@ class Charges(ServerCase):
         # back to the Tesla invoice matched to the charge, else the place price
         self.assertEqual(back["cost"]["source"], "tesla_invoice" if d["invoices"] else "tariff")
 
+    def test_a_charge_brings_its_drives_and_its_place_price(self):
+        rows = self.c.get("/api/v1/cars/c1/charges?limit=200")["items"]
+        done = [x for x in rows if x["end_ms"]]
+        picked = [next(x for x in done if x["place"]), *[x for x in done if not x["place"]][:1], done[0], done[-1]]
+        for x in picked:
+            d = self.c.get(f"/api/v1/cars/c1/charges/{x['id']}")
+            line = "/api/v1/cars/c1/timeline?kinds=drive"
+            before = self.c.get(f"{line}&limit=1&to_ms={x['start_ms']}")["items"]
+            self.assertEqual(d["drive_before"], before[0]["ref"]["drive"] if before else None)
+            after = [i["ref"]["drive"] for i in self.walk(f"{line}&from_ms={x['end_ms']}", limit=500)]
+            self.assertEqual(d["drive_after"], after[-1] if after else None)  # (newest first)
+            if x["place"]:
+                p = self.c.get(f"/api/v1/places/{x['place']['id']}")
+                self.assertEqual((d["place_price"], d["place_time_zone"]), (p["price"], p["time_zone"]))
+            else:
+                self.assertNotIn("place_price", d)
+
+    def test_the_curves_of_a_period_in_one_answer(self):
+        rows = [x for x in self.c.get("/api/v1/cars/c1/charges?limit=200")["items"] if x["end_ms"]]
+        first = rows[6]
+        # from the middle of a charge on: that one reaches into the period
+        a = (first["start_ms"] + first["end_ms"]) // 2
+        q = f"from_ms={a}&to_ms={rows[2]['start_ms']}"
+        ask = "fields=power_kw,volts_v&max_points=40"
+        got = self.c.get(f"/api/v1/cars/c1/charging-stats/curves?{q}&{ask}")
+        self.assertEqual([i["charge"] for i in got["items"]], [x["id"] for x in rows[3:7]])
+        for i in got["items"]:
+            one = self.c.get(f"/api/v1/cars/c1/charges/{i['charge']}/curve?{ask}")
+            self.assertEqual({"car": "c1", "time_zone": got["time_zone"], **i["curve"]}, one)
+        two = self.c.get(f"/api/v1/cars/c1/charging-stats/curves?{q}&{ask}&last=2")
+        self.assertEqual(two["items"], got["items"][:2])
+        self.c.error("GET", "/api/v1/cars/c1/charging-stats/curves?last=0", 400, "bad_input")
+
     def test_the_kind_of_charger(self):
         rows = self.c.get("/api/v1/cars/c1/charges?limit=500")["items"]
         self.assertTrue({"home", "supercharger"} <= {x["charger_type"] for x in rows})

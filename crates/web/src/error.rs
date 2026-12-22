@@ -245,6 +245,7 @@ impl From<accounts::Error> for ApiError {
             E::TwoStepOn => ApiError::new(409, "two_step_on", msg),
             E::TwoStepOff => ApiError::new(409, "two_step_off", msg),
             E::TwoStepKept => ApiError::new(409, "two_step_kept", msg),
+            E::ChangedMeanwhile => ApiError::new(409, "changed_meanwhile", msg),
             E::LastAdmin => ApiError::new(409, "last_admin", msg),
             E::LastFullAdmin => ApiError::new(409, "last_full_admin", msg),
             E::NameTaken => ApiError::new(409, "name_taken", msg),

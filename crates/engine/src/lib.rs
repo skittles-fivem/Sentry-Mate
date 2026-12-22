@@ -797,6 +797,9 @@ pub(crate) struct Inner {
     /// A run of the places' invoice prices is queued ([`invoice_prices::run`]); one runs at a time.
     pub(crate) invoice_prices_queued: std::sync::atomic::AtomicBool,
     pub(crate) invoice_prices_run: Mutex<()>,
+    /// Whose sessions each place's invoice prices were worked out from, as the last run found them (empty until the
+    /// first one): never stored.
+    pub(crate) invoice_price_cars: Mutex<HashMap<model::PlaceId, invoice_prices::Behind>>,
     /// A run that prices past charges without a cost is queued ([`place_costs::run`]), and the charges it looks at.
     pub(crate) place_costs_queued: std::sync::atomic::AtomicBool,
     pub(crate) place_costs_wanted: Mutex<place_costs::Wanted>,
@@ -1242,6 +1245,7 @@ impl Engine {
                 invoice_gen: AtomicU64::new(0),
                 invoice_prices_queued: std::sync::atomic::AtomicBool::new(false),
                 invoice_prices_run: Mutex::new(()),
+                invoice_price_cars: Mutex::default(),
                 place_costs_queued: std::sync::atomic::AtomicBool::new(false),
                 place_costs_wanted: Mutex::default(),
                 gps_fits: Mutex::default(),

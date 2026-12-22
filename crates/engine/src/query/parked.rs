@@ -133,7 +133,14 @@ fn of_charge(ch: &Charge, live: Option<u64>) -> Busy {
 }
 
 /// The first shown row of `car` in `[a, b)`, newest or oldest.
-fn first_of<T: db::Item>(e: &Engine, car: CarId, a: u64, b: u64, shown: &Shown, newest: bool) -> QResult<Option<T>> {
+pub(crate) fn first_of<T: db::Item>(
+    e: &Engine,
+    car: CarId,
+    a: u64,
+    b: u64,
+    shown: &Shown,
+    newest: bool,
+) -> QResult<Option<T>> {
     let mut out = None;
     super::drives::each::<T>(e, car, a, b, None, shown, newest, |row| {
         out = Some(row);

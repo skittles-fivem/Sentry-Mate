@@ -14,8 +14,9 @@
 //! that is unsigned, has no sidecar beside it, was changed, is signed for another car key or by another key is
 //! refused and counted with why; it is never stored. A log already here (the same name and SHA-256) is counted, not
 //! stored again (one stored but never judged, as a stop between the two leaves it, is judged now); a different file
-//! under a name already here is refused. A sidecar for a log here without one is
-//! checked the same way before it is stored (one signed by another key is refused and counted). Stopping part way
+//! under a name already here is refused. The first signed log of a car key pairs the key, so whoever imports it needs
+//! a say over the key's car ([`Pass::may_pair`]); without it the log is refused. A sidecar for a log here without one
+//! is checked the same way before it is stored (one signed by another key is refused and counted). Stopping part way
 //! loses nothing: a run started again skips what is here and finishes a log left part way from where it stopped.
 //! The check counts as the run would: a log twice in the zip once, and the key's chain with the logs here.
 //!
@@ -117,6 +118,9 @@ pub fn guarded<T>(f: impl FnOnce() -> Result<T, CanImportError>) -> Result<T, Ca
     }
 }
 
+/// Whether a pass may pair a key of this car ([`Pass::may_pair`]).
+pub type MayPair = Arc<dyn Fn(model::CarId) -> bool + Send + Sync>;
+
 /// How a pass goes.
 pub struct Pass<'a> {
     /// `false`: the check (stores nothing).
@@ -132,6 +136,10 @@ pub struct Pass<'a> {
     pub wait_limit: Duration,
     /// Where the pass says how far it is (a watchdog reads it).
     pub progress: Arc<Progress>,
+    /// Asked before a log pairs a car key that has no signing key yet, with the car the key has or would go to: no,
+    /// and the log is refused (`needs_every_car_admin`). Not asked for a key that is paired, nor for one that gets a
+    /// new car or waits for an admin. `None`: every key may be paired.
+    pub may_pair: Option<MayPair>,
 }
 
 impl Default for Pass<'_> {
@@ -144,12 +152,13 @@ impl Default for Pass<'_> {
             settle: SETTLE,
             wait_limit: WAIT_LIMIT,
             progress: Arc::default(),
+            may_pair: None,
         }
     }
 }
 
 impl Pass<'_> {
-    /// The same pass (its gate, stop, limits and progress).
+    /// The same pass (its gate, stop, limits, progress and what it may pair).
     fn again(&self) -> Pass<'_> {
         Pass {
             store: self.store,
@@ -159,6 +168,7 @@ impl Pass<'_> {
             settle: self.settle,
             wait_limit: self.wait_limit,
             progress: self.progress.clone(),
+            may_pair: self.may_pair.clone(),
         }
     }
 }
@@ -597,6 +607,23 @@ impl<R: Read> Walk<'_, '_, R> {
         Ok(p)
     }
 
+    /// Whether this pass may pair a car key that has no signing key yet ([`Pass::may_pair`]): asked of the car the key
+    /// has, else of the one it would go to at its first log.
+    fn may_pair(&self, key: &str) -> Result<bool, CanImportError> {
+        let Some(may) = &self.pass.may_pair else { return Ok(true) };
+        let failed = |x: crate::Error| CanImportError::Store(x.to_string());
+        let mut car = self.e.db().car_for_key(key).map_err(|x| CanImportError::Store(x.to_string()))?;
+        if car.is_none() {
+            car = self.e.token_car(key).map_err(failed)?;
+        }
+        if car.is_none() {
+            let waiting = crate::records::waiting_keys(self.e.db()).map_err(failed)?;
+            car = new_key_goes(self.e, key, &waiting).1;
+        }
+        let Some(c) = car else { return Ok(true) };
+        Ok(may(c))
+    }
+
     /// The pending log with its sidecar (or none): checked, then stored and judged, or refused.
     fn pair(&mut self, side: Option<Vec<u8>>) -> Result<(), CanImportError> {
         let Some(mut log) = self.pending.take() else { return Ok(()) };
@@ -757,7 +784,8 @@ impl<R: Read> Walk<'_, '_, R> {
     }
 
     /// A log's sidecar checked as the judge will check it, against the key its car key is paired with: its link
-    /// when it is signed by that key (or, with no pairing yet, signed: this pass pairs that key), else why not.
+    /// when it is signed by that key (or, with no pairing yet, signed: this pass pairs that key, if it may), else why
+    /// not.
     #[allow(clippy::type_complexity)]
     fn verify(
         &mut self,
@@ -775,6 +803,9 @@ impl<R: Read> Walk<'_, '_, R> {
         Ok(match (verdict, check) {
             (Verdict::Verified, Check::Signed(l)) => {
                 if pin.is_none() {
+                    if !self.may_pair(key)? {
+                        return Ok(Err(("needs_every_car_admin", NEEDS_EVERY_CAR_ADMIN.into())));
+                    }
                     self.t.pins.insert(key.to_string(), Some(l.key_fingerprint.clone()));
                 }
                 Ok(l)
@@ -1013,6 +1044,10 @@ fn settle(
 /// Why a log an upload is bringing now is left to it.
 const BEING_UPLOADED: &str = "the CAN Bridge is uploading this log now (or an upload of another file of this \
                               name stopped part way): that upload brings it";
+
+/// Why the first signed log of a car key is refused to a pass that may not pair it (no car is named: the account may
+/// not know of it).
+const NEEDS_EVERY_CAR_ADMIN: &str = "the first signed log of this car key has to be imported by an admin of every car";
 
 fn key_of(name: &str) -> String {
     LogName::parse(name).map(|n| n.vehicle_key.to_string()).unwrap_or_default()

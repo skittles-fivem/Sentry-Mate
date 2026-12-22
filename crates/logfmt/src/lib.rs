@@ -270,7 +270,46 @@ pub fn read_log_while(xz: &[u8], limits: Limits, mut on_line: impl FnMut(&[u8]) 
 /// is what [`Line::parse`] gives for the line it stands for: a key that is not `can<n> <id>` goes through the
 /// text).
 pub fn read_lines_while(xz: &[u8], limits: Limits, mut on: impl FnMut(&Line<'_>) -> bool) -> Result<Summary, Error> {
-    match unpack(xz, limits, &mut |l| on(&Line::parse(l)))? {
+    let all = |_: u8, _: u32| true;
+    read_kept_lines(xz, limits, all, |g| match g {
+        Given::Line(l) => on(l),
+        // (every frame is kept)
+        Given::LeftOut { .. } => true,
+    })
+}
+
+/// What [`read_kept_lines`] gives for a line of the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Given<'a> {
+    Line(&'a Line<'a>),
+    /// A frame the caller does not keep: when it was, and on which interface.
+    LeftOut {
+        time_us: u64,
+        bus: u8,
+    },
+}
+
+impl<'a> Given<'a> {
+    /// A line read from text, by whether its frame is kept.
+    fn of(l: &'a Line<'a>, keep: &impl Fn(u8, u32) -> bool) -> Given<'a> {
+        match l {
+            Line::Frame(f) if !keep(f.bus, f.id) => Given::LeftOut { time_us: f.time_us, bus: f.bus },
+            _ => Given::Line(l),
+        }
+    }
+}
+
+/// [`read_lines_while`] for a caller that reads only some messages: `keep(interface, id)` says which. The frames of
+/// the others come as [`Given::LeftOut`] in their place and count as lines all the same; in a columns log they are
+/// never made, and `keep` is asked once for each key, not for each frame. The same logs are refused, for the same
+/// reasons, whatever `keep` says.
+pub fn read_kept_lines(
+    xz: &[u8],
+    limits: Limits,
+    keep: impl Fn(u8, u32) -> bool,
+    mut on: impl FnMut(Given<'_>) -> bool,
+) -> Result<Summary, Error> {
+    match unpack(xz, limits, &mut |l| on(Given::of(&Line::parse(l), &keep)))? {
         Unpacked::Text(summary) => Ok(summary),
         Unpacked::Columns(body, limits) => {
             let max = limits.max_line;
@@ -278,18 +317,28 @@ pub fn read_lines_while(xz: &[u8], limits: Limits, mut on: impl FnMut(&Line<'_>)
             // each key read once: the interface, id and kind of id of its frames, or none (then by the text)
             let mut keys: Vec<Option<Option<(u8, u32, bool)>>> = Vec::new();
             let mut text = Vec::with_capacity(160);
-            let whole = columns::parts_until(&body, limits.max_frames, |p| match p {
+            // (a key read by the text is asked for frame by frame, once its line is one)
+            let left_out = |k: &[u8]| line::frame_key(k).filter(|&(bus, id, _)| !keep(bus, id)).map(|(bus, ..)| bus);
+            let whole = columns::parts_until(&body, limits.max_frames, left_out, |p| match p {
                 columns::Part::Note(l) => {
                     if l.len() > max {
                         skipped += 1;
                     } else if !l.is_empty() {
                         lines += 1;
-                        return on(&Line::parse(l));
+                        return on(Given::of(&Line::parse(l), &keep));
                     }
                     true
                 }
+                columns::Part::LeftOut { time_us, bus, text: k, len } => {
+                    if columns::frame_line_len(time_us, k, len) > max {
+                        skipped += 1;
+                        return true;
+                    }
+                    lines += 1;
+                    on(Given::LeftOut { time_us, bus })
+                }
                 columns::Part::Frame { time_us, key, text: k, data } => {
-                    if columns::frame_line_len(time_us, k, data) > max {
+                    if columns::frame_line_len(time_us, k, data.len()) > max {
                         skipped += 1;
                         return true;
                     }
@@ -302,11 +351,11 @@ pub fn read_lines_while(xz: &[u8], limits: Limits, mut on: impl FnMut(&Line<'_>)
                         Some((bus, id, extended)) if data.len() <= 64 => {
                             let mut f = Frame { time_us, bus, id, extended, len: data.len() as u8, data: [0u8; 64] };
                             f.data[..data.len()].copy_from_slice(data);
-                            on(&Line::Frame(f))
+                            on(Given::Line(&Line::Frame(f)))
                         }
                         _ => {
                             columns::frame_line(&mut text, time_us, k, data);
-                            on(&Line::parse(&text))
+                            on(Given::of(&Line::parse(&text), &keep))
                         }
                     }
                 }

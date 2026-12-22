@@ -36,7 +36,8 @@
 //   stream and every change go as they are.
 // - Who is signed in and which pack they see: signing in or out, a change of preferences or packs, and any 401 on
 //   a read drop the kept answers and the kept page; signing out drops the files too, and so does the message
-//   { type: 'sentry-mate:clear' } from a page. /original and /original/off drop the kept page.
+//   { type: 'sentry-mate:clear' } from a page. /original and /original/off drop the kept page. A change of the car
+//   opened last alone (lastCarOnly()) drops nothing: no kept answer and no page depends on it.
 // - The account's time zone: the server groups a car's days in it, so a read of /me/preferences whose time_zone
 //   is not the one the kept answers were read in (changed on another device, say) drops them before the page gets
 //   it; the page's first reads after a reload then never get another zone's days, not even as a stale answer.
@@ -511,14 +512,36 @@ function api(event, req, path, url) {
       event.waitUntil(clear({ files: true }));
       return;
     }
-    // dropped before (no read started now is kept) and again once the server has answered
-    event.respondWith(clear({ files: false }).then(() => fetch(req)).then(
-      (res) => clear({ files: false }).then(() => res),
-      (err) => clear({ files: false }).then(() => { throw err; })));
+    event.respondWith(change(req, path));
     return;
   }
   if ((req.headers.get('accept') || '').includes('text/event-stream')) return;
   event.respondWith(read(event, req, url.href, path));
+}
+
+// A change of who is signed in, what they see or which pack they get: what is kept is dropped before (no read started
+// now is kept) and again once the server has answered. The car opened last alone changes none of it: only a 401 drops.
+async function change(req, path) {
+  if (req.method === 'PATCH' && path === PREFS && await lastCarOnly(req)) {
+    const res = await fetch(req);
+    if (res.status === 401) await clear({ files: false });
+    return res;
+  }
+  await clear({ files: false });
+  try {
+    return await fetch(req);
+  } finally {
+    await clear({ files: false });
+  }
+}
+
+// whether a change of the preferences names `last_car` and nothing else (each car opened sends one, ui/shared/state.js
+// rememberCar); a body that cannot be read may be any change
+async function lastCarOnly(req) {
+  try {
+    const body = JSON.parse(await req.clone().text());
+    return !Array.isArray(body) && Object.keys(body).join() === 'last_car';
+  } catch { return false; }
 }
 
 // The preferences as read: another time zone than the kept answers were read in drops them (and what is being read

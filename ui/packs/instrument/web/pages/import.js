@@ -91,6 +91,7 @@ const CAN_REASONS = {
   unsigned: ['Not signed', 'The log has no valid CAN Bridge signature, so nothing shows it came from the car. It is not stored.'],
   failed_check: ['Changed since it was signed', 'Its bytes, name or length are not the ones the CAN Bridge signed: it was changed or damaged.'],
   signed_by_another_key: ['Another signing key', 'Signed by a key that is not the one this car key is paired with. Trust that key on Settings → Cars first if it is the car\'s new one.'],
+  needs_every_car_admin: ['Needs an admin of every car', 'The first signed log of a car key decides which CAN Bridge is trusted for its car, and this key\'s car is not one the account sees. An admin who sees every car can import the same file.'],
   no_sidecar: ['No sidecar', 'The zip has the log without its .log.xz.json beside it, which holds the signature.'],
   bad_sidecar: ['Sidecar unreadable', 'Its sidecar is not JSON, or over 1 MB.'],
   different_file_here: ['Another log of that name', 'A different log with the same name is already here; the one here is kept.'],

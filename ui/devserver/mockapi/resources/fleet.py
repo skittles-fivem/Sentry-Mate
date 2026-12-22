@@ -241,6 +241,11 @@ def _syn_attention_item(req, k):
     return {"car": f"c{i}", "code": k[2], "since_ms": k[0], "detail": _synthetic_detail(k[2], sm)}
 
 
+def _named(req, items):
+    """The items, each with its car's name as the list of cars gives it."""
+    return [{**a, "name": req.store.car_meta(a["car"])["name"]} for a in items]
+
+
 def fleet_attention(req):
     ds = req.ds
     acc = req.account
@@ -251,7 +256,7 @@ def fleet_attention(req):
             rows += attention(req.app, cid, req.now)
     if not (acc["cars"] == "all" and ds.synthetic.count):
         items, nxt = page(req, rows, key=_att_key, reverse=True)
-        return {"items": items, "next": nxt}
+        return {"items": _named(req, items), "next": nxt}
     # a large fleet: the synthetic items are a cached sorted list, so a page is two slices and a merge
     skeys = warm(req.app)
     fp = req.fingerprint()
@@ -270,7 +275,7 @@ def fleet_attention(req):
     picked = picked[:lim]
     items = [a if a is not None else _syn_attention_item(req, k) for k, a in picked]
     nxt = encode_cursor(picked[-1][0], fp) if more and picked else None
-    return {"items": items, "next": nxt}
+    return {"items": _named(req, items), "next": nxt}
 
 
 def config_value(c):

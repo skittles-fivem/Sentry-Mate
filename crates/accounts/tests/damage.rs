@@ -524,6 +524,7 @@ fn an_account_whose_list_of_cars_is_missing_stays_limited_and_is_told() {
     for _ in 0..2 {
         env.reopen();
         assert_eq!(env.acc.car_access(kid).unwrap().to_list(), Some(vec![]));
+        assert_eq!(env.acc.cars_known(kid).unwrap(), None, "not known, which is not the same as no car");
         assert_eq!(env.acc.account(kid).unwrap().cars, Some(1), "the index still says that it is limited");
         assert_eq!(no_list(&env), [kid]);
         assert_eq!(env.acc.mended().len(), 1, "{:?}", env.acc.mended());
@@ -534,6 +535,10 @@ fn an_account_whose_list_of_cars_is_missing_stays_limited_and_is_told() {
     let (_, owner) = env.sign_in("owner", OWNER_PASSWORD, HOME);
     env.acc.set_cars(&owner, OWNER_PASSWORD, kid, Some(vec![1, 2])).unwrap();
     assert!(no_list(&env).is_empty());
+    assert_eq!(env.acc.cars_known(kid).unwrap().and_then(|c| c.to_list()), Some(vec![1, 2]));
+    env.acc.set_cars(&owner, OWNER_PASSWORD, kid, Some(vec![])).unwrap();
+    assert_eq!(env.acc.cars_known(kid).unwrap().and_then(|c| c.to_list()), Some(vec![]));
+    env.acc.set_cars(&owner, OWNER_PASSWORD, kid, Some(vec![1, 2])).unwrap();
     env.reopen();
     assert!(no_list(&env).is_empty() && env.acc.mended().is_empty());
     assert_eq!(env.acc.car_access(kid).unwrap().to_list(), Some(vec![1, 2]));

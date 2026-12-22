@@ -280,12 +280,23 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
   });
 }
 
-/** Opens `route` with every GET whose address matches `fail` answered 500, and gives the page's text once it is quiet. */
-async function textWithFailing(context, origin, route, fail) {
+/** Opens `route` with every GET whose address matches `fail` answered 500, and gives the page's text once it is quiet.
+ * `without`: { path, fields }, an answer sent without some of its fields. */
+async function textWithFailing(context, origin, route, fail, without = null) {
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   let hit = 0;
+  if (without) {
+    await page.route((u) => u.pathname === without.path, async (r) => {
+      const { 'if-none-match': _, ...headers } = r.request().headers(); // (whole each time, never a 304)
+      const res = await r.fetch({ headers });
+      const body = await res.json();
+      for (const f of without.fields) delete body[f];
+      const { etag: __, ...out } = res.headers();
+      await r.fulfill({ status: res.status(), headers: out, json: body });
+    });
+  }
   await page.route((u) => u.pathname.startsWith('/api/v1/') && fail.test(u.pathname + u.search), (r) => {
     if (r.request().method() !== 'GET') return r.continue();
     hit += 1;
@@ -317,12 +328,14 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
       const look = (await get('fleet/attention?limit=8')).items.length;
       assert.ok(rules > 0 && look > 0, 'the made-up data has purpose rules and cars that need a look');
       const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      // [page, the read that fails, what must not be claimed, what is said instead]
+      // (a charge whose answer does not bring its place's price: the place is read for it)
+      const noPrice = { path: `/api/v1/cars/c1/charges/${charge.id}`, fields: ['place_price', 'place_time_zone'] };
+      // [page, the read that fails, what must not be claimed, what is said instead, an answer without some fields]
       const cases = [
         ['/cars/c1', /^\/api\/v1\/cars\/c1\/charges(\?|$)/, /No charging in this period/, /charges of this period could not be loaded/],
         [`/cars/c1/drives/${drive}`, /\/track(\?|$)/, /No route was recorded/, /route could not be loaded/],
         [`/cars/c1/charges/${charge.id}`, new RegExp(`/charges/${charge.id}/curve`), /No curve was recorded/, /curve could not be loaded/],
-        [`/cars/c1/charges/${charge.id}`, new RegExp(`/places/${esc(charge.place.id)}(\\?|$)`), /: no price|has no price yet/, /price could not be loaded/],
+        [`/cars/c1/charges/${charge.id}`, new RegExp(`/places/${esc(charge.place.id)}(\\?|$)`), /: no price|has no price yet/, /price could not be loaded/, noPrice],
         ['/cars/c1/logbook', /\/purpose-rules/, /No rules yet/, /rules could not be loaded/],
         ['/', /\/fleet\/attention/, /^$/, /cars that need a look could not be loaded/],
         ['/cars/c1/drives', /^\/api\/v1\/places\?/, /^$/, /places could not be loaded/],
@@ -330,8 +343,8 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
         ['/cars/c1/trip', /\/api\/v1\/trips\?/, /No saved trips yet/, /Saved trips could not be loaded/],
         ['/places', /\/places\/suggestions/, /No suggestions/, /Suggestions could not be loaded/],
       ];
-      for (const [route, fail, never, said] of cases) {
-        const got = await textWithFailing(context, origin, route, fail);
+      for (const [route, fail, never, said, without] of cases) {
+        const got = await textWithFailing(context, origin, route, fail, without);
         const what = `${route} with ${fail} failing`;
         assert.ok(got.hit > 0, `${what}: the read was made`);
         assert.doesNotMatch(got.ready, /^error:/, `${what}: the page still opens`);
@@ -645,6 +658,15 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
         ['/cars/c1/battery', /\/cars\/c1\/totals/, /^$/, /logged drives and charges could not be loaded/],
         ['/', /^\/api\/v1\/cars\/c3(\?|$)/, /\bc3\b/, /a car whose name could not be loaded/i],
       ];
+      // (the cars that need a look bring their names; an answer kept from before they did has them looked up)
+      await context.route((u) => u.pathname === '/api/v1/fleet/attention', async (route) => {
+        const { 'if-none-match': _, ...headers } = route.request().headers();
+        const res = await route.fetch({ headers });
+        const body = await res.json();
+        for (const a of body.items) delete a.name;
+        const { etag: __, ...out } = res.headers();
+        await route.fulfill({ status: res.status(), headers: out, json: body }).catch(() => {}); // (the page may have left it)
+      });
       for (const [route, fail, never, said] of cases) {
         const got = await textWithFailing(context, origin, route, fail);
         const what = `${route} with ${fail} failing`;

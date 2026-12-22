@@ -1,5 +1,5 @@
 //! Charges: `/charges`, `/cars/{car}/charges[/{charge}[/curve|/cost]]`, `/charging-stats[/places]`,
-//! `/cars/{car}/charging-stats[/dc-curve]`, over the engine's [`engine::query::charges`].
+//! `/cars/{car}/charging-stats[/curves|/dc-curve]`, over the engine's [`engine::query::charges`].
 //!
 //! Reads are for every account, over the cars it sees (the guard has checked the `{car}` of the path and each car of
 //! `cars=`; a hidden car answers as an unknown one). The lists are paged by the engine, which keeps only the page
@@ -32,6 +32,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/charging-stats", get(stats_all))
         .route("/api/v1/cars/{car}/charging-stats", get(stats_car))
         .route("/api/v1/charging-stats/places", get(places))
+        .route("/api/v1/cars/{car}/charging-stats/curves", get(curves))
         .route("/api/v1/cars/{car}/charging-stats/dc-curve", get(dc_curve))
 }
 
@@ -92,6 +93,7 @@ async fn list_car(State(app): State<AppState>, CarParam(car): CarParam, p: Param
 
 async fn detail(
     State(app): State<AppState>,
+    v: Viewer,
     CarParam(car): CarParam,
     Path(path): Path<HashMap<String, String>>,
     p: Params,
@@ -106,17 +108,32 @@ async fn detail(
             Ok(Some(ch)) => super::wall_connector::wall_of_charge(&app2, e, &ch),
             _ => Value::Null,
         };
-        Ok(WithWall { detail, wall_connector })
+        // (its place's price as `/places/{place}` gives it, to the accounts it gives it to; left out when it could not
+        // be read: the page then asks the place)
+        let place = detail.charge.place.as_ref().and_then(|at| {
+            let who = super::places::asker(e, &v).ok()?;
+            q::places::price_for_charge(e, &who, car, id, &at.id).ok()?
+        });
+        Ok(WithWall { detail, place, wall_connector })
     })
     .await
 }
 
-/// A charge's detail with its energy from the wall ([`super::wall_connector::wall_of_charge`]; `null` without).
+/// A charge's detail with its place's price and zone (left out without a place, or with one the account does not see)
+/// and its energy from the wall ([`super::wall_connector::wall_of_charge`]; `null` without).
 #[derive(serde::Serialize)]
 struct WithWall<T> {
     #[serde(flatten)]
     detail: T,
+    #[serde(flatten)]
+    place: Option<q::places::ChargePlacePrice>,
     wall_connector: Value,
+}
+
+/// The fields and the most points asked of a curve.
+fn curve_params(p: &Params) -> ApiResult<(Vec<String>, Option<usize>)> {
+    let fields = p.list("fields", Some(q::charges::CURVE_FIELDS), q::charges::CURVE_FIELDS.len())?.unwrap_or_default();
+    Ok((fields, p.uint("max_points", 2, 20_000)?.map(|n| n as usize)))
 }
 
 async fn curve(
@@ -127,8 +144,7 @@ async fn curve(
 ) -> ApiResult<Response> {
     let id = charge_id(&path)?;
     super::travel::load_towns(&app).await;
-    let fields = p.list("fields", Some(q::charges::CURVE_FIELDS), q::charges::CURVE_FIELDS.len())?.unwrap_or_default();
-    let max = p.uint("max_points", 2, 20_000)?.map(|n| n as usize);
+    let (fields, max) = curve_params(&p)?;
     answer(&app, &p, "charge-curve", move |e| {
         let f: Vec<&str> = fields.iter().map(String::as_str).collect();
         q::charges::curve(e, car, id, &f, max)
@@ -313,6 +329,19 @@ async fn places(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Par
     let sort = p.one_of("sort", &["energy", "cost", "sessions"])?;
     list_answer(&app, &p, "charging-places", move |e, pg| {
         q::charges::charging_places(e, &cars_of(e, &access, &named)?, &query, sort, pg)
+    })
+    .await
+}
+
+/// The curves of the newest charges of a period, in one answer (the Overview's charging chart).
+async fn curves(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+    let per = period(&p)?;
+    let (fields, max) = curve_params(&p)?;
+    let last = p.uint("last", 1, q::charges::MAX_CURVES as u64)?.map(|n| n as usize);
+    super::travel::load_towns(&app).await;
+    answer(&app, &p, "charge-curves", move |e| {
+        let f: Vec<&str> = fields.iter().map(String::as_str).collect();
+        q::charges::curves(e, car, &per, &f, max, last)
     })
     .await
 }

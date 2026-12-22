@@ -80,8 +80,9 @@ then that takes the new query (`ctx.query` is already updated), and the page is 
 page that was left cannot change the address any more (`ctx.setQuery` does nothing then).
 
 Fast page changes: a page may export `prefetch(ctx)`. The router calls it when a link to the page is under the
-pointer for 50 ms, touched or focused, with the `ctx` that `mount` will get (car, period, params, query, state,
-me; `ctx.prefetching` is true), but its `ctx.api` only warms answers (`prefetchApi` in `shared/prefetch.js`). It must
+pointer for 50 ms, touched or focused (or as a table's row or a period of the picker, which name their address in
+`data-href`, is pressed: a finger has to stay for 60 ms, a scroll warms nothing), with the `ctx` that `mount` will get
+(car, period, params, query, state, me; `ctx.prefetching` is true), but its `ctx.api` only warms answers (`prefetchApi` in `shared/prefetch.js`). It must
 make the same calls as the page's first reads, so build them in one function both use: a call with other parameters
 warms an answer nobody asks for. What such a page reads first is built in `core/first-reads.js`, not in the page: the
 router sends it beside the page's module (`firstReads(id, ctx)`, once per `ctx`), so a page opened on a slow line does

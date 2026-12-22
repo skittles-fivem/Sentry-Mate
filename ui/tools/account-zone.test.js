@@ -238,20 +238,22 @@ test('a charge\'s cost note names the zone its price is applied in', { skip, tim
     await ready(page, 'charge');
     return (await page.locator('.tbl-note', { hasText: 'Each rate of the place price' }).innerText()).replace(/\s+/g, ' ');
   };
-  const place = '/api/v1/places/p30';
+  // (the charge brings its place's zone; the place itself is read only where it does not)
+  const charge = `/api/v1/cars/c2/charges/${id}`, place = '/api/v1/places/p30';
   // the place has a zone of its own, not the car's; the account none
-  await edited(page, place, (d) => { d.time_zone = 'America/Denver'; });
+  await edited(page, charge, (d) => { d.place_time_zone = 'America/Denver'; });
   assert.match(await note(), /, in the place's time zone \((MST|MDT)\)/);
   // no zone of its own: the car's, and the cycle's day in it, whatever the account's (midnight of the 1st in Chicago is
   // the day before in Los Angeles)
   await page.unrouteAll();
-  await edited(page, place, (d) => { d.time_zone = null; });
+  await edited(page, charge, (d) => { d.place_time_zone = null; });
   await setZone(page, origin, 'America/Los_Angeles');
   const own = await note();
   assert.match(own, /, in the car's time zone \((CST|CDT)\)/);
   assert.match(own, /This billing cycle \(from [A-Z][a-z]{2} 1, \d{4}\) had/);
   // the place could not be read: its zone is not known, so none is named
   await page.unrouteAll();
+  await edited(page, charge, (d) => { delete d.place_price; delete d.place_time_zone; });
   await page.route((u) => u.pathname === place, (route) => route.fulfill({ status: 404, json: { error: { code: 'not_found', message: 'There is no such place.' } } }));
   const none = await note();
   assert.doesNotMatch(none, /time zone|\(from /);

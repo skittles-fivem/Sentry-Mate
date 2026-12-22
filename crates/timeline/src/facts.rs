@@ -113,18 +113,7 @@ impl FactsCollector {
 
     pub fn line(&mut self, line: &logfmt::Line<'_>) {
         match line {
-            logfmt::Line::Frame(f) => {
-                let ms = f.time_us / 1000;
-                let first = self.facts.first_frame_ms.is_none();
-                for i in self.pending.drain(..) {
-                    if let Some(n) = self.facts.not_recorded.get_mut(i) {
-                        n.at_ms = if first && self.facts.start_ms > 0 { self.facts.start_ms } else { ms };
-                    }
-                }
-                self.facts.first_frame_ms = Some(self.facts.first_frame_ms.map_or(ms, |m| m.min(ms)));
-                self.facts.last_frame_ms = Some(self.facts.last_frame_ms.map_or(ms, |m| m.max(ms)));
-                self.buses[usize::from(f.bus >> 6)] |= 1 << (f.bus & 63);
-            }
+            logfmt::Line::Frame(f) => self.frame(f.time_us, f.bus),
             logfmt::Line::Dropped(_) => self.facts.dropped = self.facts.dropped.saturating_add(1),
             logfmt::Line::NotRecorded { paused_s, .. } if self.facts.not_recorded.len() < MAX_NOT_RECORDED => {
                 self.pending.push(self.facts.not_recorded.len());
@@ -135,6 +124,20 @@ impl FactsCollector {
             }
             _ => {}
         }
+    }
+
+    /// A frame, of which only its time and its interface say something of the log.
+    pub fn frame(&mut self, time_us: u64, bus: u8) {
+        let ms = time_us / 1000;
+        let first = self.facts.first_frame_ms.is_none();
+        for i in self.pending.drain(..) {
+            if let Some(n) = self.facts.not_recorded.get_mut(i) {
+                n.at_ms = if first && self.facts.start_ms > 0 { self.facts.start_ms } else { ms };
+            }
+        }
+        self.facts.first_frame_ms = Some(self.facts.first_frame_ms.map_or(ms, |m| m.min(ms)));
+        self.facts.last_frame_ms = Some(self.facts.last_frame_ms.map_or(ms, |m| m.max(ms)));
+        self.buses[usize::from(bus >> 6)] |= 1 << (bus & 63);
     }
 
     pub fn finish(mut self) -> LogFacts {

@@ -132,12 +132,13 @@
 })();
 
 // The reads every first page waits for: who is signed in, the notices, and the car of the address with its map
-// settings. The modules would ask for them only once they are all loaded and run; sent here they are on their way
-// meanwhile. shared/api.js takes each of them once, in place of a request of its own (window.smEarly), so nothing is
-// shown sooner than the session check allows. Only with the note of a browser that was signed in (shared/prefetch.js
-// SIGNED_IN_KEY): a signed-out one asks nothing here. A browser that lost its storage but kept the session's cookie has
-// no note: the server says "signed-in" beside the page it sends to a valid session (Server-Timing). Not when a service
-// worker answered: its kept page still carries the headers of the day it was kept.
+// settings; for All cars its counts and the cars that need a look (core/first-reads.js fleetTopReads; not the list,
+// whose order goes by the preferences). The modules would ask for them only once they are all loaded and run; sent here
+// they are on their way meanwhile. shared/api.js takes each of them once, in place of a request of its own
+// (window.smEarly), so nothing is shown sooner than the session check allows. Only with the note of a browser that was
+// signed in (shared/prefetch.js SIGNED_IN_KEY): a signed-out one asks nothing here. A browser that lost its storage but
+// kept the session's cookie has no note: the server says "signed-in" beside the page it sends to a valid session
+// (Server-Timing). Not when a service worker answered: its kept page still carries the headers of the day it was kept.
 (function () {
   function signedIn() {
     if (localStorage.getItem('sentrymate.signed-in') === '1') return true;
@@ -155,6 +156,7 @@
     var paths = ['setup', 'me', 'me/preferences', 'notices'];
     var car = /^\/cars\/([^/]+)/.exec(location.pathname);
     if (car) paths.push('cars/' + encodeURIComponent(decodeURIComponent(car[1])), 'maps/config');
+    if (location.pathname === '/') paths.push('fleet/summary', 'fleet/attention?limit=8');
     var early = {};
     paths.forEach(function (p) {
       var stop = new AbortController();

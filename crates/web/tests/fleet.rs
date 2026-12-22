@@ -212,7 +212,9 @@ async fn the_cars_list_pages_sorts_filters_and_hides_what_an_account_may_not_see
     );
     // (no log of c2 ever arrived: it is silent, as its health says; nothing of the other cars shows)
     let a = watch.get("/api/v1/fleet/attention").await.json();
-    assert!(a["items"].as_array().unwrap().iter().all(|i| i["car"] == json!("c2")), "{a}");
+    let own = watch.get("/api/v1/cars").await.json()["items"][0]["name"].clone();
+    assert!(!a["items"].as_array().unwrap().is_empty(), "{a}");
+    assert!(a["items"].as_array().unwrap().iter().all(|i| i["car"] == json!("c2") && i["name"] == own), "{a}");
     drop(f.engine);
 }
 
@@ -290,6 +292,12 @@ async fn the_fleet_summary_and_attention_count_every_car() {
     let a = admin.get("/api/v1/fleet/attention").await;
     assert_eq!(a.status, 200, "{}", a.text());
     let items = a.json()["items"].as_array().cloned().unwrap();
+    // each with the name the list of cars gives its car
+    let cars = admin.get("/api/v1/cars").await.json();
+    for i in &items {
+        let car = cars["items"].as_array().unwrap().iter().find(|c| c["id"] == i["car"]).unwrap();
+        assert!(i["name"].is_string() && i["name"] == car["name"], "{i}");
+    }
     let of = |car: &str| -> Vec<&str> {
         items.iter().filter(|i| i["car"] == json!(car)).map(|i| i["code"].as_str().unwrap()).collect()
     };
@@ -616,6 +624,96 @@ async fn an_account_whose_list_of_cars_is_missing_is_told_until_it_is_set() {
     assert_eq!(r.status, 200, "{}", r.text());
     assert!(file.exists());
     assert!(!admin.get("/api/v1/notices").await.text().contains("account_cars_missing"));
+}
+
+async fn sign_in(s: &TestServer, name: &str, password: &str) -> Client {
+    let mut c = s.client();
+    let r = c.post("/api/v1/session", json!({ "name": name, "password": password })).await;
+    assert_eq!(r.status, 200, "{name}: {}", r.text());
+    c
+}
+
+/// The names of the accounts `c` is told of.
+async fn account_names(c: &mut Client) -> Vec<String> {
+    let all = c.get("/api/v1/accounts").await.json();
+    all["items"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect()
+}
+
+/// An account whose list of cars is missing is known to an admin who sees every car alone, and changed by them alone,
+/// until its cars are set again: not known is not the same as given no car. An admin of some cars whose own list is
+/// missing still finds their own account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_whose_list_of_cars_is_missing_is_managed_by_an_admin_of_every_car_alone() {
+    let cars = || Arc::new(web::FixedCars([1, 2].into_iter().collect()));
+    let (password, other) = (web::testkit::ADMIN_PASSWORD, "a long enough password here");
+    let mut s = TestServer::start_with(|b| b.cars(cars())).await;
+    let mut admin = s.admin().await;
+    s.watch(&mut admin, &[1]).await;
+    s.admin_of(&mut admin, &[2]).await;
+    s.admin_named(&mut admin, "first", &[1]).await;
+    let none = json!({ "name": "none", "password": other, "role": "watch", "cars": [],
+                       "confirm_password": password });
+    let r = admin.post("/api/v1/accounts", none).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let all = admin.get("/api/v1/accounts").await.json();
+    let id_of = |name: &str| {
+        let a = all["items"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap();
+        a["id"].as_str().unwrap().to_string()
+    };
+    let (watch, fleet) = (id_of(web::testkit::WATCH), id_of("fleet"));
+    let data = s.dir.path().join("data/accounts");
+    let list_of = |id: &str| data.join(format!("cars-{}.sealed", id.strip_prefix('a').unwrap()));
+    std::fs::remove_file(list_of(&watch)).unwrap();
+    // (what the running server knows of it still counts: started again, it does not know)
+    s.restart(|b| b.cars(cars())).await;
+    let mut admin = s.sign_in_admin().await;
+    let mut some = sign_in(&s, "fleet", other).await;
+    let at = format!("/api/v1/accounts/{watch}");
+
+    // an admin of some cars is not told of it, and changes nothing of it
+    assert_eq!(account_names(&mut some).await, ["fleet", "none"]);
+    let about = |log: &Value| {
+        let target = json!(format!("account:{watch}"));
+        log["items"].as_array().unwrap().iter().filter(|e| e["target"] == target).count()
+    };
+    assert!(about(&admin.get("/api/v1/audit?limit=500").await.json()) > 0);
+    assert_eq!(about(&some.get("/api/v1/audit?limit=500").await.json()), 0);
+    let version = admin.get(&at).await.json()["version"].clone();
+    let sure = json!({ "confirm_password": other });
+    let change = json!({ "version": version, "password": "a password set anew", "role": "admin", "cars": ["c2"],
+                         "confirm_password": other });
+    let answers = [
+        some.get(&at).await,
+        some.patch(&at, change).await,
+        some.delete(&at, sure.clone()).await,
+        some.delete(&format!("{at}/two-step"), sure).await,
+    ];
+    for (i, r) in answers.iter().enumerate() {
+        assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_account")), "{i}: {}", r.text());
+    }
+    assert!(admin.get("/api/v1/notices").await.text().contains("account_cars_missing"));
+    let mut family = sign_in(&s, web::testkit::WATCH, web::testkit::WATCH_PASSWORD).await;
+    assert_eq!(family.get("/api/v1/me").await.json()["cars"], json!([]));
+
+    // its cars set again: an admin of those cars manages it, one of others does not
+    let change = json!({ "version": version, "cars": ["c1"], "confirm_password": password });
+    let r = admin.patch(&at, change).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(!admin.get("/api/v1/notices").await.text().contains("account_cars_missing"));
+    let mut first = sign_in(&s, "first", other).await;
+    let version = first.get(&at).await.json()["version"].clone();
+    let change = json!({ "version": version, "password": "a password set anew", "confirm_password": other });
+    let r = first.patch(&at, change).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(some.get(&at).await.status, 404);
+
+    // one's own list missing: one's own account is still there
+    std::fs::remove_file(list_of(&fleet)).unwrap();
+    s.restart(|b| b.cars(cars())).await;
+    let mut some = sign_in(&s, "fleet", other).await;
+    assert_eq!(account_names(&mut some).await, ["fleet", "none"]);
+    let r = some.get(&format!("/api/v1/accounts/{fleet}")).await;
+    assert_eq!((r.status, &r.json()["cars"]), (200, &json!([])), "{}", r.text());
 }
 
 /// Where the vault's keys lie is told to an admin who sees every car alone: not to a watch account, nor to an admin of

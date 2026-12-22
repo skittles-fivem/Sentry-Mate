@@ -312,8 +312,7 @@ fn maker_told(app: &AppState, v: &Viewer, l: &Link) -> bool {
     if v.sees_every_car() {
         return true;
     }
-    let cars = app.accounts.account_named(&l.made_by).and_then(|a| app.accounts.car_access(a.id).ok());
-    cars.is_some_and(|c| crate::accounts_admin::account_seen(v, &c))
+    app.accounts.account_named(&l.made_by).is_some_and(|a| crate::accounts_admin::seen_account(app, v, a.id).is_ok())
 }
 
 /// The link, when the account `a` made it and it still works though they may no longer read its cars ([`maker_gone`]),

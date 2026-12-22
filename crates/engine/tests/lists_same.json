@@ -8,6 +8,7 @@
           "detail": {
             "last_upload_ms": 1767510060000
           },
+          "name": "Typed tyres",
           "since_ms": 1767510000000
         },
         {
@@ -16,6 +17,7 @@
           "detail": {
             "last_upload_ms": 1767506460000
           },
+          "name": "Car pressure",
           "since_ms": 1767506400000
         },
         {
@@ -24,6 +26,7 @@
           "detail": {
             "last_upload_ms": 1767502860000
           },
+          "name": "Low",
           "since_ms": 1767502800000
         },
         {
@@ -32,6 +35,7 @@
           "detail": {
             "last_data_ms": 1767484800000
           },
+          "name": "Low",
           "since_ms": 1767484800000
         },
         {
@@ -43,6 +47,7 @@
             "source": "can",
             "tyre": "rl"
           },
+          "name": "Car pressure",
           "since_ms": 1767484800000
         },
         {
@@ -54,6 +59,7 @@
             "source": "owner",
             "tyre": null
           },
+          "name": "Typed tyres",
           "since_ms": 1767484800000
         },
         {
@@ -62,6 +68,7 @@
           "detail": {
             "last_upload_ms": 1767441660000
           },
+          "name": "Placard",
           "since_ms": 1767441600000
         },
         {
@@ -70,6 +77,7 @@
           "detail": {
             "last_upload_ms": 1767438060000
           },
+          "name": "Typed",
           "since_ms": 1767438000000
         },
         {
@@ -78,6 +86,7 @@
           "detail": {
             "last_upload_ms": 1767427260000
           },
+          "name": "Failed",
           "since_ms": 1767427200000
         },
         {
@@ -89,6 +98,7 @@
             "source": "placard",
             "tyre": null
           },
+          "name": "Typed",
           "since_ms": 1767398400000
         },
         {
@@ -98,6 +108,7 @@
             "log_start_ms": 1767258000000,
             "reason": "made-up bad signature"
           },
+          "name": "Failed",
           "since_ms": 1767258000000
         },
         {
@@ -106,6 +117,7 @@
           "detail": {
             "soc_pct": 6.0
           },
+          "name": "Low",
           "since_ms": null
         },
         {
@@ -114,6 +126,7 @@
           "detail": {
             "last_upload_ms": null
           },
+          "name": "Never",
           "since_ms": null
         }
       ],

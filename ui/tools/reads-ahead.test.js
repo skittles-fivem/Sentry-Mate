@@ -11,7 +11,8 @@
 // On the first page of a browser that was signed in, the page's first reads and the chart library are asked for while the
 // page's own module is still held back (core/first-reads.js), but nothing of the page before the session is known, nor for
 // a signed-out browser or an account that may only set two-step sign-in up; and boot.js asks for the page's module and
-// style sheet while core/app.js is held back.
+// style sheet while core/app.js is held back. A press on a row of a table or on a period gets the page it opens ready,
+// each address asked for once; a finger that scrolls over a row asks for nothing.
 // Run: node --test ui/tools/reads-ahead.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -327,16 +328,22 @@ test('a page opened without a warmed link asks for its first reads side by side,
     };
     const drives = await (await fetch(`${server.origin}/api/v1/cars/c1/drives?limit=50`)).json();
     const drive = drives.items.find((x) => x.end_ms != null).id;
+    const charges = await (await fetch(`${server.origin}/api/v1/cars/c1/charges?limit=50`)).json();
+    const charge = charges.items.find((x) => x.end_ms != null).id;
     // [the address, its page, reads of its own, whether it draws with the chart library]
     const FIRST = [
-      ['/cars/c1', 'car', ['cars/c1/now', 'cars/c1/statistics', 'cars/c1/series', 'cars/c1/activity', 'cars/c1/charges', 'cars/c1/timeline'], true],
+      ['/', 'fleet', ['fleet/summary', 'fleet/attention', 'cars'], false],
+      ['/?sort=name&state=parked', 'fleet', ['fleet/summary', 'fleet/attention', 'cars'], false],
+      ['/cars/c1', 'car', ['cars/c1/now', 'cars/c1/statistics', 'cars/c1/series', 'cars/c1/activity', 'cars/c1/charges', 'cars/c1/timeline', 'cars/c1/charging-stats/curves'], true],
       ['/cars/c1/drives', 'drives', ['places', 'cars/c1/drives', 'cars/c1/drive-stats'], false],
       [`/cars/c1/drives/${drive}`, 'drive', [`cars/c1/drives/${drive}`, `cars/c1/drives/${drive}/track`, 'cars/c1/series'], true],
       ['/cars/c1/charges', 'charges', ['cars/c1/charges', 'cars/c1/charging-stats', 'charging-stats/places', 'cars/c1/charging-stats/dc-curve'], true],
       ['/charges', 'charges', ['charges', 'charging-stats', 'charging-stats/places'], true],
+      [`/cars/c1/charges/${charge}`, 'charge', [`cars/c1/charges/${charge}`, `cars/c1/charges/${charge}/curve`], true],
       ['/cars/c1/battery', 'battery', ['cars/c1/battery', 'cars/c1/efficiency', 'cars/c1/battery/capacity', 'cars/c1/projected-range', 'cars/c1/parked'], true],
       ['/cars/c1/statistics', 'statistics', ['cars/c1/statistics', 'cars/c1/mileage', 'cars/c1/drives'], true],
       ['/statistics', 'statistics', ['statistics', 'cars/c1/mileage'], true],
+      ['/cars/c1/timeline', 'timeline', ['cars/c1/states', 'cars/c1/activity', 'cars/c1/overlaps', 'cars/c1/timeline'], false],
       ['/cars/c1/thermal', 'thermal', ['cars/c1/thermal'], false],
       ['/settings/display', 'settings-display', ['about', 'ui-packs'], false],
       ['/settings/integrations', 'settings-integrations', ['settings/mqtt/status', 'integrations/stream-deck'], false],
@@ -398,6 +405,97 @@ test('a page opened without a warmed link asks for its first reads side by side,
       assert.deepEqual(asked.filter((u) => u.startsWith('cars/c1/') || u.startsWith('places')), []);
       await context.close();
     });
+
+    // a press that is held: what the page asked for by then, and that opening it asks for none of it again
+    const wanted = async (page, asked, paths, what) => {
+      const until = Date.now() + 15000;
+      const missing = () => paths.filter((p) => !asked.some((u) => u.split('?')[0] === p));
+      while (missing().length && Date.now() < until) await page.waitForTimeout(50);
+      assert.deepEqual(missing(), [], what);
+    };
+    const DRIVE = [`cars/c1/drives/${drive}`, `cars/c1/drives/${drive}/track`, 'cars/c1/series'];
+    // a point of the drive's row with no link or button on it, in view
+    const rowPoint = async (page) => {
+      const row = page.locator(`tr[data-href$="/drives/${drive}"]`).first();
+      await row.scrollIntoViewIfNeeded();
+      const at = await row.evaluate((tr) => {
+        for (const td of tr.cells) {
+          const r = td.getBoundingClientRect(), x = r.left + 4, y = r.top + r.height / 2, hit = document.elementFromPoint(x, y);
+          if (hit && tr.contains(hit) && !hit.closest('a, button, input, select, label')) return { x, y };
+        }
+        return null;
+      });
+      assert.ok(at, 'a free point in the row');
+      return { row, at };
+    };
+
+    await t.test('a drive’s row pressed with the mouse gets the drive ready, once', async () => {
+      const { context, page, asked, errors, open } = await signedIn();
+      await open('/cars/c1/drives');
+      await readyAs(page, 'drives');
+      const { at } = await rowPoint(page);
+      asked.length = 0;
+      await page.mouse.move(at.x, at.y);
+      await page.waitForTimeout(300);
+      assert.deepEqual(asked.filter((u) => DRIVE.includes(u.split('?')[0])), [], 'a pointer that passes warms no row');
+      await page.mouse.down();
+      await wanted(page, asked, DRIVE, 'asked for while the button is still down');
+      await page.mouse.up();
+      await readyAs(page, 'drive');
+      assert.deepEqual(twice(asked.filter((u) => DRIVE.includes(u.split('?')[0]))), [], 'no address twice');
+      assert.deepEqual(errors, []);
+      await context.close();
+    });
+
+    await t.test('a finger on a drive’s row: a scroll reads nothing, one that stays gets the drive ready', async () => {
+      const { context, page, asked, errors, open } = await signedIn();
+      await open('/cars/c1/drives');
+      await readyAs(page, 'drives');
+      const { row, at } = await rowPoint(page);
+      const touch = (...events) => row.evaluate((tr, list) => {
+        for (const [type, x, y] of list) tr.cells[0].dispatchEvent(new PointerEvent(type, { bubbles: true, isPrimary: true, pointerId: 7, pointerType: 'touch', clientX: x, clientY: y }));
+      }, events);
+      asked.length = 0;
+      await touch(['pointerdown', at.x, at.y], ['pointermove', at.x, at.y - 30]);
+      await page.waitForTimeout(400);
+      await touch(['pointerdown', at.x, at.y], ['pointercancel', at.x, at.y]);
+      await page.waitForTimeout(400);
+      assert.deepEqual(asked.filter((u) => DRIVE.includes(u.split('?')[0])), [], 'a scroll');
+      await touch(['pointerdown', at.x, at.y]);
+      await wanted(page, asked, DRIVE, 'a finger that stays');
+      await page.mouse.click(at.x, at.y);
+      await readyAs(page, 'drive');
+      assert.deepEqual(twice(asked.filter((u) => DRIVE.includes(u.split('?')[0]))), [], 'no address twice');
+      assert.deepEqual(errors, []);
+      await context.close();
+    });
+
+    // [the address, its page, a period that is not the one shown, reads of its own that go by the period]
+    for (const [address, id, preset, want] of [
+      ['/cars/c1/timeline', 'timeline', '30d', ['cars/c1/states', 'cars/c1/activity', 'cars/c1/timeline']],
+      ['/cars/c1/drives', 'drives', '7d', ['cars/c1/drives', 'cars/c1/drive-stats']],
+    ]) {
+      await t.test(`a period pressed on ${address} gets the page ready with it, once`, async () => {
+        const { context, page, asked, errors, open } = await signedIn();
+        await open(address);
+        await readyAs(page, id);
+        await page.locator('.topbar .period-btn').click();
+        await page.waitForTimeout(500); // (the picker is open and still)
+        const box = await page.locator(`.period-preset[data-href*="preset=${preset}"]`).boundingBox();
+        await page.evaluate(() => { window.__old = document.querySelector('main').querySelector('h1'); });
+        asked.length = 0;
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+        await page.mouse.down();
+        await wanted(page, asked, want, 'asked for while the button is still down');
+        await page.mouse.up();
+        await page.waitForURL((u) => u.searchParams.get('preset') === preset, { timeout: 15000 });
+        await page.waitForFunction((x) => !window.__old.isConnected && document.documentElement.dataset.ready === x, id, { timeout: 30000 });
+        assert.deepEqual(twice(asked.filter((u) => want.includes(u.split('?')[0]))), [], 'no address twice');
+        assert.equal(asked.filter((u) => u.split('?')[0] === want.at(-1)).length, 1, 'nor one that differs by its end');
+        assert.deepEqual(errors, []);
+        await context.close();
+      });
+    }
 
     await t.test('Statistics asks for the chart library with its first reads', async () => {
       const { context, page, got, open } = await signedIn();

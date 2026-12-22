@@ -12,7 +12,8 @@
 //! are kept, never an older version's address answered with the current file; after an update a file kept of the
 //! older version is used again only when the server answers its tag with `304`); the last JSON answer of
 //! each API `GET` in the worker's memory only, for a page that asks for it (`X-Sentry-Mate-Stale-Ok: 1`) or when
-//! offline. Signing out or in, a change of preferences or packs, and any `401` clear what it keeps.
+//! offline. Signing out or in, a change of preferences (but for `last_car` alone) or packs, and any `401` clear what
+//! it keeps.
 //!
 //! A navigation always ends in an answer: the network's, the kept page, or a short page of the worker's own (never
 //! a failed `respondWith`, which a browser shows as "This site can't be reached" with no way past the worker). When

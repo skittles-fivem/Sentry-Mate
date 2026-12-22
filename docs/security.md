@@ -81,7 +81,8 @@
   (another token is tied to it, or its logs are here), unless the token was made for that key's car (on the car's
   page, or `token new --key`): car keys are in every log name, so they are not secret, and a token handed out for one
   car could otherwise upload into another car's history, block its log names or pair its own signing key with it. Wrong tokens are rate limited per address; a right
-  token is never refused because of wrong ones.
+  token is never refused because of wrong ones. The same holds for an imported CAN export: the first signed log of a
+  car key, which pairs the key, is taken only from an admin who sees the key's car.
 - **The Stream Deck link** (Settings → Integrations, admins only, off until made) reads live values without signing
   in, so it is kept narrow: its token opens `GET /api/v1/deck/now[/<stat>]`, `GET /api/v1/deck/live` and `GET /api/v1/deck/wall-connector[/<connector>[/<stat>]]`
   and nothing else (no session is read there, and no other route reads the token), it answers only the cars the admin picked (another car, by id or name,
@@ -246,7 +247,8 @@
   tries, the web UI is HTTPS only (a password never crosses the network in the clear), and two-step sign-in (or the
   "two-step from outside" rule) puts a code from an app after the password.
 - **A missing list of cars or two-step rule gives nobody more.** An account limited to some cars whose list is missing
-  sees no car, stays limited, and is told of in a notice until an admin sets its cars again. When the file of the
+  sees no car, stays limited, and is told of in a notice until an admin sets its cars again; until then only an admin who
+  sees every car is told of that account and can change it (and an admin of some cars their own). When the file of the
   two-step rule is missing, the rule the audit log says was set last is put back, and that is written in the audit log.
   Only where the audit log is gone or damaged too can the rule be lost; damage is then said in the server's log
   ([what to do](install.md#the-list-of-accounts-or-of-signed-in-devices-is-damaged)).
@@ -255,7 +257,11 @@
   device out or hand data on (a move code, an export file, the recovery key, a new certificate, MQTT publishing more
   than before or to another broker, the reverse proxies below), asks for the acting
   account's password and, when it has two-step sign-in on, a code from the app or a recovery code: a browser left
-  open plus a known password isn't enough. When the rule changes, open live streams of accounts it cuts off end at once.
+  open plus a known password isn't enough. What the admin may do is looked at again once the password is checked, and for
+  a change of the accounts and a design's upload right before it is made: one sent by an admin who was signed out, removed,
+  demoted, limited to other cars or given a new password meanwhile is refused. So is a change of one's own password,
+  two-step sign-in or recovery codes that was still being checked with the old password when a new one was set.
+  When the rule changes, open live streams of accounts it cuts off end at once.
   A change of the reverse proxies that would shut out the admin making it, because the rule then asks them for two-step
   sign-in they don't have, is refused.
 - **What counts as the home network** is decided from the connection's address: loopback, the private ranges and

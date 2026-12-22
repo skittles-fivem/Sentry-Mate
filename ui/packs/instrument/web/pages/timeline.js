@@ -21,10 +21,14 @@ import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { when, ago, statePill, spotText, dateTime } from '../core/fmt.js';
 import { srcText, srcTitle, isImported, hasKind } from '../core/source.js';
+import { firstReads, timelineFilters, timelineStatesRead, timelineActivityRead, timelineOverlapsRead, timelineQuery, timelineList, TIMELINE_PAGE as PAGE } from '../core/first-reads.js';
 
 export const id = 'timeline';
 export const css = true;
+// the states, the strip, the overlaps and the first page of entries, as mount() asks for them
+export const prefetch = (ctx) => firstReads('timeline', ctx);
 
+// (in the order of TIMELINE_KINDS, core/first-reads.js)
 const KIND = {
   drive: { word: 'Drive', plural: 'Drives', icon: 'route', state: 'driving' },
   charge: { word: 'Charge', plural: 'Charges', icon: 'bolt', state: 'charging' },
@@ -161,7 +165,6 @@ export async function activityCsv(button, carId, period, save) {
   } finally { button.removeAttribute('aria-busy'); }
 }
 
-const PAGE = 50; // entries a press of "Show older entries" adds
 // The entries loaded on a page about to be built again for live data ({ key, count }): the next mount of the same
 // list takes it and loads as many, so the reader keeps the list and the place in it.
 let keep = null;
@@ -170,10 +173,10 @@ export async function mount(ctx) {
   const { car, tz, period } = ctx;
   const cid = car.id;
   const from = period.from_ms, to = period.to_ms;
-  const q = ctx.query;
-  const kinds = new Set((q.kinds || Object.keys(KIND).join(',')).split(',').filter((x) => KIND[x]));
-  let placeId = q.place || '';
-  let text = q.q || '';
+  const f = timelineFilters(ctx.query);
+  const kinds = new Set(f.kinds);
+  let placeId = f.place;
+  let text = f.text;
   const listKey = () => JSON.stringify([cid, ctx.state.period ?? null, [...kinds].sort(), placeId, text]);
   const kept = keep?.key === listKey() ? keep : null;
   keep = null;
@@ -183,11 +186,10 @@ export async function mount(ctx) {
 
   // The states, the strip, the overlaps and the entries load at once; each panel fills when its own answer is in
   // (a grey block keeps its place until then), so the list does not wait for the summary above it.
-  const statesP = ctx.api.get(`cars/${encodeURIComponent(cid)}/states`, { from_ms: from, to_ms: to, limit: 1 });
-  // /activity defaults to the last 24 hours without a start: ask for the whole history when the period has none
-  const actP = ctx.api.get(`cars/${encodeURIComponent(cid)}/activity`, { from_ms: from ?? 0, to_ms: to });
+  const statesP = timelineStatesRead(ctx);
+  const actP = timelineActivityRead(ctx);
   // spans where imported and live history both exist: only one side is listed for each
-  const overlapsP = ctx.api.get(`cars/${encodeURIComponent(cid)}/overlaps`).then((r) => (r.items || []).filter((o) => (to == null || o.start_ms < to) && (from == null || o.end_ms > from))).catch(() => []);
+  const overlapsP = timelineOverlapsRead(ctx).then((r) => (r.items || []).filter((o) => (to == null || o.start_ms < to) && (from == null || o.end_ms > from))).catch(() => []);
   statesP.catch(() => {}); actP.catch(() => {}); // they fail the page below, as before
   const waitPanel = (title, ic, cls) => panel({ title, icon: ic, cls }, h('div', { class: 'skel skel--block', 'aria-hidden': 'true' }));
 
@@ -285,7 +287,7 @@ export async function mount(ctx) {
   const more = h('button', { class: 'btn btn--sm', type: 'button' }, icon('chev-d', 'ico--sm'), 'Show older entries');
   const footErr = h('span', { class: 'note warn', role: 'alert', hidden: true });
   const foot = h('div', { class: 'list-foot row', hidden: true }, footErr, more);
-  const params = () => ({ from_ms: from, to_ms: to, kinds: [...kinds].join(','), place: placeId || null, q: text || null });
+  const filters = () => ({ kinds: [...kinds], place: placeId, text });
   let pager = null, gen = 0, shown = 0, lastDay = null;
   let asked = 0; // entries asked for and not answered yet (a page left meanwhile cancels the read: they stay asked for)
 
@@ -346,8 +348,8 @@ export async function mount(ctx) {
     const my = ++gen;
     shown = 0; lastDay = null;
     ctx.setQuery({ kinds: kinds.size === KIND_COUNT ? null : [...kinds].join(','), place: placeId || null, q: text || null });
-    pager = ctx.api.pager(`cars/${encodeURIComponent(cid)}/timeline`, params(), { limit: PAGE });
-    replace(csvSlot, csvButton({ href: ctx.api.csvUrl(`cars/${encodeURIComponent(cid)}/timeline`, params()), filename: csvFilename(car.name, 'timeline', period.label) }));
+    pager = timelineList(ctx, filters());
+    replace(csvSlot, csvButton({ href: ctx.api.csvUrl(`cars/${encodeURIComponent(cid)}/timeline`, timelineQuery(ctx, filters())), filename: csvFilename(car.name, 'timeline', period.label) }));
     list.replaceChildren(...Array.from({ length: 4 }, () => h('div', { class: 'tl-item tl-skel', 'aria-hidden': 'true' }, h('span', { class: 'skel skel--text' }), h('span'), h('span', { class: 'skel skel--text' }))));
     while (await loadMore(my) && !pager.done && shown < want()) { /* one page after the other, as the reader loaded them */ }
   }

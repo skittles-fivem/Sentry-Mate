@@ -23,6 +23,8 @@
 //!   (the matches may move with them).
 //! - **Audited**: each place whose invoice prices changed leaves an entry ([`Audited`]) the web server takes into the
 //!   audit log ([`Engine::invoice_price_audits`]), kept until then, so a restart in between loses none.
+//! - **Shown** to an account limited to some cars only as far as those cars' own charging tells it: each run notes in
+//!   memory whose sessions a place's prices rest on.
 
 use crate::invoices::Session;
 use crate::placing::{DatedPrice, InvoiceBasis, PriceSource};
@@ -30,7 +32,7 @@ use crate::query::places::Price;
 use crate::{Engine, Result, lock, now_ms, records};
 use model::{CarId, Charge, PlaceId};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 /// The median is taken over this many of a place's newest sessions.
@@ -159,6 +161,23 @@ pub fn derive(sessions: &[(String, f64)], currency: &str) -> Vec<DatedPrice> {
         .collect()
 }
 
+/// One session at a place, as [`update`] takes it.
+struct Billed {
+    start_ms: u64,
+    /// The local day it started.
+    day: String,
+    currency: String,
+    per_kwh: f64,
+    car: CarId,
+}
+
+/// A place's invoice prices as a run worked them out, and the cars whose sessions they rest on.
+#[derive(Debug)]
+pub(crate) struct Behind {
+    prices: Vec<DatedPrice>,
+    cars: BTreeSet<CarId>,
+}
+
 /// What [`update`] did.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Updated {
@@ -218,8 +237,8 @@ impl Audited {
 pub fn update(e: &Engine, src: &dyn InvoiceRates) -> crate::query::QResult<Updated> {
     let places = e.places();
     let mut zones: HashMap<CarId, String> = HashMap::new();
-    // place -> (start, local day, currency, price), from the charge each session went to
-    let mut at: BTreeMap<PlaceId, Vec<(u64, String, String, f64)>> = BTreeMap::new();
+    // each place's sessions, from the charge each session went to
+    let mut at: BTreeMap<PlaceId, Vec<Billed>> = BTreeMap::new();
     for r in src.invoice_rates(e)? {
         let currency = r.currency.trim().to_ascii_uppercase();
         if !r.per_kwh.is_finite()
@@ -243,16 +262,24 @@ pub fn update(e: &Engine, src: &dyn InvoiceRates) -> crate::query::QResult<Updat
             },
         };
         let day = crate::tz::date_str(r.start_ms, crate::tz::zone(&tz));
-        at.entry(place.id).or_default().push((r.start_ms, day, currency, r.per_kwh));
+        let billed = Billed { start_ms: r.start_ms, day, currency, per_kwh: r.per_kwh, car: r.car };
+        at.entry(place.id).or_default().push(billed);
     }
     let mut want: HashMap<PlaceId, Vec<DatedPrice>> = HashMap::new();
+    let mut behind: HashMap<PlaceId, Behind> = HashMap::new();
     for (id, mut v) in at {
-        v.sort_by(|a, b| a.0.cmp(&b.0).then(a.3.total_cmp(&b.3)));
+        v.sort_by(|a, b| a.start_ms.cmp(&b.start_ms).then(a.per_kwh.total_cmp(&b.per_kwh)));
         // the currency of the newest session; sessions in another are left out
-        let Some(currency) = v.last().map(|s| s.2.clone()) else { continue };
-        let list: Vec<(String, f64)> = v.into_iter().filter(|s| s.2 == currency).map(|s| (s.1, s.3)).collect();
-        want.insert(id, derive(&list, &currency));
+        let Some(currency) = v.last().map(|s| s.currency.clone()) else { continue };
+        v.retain(|s| s.currency == currency);
+        let cars: BTreeSet<CarId> = v.iter().map(|s| s.car).collect();
+        let list: Vec<(String, f64)> = v.into_iter().map(|s| (s.day, s.per_kwh)).collect();
+        let prices = derive(&list, &currency);
+        behind.insert(id, Behind { prices: prices.clone(), cars });
+        want.insert(id, prices);
     }
+    // (noted before the prices are kept, whose change is told to the pages: what they read again then is known)
+    *lock(&e.inner.invoice_price_cars) = behind;
     let changed = crate::query::places::set_invoice_prices(e, &want)?;
     let mut out = Updated {
         places: changed.iter().map(|&id| crate::query::place_ref(id)).collect(),
@@ -375,6 +402,17 @@ impl Engine {
             return;
         }
         self.send(crate::Work::InvoicePrices);
+    }
+
+    /// Whether the invoice prices among a place's `prices` rest on sessions of `cars` alone (or there are none). No
+    /// when it is not known: before the first run after a start, or when they are not the prices the last run left.
+    pub(crate) fn invoice_prices_only_of(&self, place: PlaceId, prices: &[DatedPrice], cars: &HashSet<CarId>) -> bool {
+        let mut shown = prices.iter().filter(|d| d.source == PriceSource::Invoice).peekable();
+        if shown.peek().is_none() {
+            return true;
+        }
+        let behind = lock(&self.inner.invoice_price_cars);
+        behind.get(&place).is_some_and(|b| b.prices.iter().eq(shown) && b.cars.iter().all(|c| cars.contains(c)))
     }
 
     /// Charges of a car changed in `[from_ms, to_ms)`: a run when one of its invoiced sessions is in that time.

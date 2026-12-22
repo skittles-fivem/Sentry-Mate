@@ -2,7 +2,8 @@
 // timeline.js), in Chromium on the dev API server with a made-up event stream that sends only what a test tells it to:
 // the stream sends a change once, so one that comes before the page's answers is on the page once it is ready. A page
 // opened on an answer from a moment before (read ahead as the pointer was on its link, or the car's record) ends on the
-// values of now, and a charge that changes while Battery loads builds it again.
+// values of now, and a charge that changes while Battery loads builds it again. A charge's own page (charge.js) reads
+// the curve again when the charge ended while it loaded.
 // Run: node --test ui/tools/live-while-loading.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -138,6 +139,35 @@ test('Battery: a charge that changes while it loads builds it again', { skip, ti
   assert.equal(await send(page, 'rows', { car: 'c1', kinds: ['charges'], from_ms: null, to_ms: null }), 1, 'the one stream');
   held.settle();
   await showsPct(page, 40);
+  assert.deepEqual(errors, []);
+  await close();
+}));
+
+test('Charge: one that ends while its page loads shows its whole curve', { skip, timeout: 120000 }, () => withServer(async (browser, origin) => {
+  const list = await (await fetch(`${origin}/api/v1/cars/c1/charges?limit=50`)).json();
+  const id = list.items.find((c) => c.end_ms != null).id;
+  const { page, errors, close } = await open(browser);
+  const asked = gate(), held = gate();
+  let reads = 0;
+  // the first curve is from before the end was stored: it lacks its last half
+  await answer(page, `/api/v1/cars/c1/charges/${id}/curve`, (b) => {
+    if (reads++) return;
+    const n = Math.ceil(b.t_ms.length / 2);
+    b.t_ms.length = n;
+    for (const v of Object.values(b.values)) v.length = n;
+  }, { asked, held });
+  await page.goto(`${origin}/cars/c1/charges/${id}`);
+  await asked.done;
+  await page.waitForTimeout(500); // (the read is sent beside the page's module: the page itself waits for it by now)
+  // its end is stored: said once
+  assert.equal(await send(page, 'rows', { car: 'c1', kinds: ['charges'], from_ms: null, to_ms: null }), 1, 'the one stream');
+  held.settle();
+  await ready(page, 'charge');
+  assert.equal(reads, 2, 'the curve was read again');
+  // and a finished charge is not read again for what comes later
+  await send(page, 'rows', { car: 'c1', kinds: ['charges'], from_ms: null, to_ms: null });
+  await page.waitForTimeout(1500);
+  assert.equal(reads, 2);
   assert.deepEqual(errors, []);
   await close();
 }));

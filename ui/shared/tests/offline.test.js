@@ -174,8 +174,11 @@ function worker({ caches = fakeCaches(), wait = (ms) => (ms === 5000 ? 0 : ms) }
     await Promise.all(waits);
     return res;
   };
-  const request = (path, { method = 'GET', mode = 'cors', headers = {} } = {}) =>
-    ({ url: `${ORIGIN}${path}`, method, mode, headers: new Headers(headers) });
+  // (`body`: the text of a change; without one it cannot be read)
+  const request = (path, { method = 'GET', mode = 'cors', headers = {}, body } = {}) => ({
+    url: `${ORIGIN}${path}`, method, mode, headers: new Headers(headers),
+    clone: () => ({ text: async () => { if (body === undefined) throw new TypeError('no body'); return body; } }),
+  });
   return {
     caches, asked, tabs, navigated, posted, registration,
     set answer(f) { answer = f; },
@@ -627,6 +630,30 @@ test('signing out, a 401, a changed pack and the clear message drop what is kept
   await w.message({ type: 'sentry-mate:clear' });
   assert.deepEqual([...w.caches.store.keys()], []);
   assert.equal(await memoryHas(), false);
+});
+
+test('the car opened last, saved on its own, drops nothing; with anything beside it, or unreadable, everything as before', async () => {
+  const stale = { headers: { 'X-Sentry-Mate-Stale-Ok': '1' } };
+  const patch = async (body, status = 200) => {
+    const w = worker();
+    w.answer = (url) => (url.includes('/api/') ? json({ ok: 1 }) : html('aaa'));
+    await w.go('/', nav);
+    await w.message({ type: 'sentry-mate:warm' });
+    await w.go('/api/v1/cars');
+    w.asked.length = 0;
+    w.answer = () => new Response('{}', { status, headers: { 'Content-Type': 'application/json' } });
+    assert.equal((await w.go('/api/v1/me/preferences', { method: 'PATCH', body })).status, status);
+    assert.deepEqual(w.asked, [`${ORIGIN}/api/v1/me/preferences`], 'the change goes to the server once');
+    w.answer = () => { throw new TypeError('offline'); };
+    const answers = await w.go('/api/v1/cars', stale).then(() => true, () => false);
+    return { page: w.caches.store.has('sm-shell-v2'), answers };
+  };
+  assert.deepEqual(await patch('{"last_car":"c2"}'), { page: true, answers: true });
+  assert.deepEqual(await patch('{"last_car":null}'), { page: true, answers: true });
+  assert.deepEqual(await patch('{"last_car":"c2"}', 401), { page: false, answers: false }, 'the session is over');
+  for (const body of ['{"units":{"distance":"mi"}}', '{"ui_pack":"other"}', '{"last_car":"c2","time_zone":"UTC"}', '{"main_car":"c2"}', '{}', '["last_car"]', 'null', '{"last_car"', undefined]) {
+    assert.deepEqual(await patch(body), { page: false, answers: false }, String(body));
+  }
 });
 
 /* ------------------------------------------------------------------ never stranded */

@@ -56,6 +56,8 @@ class Cars(ServerCase):
         self.assertEqual(sum(s["by_state"].values()), 3)
         self.assertEqual(set(s["by_state"]), {"driving", "charging", "parked", "asleep", "unknown"})
         a = self.c.get("/api/v1/fleet/attention")
+        names = {x["id"]: x["name"] for x in self.c.get("/api/v1/cars")["items"]}
+        self.assertTrue(all(x["name"] == names[x["car"]] for x in a["items"]))
         codes = {(x["car"], x["code"]) for x in a["items"]}
         self.assertIn(("c2", "tyre_low"), codes)
         self.assertIn(("c3", "upload_silence"), codes)

@@ -5,32 +5,46 @@
 // A router calls watchLinks(warm) once. When a link to a page of the app is under the pointer for 50 ms, is
 // touched or gets the keyboard focus, warm(s) gets the state that link leads to (as shared/state.js would
 // make it), so the router can import the page's module and ask for its first reads ahead (api.prefetch):
-// the page then draws at once when the link is followed. warmModules(loaders) loads the main sections'
+// the page then draws at once when the link is followed. So does a press on what is no link but opens an address on a
+// click (a table's row, a period button): it names that address in data-href. warmModules(loaders) loads the main sections'
 // modules while the browser is idle after the first page (never when the person asked to save data).
 // prefetchApi(api) is the client a page's prefetch(ctx) gets: get, page, list and pager that only warm the
 // reads the page will make. setStale(on) puts data-stale on <html> while a page shows an answer that is
 // still being checked.
 
-import { parseUrl, tabPeriod } from './state.js';
+import { parseUrl, tabPeriod, OWN_PERIOD_PAGES } from './state.js';
 
-/** The state a link leads to, or null for a link the router does not follow (or the address shown now). */
+/**
+ * The state a link (or an element with data-href) leads to, or null for a link the router does not follow (or the
+ * address shown now).
+ */
 export function linkState(a, loc = globalThis.location) {
-  if (!a || !a.href || !loc) return null;
+  const href = a && (a.href || a.dataset?.href);
+  if (!href || !loc) return null;
   if ((a.target && a.target !== '_self') || a.hasAttribute?.('download') || /\bexternal\b/.test(a.rel || '')) return null;
   let u;
-  try { u = new URL(a.href, loc.href); } catch { return null; }
+  try { u = new URL(href, loc.href); } catch { return null; }
   if (u.origin !== loc.origin || u.pathname.startsWith('/api/')) return null;
   if (u.pathname === loc.pathname && u.search === loc.search) return null;
   const s = parseUrl(u);
   if (s.page === 'not-found') return null;
-  return { ...s, period: s.period || tabPeriod(), periodFromUrl: !!s.period, href: u.pathname + u.search };
+  // (a page with a period of its own does not open on the tab's)
+  const period = s.period || (OWN_PERIOD_PAGES.includes(s.page) ? null : tabPeriod());
+  return { ...s, period, periodFromUrl: !!s.period, href: u.pathname + u.search };
 }
 
+// what a press may land on: only an element with data-href itself is warmed, not a link, button or field inside it
+const PRESSED = 'a, button, input, select, label, [data-href]';
+// a finger that moved this far (px) scrolls
+const PRESS_MOVE_PX = 8;
+
 /**
- * Warm the page behind a link before it is followed. warm(s) may return a promise; its errors are ignored.
+ * Warm the page behind a link before it is followed, and the one behind a [data-href] as it is pressed: with the mouse
+ * at once (the click is about to come), with a finger or pen once it stayed in place for pressMs (it may only be
+ * scrolling), and never when the person asked to save data. warm(s) may return a promise; its errors are ignored.
  * The same address is warmed again only after againMs. Returns stop().
  */
-export function watchLinks(warm, { root = globalThis.document, delayMs = 50, againMs = 5000 } = {}) {
+export function watchLinks(warm, { root = globalThis.document, delayMs = 50, againMs = 5000, pressMs = 60 } = {}) {
   if (!root || typeof root.addEventListener !== 'function') return () => {};
   const last = new Map(); // href -> when it was warmed
   let pending = null, timer = null;
@@ -56,17 +70,33 @@ export function watchLinks(warm, { root = globalThis.document, delayMs = 50, aga
   };
   const out = (e) => { if (pending && !pending.contains(e.relatedTarget)) cancel(); };
   const now = (e) => { const a = linkOf(e.target); if (a) fire(a); };
+  // (lifted sooner: the click is here already and opens the page)
+  let press = null; // { x, y, timer } of a finger that waits
+  const lift = () => { clearTimeout(press?.timer); press = null; };
+  const down = (e) => {
+    lift(); // (a second finger zooms)
+    if (!e.isPrimary || e.button !== 0 || globalThis.navigator?.connection?.saveData) return;
+    const el = e.target?.closest?.(PRESSED);
+    if (!el?.dataset?.href) return;
+    if (e.pointerType === 'mouse') { fire(el); return; }
+    press = { x: e.clientX, y: e.clientY, timer: setTimeout(() => { press = null; fire(el); }, pressMs) };
+  };
+  const move = (e) => { if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > PRESS_MOVE_PX) lift(); };
+  const presses = [['pointerdown', down], ['pointermove', move], ['pointerup', lift], ['pointercancel', lift]];
   const opts = { passive: true, capture: true };
   root.addEventListener('mouseover', over, opts);
   root.addEventListener('mouseout', out, opts);
   root.addEventListener('touchstart', now, opts);
   root.addEventListener('focusin', now, opts);
+  for (const [type, f] of presses) root.addEventListener(type, f, opts);
   return () => {
     cancel();
+    lift();
     root.removeEventListener('mouseover', over, opts);
     root.removeEventListener('mouseout', out, opts);
     root.removeEventListener('touchstart', now, opts);
     root.removeEventListener('focusin', now, opts);
+    for (const [type, f] of presses) root.removeEventListener(type, f, opts);
   };
 }
 

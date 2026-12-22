@@ -251,6 +251,60 @@ fn a_charge_going_on_when_live_logging_began_counts_once() {
     assert_eq!(day(&k, d0), (json!(0), json!(0.0), json!(1), json!(40.0)));
 }
 
+/// The drives a charge names around it are the ones the timeline lists there, whichever input an overlap shows.
+#[test]
+fn the_drives_around_a_charge_are_the_timelines() {
+    let k = kit();
+    let tm = Source::Teslamate;
+    let (mut rows, d0) = imported_days(&k);
+    // both inputs saw the drive before the charge and the one after it, a few minutes apart
+    rows.push(drive(&k, tm, 100, d0 + 8 * H, d0 + 9 * H, 2000.0, 60.0));
+    rows.push(drive(&k, Source::Live, 0, d0 + 8 * H + 30 * MIN, d0 + 9 * H, 2030.0, 30.0));
+    rows.push(drive(&k, tm, 101, d0 + 12 * H, d0 + 13 * H, 2060.0, 50.0));
+    rows.push(drive(&k, Source::Live, 0, d0 + 12 * H + 2 * MIN, d0 + 13 * H, 2061.0, 49.0));
+    k.db.upsert(k.car, &rows).unwrap();
+    let ch = charge(&k, Source::Live, 0, d0 + 10 * H, d0 + 11 * H, 13.0);
+    let first = charge(&k, tm, 102, T0 - 6 * DAY, T0 - 6 * DAY + H, 20.0);
+    k.db.upsert(k.car, &[ch.clone(), first.clone()]).unwrap();
+    k.db.upsert(
+        k.car,
+        &[state(&k, tm, 1, T0 - 7 * DAY, d0 + 14 * H), state(&k, Source::Live, 0, d0 + 8 * H + 30 * MIN, d0 + 14 * H)],
+    )
+    .unwrap();
+    let listed = |from: Option<u64>, to: Option<u64>| -> Vec<Value> {
+        let q = query::timeline::TimelineQuery {
+            period: Period::new(from, to),
+            kinds: Some("drive".into()),
+            ..Default::default()
+        };
+        let t = j(&query::timeline::timeline(&k.engine, k.car, &q, &Paging::default()).unwrap());
+        t["items"].as_array().unwrap().iter().map(|i| i["ref"]["drive"].clone()).collect()
+    };
+    let around = |c: &model::Charge| {
+        let d = j(&query::charges::charge(&k.engine, k.car, c.id).unwrap());
+        (d["drive_before"].clone(), d["drive_after"].clone())
+    };
+    // (the timeline is newest first)
+    let same = || {
+        let want = (listed(None, Some(ch.start_ms))[0].clone(), listed(Some(ch.end_ms), None).last().unwrap().clone());
+        assert_eq!(around(&ch), want);
+        want
+    };
+    let live = same();
+    assert_eq!(live.0, json!(timeline::drive_id(k.car, d0 + 8 * H + 30 * MIN).to_string()));
+    assert_eq!(live.1, json!(timeline::drive_id(k.car, d0 + 12 * H + 2 * MIN).to_string()));
+    // nothing before the first charge of the history, and days until the drive after it
+    assert_eq!(around(&first), (json!(null), listed(Some(first.end_ms), None).last().unwrap().clone()));
+    // the owner has the import shown where both have the time: its drives are the ones named
+    for o in overlaps(&k) {
+        query::system::set_overlap(&k.engine, k.car, o["id"].as_str().unwrap(), "import:teslamate", None).unwrap();
+    }
+    assert_ne!(listed(None, Some(ch.start_ms))[0], live.0);
+    if query::charges::charge(&k.engine, k.car, ch.id).is_ok() {
+        same();
+    }
+}
+
 #[test]
 fn an_imported_drive_that_ran_into_live_logging_with_no_live_drive_stays() {
     let k = kit();

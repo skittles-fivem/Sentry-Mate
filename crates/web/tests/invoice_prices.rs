@@ -1,8 +1,8 @@
 //! Place prices from Supercharger invoices, end to end: made-up invoiced sessions kept by the engine, matched to DC
 //! charges at a saved place with no price, give the place a dated price marked `invoice` (the median per kWh billed),
 //! which the place's charges without an invoice or a typed cost are then costed at. A typed place price wins over it,
-//! a typed charge cost wins over both, and each change is in the audit log (`place-invoice-priced`). Everything is
-//! made up.
+//! a typed charge cost wins over both, and each change is in the audit log (`place-invoice-priced`). An admin of some
+//! cars is told of invoice prices only what those cars' own charging tells. Everything is made up.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
 use engine::Engine;
@@ -129,6 +129,130 @@ async fn ok(c: &mut web::testkit::Client, path: &str) -> Value {
     let r = c.get(path).await;
     assert_eq!(r.status, 200, "{path}: {}", r.text());
     r.json()
+}
+
+/// Another made-up car.
+fn second_car(w: &World) -> CarId {
+    let car = tesla::NewCar {
+        vin_prefix: Some("7SAYGDEE0PF".into()),
+        model: Some('Y'),
+        year: Some(2023),
+        display_name: Some("Made-up Y".into()),
+    };
+    w.engine.api_new_car(&car).unwrap()
+}
+
+/// A place at the made-up site, with no price, made by `c`: its id.
+async fn new_place(c: &mut web::testkit::Client) -> String {
+    let place = json!({ "name": "Made-up Supercharger", "kind": "charger", "lat": LAT, "lon": LON, "radius_m": 150,
+                        "time_zone": "UTC" });
+    let r = c.post("/api/v1/places", place).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    r.json()["id"].as_str().unwrap().to_string()
+}
+
+/// `n` fast charges of the car at the place, a day apart from day `first` on, each with an invoiced session at 0.50
+/// EUR a kWh; done once the places' prices are worked out again.
+async fn supercharged(w: &World, car: CarId, first: u64, n: u64) {
+    let start = |i: u64| T0 + (first + i) * DAY;
+    let rows: Vec<Charge> = (0..n).map(|i| charge(car, 900 + first + i, start(i), ChargeKind::Dc)).collect();
+    w.db.replace_window::<Charge>(car, start(0), start(n), &rows).unwrap();
+    let made: Vec<Session> =
+        (0..n).map(|i| session(car, &format!("tesla-made-up-{car}-{}", first + i), start(i), 0.5)).collect();
+    w.engine.invoice_upsert(&made).unwrap();
+    w.engine.idle().await;
+}
+
+/// The place as every read of it gives it: the list, the place alone and the point it is at.
+async fn reads(c: &mut web::testkit::Client, pid: &str) -> Vec<Value> {
+    let list = ok(c, "/api/v1/places").await;
+    let listed = list["items"].as_array().unwrap().iter().find(|p| p["id"] == json!(pid)).cloned();
+    let one = ok(c, &format!("/api/v1/places/{pid}")).await;
+    let at = ok(c, &format!("/api/v1/places/at?lat={LAT}&lon={LON}")).await;
+    vec![listed.unwrap_or_else(|| panic!("not listed: {list}")), one, at["place"].clone()]
+}
+
+/// Saves a change of the place: the answer.
+async fn save(c: &mut web::testkit::Client, pid: &str, change: Value) -> Value {
+    let path = format!("/api/v1/places/{pid}");
+    let mut body = change;
+    body["version"] = ok(c, &path).await["version"].clone();
+    let r = c.patch(&path, body).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    r.json()
+}
+
+/// A place's price in force: per kWh, and who set it.
+fn price(p: &Value) -> (Option<f64>, Option<&str>) {
+    (p["price"]["per_kwh"].as_f64(), p["price_source"].as_str())
+}
+
+/// The sessions each invoice price listed is worked out from.
+fn invoiced(p: &Value) -> Vec<u64> {
+    let list = p["prices"].as_array().unwrap().iter().filter(|x| x["source"] == "invoice");
+    list.map(|x| x["invoice"]["sessions"].as_u64().unwrap()).collect()
+}
+
+/// An invoice price that rests on another car's sessions is not told to an admin of some cars, on any read or answer
+/// of the place; where their own car charged they are told the price in force, which its charge is costed at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invoice_price_of_a_hidden_cars_sessions_is_not_told_to_an_admin_of_some_cars() {
+    let w = world().await;
+    let hidden = second_car(&w);
+    let mut admin = w.s.admin().await;
+    let mut some = w.s.admin_of(&mut admin, &[w.car]).await;
+    let pid = new_place(&mut some).await;
+    supercharged(&w, hidden, 0, 3).await;
+    for p in reads(&mut admin, &pid).await {
+        assert_eq!((price(&p), invoiced(&p)), ((Some(0.5), Some("invoice")), vec![3]), "{p}");
+    }
+    let mut told = reads(&mut some, &pid).await;
+    told.push(save(&mut some, &pid, json!({ "name": "Made-up stop" })).await);
+    for p in &told {
+        assert_eq!((&p["price"], &p["price_source"], &p["prices"]), (&Value::Null, &Value::Null, &json!([])), "{p}");
+    }
+
+    // their car charged there too, slowly and with no cost of its own
+    let own = [charge(w.car, 500, T0 + 10 * DAY, ChargeKind::Ac)];
+    w.db.replace_window::<Charge>(w.car, T0 + 10 * DAY, T0 + 11 * DAY, &own).unwrap();
+    let mut told = vec![save(&mut some, &pid, json!({ "name": "Made-up charger" })).await];
+    w.engine.idle().await;
+    told.extend(reads(&mut some, &pid).await);
+    for p in &told {
+        assert_eq!((price(p), invoiced(p)), ((Some(0.5), Some("invoice")), vec![]), "{p}");
+    }
+    let c = ok(&mut some, &format!("/api/v1/cars/c{}/charges/500", w.car)).await;
+    assert_eq!((c["cost"]["currency"].as_str(), per_kwh(&c)), (Some("EUR"), Some(0.5)), "{c}");
+
+    // a typed price is told as ever, and saving one keeps the invoice price they were not told of
+    let typed = json!({ "prices": [{ "from": null, "price": { "currency": "EUR", "per_kwh": 0.3 } }] });
+    let p = save(&mut some, &pid, typed).await;
+    assert_eq!((price(&p), p["prices"].as_array().unwrap().len()), ((Some(0.3), Some("typed")), 1), "{p}");
+    let p = ok(&mut admin, &format!("/api/v1/places/{pid}")).await;
+    assert_eq!((price(&p), invoiced(&p)), ((Some(0.3), Some("typed")), vec![3]), "{p}");
+}
+
+/// An invoice price that rests on their own cars' sessions alone is told whole; once another car's session is among
+/// them, only the price in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invoice_price_of_their_own_cars_sessions_is_told_whole_to_an_admin_of_some_cars() {
+    let w = world().await;
+    let hidden = second_car(&w);
+    let mut admin = w.s.admin().await;
+    let mut some = w.s.admin_of(&mut admin, &[w.car]).await;
+    let pid = new_place(&mut some).await;
+    supercharged(&w, w.car, 0, 3).await;
+    for p in reads(&mut some, &pid).await {
+        assert_eq!((price(&p), invoiced(&p)), ((Some(0.5), Some("invoice")), vec![3]), "{p}");
+        assert_eq!(p["prices"][0]["from"], "2026-03-02", "{p}");
+    }
+    supercharged(&w, hidden, 5, 1).await;
+    for p in reads(&mut some, &pid).await {
+        assert_eq!((price(&p), invoiced(&p)), ((Some(0.5), Some("invoice")), vec![]), "{p}");
+    }
+    for p in reads(&mut admin, &pid).await {
+        assert_eq!((price(&p), invoiced(&p)), ((Some(0.5), Some("invoice")), vec![4]), "{p}");
+    }
 }
 
 fn per_kwh(c: &Value) -> Option<f64> {

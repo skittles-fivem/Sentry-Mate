@@ -129,7 +129,12 @@ impl Identified {
     /// Whether something reads this frame. (By its number alone: an extended one of the same number counts too, as it
     /// does for the DBC decoder.)
     pub fn keeps(&self, f: &logfmt::Frame) -> bool {
-        has(&self.other, f.id) || self.by_bus.iter().any(|(b, ids)| *b == f.bus && has(ids, f.id))
+        self.keeps_id(f.bus, f.id)
+    }
+
+    /// [`Identified::keeps`] of any frame with this id on this interface.
+    pub fn keeps_id(&self, bus: u8, id: u32) -> bool {
+        has(&self.other, id) || self.by_bus.iter().any(|(b, ids)| *b == bus && has(ids, id))
     }
 }
 

@@ -636,6 +636,55 @@ fn the_check_says_which_car_a_new_key_goes_to_and_the_import_names_the_token_to_
     });
 }
 
+/// A pass that may not pair a car's keys takes no first signed log for one: not of a key the car has, nor of a key no
+/// car has yet whose upload token was made on that car's page. A key of a car it may pair is taken.
+#[test]
+fn a_first_signed_log_is_refused_to_a_pass_that_may_not_pair_the_keys_car() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = Arc::new(kit());
+        let car = |name: &str, keys: &[&str]| {
+            let made = model::Car {
+                id: 0,
+                name: name.into(),
+                vehicle_keys: keys.iter().map(|k| k.to_string()).collect(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 1,
+                inputs: Default::default(),
+            };
+            k.db.create_car(made).unwrap().id
+        };
+        let (mine_key, tied_key) = ("0123456789ab", "ba9876543210");
+        let (mine, other) = (car("Mine", &[mine_key]), car("Other", &[KEY]));
+        let tokens =
+            ingest::Tokens::open(k.dir.path().join("data/tokens.json"), k.store.vault().clone()).await.unwrap();
+        let tokens = Arc::new(tokens);
+        k.engine.set_tokens(tokens.clone());
+        let e = k.engine.clone();
+        let made = blocking(move || query::keys::create_token(&e, Some(other), None).unwrap()).await;
+        tokens.bind(&made.row.id, tied_key).await.unwrap();
+
+        for (key, taken) in [(KEY, false), (tied_key, false), (mine_key, true)] {
+            let zip = zip_of(&day_of(key, b"can import pairing").iter().flat_map(pair).collect::<Vec<_>>());
+            let k2 = k.clone();
+            let c = blocking(move || {
+                let mut pass = k2.pass(Arc::new(AtomicBool::new(false)));
+                pass.may_pair = Some(Arc::new(move |c: model::CarId| c == mine));
+                can_import::check(&k2.engine, io::Cursor::new(zip), &pass).unwrap()
+            })
+            .await;
+            let (want, refused) = if taken { (6, Value::Null) } else { (0, json!(6)) };
+            assert_eq!(c["logs"]["to_import"], want, "{key}: {c:#}");
+            assert_eq!(c["refused"]["needs_every_car_admin"], refused, "{key}: {c:#}");
+        }
+    });
+}
+
 /// Logs stored with their sidecars but never judged (a run or an upload cut off between the two) are judged, and their
 /// car found, by the next run of the same zip. Before, they were only counted as here already.
 #[test]

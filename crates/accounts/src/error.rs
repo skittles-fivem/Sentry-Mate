@@ -48,6 +48,9 @@ pub enum Error {
     /// This account's role (or its unfinished two-step setup) doesn't allow it.
     #[error("This account may not do that.")]
     NotAllowed,
+    /// The acting account's role or cars changed after the request began.
+    #[error("Your own account was changed just now. Load this again.")]
+    ChangedMeanwhile,
     #[error("There must be one admin left: make another account admin first.")]
     LastAdmin,
     /// An admin of some cars can give nobody every car, so with no admin of every car left nobody could again.
@@ -101,6 +104,7 @@ impl Error {
             Error::NotSignedIn => "not_signed_in",
             Error::Csrf => "csrf",
             Error::NotAllowed => "not_allowed",
+            Error::ChangedMeanwhile => "changed_meanwhile",
             Error::LastAdmin => "last_admin",
             Error::LastFullAdmin => "last_full_admin",
             Error::WeakPassword(_) => "weak_password",
@@ -123,6 +127,7 @@ impl Error {
             Error::WrongSetupCode => 403,
             Error::TwoStepFirst | Error::TwoStepOn | Error::TwoStepOff | Error::TwoStepKept => 409,
             Error::LastAdmin | Error::LastFullAdmin | Error::NameTaken | Error::SetupDone => 409,
+            Error::ChangedMeanwhile => 409,
             Error::TwoStepSetupExpired | Error::WeakPassword(_) | Error::BadInput(_) => 400,
             Error::NoSuchAccount => 404,
             Error::SetupCodeExpired => 410,

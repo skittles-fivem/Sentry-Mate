@@ -553,6 +553,32 @@ and shares the line. What it paints is the empty frame.
 5. On the server, a log is written to disk once when it came in one piece, the answers made ahead use up to 16 threads,
    and Statistics comes first after a start. Not measured with this table.
 
+#### Round 5: fewer steps on All cars, a charge and the Overview (2026-12-21)
+
+Measured on one machine, one build after the other, twice each, means of eleven pages in ms (a slower machine than round
+4's: compare within the table):
+
+| | round 4 | round 5 |
+|---|---|---|
+| Slow phone, first visit, view ready | 2623 | 2583 |
+| Slow phone, reload, view ready, without the Overview | 928 | 873 |
+| Slow phone, return visit, view ready | 1007 | 942 |
+| Slow phone, to another page, ready to use | 507 | 475 |
+| Computer, first visit, view ready | 388 | 391 |
+| Computer, to another page, ready to use | 92 | 93 |
+
+**A phone gains about 6 %** on reloads, return visits and between pages; a computer nothing that shows. The Overview's reload
+is left out of its row: one of the two runs before was slow (2072 to 1041 with it). All cars and a charge's page, which this
+round changed most, are not among the eleven pages. The server's answers are as quick as before (warm 35.8 to 35.2 ms a
+call); working through logs takes 9 % less CPU time and a full rebuild 10 % less time (see "less work per frame in a
+columns log").
+
+1. **All cars and a charge in one step**: the cars that need a look bring their names, and what followed another read goes
+   out with it.
+2. **The Overview's charging curves come in one read** (`charging-stats/curves`), not one for each charge.
+3. **A press warms the page it goes to**, before the finger is up.
+4. **Less work per frame of a log** in the reader.
+
 # Plan: page speed with a long history
 
 Status (2026-11-23): done. On the owner-sized made-up history every page's calls answer within the target warm and
@@ -888,6 +914,31 @@ Both of the things left above are now done, for columns logs (what the bridge se
    text, this one refuses the log. No packer writes such a stream, and a stored log cannot come to hold one (it is
    sealed, and was checked against its hash when it came). A log that cannot be unpacked is left out with the
    reason as its text, and that text now is this unpacker's.
+
+### 2026-12-21: less work per frame in a columns log
+
+Measured on a cloud machine, the build before and this one in turn, three times each (another machine than the table
+above; each run within 1 % of its others):
+
+| An hour of driving (60 logs), read whole | before | now | |
+|---|---:|---:|---:|
+| columns | 404 ms (348 ns a frame) | 318 ms (274 ns a frame) | -21 % |
+| candump | 788 ms (678 ns a frame) | 735 ms (633 ns a frame) | -7 % |
+
+1. **The frames nobody reads are never made** (`logfmt::read_kept_lines`): more than half of them. The caller says which
+   messages it keeps, asked once for each key; of a frame left out it is told the time and the interface, which is all
+   `timeline::read_log` uses. Its data is checked as before and stepped over. A key that is not `can<n> <id>`, and
+   candump text, go through the text as before and are asked for then.
+2. **Data that is always as long** (nearly every message's) is put together frame by frame from whole columns, not a
+   checked byte at a time.
+3. **Times** of up to eight bytes are read in 64-bit numbers; a longer one, or one the body ends in, goes the way it did.
+4. **Messages by their 11-bit id** are in a table made once per DBC set, in front of the two maps
+   (`dbc::Decoder::message`, `SampleBuilder::feed`).
+
+A log is untrusted input, so the same results and refusals are tested: `logfmt/tests/kept.rs` against a decoder written
+the plain way (whole bodies, bodies cut and changed at every byte, time steps of 1 to 12 bytes), and
+`timeline/src/read.rs`'s tests compare whole `LogRead`s with every line made and then asked for (a made-up day in both
+formats, an odd log, the same log damaged).
 
 The engine's workers (logs of different cars worked on at once) were already sized from the machine: half its
 cores, four at most. One car's logs are worked on one after the other by design, so more workers help a server

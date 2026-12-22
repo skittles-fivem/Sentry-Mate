@@ -7,7 +7,8 @@
 //                         page has none here). ctx is the one prefetch(ctx) gets; its api only warms answers.
 //   nowRead(ctx), listParams(ctx, f), ...   the reads and queries themselves, which the pages import
 // This module is part of the core, which every page waits for: it imports no page, no chart or map code, only units and
-// time. What a page reads once it knows an answer of these (a charge's curve) stays in the page's prefetch().
+// time. What a page reads once it knows an answer of these (a drive's route on the Overview) stays in the page's
+// prefetch().
 
 import { getUnits, toMetric, KM_PER_MI } from '../shared/units.js';
 import { buckets } from '../shared/time.js';
@@ -18,6 +19,30 @@ const carPath = (ctx) => `cars/${enc(ctx.car.id)}`;
 
 // the old source filter words still work on the server: read them from an old address as the new ones
 export const filterWord = (v) => ({ can: 'smo', teslamate: 'import:teslamate', all: '' }[v] ?? v ?? '');
+
+/* ------------------------------------------------------------------ All cars (fleet) */
+
+/** The orders of the list, each with the direction it starts in. */
+export const FLEET_FIRST_DIR = { custom: 'asc', last_activity: 'desc', name: 'asc', soc: 'desc' };
+// The list's order and filters: the address's, else the viewer's own order (pinned cars) or the last activity.
+export function fleetFilters(q, prefs) {
+  const own = prefs?.pinned_cars?.length || prefs?.car_order?.length;
+  const sort = Object.hasOwn(FLEET_FIRST_DIR, q.sort || '') ? q.sort : own ? 'custom' : 'last_activity';
+  return {
+    sort, dir: (q.dir === 'asc' || q.dir === 'desc') && sort !== 'custom' ? q.dir : FLEET_FIRST_DIR[sort],
+    state: ['driving', 'charging', 'parked', 'asleep', 'unknown'].includes(q.state) ? q.state : '', search: q.search || '',
+  };
+}
+export const fleetQuery = (f) => ({ search: f.search.trim() || null, state: f.state || null, sort: f.sort, dir: f.dir });
+/** Cars a page of the list has. */
+export const FLEET_PAGE = 50;
+// [the counts, the cars that need a look, the set-up (an admin's)]; boot.js sends the first two ahead of the modules.
+// The side bar reads the counts too (core/frame.js), often first: its answer of the last seconds is this one. The set-up is
+// never kept (its answer is no-store), so it is not read ahead: the page would ask again.
+export const fleetTopReads = (ctx) => [
+  ctx.api.get('fleet/summary', null, { maxAgeMs: 10000 }), ctx.api.page('fleet/attention', {}, { limit: 8 }),
+  ctx.admin && !ctx.prefetching ? ctx.api.get('setup/status') : Promise.resolve(null),
+];
 
 /* ------------------------------------------------------------------ the Overview (car) */
 
@@ -33,7 +58,11 @@ export const todayRead = (ctx) => {
 // the charges are asked for from this long before the period (the server filters by their start): a slow charge that
 // began days earlier may still reach into it
 const CHARGE_LOOKBACK_MS = 7 * DAY;
-// the period's figures, charts and strip: [statistics, series, activity, charges]
+// what the charging chart draws of a charge's curve, and of how many charges at most (the newest)
+const CHART_CURVE = { fields: 'power_kw,volts_v,amps_a,heater_kw,dc_volts_v,dc_amps_a', max_points: 400 };
+export const CURVES_SHOWN = 10;
+export const chartCurveRead = (ctx, id) => ctx.api.get(`${carPath(ctx)}/charges/${enc(id)}/curve`, CHART_CURVE);
+// the period's figures, charts and strip: [statistics, series, activity, charges, the charges' curves in one answer]
 export function windowReads(ctx, p = ctx.period) {
   const base = carPath(ctx);
   const from = p.from_ms ?? (ctx.api.now() - DAY), to = p.to_ms;
@@ -43,6 +72,7 @@ export function windowReads(ctx, p = ctx.period) {
     ctx.api.get(`${base}/series`, { fields: `soc_pct,${rangeFields()},pack_v,pack_a`, ...qs, max_points: 720 }),
     ctx.api.get(`${base}/activity`, qs),
     ctx.api.page(`${base}/charges`, { from_ms: from - CHARGE_LOOKBACK_MS, to_ms: to }, { limit: 12 }),
+    ctx.api.get(`${base}/charging-stats/curves`, { ...qs, ...CHART_CURVE, last: CURVES_SHOWN }),
   ], { from, to });
 }
 
@@ -104,6 +134,14 @@ export const curveSpanOf = (q) => (q.curve_span === 'period' ? 'period' : 'all')
 export const curveRead = (ctx, cid, f, span) => ctx.api.get(`cars/${enc(cid)}/charging-stats/dc-curve`, span === 'period'
   ? { from_ms: ctx.params.from_ms, to_ms: ctx.params.to_ms, places: f.places || null }
   : { places: f.places || null, mark_from_ms: ctx.params.from_ms, mark_to_ms: ctx.params.to_ms });
+
+/* ------------------------------------------------------------------ one charge */
+
+const chargeBase = (ctx) => `${carPath(ctx)}/charges/${enc(ctx.state.charge)}`;
+export const CHARGE_FIELDS = ['power_kw', 'ac_line_kw', 'soc_pct', 'usable_soc_pct', 'range_km', 'battery_c', 'outside_c', 'heater_kw',
+  'ac_volts_v', 'ac_amps_a', 'pilot_a', 'phases', 'limit_source', 'dc_volts_v', 'dc_amps_a', 'volts_v', 'amps_a'];
+export const chargeRead = (ctx) => ctx.api.get(chargeBase(ctx));
+export const chargeCurveRead = (ctx, opts) => ctx.api.get(`${chargeBase(ctx)}/curve`, { fields: CHARGE_FIELDS.join(','), max_points: 4000 }, opts);
 
 /* ------------------------------------------------------------------ Battery */
 
@@ -174,6 +212,23 @@ export const longestRead = (ctx, cid) => ctx.api.page(`cars/${enc(cid)}/drives`,
 /** How many cars are asked for their mileage and longest drive at once. */
 export const CARS_AT_ONCE = 6;
 
+/* ------------------------------------------------------------------ Timeline */
+
+/** The kinds of entry, in the order the page shows them. */
+export const TIMELINE_KINDS = ['drive', 'charge', 'parked', 'gap', 'update', 'health_test'];
+export const timelineFilters = (q) => ({
+  kinds: [...new Set((q.kinds || TIMELINE_KINDS.join(',')).split(',').filter((k) => TIMELINE_KINDS.includes(k)))],
+  place: q.place || '', text: q.q || '',
+});
+export const timelineStatesRead = (ctx) => ctx.api.get(`${carPath(ctx)}/states`, { from_ms: ctx.period.from_ms, to_ms: ctx.period.to_ms, limit: 1 });
+// /activity defaults to the last 24 hours without a start: ask for the whole history when the period has none
+export const timelineActivityRead = (ctx) => ctx.api.get(`${carPath(ctx)}/activity`, { from_ms: ctx.period.from_ms ?? 0, to_ms: ctx.period.to_ms });
+export const timelineOverlapsRead = (ctx) => ctx.api.get(`${carPath(ctx)}/overlaps`);
+export const timelineQuery = (ctx, f) => ({ from_ms: ctx.period.from_ms, to_ms: ctx.period.to_ms, kinds: f.kinds.join(','), place: f.place || null, q: f.text || null });
+/** Entries a page of the list has. */
+export const TIMELINE_PAGE = 50;
+export const timelineList = (ctx, f) => ctx.api.pager(`${carPath(ctx)}/timeline`, timelineQuery(ctx, f), { limit: TIMELINE_PAGE });
+
 /* ------------------------------------------------------------------ Thermal */
 
 // (watch: the server pushes what changes from this answer on, for 30 s each time it is asked)
@@ -204,11 +259,18 @@ export const preferredRead = (ctx) => ctx.api.page('cars', { sort: 'custom', lim
 /* ------------------------------------------------------------------ what each page asks for first */
 
 const READS = {
-  // -> { now, charges, from, to }: what the second reads are made of (pages/car.js prefetch)
+  // the counts, the cars that need a look, and the list's first page as the table asks for it (its order
+  // goes by the viewer's pins: only once they are known)
+  async fleet(ctx) {
+    await Promise.all([
+      ...fleetTopReads(ctx), ctx.prefs ? ctx.api.pager('cars', fleetQuery(fleetFilters(ctx.query, ctx.prefs)), { limit: FLEET_PAGE }).more() : null,
+    ]);
+  },
+  // -> { now, charges, curves, from, to }: what the second reads are made of (pages/car.js prefetch)
   async car(ctx) {
     const w = windowReads(ctx);
-    const [now, , , , , , charges] = await Promise.all([nowRead(ctx), settingsRead(ctx), todayRead(ctx), ...w]);
-    return { now, charges, from: w.from, to: w.to };
+    const [now, , , , , , charges, curves] = await Promise.all([nowRead(ctx), settingsRead(ctx), todayRead(ctx), ...w]);
+    return { now, charges, curves, from: w.from, to: w.to };
   },
   // the places, the list's first page as the table asks for it (newest first: the start column's sort), the drives with
   // missing data, the patterns
@@ -250,6 +312,7 @@ const READS = {
     if (cid) reads.push(ctx.api.get(`cars/${enc(cid)}/settings`), curveRead(ctx, cid, f, curveSpanOf(ctx.query)));
     await Promise.all(reads);
   },
+  async charge(ctx) { await Promise.all([chargeRead(ctx), chargeCurveRead(ctx)]); },
   async battery(ctx) {
     await Promise.all([...batteryReads(ctx), nowRead(ctx), ...historyReads(ctx)]); // (/now: the Pack card's read)
   },
@@ -268,6 +331,9 @@ const READS = {
     const ids = all ? fleet : ctx.query.cars.split(',').filter((c) => fleet.includes(c));
     if (!ids.length) return;
     await Promise.all([statsList(ctx, 'statistics', group, all ? 'all' : ids.join(',')).all(), ...ids.slice(0, CARS_AT_ONCE).flatMap(perCar)]);
+  },
+  async timeline(ctx) {
+    await Promise.all([timelineStatesRead(ctx), timelineActivityRead(ctx), timelineOverlapsRead(ctx), timelineList(ctx, timelineFilters(ctx.query)).more()]);
   },
   async thermal(ctx) { await thermalRead(ctx); },
   // (not the map settings: a page with a map takes a warmed answer as fresh, and this page is where they change; the
