@@ -677,14 +677,19 @@ fn live_shown(
 }
 
 /// The share (0 to 1) of session `s`'s energy that went to the charge `id` of `charges`, the charges the session gave:
-/// by their energy into the pack, each counted for the part of its time in the session (a charge may go on over two
-/// sessions), or by the time they share with it when the energy of one is not known.
+/// by their energy from the grid where the car measured it of each (a top-up that warmed the car took energy and left
+/// next to none in the pack), else by their energy into the pack, each counted for the part of its time in the session
+/// (a charge may go on over two sessions), or by the time they share with it when the energy of one is not known.
 pub(super) fn share_of(s: &Session, charges: &[model::Charge], id: u64) -> f64 {
     let in_session = |c: &model::Charge| s.overlap_ms(c.start_ms, c.end_ms).max(1) as f64;
     let pack = |c: &model::Charge| c.energy_added_kwh.filter(|k| *k > 0.0);
-    let by_pack = charges.iter().all(|c| pack(c).is_some());
-    let weight = |c: &model::Charge| match pack(c) {
-        Some(k) if by_pack => k * in_session(c) / c.end_ms.saturating_sub(c.start_ms).max(1) as f64,
+    // (one that is less than what went into the pack is not all of the charge's)
+    let grid = |c: &model::Charge| c.energy_used_kwh.filter(|g| *g > 0.0 && *g >= c.energy_added_kwh.unwrap_or(0.0));
+    let of: &dyn Fn(&model::Charge) -> Option<f64> =
+        if charges.iter().all(|c| grid(c).is_some()) { &grid } else { &pack };
+    let known = charges.iter().all(|c| of(c).is_some());
+    let weight = |c: &model::Charge| match of(c) {
+        Some(k) if known => k * in_session(c) / c.end_ms.saturating_sub(c.start_ms).max(1) as f64,
         _ => in_session(c),
     };
     let all: f64 = charges.iter().map(weight).sum();

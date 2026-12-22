@@ -90,6 +90,11 @@ async fn world_at(given: Option<Price>) -> World {
 impl World {
     /// An AC charge at home from `start` for `hours`.
     fn charge(&self, start: u64, hours: u64, pack_kwh: Option<f64>) {
+        self.charge_from_grid(start, hours, pack_kwh, None);
+    }
+
+    /// The same, `grid_kwh` of it measured by the car at the line.
+    fn charge_from_grid(&self, start: u64, hours: u64, pack_kwh: Option<f64>, grid_kwh: Option<f64>) {
         let ch = Charge {
             id: start,
             car: self.car,
@@ -100,7 +105,7 @@ impl World {
             address: None,
             kind: Some(model::ChargeKind::Ac),
             energy_added_kwh: pack_kwh,
-            energy_used_kwh: None,
+            energy_used_kwh: grid_kwh,
             energy_spans: None,
             start_soc: None,
             end_soc: None,
@@ -441,6 +446,30 @@ async fn the_parts_of_a_charge_share_the_sessions_energy_by_time_when_one_has_no
     assert_eq!((wall[0]["efficiency"].clone(), wall[1]["efficiency"].clone()), (Value::Null, json!(0.5714)));
     let cost: f64 = wall.iter().map(|x| x["cost"].as_f64().unwrap()).sum();
     assert!((cost - 21.0 * 0.25).abs() < 0.02, "{wall:?}");
+    w.svc.stop();
+}
+
+/// A plug-in's charges share what the Wall Connector counted by what each took from the grid: one that warmed the car
+/// and left next to nothing in the pack took its part all the same. Where the car did not measure that of each, by their
+/// energy into the pack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_charge_that_warmed_the_car_has_its_share_of_the_session() {
+    let w = world().await;
+    let day = MIDNIGHT - 10 * H;
+    let next = day + 24 * H;
+    for start in [day, next] {
+        w.session(start, 5, 21.0);
+        w.charge_from_grid(start, 2, Some(15.0), Some(16.0));
+    }
+    w.charge_from_grid(day + 3 * H, 1, Some(0.1), Some(4.0));
+    w.charge_from_grid(next + 3 * H, 1, Some(5.0), None);
+    let mut admin = w.s.admin().await;
+    for (part, want) in [(day, 16.8), (day + 3 * H, 4.2), (next, 15.75), (next + 3 * H, 5.25)] {
+        let r = admin.get(&format!("/api/v1/cars/c{}/charges/{part}", w.car)).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let wall = r.json()["wall_connector"].clone();
+        assert!((wall["energy_kwh"].as_f64().unwrap() - want).abs() < 1e-6, "{want}: {wall}");
+    }
     w.svc.stop();
 }
 
