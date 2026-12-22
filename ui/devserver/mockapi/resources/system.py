@@ -1319,7 +1319,7 @@ def patch_overlap(req):
         what = f"{'live (SMO)' if shown == 'can' else 'imported TeslaMate'} history"
     st.record(req.account, "car-overlap", f"car:{req.car}",
               f"Showing {what} from {date_str(o['start_ms'], req.tz())} to {date_str(o['end_ms'], req.tz())}.")
-    req.app.events.publish("rows", {"car": req.car, "kinds": ["drives", "charges", "states", "visits"],
+    req.app.events.publish("rows", {"car": req.car, "kinds": ["drives", "charges", "updates", "visits", "states"],
                                     "from_ms": o["start_ms"], "to_ms": o["end_ms"]}, car=req.car)
     out = get_overlaps(req)
     out["changed"] = _pair_view(h, o) if pair else _overlap_view(h, h.overlaps.index(o), o, req.now)

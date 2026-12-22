@@ -402,7 +402,12 @@ impl Loaded {
             };
             let mut pages: Vec<&str> = bundle.keys().map(String::as_str).filter(|p| p.starts_with("pages/")).collect();
             pages.sort_unstable();
-            let html = index::rewrite(&String::from_utf8_lossy(&src.bytes), &self.version, build, &pages, &has, &read);
+            let mut html = String::from_utf8_lossy(&src.bytes).into_owned();
+            // an uploaded page over the built-in app.css: that sheet's fonts stand in first.css
+            if base.is_some() && !files.contains_key("app.css") && has("first.css") {
+                html = index::link_first_css(&html);
+            }
+            let html = index::rewrite(&html, &self.version, build, &pages, &has, &read);
             let bytes = Bytes::from(html);
             let sum = Sha256::digest(&bytes);
             let etag = format!("\"{}-{}\"", self.meta.id, hex::encode(&sum[..12]));
@@ -1611,6 +1616,37 @@ mod tests {
         let up = Loaded::new(Meta { builtin: false, ..meta("u") }, Bytes::new(), own, Some(packed.clone()));
         assert_eq!(&up.file("core/app.js").unwrap().bytes[..], b"import { f } from './fmt.js'; f();");
         assert_eq!(&up.file("core/fmt.js").unwrap().bytes[..], b"export const f = () => 2;");
+    }
+
+    #[test]
+    fn an_uploaded_page_over_the_built_in_app_css_links_the_sheet_its_fonts_are_in() {
+        let b = |s: &str| Bytes::from(s.to_string());
+        let meta = |id: &str| Meta {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            author: String::new(),
+            version: "1".into(),
+            api: 1,
+            builtin: false,
+            sha256: String::new(),
+            files: 0,
+            bytes: 0,
+            installed_ms: None,
+        };
+        let page = "<head><link rel=\"stylesheet\" href=\"/app.css\"></head>";
+        let sheets = vec![("first.css".to_string(), b("a{}")), ("app.css".to_string(), b("b{}"))];
+        let base = Arc::new(Loaded::bundled(meta("p"), Bytes::new(), sheets, Vec::new()));
+        let served = |own: Vec<(String, Bytes)>| {
+            let l = Loaded::new(meta("u"), Bytes::new(), own, Some(base.clone()));
+            String::from_utf8_lossy(&l.index.as_ref().unwrap().bytes).into_owned()
+        };
+        let old = served(vec![("index.html".to_string(), b(page))]);
+        let (first, app) = (old.find("/first.css\"").expect("linked"), old.find("/app.css\"").unwrap());
+        assert!(first < app && old.contains("href=\"/_v/"), "{old}");
+        // a pack with an app.css of its own has its fonts there
+        let own = served(vec![("index.html".to_string(), b(page)), ("app.css".to_string(), b("c{}"))]);
+        assert!(!own.contains("first.css"), "{own}");
     }
 
     #[test]

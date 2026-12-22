@@ -339,12 +339,21 @@ export async function mount(ctx) {
       if (fleet || table.rows().length <= FLEET_PAGE) table.reload(params(), { quiet: true });
     }, ms);
   };
-  ctx.events(['fleet', 'now'], (ev) => {
+  // looked at again after a pause (shared/api.js): what came meanwhile was heard by nobody, so all is read at once
+  let paused = false;
+  ctx.api.events((ev) => {
+    if (!ctx.alive()) return;
     const isFleet = ev.type === 'fleet';
     if (pending && !(isFleet && !fleetSeen)) return;
     if (isFleet) { fleetSeen = true; clearTimeout(pending); }
     refreshIn(isFleet ? 300 : REFRESH_MS);
-  });
+  }, { types: ['fleet', 'now'], onStatus: (s) => {
+    if (s.state === 'paused') paused = true;
+    if (s.state !== 'open' || !paused || !ctx.alive()) return;
+    paused = false; fleetSeen = true;
+    clearTimeout(pending);
+    refreshIn(300);
+  } });
   // opened again moments after it was left, or on answers read ahead: they may be the ones from then, and what changed in
   // between was sent while nobody listened here
   if (performance.now() - Math.max(leftAt, aheadAt) < KEPT_MS) refreshIn(REFRESH_MS);

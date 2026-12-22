@@ -604,7 +604,8 @@ export function watchTables() {
     // or a number elsewhere that only changes its text does not count
     // (a box laid over the page, [data-snap-over], moves nothing as it comes or goes: the router's copy of the
     // loading skeleton, taken away as the page it covered is put in place and snapped)
-    const el = (ns) => { for (const n of ns) if (n.nodeType === 1 && !n.hasAttribute('data-snap-over')) return true; return false; };
+    // (nor does a page's style sheet, put behind app.css at the end of the body as the page is asked for)
+    const el = (ns) => { for (const n of ns) if (n.nodeType === 1 && n.localName !== 'link' && !n.hasAttribute('data-snap-over')) return true; return false; };
     const inTable = (n) => { const e = n.nodeType === 1 ? n : n.parentElement; return !!(e && e.closest('table')); };
     // rows coming into and going out of a long list's window as it scrolls (shared/vlist.js, a [data-vl-body]):
     // once the scrolling rests, not every frame (the box keeps its size, so nothing outside it moves)

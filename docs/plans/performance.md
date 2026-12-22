@@ -818,9 +818,12 @@ software 2, places 2, health 18, series 27 ms.
 3. **Long periods read every sample.** A series of 30 days or more, the battery level, the projected range and the
    temperatures are summed from **parts kept per UTC day** (`query/dayparts.rs`: per hour for the series, per quarter
    hour for the others; in memory and in the key/value store, namespace `day-parts`), each stamped with its day's
-   files (and the days beside it), the import sites, the flips, the gap filling switch: a day written again is worked
-   out again, the others never. Days not kept are worked out a few at a time for the whole process (`query/workers.rs`),
-   each once however many answers ask for it.
+   files (and the days beside it), the import sites, the flips, the gap filling switch, the order of the inputs: a day
+   written again is worked out again, the others never. Days not kept are worked out a few at a time for the whole
+   process (`query/workers.rs`), each once however many answers ask for it. One made while such a setting changed is
+   not kept. A series' hours an earlier version kept without the order or the local TeslaMate's two days before (and
+   the charges' fills beside them) are made again once by the background pass below, the newest first; a page is given
+   the old ones until then (`made_again` in `query/dayparts.rs`).
 4. **Lists that read every row's samples.** A live charge's import-filled values are worked out once and kept (in
    memory and in `charge-fill`; `FILL_VERSION` in `query/charges.rs` takes a new number when the rules change); the
    statistics no longer run the whole `/parked` answer; parked spells' sample reads are kept while their days stay
@@ -2265,3 +2268,98 @@ about 1850 cars and read about 3700 tables again a minute.
 (`crates/sentry-mate`, the stop's order end to end), `a_send_asked_for_before_a_stop_is_still_made`
 (`crates/engine`, the live fast path), `a_restart_hands_the_logs_in_flight_back_before_the_look_at_the_keys`
 (`crates/engine/tests/live_during_rebuild.rs`).
+
+## Live readings stored without the day read back
+
+**What was slow.** Each batch an API input sends (a record a second while the Tesla API streams, local TeslaMate's as
+they come) was merged with what is stored in its time, read from the db first. The day being written has a journal,
+so the read opened its snapshot and up to 255 entries, unpacked and decoded the day whole; the copy kept of it was no
+help, as the reading before had just written the day. The answer was nearly always empty, or the same second.
+
+**What changed.** The engine keeps in memory, per car and input, the newest second stored in the day it last wrote and
+what the day's files were then (`Engine::put_api_samples`, `tesla_in.rs`). A batch of the same day that begins at that
+second or after it is stored without the read: only that second can be stored in its time, and the batch replaces it.
+Everything else reads as before: the first batch after a start, a late one, one over midnight or on another day, one
+after a failed write, and any batch once something else wrote the day (its files are others then). TeslaFi's are always
+read. Nothing is written differently, and nothing more is lost in a power cut. A debug build reads the day each time and
+checks that nothing is stored after the second it knows.
+
+**How it is measured.** `cargo test --release -p sentry-mate measure_live_readings -- --ignored --nocapture`
+(`crates/sentry-mate/src/perf_engine.rs`): 3,600 readings a second apart onto a day that holds two hours of a drive,
+with the read before each and without; it prints the time and the CPU time of a reading both ways, and checks that both
+store the same points. Measured: 28.5 to 2.05 ms of CPU time a reading.
+
+**Proven** (`crates/engine/src/tesla_in.rs`): `readings_stored_without_a_read_leave_the_points_a_read_before_each_leaves`,
+`only_readings_going_on_from_the_newest_stored_are_not_read_first`,
+`points_stored_by_something_else_are_never_written_over_unread`,
+`a_failed_write_has_the_next_reading_read_what_is_stored`.
+
+## A week's chart keeps its finished days
+
+**What was slow.** A series is summed from parts kept per UTC day only when its buckets are whole hours (30 days and
+more). A week has shorter ones: 15 minutes on the Overview (720 points), 10 on the Trip page (1500). So each opening,
+and each reload after a log, read every sample of the seven days again, one day after another.
+
+**What changed** (`FineDay` in `crates/engine/src/query/series.rs`). With buckets of 5 minutes to half an hour, `source=all`,
+no quantiles and at most 8 fields, the days the period holds whole are kept too: per bucket and field asked for the
+count, sum, lowest, highest and last value, and where the values came from. They are in memory alone (`Keep::Memory` in
+`query/dayparts.rs`: within the 256 MB of the groups of parts, about 18 KB a day for 4 fields at 15 minutes), so nothing
+more is written and a restart makes them again. The stamp is the hourly parts' and two things more: the order of the
+car's inputs, and the files of the three days before (the local TeslaMate's battery % may have been carried from
+there). A day made while one of its settings changed is not kept.
+A log of today makes today and yesterday again, no other day. The days cut by the ends of the period are read
+each time, as before. The answer is the same to the byte.
+
+**How it is measured.** `measure_pages` and the budget test have the two charts over seven whole days and from 6 h into a
+day to 14 h into another. `PERF_DATA=DIR cargo test --release -p sentry-mate measure_week_chart -- --ignored --nocapture`
+times them in the engine alone, with nothing new and with a live sample stored before each call; it uses nothing the
+build before lacks, so `perf.rs` copied there gives the times before on the same folder. Measured: about
+690 ms to between 2 and 160 with nothing new, and about 720 to between 155 and 320 with a sample stored before each call.
+
+**Proven** (`crates/engine/src/query/dayparts.rs`): `a_week_in_short_buckets_is_the_same_with_its_days_kept`,
+`a_sample_written_makes_only_the_days_around_it_again`, `a_changed_choice_changes_a_week_in_short_buckets`,
+`a_part_made_while_a_setting_changed_is_not_kept`.
+
+## A long list comes back as it was left
+
+**What was slow.** Drives and Charges loaded on with "Show more" came back with 25 rows, newest first, on Back, and
+Charges also each time it was built again live; the reader pressed "Show more" again to find the place. Timeline kept
+its length when it was built again live, with one read of 50 entries after another, and lost it on Back.
+
+**What changed.** The router notes each list's rows and order as its page is left or built again (`takeLists` in
+`core/router.js`, in memory only, the last 20 addresses with their period and filters), and the page's first read asks for
+as many at once (`leftList` in `core/first-reads.js`): 500 at most, 200 on a phone for a table on Back. The reads after
+it are of the usual size (`pager`'s `first` in `ui/shared/api.js`).
+
+**How it is measured.** `node ui/tools/perf/measure.js --pages drives,charges,timeline --back` (`--back 5`: Timeline with
+300 entries): the time from Back until the row that was opened is where it was, the reads of the list and the long tasks.
+The server's side: `cargo test --release -p sentry-mate measure_a_long_timeline -- --ignored --nocapture`, one read of
+300 entries against six of 50. Measured: 61 ms in one read against 88 in six, the same entries; the round trips
+saved on a phone away from home were not timed. On the slow phone the row is back after 0.65 s (Drives) and 0.73 s
+(Timeline), and the page is ready 0.25 to 0.3 s later than the short page was before: kept, as it shows the place left.
+Charges was not timed (too few made-up rows).
+
+## The phone's bars before the scripts
+
+**What was slow.** On a slow phone's first visit nothing was on screen until all of `app.css` was in, and then two empty
+bars until the core's modules had loaded and run: they build the top bar and the dock.
+
+**What changed.** `index.html` draws the phone's top bar and dock itself, to look at only, and links two style sheets:
+`first.css` in its head (the fonts, and a copy of the parts of `app.css` the empty page and the bars need, written by
+`ui/tools/first-css.js`) and `app.css` at the end of its body, where the first paint does not wait for it. `core/frame.js` puts
+the real bars in place of the drawn ones as before, and nothing moves. A page's own style sheet now goes behind `app.css`
+wherever that stands, so which rule wins is as before. `boot.js` says before the first paint whether the page has a period
+(the dock is higher then). A computer sees the empty frame sooner and nothing else new; a browser not known to be signed in
+sees the empty bars, as before. The drawn bars keep the "not connected" sign's room but do not show it. An uploaded pack
+whose own page links `app.css` alone gets `first.css` linked before it by the server (`link_first_css` in
+`crates/web/src/packs/index.rs`), so its text keeps the fonts. Until the scripts are in, a tap on the drawn dock does nothing. Firefox may still wait for
+`app.css`: it holds the first paint for every style sheet it has met by then.
+
+**How it is measured.** `ui/tools/perf/measure.js --warm-pause 6000` with the build before and this one in the same run
+(`perf/README.txt`): `fcp_ms` cold and warm, and `view_ready_ms`. By the model (180 KB/s, 150 ms a request) the first paint
+of a first visit comes 0.5 to 0.7 s sooner and the view is ready about 30 ms later. Measured, 11 pages, twice:
+the first paint of a first visit 1835 to 1249 ms and the view ready 2455 to 2448 (the Overview alone 2845 to 3123); of a
+reload 183 to 152 and 619 to 606. A computer: no change beyond the runs' own. `app.css` is packed without the part
+`first.css` holds: with both copies the view was ready 88 ms later.
+
+**Proven**: `ui/tools/first-paint.test.js`, `ui/tools/first-css.test.js`, `ui/tools/boot-files.test.js`.

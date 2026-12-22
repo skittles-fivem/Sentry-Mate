@@ -141,6 +141,35 @@ const periodKey = (p) => (p ? JSON.stringify(p) : '');
 const routeKey = (s) => [s.page, s.car, s.drive, s.charge, periodKey(s.period)].join('|');
 const queryKey = (q) => JSON.stringify(Object.entries(q || {}).sort());
 
+// The lists of the pages left, for Back and Forward and for the page a live refresh builds: how many rows each had and
+// in what order, by the page's address with its period and its own filters (LISTS_KEPT of them, in memory alone).
+// { name: { count, sort: { key, dir, by } or null, now? } }; now(): the rows of a page still on screen
+const LISTS_KEPT = 20;
+const leftLists = new Map();
+// what the page has now; a list it was given and has not made yet stays as it was given
+function listsOf(m, live) {
+  const out = {}, now = (f) => (live ? { now: f } : {});
+  for (const [name, l] of Object.entries(m.ctx?.leftLists || {})) out[name] = { count: l.count, sort: l.sort, ...(l.now ? now(l.now) : {}) };
+  for (const [name, l] of m.ctx?.lists || []) out[name] = { count: l.count(), sort: l.sort?.() || null, ...now(l.count) };
+  return Object.keys(out).length ? out : null;
+}
+/** Taken before the page on screen (if any) is cleaned up: its lists are kept, or handed to its live refresh. */
+function takeLists(s, { live, back }) {
+  const key = `${routeKey(s)}|${queryKey(s.query)}`;
+  const m = mounted?.ctx ? mounted : null;
+  const was = m ? `${m.key}|${queryKey(m.ctx.query)}` : null; // (its own filters: m.queryKey may be the next page's by now)
+  const lists = m ? listsOf(m, live) : null;
+  if (live) return was === key ? lists : null;
+  if (!session.status()?.signedIn) { leftLists.clear(); return null; } // (another account starts with none)
+  if (lists) {
+    leftLists.delete(was);
+    leftLists.set(was, lists);
+    if (leftLists.size > LISTS_KEPT) leftLists.delete(leftLists.keys().next().value);
+  }
+  // (a copy: what the page takes from it is there again at the next Back)
+  return back && leftLists.has(key) ? { ...leftLists.get(key) } : null;
+}
+
 /** The zone for pages without a car: the last car's, else this browser's. */
 let fallbackZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 export const setFallbackZone = (tz) => { if (tz) fallbackZone = tz; };
@@ -493,9 +522,11 @@ const dropCss = pageSheetsOff;
 async function mount(s, { keepScroll = false, live = false, wall = false } = {}) {
   const my = ++seq;
   const restoreY = popped && !keepScroll && !live ? left.get(addressNow()) ?? null : null;
+  const back = popped;
   popped = false;
   // the wall page is no car's and no period's: it loads nothing of the address it stands at
   if (wall) s = { ...s, car: null, period: null };
+  const listsLeft = takeLists(s, { live, back });
   // (the clean-up of what was there is handed to the stage alone: this page's own functions must not hold it)
   let finishOld = both(dropStage(live), unmountCurrent(live));
   if (!live) {
@@ -690,6 +721,9 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   const ctx = {
     id, info, view, state: s, query: s.query, car, carId: s.car, tz, period,
     params: period ? periodParams(period) : {},
+    // the page's lists: lists.set(name, { count(), sort() }) says how each is now, leftLists how they were when this
+    // address was left (Back, Forward) or built again (see leftList in first-reads.js), until the page is ready
+    lists: new Map(), leftLists: listsLeft,
     api: scope, me: getMe(), prefs: getPrefs(), admin: isAdmin(),
     alive,
     onCleanup(f) { cleanups.push(f); return f; },
@@ -704,6 +738,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     ready() {
       if (!alive()) return;
       tracker?.close();
+      ctx.leftLists = null; // (taken by now; a list made later starts with one page)
       if (!BARE.has(id)) signedInHint(true);
       if (!warmedMain) { warmedMain = true; warmModules([...MAIN.map((m) => () => pageFiles(m)), ...idleFiles()]); }
       firstReadyDone();
@@ -819,7 +854,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   // do. Not a live refresh: nobody waits for that one
   if (!live && mod.readsAhead) {
     const ahead = prefetchApi(api, { signal: scope.signal, priority: 'auto' });
-    try { Promise.resolve(mod.prefetch({ ...ctx, api: ahead, prefetching: true })).catch(() => {}); } catch { /* mount asks itself */ }
+    try { Promise.resolve(mod.prefetch({ ...ctx, leftLists: { ...ctx.leftLists }, api: ahead, prefetching: true })).catch(() => {}); } catch { /* mount asks itself */ }
   }
 
   try {

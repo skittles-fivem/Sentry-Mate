@@ -2,8 +2,12 @@
 // in a made-up document):
 //   - every address of ui/shared/state.js ROUTES gives the page the router opens for it, and an address of no page none;
 //   - they are asked for once every core module is in (loaded or failed) and the server's list of chunks is read, or,
-//     without preloads, once app.css is in; never twice, never when the router was first or a service worker has them;
-//   - the style sheet's link is the one the router's pageSheet() (ui/shared/prefetch.js) finds, and goes when it failed.
+//     without preloads, once app.css is in (first.css says nothing); never twice, never when the router was first or a
+//     service worker has them;
+//   - the style sheet's link is the one the router's pageSheet() (ui/shared/prefetch.js) finds, stands behind app.css, and
+//     goes when it failed;
+//   - what the first paint takes from the address is what the router says of it later: the pages with a period, the
+//     screens without the frame; and index.html's bars show in a browser known to be signed in alone.
 // And what the router sends beside a page's module (core/first-reads.js) brings no page and no chart or map code into the
 // core.
 // Run: node --test ui/tools/boot-files.test.js
@@ -30,12 +34,18 @@ class Link {
   get relList() { return { supports: () => true }; }
 }
 
-/** boot.js run at an address. core: the preloads in the document; meta: the server's list; says(link, type) tells an event. */
-function run(pathname, { core = ['core/c-A.js', 'core/c-B.js'], meta = FILES, worker = false, supports = true } = {}) {
+/**
+ * boot.js run at an address. core: the preloads in the document; meta: the server's list; appIn: app.css is read already;
+ * says(link, type) tells an event; root: the attributes of <html>.
+ */
+function run(pathname, { core = ['core/c-A.js', 'core/c-B.js'], meta = FILES, worker = false, supports = true, appIn = true, signedIn = false, storage = true } = {}) {
+  const first = new Link('stylesheet', `${BASE}first.css`), app = new Link('stylesheet', `${BASE}app.css`), attrs = {}, behind = [];
+  app.nextSibling = null;
+  app.parentNode = { insertBefore(l, next) { assert.equal(next, app.nextSibling); behind.push(l); added.push(l); links.push(l); } };
   const links = core.map((c) => new Link('modulepreload', BASE + c)), added = [], heard = { load: new Set(), error: new Set() };
-  const root = { style: { setProperty() {}, getPropertyValue: () => '' }, setAttribute() {}, removeAttribute() {}, getAttribute: () => null, clientWidth: 0 };
+  const root = { style: { setProperty() {}, getPropertyValue: () => '' }, setAttribute(k, v) { attrs[k] = v; }, removeAttribute() {}, getAttribute: () => null, clientWidth: 0 };
   const doc = {
-    documentElement: root, currentScript: { src: `${BASE}boot.js` }, meta,
+    documentElement: root, currentScript: { src: `${BASE}boot.js` }, meta, appIn,
     head: { appendChild(l) { added.push(l); links.push(l); } },
     createElement: () => { const l = new Link(); if (!supports) Object.defineProperty(l, 'relList', { value: { supports: () => false } }); return l; },
     addEventListener(type, f, capture) { assert.equal(capture, true, 'link events do not bubble'); heard[type].add(f); },
@@ -44,16 +54,17 @@ function run(pathname, { core = ['core/c-A.js', 'core/c-B.js'], meta = FILES, wo
       if (s.startsWith('meta')) return doc.meta == null ? null : { content: doc.meta };
       return links.find((l) => 'data-page-css' in l.attrs && !l.gone) ?? null;
     },
-    querySelectorAll: () => links.filter((l) => l.rel === 'modulepreload'),
+    querySelectorAll: (s) => (s.includes('modulepreload') ? links.filter((l) => l.rel === 'modulepreload') : doc.appIn ? [first, app] : [first]),
   };
   vm.runInNewContext(BOOT, {
     window: { addEventListener() {}, dispatchEvent() {}, innerWidth: 390, innerHeight: 844, matchMedia: () => ({ matches: false }) },
     CustomEvent: class {}, document: doc, screen: { width: 390, height: 844 }, location: { pathname },
-    navigator: { userAgent: '', serviceWorker: { controller: worker ? {} : null } }, localStorage: { getItem: () => null, setItem() {} },
+    navigator: { userAgent: '', serviceWorker: { controller: worker ? {} : null } },
+    localStorage: { getItem(k) { if (!storage) throw new Error('blocked'); return signedIn && k === 'sentrymate.signed-in' ? '1' : null; }, setItem() {} },
   });
   const says = (target, type = 'load') => { for (const f of [...heard[type]]) f({ target, type }); };
   return {
-    doc, links, says, sheet: new Link('stylesheet', `${BASE}app.css`), listens: () => heard.load.size > 0,
+    doc, links, says, sheet: app, first, behind, root: attrs, listens: () => heard.load.size > 0,
     asked: () => added.map((l) => `${l.rel} ${l.href.slice(BASE.length)}`), added,
   };
 }
@@ -110,6 +121,57 @@ test('without preloads app.css is what tells it', () => {
     r.says(r.sheet);
     assert.deepEqual(r.asked().slice(0, 2), ['modulepreload pages/drives.js', 'stylesheet pages/drives.css']);
   }
+});
+
+test('first.css is not what tells it', () => {
+  for (const opts of [{}, { core: [], meta: null }, { supports: false }]) {
+    const r = run('/cars/c1/drives', opts);
+    r.says(r.first);
+    assert.deepEqual(r.asked(), []);
+    assert.ok(r.listens());
+  }
+});
+
+test('the page\'s style sheet stands behind app.css, and waits for it to be there', () => {
+  const r = run('/cars/c1/drives', { appIn: false });
+  for (const l of [...r.links]) r.says(l);
+  assert.deepEqual(r.asked(), [], 'the core is in before the end of the page was read');
+  r.doc.appIn = true;
+  r.says(r.sheet);
+  assert.deepEqual(r.asked(), ['modulepreload pages/drives.js', 'stylesheet pages/drives.css', 'modulepreload core/c-CHART.js']);
+  assert.deepEqual(r.behind.map((l) => l.href), [`${BASE}pages/drives.css`]);
+  // (a pack of its own whose app.css stands in the head: at the head's end, as pageSheet() has it)
+  const h = run('/cars/c1/drives');
+  h.sheet.parentNode = h.doc.head;
+  for (const l of [...h.links]) h.says(l);
+  assert.equal(h.asked().length, 3);
+  assert.deepEqual(h.behind, []);
+});
+
+test('the address says before the first paint what the router says of its page later', async () => {
+  const { ROUTES } = await import(pathToFileURL(path.join(UI_DIR, 'shared', 'state.js')).href);
+  const { PAGES } = await import(pathToFileURL(path.join(WEB, 'core', 'pages.js')).href);
+  for (const worker of [false, true]) {
+    for (const { page, pattern } of ROUTES) {
+      const info = PAGES.find((p) => p.id === page);
+      for (const end of pattern === '/' ? [''] : ['', '/']) {
+        const { root } = run(pattern.replace(/:\w+/g, 'c%201') + end, { worker });
+        assert.equal('data-has-period' in root, !!info.period, `${pattern}: a period`);
+        assert.equal(root['data-screen'], info.bare ? 'bare' : undefined, `${pattern}: without the frame`);
+      }
+    }
+  }
+  for (const p of ['/no/such/page', '/cars/%E0%A4%A']) {
+    const { root } = run(p);
+    assert.ok(!('data-has-period' in root) && !('data-screen' in root), p);
+  }
+});
+
+test('index.html\'s bars show in a browser known to be signed in alone', () => {
+  assert.equal(run('/cars/c1').root['data-frame'], 'empty');
+  assert.equal(run('/cars/c1', { storage: false }).root['data-frame'], 'empty');
+  assert.equal(run('/cars/c1', { signedIn: true }).root['data-frame'], undefined);
+  assert.equal(run('/cars/c1', { signedIn: true, worker: true }).root['data-frame'], undefined);
 });
 
 test('nothing with a service worker, nor once the router asked', () => {

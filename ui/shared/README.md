@@ -26,7 +26,7 @@ node --test ui/shared/tests/
 |---|---|
 | [`api.js`](api.js) | The one client for `/api/v1`: reads, cursor paging, changes with the CSRF header, errors, sign-in prompts, live events, cancelling, the server's clock, the answers kept in the tab (below) |
 | [`build.js`](build.js) | Which build of the interface the server runs (`X-Sentry-Mate-Build` on every answer; api.js hands each one over, `watchBuild()` asks `/health` when the tab comes back into view and every 5 min) and which build the page is (`<meta name="sentry-mate-build">` in index.html, `BUILD_META`): a page drawn from a copy of an older build loads itself in full once while it starts (before `firstPageDrawn()`, which the router calls, or anything clicked or typed; once per two builds a minute, `sessionStorage`), and `loadPage(load)`, which every router loads a page's module and style sheet with: once the build changed the tab loads the next address in full instead of importing into the old page, a file that fails is tried once more with a full load past the cache (`?_fresh=`, taken off the address again at once), and only then `pageFailedError()`: code `page_failed`, `PAGE_FAILED`'s words ("Sentry Mate was updated or a file could not load") with a Reload button (`reloadPage()`), never "No answer from the server". A file that fails while the server gives no answer at all (`/health` is asked, 4 s) is `serverAwayError()` (status 0, code `network`) with no full load: the app stays, and the page's Try again opens it once the server is back |
-| [`prefetch.js`](prefetch.js) | Page changes without waiting: `watchLinks(warm)` (a link under the pointer for 50 ms, touched or focused, or an element with `data-href` pressed, by a finger that stays for 60 ms and not with Save-Data: the router warms its page), `warmModules(loaders)` (the main sections' modules while the browser is idle, not with Save-Data), `prefetchApi(api, more)` (the `ctx.api` a page's `prefetch(ctx)` gets: the same calls, only warming; `more`: a `signal` and `priority` for all of them, when the page is being opened now), `pageSheet(id, href)` / `pageSheetsOff(keep)` (a page's style sheet kept switched off once loaded), `setStale(on)` (`<html data-stale>`) |
+| [`prefetch.js`](prefetch.js) | Page changes without waiting: `watchLinks(warm)` (a link under the pointer for 50 ms, touched or focused, or an element with `data-href` pressed, by a finger that stays for 60 ms and not with Save-Data: the router warms its page), `warmModules(loaders)` (the main sections' modules while the browser is idle, not with Save-Data), `prefetchApi(api, more)` (the `ctx.api` a page's `prefetch(ctx)` gets: the same calls, only warming; `more`: a `signal` and `priority` for all of them, when the page is being opened now), `pageSheet(id, href)` / `pageSheetsOff(keep)` (a page's style sheet kept switched off once loaded; it goes behind `app.css`, also where a pack links that at the end of `<body>`, so the page's rules win), `setStale(on)` (`<html data-stale>`) |
 | [`units.js`](units.js) | The person's units applied to the API's metric values; every number with its unit |
 | [`time.js`](time.js) | Dates and times in the car's time zone, ISO weeks, buckets, the period presets |
 | [`state.js`](state.js) | Page, car and period in the URL; the shared store; links that carry the car and period; the person's car when the URL names none (`setCarPrefs(prefs)`, `preferredCar(cars)`: main car, else last car not sold, else first pinned, else first not sold; `rememberCar(id, { sold, explicit })` saves `last_car`, debounced) |
@@ -59,7 +59,7 @@ node --test ui/shared/tests/
 ### api.js
 
 `get(path, params, opts)`, `page(path, params, { after, limit })`, `list(path, params, opts)` (async iterable of
-items, plus `.pages()` and `.all({ max })`), `pager(path, params, { limit })` (`more()`, `items`, `done`,
+items, plus `.pages()` and `.all({ max })`), `pager(path, params, { limit, first })` (`first`: the limit of the first page alone; `more()`, `items`, `done`,
 `last`, `reset()`), `send(method, path, body, opts)` and `post` / `put` / `patch` / `del`, `csvUrl(path,
 params)`, `url(path, params)`, `apiPath` (tagged template that encodes ids), `events(onEvent, { types,
 onStatus, signal })` and `reconnectEvents()`, `scope()` (a client for one page; `abort()` cancels all it
@@ -108,6 +108,15 @@ pages; options: `base`, `fetch`, `EventSource`, `setTimeout` / `clearTimeout`, `
   back-forward cache (`pageshow`) connect at once, except during a wait the server asked for (429, 5xx). The
   server sends a `ping` event every 15 s (not handed to callers): a stream that hears nothing for 35 s is
   taken for dead and opened again.
+  A tab hidden for 2 minutes (or opened in the background and never shown for as long) closes the stream: the state
+  is `paused`, `follow()` reads nothing, and a caller that joins meanwhile opens no connection. Coming into view it
+  connects at once (after the wait the server asked for, if one still runs). `rows` events are sent once, so after a
+  pause or a lost stream every car heard in a `now` gets one made-up `rows` event over all kinds and all time, after
+  the new stream's `nows`: at once after a pause, 2 to 5 s later (at random) after an outage, never on the first stream.
+- `rows` comes after every log, whether anything started or ended or not. `live.js` has what a page needs to redraw only
+  when it matters: `usualRows(d)` (the event every log makes), `mergeRows(held, d)` (several as one, a price change among
+  them kept), `rowsSignature(items)` (what timeline rows say started or ended), `rowsWait(...)` (at once, in so many ms,
+  or not at all).
 - `now()` estimates the server's clock from each response's `X-Sentry-Mate-Now-Ms` header, or its standard
   `Date` header (to the second). Until the first answer it is the browser's clock.
 

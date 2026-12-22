@@ -1,7 +1,7 @@
 // A page opened without a link that warmed it (Back, Forward, another period: here the history API) sends its first
 // reads side by side, in Chromium on the dev API server: with the list of cars (Statistics, Charges) or of places
 // (Drives) held back, the reads that depend on nothing in it are asked for all the same, and once everything is in no
-// address was asked for twice. Battery's history is asked for while the chart library is held back (until the car opened
+// address was asked for twice; Back to Drives or Charges with more rows or another order reads the list once, as it was left. Battery's history is asked for while the chart library is held back (until the car opened
 // last was saved: that outdates none of it), and Settings:
 // Integrations' Stream Deck link with its first reads. A page's module and style sheet are asked for while its car is
 // held back (Back, Forward) or, on the first page of a browser with no note that it was signed in, while the session
@@ -110,6 +110,50 @@ test('a page opened without a warmed link asks for its first reads side by side,
         assert.deepEqual(twice(asked.filter((u) => want.includes(u.split('?')[0]))), [], 'no address twice');
         // (a warmed page of another length than the table's is another address: twice() does not see it)
         if (id === 'battery') assert.equal(asked.filter((u) => u.split('?')[0] === 'cars/c2/parked').length, 1, 'the parked spells once');
+        assert.deepEqual(errors, []);
+        await context.close();
+      });
+    }
+
+    // Back to a list that was loaded on and put in another order: read ahead as the table asks for it (its rows and its
+    // order), so once, not beside a first page nobody wants
+    for (const [car, id, item, sort, by, held] of [
+      ['c1', 'drives', 'drive', 'distance:desc', 'distance', (u) => u.pathname === '/api/v1/places'],
+      ['c2', 'charges', 'charge', 'added:desc', 'energy', (u) => u.pathname === '/api/v1/cars' && u.searchParams.get('sort') === 'name'],
+    ]) {
+      await t.test(`Back to ${id} that were loaded on`, async () => {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+        const page = await context.newPage();
+        const errors = [], asked = [];
+        page.on('pageerror', (e) => errors.push(e.message));
+        // (the table's reads alone have a sort)
+        page.on('request', (r) => { const u = new URL(r.url()); if (u.pathname === `/api/v1/cars/${car}/${id}` && u.searchParams.has('sort')) asked.push(u.searchParams); });
+        const table = `.${id}-table tbody tr:not(.tbl-skel)`;
+        const rows = (n) => page.waitForFunction(([x, least]) => document.querySelectorAll(x).length >= least, [table, n], { timeout: 30000 });
+        await page.goto(`${server.origin}/cars/${car}/${id}?preset=all`);
+        await readyAs(page, id);
+        const sorted = page.waitForResponse((r) => new URL(r.url()).searchParams.get('sort') === by, { timeout: 30000 });
+        await page.evaluate(([x, v]) => { const s = document.querySelector(`.${x}-table .tbl-sort-pick`); s.value = v; s.dispatchEvent(new Event('change')); }, [id, sort]);
+        await sorted;
+        await rows(25);
+        await page.locator(`.${id}-table .tbl-foot button`).click();
+        await rows(26); // (more than a page, however many there are)
+        const n = await page.locator(table).count();
+        await page.locator(`.${id}-table a.main:not(.place-link):not(.cost-link)`).nth(1).evaluate((a) => a.click());
+        await readyAs(page, item);
+        asked.length = 0;
+        let letGo;
+        const gate = new Promise((r) => { letGo = r; });
+        await page.route(held, async (route) => { await gate; await route.continue().catch(() => {}); });
+        await page.goBack();
+        const until = Date.now() + 15000;
+        while (!asked.length && Date.now() < until) await page.waitForTimeout(50);
+        assert.equal(asked.length, 1, 'the list is asked for while the first read is held back');
+        letGo();
+        await readyAs(page, id);
+        await rows(n);
+        await page.waitForTimeout(500);
+        assert.deepEqual(asked.map((q) => [q.get('sort'), q.get('dir'), q.get('limit')]), [[by, 'desc', String(n)]], 'and once');
         assert.deepEqual(errors, []);
         await context.close();
       });

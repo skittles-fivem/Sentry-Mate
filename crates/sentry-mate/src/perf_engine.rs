@@ -841,3 +841,85 @@ async fn measure_cars_together() {
     );
     assert_eq!(s.failures, 0);
 }
+
+/// Live readings of an API input stored onto a day that already holds a drive (docs/plans/performance.md, "Live
+/// readings stored without the day read back"): 3,600 readings a second apart, stored as the server stores them, and
+/// with what is stored in their time read before each, as it was before. The time and the CPU time of each.
+///
+/// `cargo test --release -p sentry-mate measure_live_readings -- --ignored --nocapture` (`PERF_READINGS=3600`: how
+/// many; `PERF_DRIVE_S=7200`: the seconds of the drive the day holds before). Build it with `--release`: a debug build
+/// reads the day back after all, to check what it knows.
+#[test]
+#[ignore = "measurement by hand: cargo test --release -p sentry-mate measure_live_readings -- --ignored --nocapture"]
+fn measure_live_readings() {
+    let of = |key: &str, or: u64| std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let (readings, drive_s) = (of("PERF_READINGS", 3600).max(1), of("PERF_DRIVE_S", 7200));
+    let tmp = tempfile::tempdir().unwrap();
+    let (data, keys) = (tmp.path().join("data"), tmp.path().join("keys"));
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = Vault::create(&data, &keys, Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+    let e = engine::Engine::new(db, Store::new(can_dir(&data), v), engine::Options::default());
+    // a made-up drive over the open sea from 08:00 UTC
+    let t0 = OWNER_LOGS_START_MS + 8 * 3_600_000;
+    let at = |s: u64| model::Sample {
+        t_ms: t0 + s * 1000,
+        lat: Some(10.0 + s as f64 * 1e-4),
+        lon: Some(-30.0 + s as f64 * 1e-4),
+        elevation_m: Some((s % 90) as f64),
+        speed_kmh: Some(60.0 + (s % 40) as f64),
+        gear: Some(model::Gear::D),
+        odometer_km: Some(12_345.0 + s as f64 * 0.02),
+        soc: Some(90.0 - s as f64 * 0.004),
+        range_km: Some(400.0 - s as f64 * 0.02),
+        battery_power_kw: Some((s % 50) as f64),
+        ..Default::default()
+    };
+    let api = model::Input::TeslaApi;
+    let mut cpu_each = Vec::new();
+    let mut points = Vec::new();
+    for (what, read_each) in [("the day read before each", true), ("as the server stores them", false)] {
+        let car = e
+            .db()
+            .create_car(model::Car {
+                id: 0,
+                name: "Made-up".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        for from in (0..drive_s).step_by(60) {
+            let minute = (from..drive_s.min(from + 60)).map(at).collect();
+            e.api_store_for_tests(api, car, minute, Vec::new()).unwrap();
+        }
+        let (t, cpu, reads) = (Instant::now(), cpu_s(), e.api_reads_for_tests());
+        for s in drive_s..drive_s + readings {
+            if read_each {
+                e.forget_api_ends_for_tests();
+            }
+            e.api_store_for_tests(api, car, vec![at(s)], Vec::new()).unwrap();
+        }
+        let (secs, cpu) = (t.elapsed().as_secs_f64(), cpu_s() - cpu);
+        println!(
+            "live readings: {what}: {readings} readings onto a day with {drive_s} s of a drive in {secs:.2} s ({:.2} \
+             ms each), {cpu:.2} s of CPU ({:.2} ms each), {} read first",
+            secs * 1000.0 / readings as f64,
+            cpu * 1000.0 / readings as f64,
+            e.api_reads_for_tests() - reads,
+        );
+        cpu_each.push(cpu);
+        points.push(e.db().read_points::<model::Sample>(car, model::Stream::from(api), 0, u64::MAX).unwrap());
+    }
+    println!("live readings: {:.0}% less CPU", 100.0 * (1.0 - cpu_each[1] / cpu_each[0].max(1e-9)));
+    assert_eq!(points[0].len() as u64, drive_s + readings);
+    assert!(points[0] == points[1], "the same points stored either way");
+}

@@ -6,12 +6,15 @@
 //   node measure.js --base https://127.0.0.1:10101 --user owner --pass 'correct horse battery staple' \
 //     [--packs instrument,logbook,...] [--pages car,drives,charges,battery,settings] \
 //     [--out results.json] [--md results.md] [--label baseline] [--timeout 90000] [--quiet 500]
-//     [--desktop] [--nav]
+//     [--desktop] [--nav] [--back [2]]
 //
 //   --desktop  a 1440 x 900 desktop (deviceScaleFactor 1, no touch) with no CPU or network throttling
 //   --nav      after the warm load of the car page, in-app navigation to every other page of --pages (a click on the
 //              pack's own link to it where there is one, else the router's history.pushState + popstate), each
 //              timed from the click to the new view being ready (rows with phase "nav")
+//   --back     on drives, charges and timeline over all time, last: "Show more" pressed twice (--back N: N times), a row
+//              past the first page opened, then Back: when that row is where it was, the reads of the list, the rows and
+//              the long tasks (rows of their own: "backs" in the JSON, a table of their own in the markdown)
 //     [--device phone|laptop] [--scroll] [--no-return]
 //
 // After the cold and the warm load (and --nav) each page is loaded once more with the site's service worker stopped
@@ -314,6 +317,69 @@ async function navigate(page, cdp, base, target) {
   };
 }
 
+// The lists of --back: their rows, the link of a row's own page, and the button for more
+const LISTS = {
+  drives: { rows: '.drives-table tbody tr:not(.tbl-skel)', link: 'a.main', more: '.drives-table .tbl-foot button' },
+  charges: { rows: '.charges-table tbody tr:not(.tbl-skel)', link: 'a.main', more: '.charges-table .tbl-foot button' },
+  timeline: { rows: '.tl-rows .tl-item:not(.tl-skel)', link: 'a.row-chev', more: '.tl-rows .list-foot button' },
+};
+
+// Back to a list loaded on (all time, so that it is long): "Show more" pressed --back times (2), a row past the first
+// page put in the middle of the window and opened, then history.back(). Timed in the page's clock from there until that
+// row is within 40 px of where it was (null: not within 10 s, as before lists came back whole), and until the page says
+// it is ready.
+async function backRun(page, pg, url) {
+  const l = LISTS[pg];
+  await page.goto(url, { waitUntil: 'commit', timeout: TIMEOUT });
+  const count = () => page.locator(l.rows).count();
+  await page.waitForFunction((id) => document.documentElement.dataset.ready === id, pg, { timeout: TIMEOUT });
+  const first = await count();
+  for (let i = 0; i < Number(args.back === true ? 2 : args.back); i++) {
+    const n = await count();
+    if (!(await page.locator(l.more).isVisible())) break;
+    await page.locator(l.more).click();
+    await page.waitForFunction(([s, x]) => document.querySelectorAll(s).length > x, [l.rows, n], { timeout: TIMEOUT });
+  }
+  const rows = await count();
+  const href = await page.evaluate(([s, link, from]) => {
+    const a = [...document.querySelectorAll(s)].slice(from).map((x) => x.querySelector(link)).find(Boolean);
+    a?.scrollIntoView({ block: 'center' });
+    return a?.getAttribute('href') ?? null;
+  }, [l.rows, l.link, Math.max(first, rows - 20)]);
+  if (!href) return { rows_left: rows, error: 'no row past the first page' };
+  await new Promise((r) => setTimeout(r, 1000));
+  const top = await page.evaluate(([s, link, to]) => {
+    const a = [...document.querySelectorAll(s)].map((x) => x.querySelector(link)).find((x) => x?.getAttribute('href') === to);
+    const y = a.getBoundingClientRect().top;
+    a.click();
+    return y;
+  }, [l.rows, l.link, href]);
+  await page.waitForFunction((id) => document.documentElement.dataset.ready && document.documentElement.dataset.ready !== id, pg, { timeout: TIMEOUT });
+  await new Promise((r) => setTimeout(r, 2000)); // (the item's page goes quiet)
+  const asked = [];
+  const onReq = (q) => { const u = new URL(q.url()); if (u.pathname.startsWith('/api/v1/cars/') && u.pathname.endsWith(`/${pg}`) && (pg === 'timeline' || u.searchParams.has('sort'))) asked.push(u.search); };
+  page.on('request', onReq);
+  const m = await page.evaluate(async ([s, link, to, y, id]) => {
+    const root = document.documentElement, lt = { ...window.__perf.lt }, t0 = performance.now();
+    let ready = null, there = null;
+    history.back();
+    while (performance.now() - t0 < 10000 && (ready == null || there == null)) {
+      await new Promise((r) => { requestAnimationFrame(r); });
+      if (ready == null && root.dataset.ready === id) ready = performance.now() - t0;
+      if (there == null && !root.hasAttribute('data-building') && location.pathname.endsWith(`/${id}`)) {
+        const a = [...document.querySelectorAll(s)].map((x) => x.querySelector(link)).find((x) => x?.getAttribute('href') === to);
+        if (a && Math.abs(a.getBoundingClientRect().top - y) <= 40) there = performance.now() - t0;
+      }
+    }
+    await new Promise((r) => { setTimeout(r, 1000); });
+    return { ready, there, rows: document.querySelectorAll(s).length, lt: { count: window.__perf.lt.count - lt.count, total: window.__perf.lt.total - lt.total } };
+  }, [l.rows, l.link, href, top, pg]);
+  page.off('request', onReq);
+  const round = (v) => (v == null ? null : Math.round(v));
+  return { back_ready_ms: round(m.ready), row_back_ms: round(m.there), rows_left: rows, rows_back: m.rows, list_requests: asked.length, list_asked: asked,
+    long_tasks: m.lt.count, long_tasks_ms: round(m.lt.total) };
+}
+
 // scrolls the list holding the first row (its scrolling box, else the page) 60 px a frame and times the frames
 async function scrollRun(page) {
   return page.evaluate(async (sel) => {
@@ -427,7 +493,7 @@ async function main() {
       ttu: 'max(main view ready: content, no aria-busy, no placeholders; last resource responseEnd excl. /api/v1/events), after ' + QUIET + ' ms network quiet',
       warm: 'second page.goto of the same URL in the same page and persistent profile (fresh profile folder per pack/page) (HTTP cache warm; packs answer Cache-Control: no-cache, so 304 revalidations)',
       return: args['no-return'] ? null : 'a load after the warm one (and --nav) with every service worker stopped over CDP just before, from a blank page' },
-    runs: [] };
+    runs: [], backs: [] };
   for (const pack of PACKS) {
     const pr = await auth.request.patch(BASE + '/api/v1/me/preferences', { headers: h, data: { ui_pack: pack } });
     if (!pr.ok()) { console.error(`pack ${pack}: ${pr.status()} ${await pr.text()}`); continue; }
@@ -477,6 +543,12 @@ async function main() {
         }
       }
       if (!args['no-return']) await run('return');
+      // (last: its period, all time, stays in the tab)
+      if (args.back && LISTS[pg]) {
+        const r = await backRun(page, pg, `${url}?preset=all`).catch((e) => ({ error: String(e.message || e) }));
+        results.backs.push({ pack, page: pg, ...r });
+        console.log(`${pack.padEnd(10)} ${pg.padEnd(8)} back ${r.error ? `ERROR ${r.error}` : `row=${r.row_back_ms}ms ready=${r.back_ready_ms}ms rows=${r.rows_left}->${r.rows_back} list_req=${r.list_requests} lt=${r.long_tasks}/${r.long_tasks_ms}ms`}`);
+      }
       swThrottle?.close();
       await ctx.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -510,6 +582,10 @@ function table(res) {
     if (!rs.length) continue;
     const mean = (f) => rs.reduce((a, r) => a + (f(r) || 0), 0) / rs.length;
     s += `| ${p} | ${ph} | ${Math.round(mean((r) => r.ttu_ms))} | ${ph === 'nav' ? '-' : Math.round(mean((r) => r.view_ready_ms))} | ${ph === 'nav' ? '-' : Math.round(mean((r) => r.fcp_ms))} | ${mean((r) => r.bytes / 1024).toFixed(1)} | ${mean((r) => r.requests).toFixed(1)} | ${rs.reduce((a, r) => a + r.dup_api_gets, 0)} |\n`;
+  }
+  if (res.backs?.length) {
+    s += '\n## Back to a list loaded on\n\n| pack | page | the row back where it was ms | ready ms | rows left | rows back | reads of the list | long tasks (n / ms) |\n|---|---|---:|---:|---:|---:|---:|---:|\n';
+    for (const r of res.backs) s += r.error ? `| ${r.pack} | ${r.page} | ${r.error} | | | | | |\n` : `| ${r.pack} | ${r.page} | ${r.row_back_ms ?? 'not in 10 s'} | ${r.back_ready_ms ?? '-'} | ${r.rows_left} | ${r.rows_back} | ${r.list_requests} | ${r.long_tasks} / ${r.long_tasks_ms} |\n`;
   }
   const dups = res.runs.filter((r) => r.dup_api_list.length);
   if (dups.length) {

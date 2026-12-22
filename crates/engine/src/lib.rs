@@ -551,6 +551,9 @@ pub(crate) struct Inner {
     /// order and the newer never goes under the older; and their newest values beside it. However fast an input
     /// sends under load, a car has at most one work item of each kind queued on the shared workers.
     pub(crate) api_told: Mutex<HashMap<CarId, tesla_in::Told>>,
+    /// Per car and API input, where its stored samples end ([`tesla_in::ApiEnds`]): a live reading that goes on from
+    /// there is stored without the whole day read back.
+    pub(crate) api_ends: Mutex<tesla_in::ApiEnds>,
     /// Tests: a wait after each log a rebuild job (not a full rebuild's) works on (a decoding that takes a while).
     pub(crate) job_log_pause_ms: AtomicU64,
     /// The cars whose wheel setting's record is being looked back for (`query::vehicle`): one look-back per car at
@@ -1124,6 +1127,7 @@ impl Engine {
                 seeding: std::sync::atomic::AtomicUsize::new(0),
                 moved_away: std::sync::atomic::AtomicBool::new(false),
                 api_told: Mutex::new(HashMap::new()),
+                api_ends: Mutex::new(tesla_in::ApiEnds::default()),
                 job_log_pause_ms: AtomicU64::new(0),
                 wheel_look_back: Mutex::new(std::collections::HashSet::new()),
                 wheel_look_back_held: Mutex::new(None),

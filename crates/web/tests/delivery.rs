@@ -224,6 +224,7 @@ async fn each_kind_of_address_is_cached_as_it_should_be_and_the_page_names_its_b
         "pages/settings-integrations.js",
         "pages/health.css",
         "app.css",
+        "first.css",
         "boot.js",
         "fonts/inter-regular.woff2",
         "favicon.svg",

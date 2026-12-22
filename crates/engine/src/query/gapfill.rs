@@ -87,6 +87,15 @@ impl<'e> Gaps<'e> {
         self
     }
 
+    /// Takes the choices as they are now (whether values are filled, which import shows where): a thread works out
+    /// many days with one of these, and a choice changed and changed back since it was made must not be in the days
+    /// after.
+    pub(crate) fn renew(&mut self, filter: Option<SourceFilter>) -> QResult<()> {
+        let now = Gaps::new(self.e, self.car, filter)?;
+        (self.on, self.sites, self.days) = (now.on, now.sites, now.days);
+        Ok(())
+    }
+
     /// A key of what the filling rests on besides the imported samples themselves (whether it is on, which import
     /// shows where, the import days): with the car's imported data version, what a kept fill was made from.
     pub(crate) fn key(&self) -> u64 {

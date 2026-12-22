@@ -9,6 +9,8 @@
 //!
 //! 1. **Stored first** ([`Engine::api_points`], in the background): the samples to the car's `tesla-api` stream, what
 //!    the API saw of the car's state to day records, the span noted as waiting to be built, the car's Now.
+//!    What is stored of them is read back first only when a reading does not go on from the newest one stored
+//!    ([`Engine::put_api_samples`]).
 //! 2. **Built** at most every [`crate::Options::api_rebuild_ms`] per car (a car polled every half minute, or streaming
 //!    while driving, is not rebuilt for every reading): the windows the new data falls in, through the same rebuild a
 //!    late SMO log uses. Imported rows are never touched.
@@ -531,6 +533,27 @@ pub(crate) struct ApiData {
     input: Input,
     samples: Vec<Sample>,
     facts: Vec<ApiSpan>,
+}
+
+/// Where an API input's stored samples of a car end in the day it last stored some of ([`crate::Inner::api_ends`]), as
+/// [`Engine::put_api_samples`] left them.
+pub(crate) struct ApiEnd {
+    /// The day's start.
+    day_ms: u64,
+    /// The newest sample stored in the day, whatever stored it.
+    last_ms: u64,
+    /// The day's files then ([`db::Db::days_stamp`]): once anything else wrote the day (its data cleared, dated again
+    /// or put back, its journal folded, its folder switched after a full rebuild), what is known here no longer
+    /// counts.
+    stamp: u64,
+}
+
+/// The ends known, in memory only (a start knows none), and how many times samples were stored after a read of what
+/// is stored in their time ([`Engine::api_reads_for_tests`]).
+#[derive(Default)]
+pub(crate) struct ApiEnds {
+    ends: std::collections::HashMap<(CarId, Input), ApiEnd>,
+    reads: u64,
 }
 
 /// What the API inputs told of a car and the background has not taken yet ([`crate::Inner::api_told`]). Work for a car
@@ -1083,12 +1106,7 @@ impl Engine {
         }
         let a = spans.iter().map(|s| s.start_ms).chain(samples.first().map(|s| s.t_ms)).min().unwrap_or(0);
         let b = spans.iter().map(|s| s.end_ms).chain(samples.last().map(|s| s.t_ms + 1000)).max().unwrap_or(a + 1);
-        if let (Some(x), Some(y)) = (samples.first(), samples.last()) {
-            let (x, y) = (x.t_ms, y.t_ms + 1000);
-            let stream = Stream::from(input);
-            let old = db.read_points::<Sample>(car, stream, x, y)?;
-            db.write_points(car, stream, x, y, &merge_points(old, &samples))?;
-        }
+        self.put_api_samples(input, car, &samples)?;
         self.api_stored_told(car, false);
         // (the newest fix an API stored, known should a merge not be able to read the store's: noted once the store
         // finds it, the input's newest time in its small records put down, never before: a merge reading the store's
@@ -1134,6 +1152,65 @@ impl Engine {
             self.note_now_from(car, &samples, input)?;
         }
         Ok(())
+    }
+
+    /// An API input's samples ([`normalize`]d) merged into what is stored of them (a second sent again is stored as
+    /// the newer). What is stored in their time is read first, but for the live readings that go on from the newest
+    /// one stored ([`ApiEnd`]): nothing stored can be in their time then but the newest second itself, which they
+    /// replace. The read opens the whole day, with every reading written to it since it was last folded. The car's
+    /// lock is held.
+    fn put_api_samples(&self, input: Input, car: CarId, samples: &[Sample]) -> Result<()> {
+        let (Some(first), Some(last)) = (samples.first(), samples.last()) else { return Ok(()) };
+        let db = &self.inner.db;
+        let stream = Stream::from(input);
+        let (x, y) = (first.t_ms, last.t_ms + 1000);
+        let day_ms = last.t_ms - last.t_ms % records::DAY_MS;
+        let day_end = day_ms.saturating_add(records::DAY_MS);
+        // (taken out, and put back only once all below went well: after any error the next samples read)
+        let end = lock(&self.inner.api_ends).ends.remove(&(car, input));
+        let goes_on = end.is_some_and(|e| {
+            e.day_ms == day_ms
+                && x >= e.last_ms
+                && db.days_stamp::<Sample>(car, stream, day_ms, day_end).is_ok_and(|s| s == e.stamp)
+        });
+        let newest = if goes_on {
+            #[cfg(debug_assertions)]
+            {
+                let there = db.read_points::<Sample>(car, stream, x, day_end)?;
+                assert!(there.iter().all(|p| p.t_ms == x), "nothing is stored after the newest second known");
+            }
+            db.write_points(car, stream, x, y, samples)?;
+            last.t_ms
+        } else {
+            lock(&self.inner.api_ends).reads += 1;
+            // (to the end of the last sample's day, which is opened whole anyway: its newest sample is then known,
+            // whatever stored it, a server before this one too)
+            let mut old = db.read_points::<Sample>(car, stream, x, y.max(day_end))?;
+            let newest = old.last().map_or(last.t_ms, |o| o.t_ms.max(last.t_ms));
+            old.truncate(old.partition_point(|p| p.t_ms < y));
+            db.write_points(car, stream, x, y, &merge_points(old, samples))?;
+            newest
+        };
+        // (TeslaFi's are always read: its stored samples are dated again now and then, and it is polled about once a
+        // minute)
+        if input != Input::TeslafiApi
+            && let Ok(stamp) = db.days_stamp::<Sample>(car, stream, day_ms, day_end)
+        {
+            lock(&self.inner.api_ends).ends.insert((car, input), ApiEnd { day_ms, last_ms: newest, stamp });
+        }
+        Ok(())
+    }
+
+    /// Tests and measurements: what is known of the ends of the cars' stored API data forgotten, as by a restart.
+    #[doc(hidden)]
+    pub fn forget_api_ends_for_tests(&self) {
+        lock(&self.inner.api_ends).ends.clear();
+    }
+
+    /// Tests and measurements: how many times API samples were stored after a read of what is stored in their time.
+    #[doc(hidden)]
+    pub fn api_reads_for_tests(&self) -> u64 {
+        lock(&self.inner.api_ends).reads
     }
 
     /// Tests: [`crate::live::Live::api_stored_hook`] told where an API input's data stored has got to.
@@ -1642,6 +1719,153 @@ mod api_order_tests {
                 (t + s * 1000, Some(v as f64))
             })
             .collect()
+    }
+
+    /// A batch stored now, as the car's work stores it.
+    fn put(e: &Engine, car: CarId, input: Input, samples: Vec<Sample>) -> Result<()> {
+        e.api_store_for_tests(input, car, samples, Vec::new())
+    }
+
+    /// The batch is stored; whether what is stored in its time was read first.
+    fn put_read(e: &Engine, car: CarId, input: Input, samples: Vec<Sample>) -> bool {
+        let before = e.api_reads_for_tests();
+        put(e, car, input, samples).unwrap();
+        e.api_reads_for_tests() > before
+    }
+
+    /// Every shape of batch leaves the points a read before each write leaves: the same second twice, a gap, one that
+    /// overlaps the newest seconds, a late one, one across midnight, a day before, and two inputs in turn.
+    #[test]
+    fn readings_stored_without_a_read_leave_the_points_a_read_before_each_leaves() {
+        let (_dir, e, car) = kit();
+        let always = new_car(&e, "Made-up two");
+        let day = 1_800_000_000_000 / records::DAY_MS * records::DAY_MS;
+        let t = day + 8 * 3_600_000;
+        let (api, local) = (Input::TeslaApi, Input::TeslamateLocal);
+        // (when the batch begins, how many seconds, the input)
+        let mut batches: Vec<(u64, u64, Input)> = (0..20).map(|i| (t + i * 1000, 1, api)).collect();
+        batches.extend([
+            (t + 19_000, 1, api),
+            (t + 19_000, 3, api),
+            (t + 60_000, 1, local),
+            (t + 60_000, 5, api),
+            (t + 62_000, 6, api),
+            (t + 61_000, 1, local),
+            (t + 5_000, 2, api),
+            (t + 67_000, 1, api),
+            (t + 68_000, 1, api),
+            (t - 3_600_000, 30, api),
+            (t + 69_000, 2, api),
+            (day + records::DAY_MS - 2_000, 1, api),
+            (day + records::DAY_MS - 2_000, 5, api),
+            (day + records::DAY_MS + 2_000, 2, api),
+            (day + records::DAY_MS - 1_000, 1, api),
+            (day + records::DAY_MS + 4_000, 1, api),
+            (t + 61_000, 2, local),
+            (day - records::DAY_MS, 4, api),
+            (day + records::DAY_MS + 5_000, 1, api),
+            (day + 3 * records::DAY_MS, 1, api),
+            (day + 3 * records::DAY_MS, 1, api),
+        ]);
+        let mut want: BTreeMap<(Input, u64), f64> = BTreeMap::new();
+        let mut unread = 0;
+        for (k, (from, n, input)) in batches.into_iter().enumerate() {
+            // (each batch its own speed, so the points say which one stored them)
+            let speed = k as f64;
+            let samples: Vec<Sample> = (0..n).map(|s| speed_at(from + s * 1000, speed)).collect();
+            want.extend(samples.iter().map(|s| ((input, s.t_ms), speed)));
+            unread += u32::from(!put_read(&e, car, input, samples.clone()));
+            // the other car: what is known forgotten before its batch, so it is always read
+            let kept = std::mem::take(&mut *lock(&e.inner.api_ends));
+            assert!(put_read(&e, always, input, samples));
+            *lock(&e.inner.api_ends) = kept;
+            for i in [api, local] {
+                let read = |c: CarId| e.inner.db.read_points::<Sample>(c, Stream::from(i), 0, u64::MAX).unwrap();
+                assert_eq!(read(car), read(always), "after batch {k}");
+                let all: Vec<(u64, Option<f64>)> =
+                    want.iter().filter(|((w, _), _)| *w == i).map(|((_, t), v)| (*t, Some(*v))).collect();
+                assert_eq!(stored(&e, car, i, 0, u64::MAX), all, "after batch {k}");
+            }
+        }
+        assert!(unread >= 25, "live readings are stored without a read: {unread}");
+    }
+
+    /// Which batches are read before: the first of a day, late ones and those over several days; not the ones going
+    /// on from the newest second stored. TeslaFi's always are.
+    #[test]
+    fn only_readings_going_on_from_the_newest_stored_are_not_read_first() {
+        let (_dir, e, car) = kit();
+        let day = 1_800_000_000_000 / records::DAY_MS * records::DAY_MS;
+        let t = day + 8 * 3_600_000;
+        let api = Input::TeslaApi;
+        let at = |ts: &[u64]| ts.iter().map(|&t| speed_at(t, 1.0)).collect::<Vec<_>>();
+        assert!(put_read(&e, car, api, at(&[t])), "the first after a start");
+        assert!(!put_read(&e, car, api, at(&[t])), "the same second again");
+        assert!(!put_read(&e, car, api, at(&[t, t + 1000])), "from the newest second on");
+        assert!(put_read(&e, car, api, at(&[t, t + 2000])), "from before the newest second");
+        assert!(!put_read(&e, car, api, at(&[t + 3000])));
+        assert!(put_read(&e, car, api, at(&[t - 5000])), "a late one");
+        assert!(!put_read(&e, car, api, at(&[t + 3000])), "the newest is still known after a late one");
+        assert!(put_read(&e, car, Input::TeslamateLocal, at(&[t + 4000])), "another input knows its own only");
+        assert!(!put_read(&e, car, api, at(&[t + 4000])));
+        let next = day + records::DAY_MS;
+        assert!(put_read(&e, car, api, at(&[next - 1000, next])), "over midnight");
+        assert!(!put_read(&e, car, api, at(&[next + 1000])));
+        assert!(put_read(&e, car, api, at(&[next + records::DAY_MS])), "another day");
+        for s in 0..3 {
+            assert!(put_read(&e, car, Input::TeslafiApi, at(&[t + s * 60_000])), "TeslaFi's");
+        }
+    }
+
+    /// Points something else stored where the next readings go stay: a server stopped after the points were stored
+    /// and before the car's small records said so, and a write beside this one's.
+    #[test]
+    fn points_stored_by_something_else_are_never_written_over_unread() {
+        let (_dir, e, car) = kit();
+        let t = 1_800_000_000_000;
+        let (api, stream) = (Input::TeslaApi, Stream::TeslaApi);
+        put(&e, car, api, vec![speed_at(t, 1.0)]).unwrap();
+        // the points alone, as by a crash between them and the records, newer than the records say
+        let points = [speed_at(t + 2000, 2.0), speed_at(t + 4000, 2.0)];
+        e.inner.db.write_points(car, stream, t + 2000, t + 5000, &points).unwrap();
+        let again = Engine::new(e.inner.db.clone(), e.inner.store.clone(), e.inner.opts.clone());
+        assert!(put_read(&again, car, api, vec![speed_at(t + 1000, 3.0), speed_at(t + 3000, 3.0)]));
+        assert!(put_read(&again, car, api, vec![speed_at(t + 3000, 4.0), speed_at(t + 5000, 4.0)]));
+        let want = [(0, 1.0), (1, 3.0), (2, 2.0), (3, 4.0), (4, 2.0), (5, 4.0)];
+        let want: Vec<(u64, Option<f64>)> = want.iter().map(|&(s, v)| (t + s * 1000, Some(v))).collect();
+        assert_eq!(stored(&again, car, api, t, t + 60_000), want);
+        // a write beside it once the end is known: the day's files are others, so it is read again
+        again.inner.db.write_points(car, stream, t + 7000, t + 8000, &[speed_at(t + 7000, 5.0)]).unwrap();
+        assert!(put_read(&again, car, api, vec![speed_at(t + 6000, 6.0), speed_at(t + 8000, 6.0)]));
+        assert_eq!(
+            stored(&again, car, api, t + 6000, t + 60_000),
+            [(t + 6000, Some(6.0)), (t + 7000, Some(5.0)), (t + 8000, Some(6.0))]
+        );
+        assert!(!put_read(&again, car, api, vec![speed_at(t + 9000, 7.0)]));
+    }
+
+    /// After a write that failed, whether its points got there or not, the next reading reads what is stored.
+    #[test]
+    fn a_failed_write_has_the_next_reading_read_what_is_stored() {
+        let (_dir, e, car) = kit();
+        let t = 1_800_000_000_000;
+        let day = t / records::DAY_MS * records::DAY_MS;
+        let end = day + records::DAY_MS - 1000;
+        let api = Input::TeslaApi;
+        put(&e, car, api, vec![speed_at(t, 0.0)]).unwrap();
+        // a time that can't be kept: nothing of it is stored
+        put(&e, car, api, vec![speed_at(db::END_MS + 5000, 9.0)]).unwrap_err();
+        assert!(put_read(&e, car, api, vec![speed_at(t + 1000, 1.0)]));
+        assert!(!put_read(&e, car, api, vec![speed_at(t + 1000, 1.5)]));
+        // a day written whole and cut off once its points are there, the write an error
+        e.inner.db.crash_at(Some(db::Crash::BeforeJournalRemoved));
+        put(&e, car, api, vec![speed_at(day, 2.0), speed_at(end, 2.0)]).unwrap_err();
+        assert!(put_read(&e, car, api, vec![speed_at(end, 3.0)]), "read after a write that failed");
+        assert!(!put_read(&e, car, api, vec![speed_at(end, 4.0)]));
+        assert_eq!(
+            stored(&e, car, api, day, end + 1000),
+            [(day, Some(2.0)), (t, Some(0.0)), (t + 1000, Some(1.5)), (end, Some(4.0))]
+        );
     }
 
     /// Many batches for one car sent while its work waits (a worker held, the car busy) are one work item on the shared

@@ -1,0 +1,519 @@
+/* Sentry Mate · "Instrument" UI pack · first.css: what the first paint needs, linked in <head>. app.css (all of the
+   styles) comes at the end of <body>, so a phone on a slow line shows its bars while that file and the scripts are
+   still on their way.
+
+   By hand here: the fonts, and the bars index.html draws itself. The rest is copied out of app.css, which says the same
+   again once it is in: nothing changes then. */
+
+/* ------------------------------------------------------------------ fonts (in this pack; not in app.css too) */
+@font-face { font-family: "SM Inter"; src: url("fonts/inter-regular.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; }
+@font-face { font-family: "SM Inter"; src: url("fonts/inter-medium.woff2") format("woff2"); font-weight: 500; font-style: normal; font-display: swap; }
+@font-face { font-family: "SM Inter"; src: url("fonts/inter-semibold.woff2") format("woff2"); font-weight: 600; font-style: normal; font-display: swap; }
+@font-face { font-family: "SM Inter Display"; src: url("fonts/interdisplay-light.woff2") format("woff2"); font-weight: 300; font-style: normal; font-display: swap; }
+@font-face { font-family: "SM Inter Display"; src: url("fonts/interdisplay-medium.woff2") format("woff2"); font-weight: 500; font-style: normal; font-display: swap; }
+@font-face { font-family: "SM Inter Display"; src: url("fonts/interdisplay-semibold.woff2") format("woff2"); font-weight: 600; font-style: normal; font-display: swap; }
+@font-face { font-family: "SM JetBrains Mono"; src: url("fonts/jetbrainsmono-regular.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; }
+
+/* the phone's bars as index.html has them until core/frame.js builds the real ones: not on a computer (its sidebar would
+   be missing), nor in a browser that is not known to be signed in (boot.js: it goes on to the sign-in page) */
+:root:not([data-phone]) .frame-first, :root[data-frame="empty"] .frame-first { display: none; }
+/* (a phone on its side has the period in its top bar) */
+:root:not([data-phone="tall"]) .dock-period.frame-first { display: none; }
+/* (the "not connected" sign keeps its room: nothing has tried to connect yet) */
+.frame-first .freshness-late { visibility: hidden; }
+
+/* ------------------------------------------------------------------ from app.css, written by ui/tools/first-css.js: change it there */
+/* ------------------------------------------------------------------ tokens */
+:root {
+  color-scheme: dark;
+  --bg-0: #04070D;
+  --bg-1: #070B15;
+  --bg-2: #0B1120;
+  --panel-solid: #0E1524;
+  --glass: rgba(146, 176, 236, 0.058);
+  --glass-2: rgba(146, 176, 236, 0.09);
+  --glass-3: rgba(146, 176, 236, 0.13);
+  --glass-deep: rgba(9, 14, 26, 0.78);
+  --line: rgba(150, 182, 240, 0.11);
+  --line-2: rgba(150, 182, 240, 0.18);
+  --line-3: rgba(150, 182, 240, 0.3);
+  --hi: rgba(255, 255, 255, 0.055);
+
+  --text: #E8EEF7;
+  --text-2: #A7B4C8;
+  --text-3: #8592A9;
+  --text-on-live: #03171A;
+
+  --live: #3FE0D0;
+  --snow: #5AB6FF;   /* the cold-battery snowflake */
+  --live-2: #2BBFCB;
+  --live-3: #8CF2E8;
+  --live-deep: #1E9FBF;
+  --live-hi: #A9F8EF;
+  --live-soft: rgba(63, 224, 208, 0.12);
+  --live-line: rgba(63, 224, 208, 0.42);
+  --live-glow: rgba(63, 224, 208, 0.35);
+  --warm: #F5B54A;
+  --warm-soft: rgba(245, 181, 74, 0.12);
+  --warm-line: rgba(245, 181, 74, 0.45);
+  --warm-deep: #D9801C;
+  --warm-hi: #FFE0A0;
+  --danger: #FF7A85;
+  --danger-soft: rgba(255, 122, 133, 0.12);
+  /* the accents as words (a link, a warning, a tag on its own tint): 4.5:1 or more, so darker in the light theme.
+     Text takes these; --live, --warm and --danger are for fills, lines and chart marks */
+  --live-ink: var(--live);
+  --warm-ink: var(--warm);
+  --danger-ink: var(--danger);
+  --power-ink: var(--c-power);
+  --soc-ink: var(--c-soc);
+  /* the accent as a fill that carries a label (the primary button, a route's B pin, the step being done): the
+     label in --text-on-live reaches 4.5:1 on these, so they are a little deeper than --live in the light theme */
+  --live-solid: var(--live);
+  --live-solid-2: var(--live-2);
+  --live-solid-hi: var(--live-3);
+
+  /* car states: validated against the panel surface for colour-blind separation; always shown with a label */
+  --st-driving: #3FE0D0;
+  --st-charging: #F5B54A;
+  --st-parked: #7FA8FF;
+  --st-asleep: #6B6FD8;
+  --st-unknown: #7D889C;
+  /* bands and strips: asleep is a dark hatched slate so activity stands out; parked is solid */
+  --asleep-fill: repeating-linear-gradient(135deg, rgba(128, 132, 236, 0.5) 0 1px, transparent 1px round(0.25rem, var(--e))), rgba(107, 111, 216, 0.22);
+  --nodata-fill: repeating-linear-gradient(45deg, rgba(125, 136, 156, 0.62) 0 round(0.1875rem, var(--e)), rgba(125, 136, 156, 0.12) round(0.1875rem, var(--e)) round(0.4375rem, var(--e)));
+  --pending-fill: repeating-linear-gradient(45deg, rgba(63, 224, 208, 0.32) 0 round(0.125rem, var(--e)), transparent round(0.125rem, var(--e)) round(0.375rem, var(--e)));
+
+  /* maps and markers (app.js reads these, so a pack's theme also recolours the maps) */
+  --map-bg: #0A111F;
+  --map-tint: #0B1A33;
+  --map-casing: #04121A;
+  --marker-ring: #E9FFFC;
+  --logo-a: #5BEAD9;
+  --logo-b: #4A7DFF;
+
+  /* chart series (one series per chart; the title names it) */
+  --c-speed: #3FE0D0;
+  --c-power: #7FA8FF;
+  --c-regen: #6EE7A0;
+  --c-soc: #C3B5FF;
+  --c-elev: #93A6C6;
+  --c-charge: #F5B54A;
+  --chart-grid: rgba(150, 182, 240, 0.08);
+  --chart-zero: rgba(232, 238, 247, 0.28);
+  /* the timeline's colours for named values (core/scrub.js): one per raw value, the last for 0 (quiet) */
+  --scrub-1: #3FE0D0; --scrub-2: #7FA8FF; --scrub-3: #F5B54A; --scrub-4: #C3B5FF; --scrub-5: #6EE7A0; --scrub-6: #FF7A85; --scrub-7: #F08AD8; --scrub-8: #93A6C6;
+
+  --radius-lg: round(1.375rem, var(--e));
+  --radius: round(1.125rem, var(--e));
+  --radius-sm: round(0.75rem, var(--e));
+  --radius-xs: round(0.5rem, var(--e));
+  --shadow: inset 0 1px 0 var(--hi), 0 round(1.375rem, var(--e)) round(2.75rem, var(--e)) round(-1.625rem, var(--e)) rgba(0, 0, 0, 0.75);
+  --blur: blur(round(1.125rem, var(--e))) saturate(140%);
+
+  --font: "SM Inter", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-display: "SM Inter Display", "SM Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "SM JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --sidebar-w: round(15.75rem, var(--e));
+  --topbar-h: calc(round(3.75rem, var(--e)) + 1px); /* the bar and its 1 px line: what is in it is centred in an even height */
+  --gutter: round(1.75rem, var(--e));
+  --gap: round(1rem, var(--e));
+  --view-pad-top: round(1.625rem, var(--e));
+  --view-pad-bottom: round(3.5rem, var(--e));
+}
+
+/* surfaces that are not plain glass: the frame's bars, menus, inputs, cards on maps */
+:root {
+  --surface-bar: rgba(7, 11, 21, 0.94);
+  --surface-side: rgba(8, 13, 25, 0.88);
+  --surface-side-solid: #080D19;
+  --surface-side-top: rgba(20, 30, 54, 0.35);
+  --surface-pop-a: rgba(20, 29, 50, 0.96);
+  --surface-pop-b: rgba(10, 15, 28, 0.97);
+  --surface-sunken: rgba(2, 5, 12, 0.5);
+  --surface-input: rgba(3, 7, 15, 0.55);
+  --surface-card-a: rgba(16, 24, 42, 0.84);
+  --surface-card-b: rgba(9, 14, 26, 0.84);
+  --surface-ctrl: rgba(12, 18, 32, 0.85);
+  --surface-attrib: rgba(7, 11, 21, 0.78);
+  --surface-foot: rgba(4, 7, 14, 0.5);
+  --surface-thumb: rgba(3, 7, 15, 0.6);
+  --surface-row-hover: rgba(146, 176, 236, 0.055);
+  --surface-head: rgba(10, 16, 30, 0.94);
+  --seg-divider: rgba(7, 11, 21, 0.9);
+  --backdrop: rgba(2, 4, 10, 0.62);
+  --shadow-ring: rgba(0, 0, 0, 0.4);
+  --shadow-deep: rgba(0, 0, 0, 0.8);
+  --glow-a: rgba(52, 214, 200, 0.10);
+  --glow-b: rgba(84, 120, 255, 0.11);
+  --glow-c: rgba(245, 181, 74, 0.045);
+  --avatar-a: #2A3A5E;
+  --avatar-b: #1A2440;
+  --map-ctrl-filter: invert(0.88) hue-rotate(180deg);
+  /* raster maps are dimmed in the dark theme, never inverted (core/map.js reads these; "original colours" skips them) */
+  --map-dim-saturation: -0.3;
+  --map-dim-contrast: 0.16;
+  --map-dim-min: 0.03;
+  --map-dim-max: 0.57;
+  --map-tint-opacity: 0.12;
+  --ok: #3FE0D0;
+  --focus: var(--live);
+}
+
+/* ------------------------------------------------------------------ light theme
+   The same design on paper-white glass. Accents are darker so text in them stays readable. */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-0: #E9EEF5;
+  --bg-1: #F4F7FB;
+  --bg-2: #EEF2F8;
+  --panel-solid: #FFFFFF;
+  --glass: rgba(40, 70, 140, 0.045);
+  --glass-2: rgba(40, 70, 140, 0.07);
+  --glass-3: rgba(40, 70, 140, 0.11);
+  --glass-deep: rgba(255, 255, 255, 0.85);
+  --line: rgba(30, 50, 100, 0.11);
+  --line-2: rgba(30, 50, 100, 0.18);
+  --line-3: rgba(30, 50, 100, 0.3);
+  --hi: rgba(255, 255, 255, 0.7);
+
+  --text: #0F1828;
+  --text-2: #3B475C;
+  --text-3: #4C586E;
+  --text-on-live: #FFFFFF;
+
+  --live: #0B9488;
+  --snow: #1D78D6;
+  --live-2: #0E8794;
+  --live-3: #18B3A6;
+  --live-deep: #0A6F7E;
+  --live-hi: #36CDBF;
+  --live-soft: rgba(11, 148, 136, 0.1);
+  --live-line: rgba(11, 148, 136, 0.42);
+  --live-glow: rgba(11, 148, 136, 0.25);
+  --warm: #B4680A;
+  --warm-soft: rgba(196, 120, 20, 0.1);
+  --warm-line: rgba(196, 120, 20, 0.45);
+  --warm-deep: #9A5600;
+  --warm-hi: #E39B2C;
+  --danger: #C8323F;
+  --danger-soft: rgba(200, 50, 63, 0.09);
+  --live-ink: #075E69;
+  --warm-ink: #8A4B00;
+  --danger-ink: #A01F2D;
+  --power-ink: #2450B8;
+  --soc-ink: #5B3FC4;
+  --live-solid: #087F77;
+  --live-solid-2: #0A7782;
+  --live-solid-hi: #09827A;
+
+  --st-driving: #0E9F94;
+  --st-charging: #C9820F;
+  --st-parked: #3A6FE0;
+  --st-asleep: #5A5FC8;
+  --st-unknown: #6B768A;
+  --asleep-fill: repeating-linear-gradient(135deg, rgba(90, 95, 200, 0.55) 0 1px, transparent 1px round(0.25rem, var(--e))), rgba(90, 95, 200, 0.16);
+  --nodata-fill: repeating-linear-gradient(45deg, rgba(107, 118, 138, 0.55) 0 round(0.1875rem, var(--e)), rgba(107, 118, 138, 0.1) round(0.1875rem, var(--e)) round(0.4375rem, var(--e)));
+  --pending-fill: repeating-linear-gradient(45deg, rgba(11, 148, 136, 0.35) 0 round(0.125rem, var(--e)), transparent round(0.125rem, var(--e)) round(0.375rem, var(--e)));
+
+  --map-bg: #E8EDF3;
+  --map-tint: #DCE6F2;
+  --map-casing: #FFFFFF;
+  --marker-ring: #FFFFFF;
+  --c-speed: #0E9F94;
+  --c-power: #3A6FE0;
+  --c-regen: #1F9D5A;
+  --c-soc: #7A5CE0;
+  --c-elev: #5D6F8E;
+  --c-charge: #C9820F;
+  --chart-grid: rgba(30, 50, 100, 0.08);
+  --chart-zero: rgba(15, 24, 40, 0.3);
+  --scrub-1: #0E9F94; --scrub-2: #3A6FE0; --scrub-3: #C9820F; --scrub-4: #7A5CE0; --scrub-5: #1F9D5A; --scrub-6: #D63C52; --scrub-7: #B63C9F; --scrub-8: #5D6F8E;
+  --shadow: inset 0 1px 0 var(--hi), 0 round(1.125rem, var(--e)) round(2.25rem, var(--e)) round(-1.5rem, var(--e)) rgba(20, 40, 80, 0.28);
+
+  --surface-bar: rgba(244, 247, 251, 0.95);
+  --surface-side: rgba(255, 255, 255, 0.78);
+  --surface-side-solid: #F7F9FC;
+  --surface-side-top: rgba(220, 232, 250, 0.6);
+  --surface-pop-a: rgba(255, 255, 255, 0.98);
+  --surface-pop-b: rgba(246, 249, 253, 0.98);
+  --surface-sunken: rgba(30, 50, 100, 0.06);
+  --surface-input: rgba(255, 255, 255, 0.9);
+  --surface-card-a: rgba(255, 255, 255, 0.92);
+  --surface-card-b: rgba(248, 250, 253, 0.92);
+  --surface-ctrl: rgba(255, 255, 255, 0.92);
+  --surface-attrib: rgba(255, 255, 255, 0.82);
+  --surface-foot: rgba(30, 50, 100, 0.035);
+  --surface-thumb: rgba(30, 50, 100, 0.05);
+  --surface-row-hover: rgba(40, 70, 140, 0.05);
+  --surface-head: rgba(248, 250, 253, 0.96);
+  --seg-divider: rgba(255, 255, 255, 0.9);
+  --backdrop: rgba(30, 40, 60, 0.35);
+  --shadow-ring: rgba(20, 40, 80, 0.12);
+  --shadow-deep: rgba(20, 40, 80, 0.3);
+  --glow-a: rgba(11, 148, 136, 0.07);
+  --glow-b: rgba(58, 111, 224, 0.07);
+  --glow-c: rgba(196, 120, 20, 0.03);
+  --avatar-a: #D5DFEF;
+  --avatar-b: #BCCBE3;
+  --map-ctrl-filter: none;
+  --map-tint-opacity: 0;
+  --ok: #0B9488;
+}
+
+/* ------------------------------------------------------------------ root size (the only place it is set)
+   root = browser default size (100%) x Auto x Interface size
+   - 100%: the browser's default font size (16 px unless the person changed it). Nothing here depends on
+     the window's size, so browser zoom works fully: zoom 150% makes everything 1.5x bigger on screen.
+   - --ui-auto: Auto. 1 up to a 1440 px screen, rising smoothly to 1.45 on a 3840 x 2160 screen (in CSS
+     pixels, so a 4K screen at 200% OS scaling is 1920 x 1080 and gets about 1.09). boot.js works it out
+     before the first paint, core/display.js again when the window moves to another screen. 1 when the
+     person turned "Follow screen size" off.
+   - --ui-scale: the person's Interface size, 0.75 to 2. It multiplies Auto. */
+:root {
+  --ui-auto: 1;
+  --ui-scale: 1;
+}
+html { font-size: calc(100% * var(--ui-auto) * var(--ui-scale)); }
+/* the smallest text never goes below this, whatever the Interface size (75% on a 1080p screen) */
+:root { --fs-floor: 10px; }
+
+/* ------------------------------------------------------------------ base */
+*, *::before, *::after { box-sizing: border-box; }
+/* Whole pixels: every length is rounded to a step of --e (round(..., var(--e))), and so is every line height.
+   Line heights round to 2 px, so they are even and text centred in a line or a row lands on a whole pixel.
+   --e is 1 px at the standard root size, where the design's sizes are whole px already, and 2 px at any other
+   size, so sizes stay even and a box centred in another lands on a whole pixel too. Font sizes stay as designed (text is not on whole px anyway).
+   A line height is set as --LH (a number n becomes round(n * 1em, 2px)); the rule below makes it each
+   element's own line height, so a number still follows each element's own font size, as line-height: n does. */
+:root {
+  --e: calc(1px + clamp(0px, (var(--ui-auto) * var(--ui-scale) - 1) * 10000px, 1px) + clamp(0px, (1 - var(--ui-auto) * var(--ui-scale)) * 10000px, 1px));
+  --LH: normal;
+}
+*, ::before, ::after { line-height: var(--LH); }
+/* what a closed <details> holds is not laid out at all (as browsers used to do), so nothing measures it */
+details:not([open]) > :not(summary) { display: none; }
+/* The page always has its scrollbar (empty while the page fits the window), so a page that grows or shrinks (a list
+   loaded, a tooltip near the bottom) never moves sideways when one would come or go. */
+html { background: var(--bg-0); overflow-y: scroll; }
+/* the page's glow, on a layer of its own that stays put: a body background fixed to the window is painted again on
+   every frame of a scroll, over the whole window (slow on a 4K screen), while a fixed layer is painted once */
+html::before {
+  content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background:
+    radial-gradient(round(68.75rem, var(--e)) round(38.75rem, var(--e)) at 8% -12%, var(--glow-a), transparent 62%),
+    radial-gradient(round(56.25rem, var(--e)) round(40rem, var(--e)) at 104% -6%, var(--glow-b), transparent 60%),
+    radial-gradient(round(50rem, var(--e)) round(32.5rem, var(--e)) at 62% 112%, var(--glow-c), transparent 60%),
+    linear-gradient(180deg, var(--bg-1), var(--bg-0));
+}
+[hidden] { display: none !important; }
+body {
+  container: page / inline-size;
+  margin: 0;
+  font-family: var(--font);
+  font-size: 0.875rem;
+  --LH: round(calc(1.45 * 1em), 2px);
+  color: var(--text);
+  font-feature-settings: "cv11", "ss03";
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+a { color: inherit; text-decoration: none; }
+button, input, select { font: inherit; line-height: var(--LH); color: inherit; }
+button { cursor: pointer; }
+h1, h2, h3, h4, p { margin: 0; }
+pre, blockquote, figure, h5, h6 { margin-block: round(1em, var(--e)); } /* the browser's own space, on whole px */
+ul { margin: 0; padding: 0; list-style: none; }
+:focus-visible { outline: round(0.125rem, var(--e)) solid var(--live); outline-offset: round(0.125rem, var(--e)); }
+::selection { background: rgba(63, 224, 208, 0.3); }
+
+.sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+.skip { position: absolute; left: round(0.75rem, var(--e)); top: round(-3rem, var(--e)); z-index: 100; padding: round(0.5rem, var(--e)) round(0.875rem, var(--e)); border-radius: round(0.625rem, var(--e)); background: var(--live-solid); color: var(--text-on-live); font-weight: 600; }
+.skip:focus { top: round(0.75rem, var(--e)); }
+
+.ico { width: round(1.125rem, var(--e)); height: round(1.125rem, var(--e)); flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.ico--sm { width: round(0.875rem, var(--e)); height: round(0.875rem, var(--e)); stroke-width: 1.9; }
+.ico--lg { width: round(1.375rem, var(--e)); height: round(1.375rem, var(--e)); }
+
+/* ------------------------------------------------------------------ shell */
+.app {
+  display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); min-height: 100vh;
+  /* the sidebar's panel runs the full height of the page, also when the page is taller than the window */
+  background:
+    linear-gradient(90deg, transparent calc(var(--sidebar-w) - 1px), var(--line) calc(var(--sidebar-w) - 1px), var(--line) var(--sidebar-w), transparent var(--sidebar-w)),
+    linear-gradient(90deg, var(--surface-side) var(--sidebar-w), transparent var(--sidebar-w));
+}
+
+.sidebar {
+  position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: round(1.125rem, var(--e));
+  --side-pad-x: round(0.875rem, var(--e));
+  padding: round(1.125rem, var(--e)) var(--side-pad-x) round(1rem, var(--e));
+  background: linear-gradient(180deg, var(--surface-side-top), transparent round(20rem, var(--e)));
+  overflow-y: auto;
+}
+
+.car-switch {
+  display: flex; align-items: center; gap: round(0.625rem, var(--e)); width: 100%; margin-bottom: round(0.5rem, var(--e)); padding: round(0.625rem, var(--e)) round(0.625rem, var(--e)) round(0.625rem, var(--e)) round(0.75rem, var(--e));
+  text-align: left; border-radius: round(0.875rem, var(--e)); border: 1px solid var(--line-2);
+  background: linear-gradient(180deg, rgba(146, 176, 236, 0.10), rgba(146, 176, 236, 0.04));
+  box-shadow: var(--shadow); transition: border-color 120ms, background 120ms;
+}
+.car-switch:hover { border-color: var(--line-3); background: linear-gradient(180deg, rgba(146, 176, 236, 0.14), rgba(146, 176, 236, 0.06)); }
+.car-switch { position: relative; }
+.car-switch-ico { display: none; color: var(--text-2); }
+.car-switch-dot { width: round(0.5625rem, var(--e)); height: round(0.5625rem, var(--e)); flex: none; border-radius: 50%; background: var(--dot, var(--st-unknown)); box-shadow: 0 0 0 round(0.1875rem, var(--e)) color-mix(in oklab, var(--dot, var(--st-unknown)) 22%, transparent); }
+.car-switch-text { display: flex; flex-direction: column; min-width: 0; flex: 1; --LH: round(calc(1.25 * 1em), 2px); }
+.car-switch-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.car-switch-sub { display: flex; align-items: center; gap: round(0.375rem, var(--e)); min-width: 0; font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); }
+.car-switch-sub-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.avatar { width: round(1.875rem, var(--e)); height: round(1.875rem, var(--e)); display: grid; place-items: center; border-radius: 50%; font-weight: 600; font-size: max(0.8125rem, var(--fs-floor)); color: var(--text); background: linear-gradient(135deg, var(--avatar-a), var(--avatar-b)); box-shadow: inset 0 0 0 1px var(--line-2); }
+.account-text { display: flex; flex-direction: column; min-width: 0; --LH: round(calc(1.2 * 1em), 2px); }
+.account-name { font-weight: 500; }
+.account-role { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); }
+
+
+.main { min-width: 0; display: flex; flex-direction: column; }
+.notices { display: flex; flex-direction: column; }
+.notice { display: flex; align-items: center; gap: round(0.625rem, var(--e)); padding: round(0.625rem, var(--e)) var(--gutter); background: var(--danger-soft); border-bottom: 1px solid rgba(255, 122, 133, 0.3); color: var(--text); }
+.notice .ico { color: var(--danger-ink); }
+
+.topbar {
+  position: sticky; top: 0; z-index: 30; height: var(--topbar-h);
+  display: flex; align-items: center; justify-content: space-between; gap: round(1.25rem, var(--e)); padding: 0 var(--gutter);
+  background: var(--surface-bar); /* nearly solid instead of blurred: the bar stays put while the page scrolls under
+     it, and blurring what passes under it on every frame of a scroll was most of what slowed scrolling at 4K */
+  border-bottom: 1px solid var(--line);
+}
+.crumbs { display: flex; align-items: center; gap: round(0.5rem, var(--e)); min-width: 0; font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-3); }
+.crumbs a { color: var(--text-2); border-radius: round(0.375rem, var(--e)); }
+.crumbs > :not(.sep) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* a long trail ends in an ellipsis on a phone */
+.crumbs a:hover { color: var(--text); }
+.crumbs .sep { color: var(--line-3); }
+.crumbs [aria-current] { color: var(--text); font-weight: 500; }
+.topbar-tools { display: flex; align-items: center; gap: round(1rem, var(--e)); flex: none; }
+.freshness { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); color: var(--text-2); }
+.freshness-late { display: none; width: round(0.9375rem, var(--e)); height: round(0.9375rem, var(--e)); }
+.freshness.is-late { color: var(--warm-ink); font-weight: 500; }
+.freshness.is-late .live-dot { display: none; }
+.freshness.is-late .freshness-late { display: block; }
+.clock { font-size: max(0.78125rem, var(--fs-floor)); color: var(--text-2); padding-left: round(1rem, var(--e)); border-left: 1px solid var(--line); }
+.live-dot { position: relative; width: round(0.5rem, var(--e)); height: round(0.5rem, var(--e)); border-radius: 50%; background: var(--live); box-shadow: 0 0 round(0.625rem, var(--e)) var(--live-glow); }
+.live-dot::after { content: ""; position: absolute; will-change: transform, opacity; inset: round(-0.25rem, var(--e)); border-radius: 50%; border: 1px solid var(--live-line); animation: pulse 2.4s ease-out infinite; }
+@keyframes pulse { 0% { transform: scale(0.6); opacity: 1; } 100% { transform: scale(1.8); opacity: 0; } }
+
+/* no max-width: wide screens get more columns and side panels (see "xwide"), not a narrow column in the middle */
+/* at least a screen high (the small one: a phone's toolbars shown), so the footer starts below the fold and is never
+   pushed down on screen as the page draws (the loading skeleton, then the page) */
+.view { flex: 1; padding: var(--view-pad-top) var(--gutter) var(--view-pad-bottom); width: 100%; min-width: 0; min-height: 100svh; outline: none; }
+
+.btn, .kbd, .key-chip, .tag, .scrub-chip, .clock, .period-btn, .legend-chip, .seg-btn, .pill, .tbl-count, .freshness, .tv-car { width: calc-size(fit-content, round(up, size, 1px)); }
+
+.topbar-start { display: flex; align-items: center; gap: round(0.75rem, var(--e)); min-width: 0; flex: 1; }
+
+/* bare screens (sign-in, set-up): no sidebar, no bars */
+:root[data-screen="bare"] .sidebar, :root[data-screen="bare"] .topbar, :root[data-screen="bare"] .notices, :root[data-screen="bare"] .footer { display: none; }
+:root[data-screen="bare"] .app { grid-template-columns: minmax(0, 1fr); background: none; }
+
+/* the frame by tier: the first paint needs it, so it stands before the rest of each tier */
+@container page (max-width: 85.375rem) {
+  .app { --sidebar-w: round(14.25rem, var(--e)); --gutter: round(1.375rem, var(--e)); --gap: round(0.875rem, var(--e)); }
+}
+@container page (max-width: 76rem) {
+  .app { --sidebar-w: round(4.5rem, var(--e)); --gutter: round(1rem, var(--e)); --gap: round(0.75rem, var(--e)); }
+}
+@container page (min-width: 108rem) {
+  .app { --gutter: round(2rem, var(--e)); --gap: round(1.125rem, var(--e)); --view-pad-bottom: var(--gutter); }
+}
+
+.top-car, .top-acct, .dock { display: none; }
+:root[data-phone] {
+  --fs-floor: 14px;
+  --tap: round(2.75rem, var(--e));
+  --tab-h: round(3.5rem, var(--e));
+  --dock-period-h: 0px;
+  --safe-t: env(safe-area-inset-top, 0px);
+  --safe-b: env(safe-area-inset-bottom, 0px);
+  --safe-l: env(safe-area-inset-left, 0px);
+  --safe-r: env(safe-area-inset-right, 0px);
+  --dock-h: calc(var(--tab-h) + var(--dock-period-h) + var(--safe-b));
+  overscroll-behavior-y: none; /* no pull-to-refresh: live data arrives by itself */
+  -webkit-tap-highlight-color: transparent;
+}
+:root[data-phone="tall"][data-has-period] { --dock-period-h: round(3.75rem, var(--e)); }
+:root[data-phone="short"] { --tab-h: round(3rem, var(--e)); }
+:root[data-phone] body { font-size: max(0.875rem, var(--fs-floor)); }
+:root[data-phone] .app {
+  grid-template-columns: minmax(0, 1fr); background: none;
+  --gutter: max(round(1rem, var(--e)), var(--safe-l), var(--safe-r)); --gap: round(0.75rem, var(--e));
+  --view-pad-top: round(1.125rem, var(--e)); --view-pad-bottom: round(2rem, var(--e));
+  --topbar-h: calc(round(3.5rem, var(--e)) + 1px);
+}
+:root[data-phone] .sidebar { display: none; }
+:root[data-phone] .app > .main { padding-bottom: var(--dock-h); }
+/* (svh, not dvh: in the page's flow a height that follows Safari's toolbars as they come and go while the page scrolls
+   moves everything under it; dialogs over the page keep dvh) */
+:root[data-phone] .view--fill { height: max(calc(100svh - var(--topbar-h) - var(--safe-t) - var(--dock-h)), round(26rem, var(--e))); }
+
+/* the top bar: the car (opens the switcher), live status, the account */
+:root[data-phone] .topbar { height: calc(var(--topbar-h) + var(--safe-t)); padding: var(--safe-t) var(--gutter) 0; gap: round(0.5rem, var(--e)); }
+:root[data-phone] .menu-btn, :root[data-phone] .crumbs, :root[data-phone] .clock { display: none; }
+:root[data-phone] .topbar-start { gap: 0; }
+:root[data-phone] .top-car {
+  display: flex; width: auto; max-width: 100%; min-width: 0; min-height: var(--tap); margin: 0; padding: round(0.25rem, var(--e)) round(0.625rem, var(--e)) round(0.25rem, var(--e)) round(0.75rem, var(--e));
+  gap: round(0.5rem, var(--e)); box-shadow: none; color: var(--text);
+}
+:root[data-phone] .topbar .top-car { justify-content: flex-start; gap: round(0.5rem, var(--e)); }
+:root[data-phone] .top-car .car-switch-text { position: static; width: auto; height: auto; overflow: hidden; clip: auto; white-space: nowrap; flex: 0 1 auto; }
+:root[data-phone] .top-car .car-switch-dot { position: static; margin: 0; }
+:root[data-phone] .top-car .car-switch-sub { font-size: max(0.75rem, var(--fs-floor)); }
+:root[data-phone] .top-car .car-switch-text { --LH: round(calc(1.2 * 1em), 2px); }
+.top-car-chev { color: var(--text-3); flex: none; }
+:root[data-phone] .topbar-tools { gap: round(0.375rem, var(--e)); }
+:root[data-phone] .freshness { min-width: round(1.5rem, var(--e)); justify-content: center; }
+:root[data-phone] .freshness-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+:root[data-phone] .top-acct {
+  display: grid; place-items: center; flex: none; width: var(--tap); height: var(--tap); margin-right: round(-0.375rem, var(--e)); padding: 0;
+  border: 0; border-radius: 50%; background: none; color: var(--text);
+}
+:root[data-phone] .top-acct[aria-expanded="true"] .avatar { box-shadow: 0 0 0 2px var(--live-line); }
+:root[data-phone="short"] .period-sub { display: none; }
+:root[data-phone="short"] .period-btn { max-width: round(14rem, var(--e)); }
+
+/* the dock: the period bar (upright) and the tab bar, over the page at the bottom */
+:root[data-phone] .dock {
+  display: flex; flex-direction: column; position: fixed; z-index: 40; left: 0; right: 0; bottom: 0;
+  padding: 0 var(--safe-r) var(--safe-b) var(--safe-l);
+  /* solid, so the page never shows through behind the tab labels */
+  background: var(--bg-1);
+  border-top: 1px solid var(--line);
+}
+/* shown on every page with a period from its first paint (the router sets data-has-period as it starts), so the dock
+   never grows over the page once it is there */
+.dock-period:empty, :root:not([data-has-period]) .dock-period { display: none; }
+.dock-period { display: flex; align-items: center; height: var(--dock-period-h); padding: 0 var(--gutter); border-bottom: 1px solid var(--line); }
+.dock-period .period { display: flex; width: 100%; gap: round(0.5rem, var(--e)); }
+.dock-period .period-btn { flex: 1; min-width: 0; max-width: none; justify-content: center; }
+.dock-period .period-text { min-width: 0; }
+.dock-period .period-sub { display: none; }
+.dock-period .period-label { overflow: hidden; text-overflow: ellipsis; }
+.tabbar { display: flex; height: var(--tab-h); }
+.tab {
+  flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: round(0.125rem, var(--e));
+  border: 0; background: none; padding: 0; color: var(--text-3); font: inherit; font-size: max(0.75rem, var(--fs-floor)); font-weight: 500;
+  --LH: round(calc(1.2 * 1em), 2px);
+}
+/* (six tabs on a narrow phone: a short name leaves its room to a long one) */
+@media (max-width: 400px) { .tab { flex: 1 1 auto; } }
+.tab .ico { width: round(1.375rem, var(--e)); height: round(1.375rem, var(--e)); }
+.tab-label { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tab[aria-current="page"], .tab.is-current { color: var(--live-ink); }
+.tab:focus-visible { outline: 2px solid var(--live-line); outline-offset: -4px; border-radius: round(0.75rem, var(--e)); }
+:root[data-phone="short"] .tab { flex-direction: row; gap: round(0.5rem, var(--e)); }
+
+:root[data-phone][data-screen="bare"] .dock { display: none; }
+:root[data-phone][data-screen="bare"] .app > .main { padding-bottom: var(--safe-b); }

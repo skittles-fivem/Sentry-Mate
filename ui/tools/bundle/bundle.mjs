@@ -61,6 +61,16 @@ function writeIfChanged(file, bytes) {
   fs.writeFileSync(file, bytes);
 }
 
+// app.css without its first part marked for first.css (ui/tools/first-css.js): the page has that sheet before this one, and
+// nothing but a comment stands before the part, so no rule changes its place among the others. The later parts stay: they
+// stand between rules they have to come after.
+function withoutStart(css) {
+  const open = '/* >> first.css */', close = '/* << first.css */';
+  const a = css.indexOf(open), b = css.indexOf(close);
+  if (a < 0 || b < a || css.slice(0, a).replace(/\/\*[^]*?\*\//g, '').trim()) throw new Error('app.css: its first part for first.css is not at its start');
+  return css.slice(b + close.length);
+}
+
 async function bundlePack(id) {
   const web = path.join(PACKS, id, 'web');
   const html = fs.readFileSync(path.join(web, 'index.html'), 'utf8');
@@ -99,7 +109,8 @@ async function bundlePack(id) {
   for (const f of r.outputFiles) put(f.path, Buffer.from(f.contents));
   const css = files.filter((f) => f.endsWith('.css') && !f.startsWith('vendor/'));
   for (const f of css) {
-    const src = fs.readFileSync(path.join(web, f), 'utf8');
+    let src = fs.readFileSync(path.join(web, f), 'utf8');
+    if (f === 'app.css' && css.includes('first.css')) src = withoutStart(src);
     const min = await esbuild.transform(src, { loader: 'css', minify: true, target: TARGET, charset: 'utf8', legalComments: 'none' });
     put(path.join(dest, f), Buffer.from(min.code));
   }

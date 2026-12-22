@@ -5,7 +5,15 @@ Files
   compare.js   node compare.js before.json after.json [...]: a markdown table of runs side by side, and means
   idle.js      what an open page costs while nothing is touched, on the dev API server (no seeded server needed):
                node idle.js --pack horizon [--page /cars/c1] [--seconds 120] [--server-args "--rows-every-s 3"];
-               main-thread and whole-browser CPU, heap, DOM nodes and listeners over time (a leak shows as a rise)
+               main-thread and whole-browser CPU, heap, DOM nodes and listeners over time (a leak shows as a rise), and
+               the API requests a minute, in all and by kind of read (the event stream itself is not one).
+               --hidden: the page is told it is hidden and measured from 150 s after (the stream is let go of after
+               2 min): the requests have to be 0. The browser's own slowing of hidden tabs is not reproduced, so go by
+               the requests, not by the CPU. Runs worth comparing before and after a change:
+                 --page / , /cars/c1 and /cars/c1/timeline with --hidden --seconds 300
+                   --server-args "--sse-interval-ms 500 --rows-every-s 60"
+                 /cars/c1 (also with ?preset=7d) and /cars/c1/timeline with --seconds 600
+                   --server-args "--rows-every-s 60", then --server-args "--rebuild-running"
   measure.js   the harness: per pack x page, a cold load, a warm load and a return visit on an emulated phone; writes
                JSON + a markdown table
   setup.js     first-run setup of a freshly seeded server (reads SETUP-CODE.txt, POST /api/v1/setup over HTTPS)
@@ -53,6 +61,9 @@ measure.js options
   --nav      after the first page's warm load, in-app navigation to each other page (the pack's own link clicked,
              after a hover and touchstart on it; else history.pushState + popstate), timed in the page's clock from the
              click to the new view ready (its data-ready set again by the page, the path the new one); rows "nav"
+  --back [N] on drives, charges and timeline over all time, last: "Show more" N times (2), a row past the first page
+             opened, then Back: ms until that row is where it was and until ready, rows, reads of the list, long tasks
+             ("backs" in the JSON, a table of its own in the markdown; timeline only when --pages names it)
   --drive ID the drive page's drive (default: the car's first drive)
   --charge ID the charge page's charge (default: the car's first charge)
   --no-return leaves the return visits out (see "return" below)

@@ -4,7 +4,8 @@
 // rows (it never changes their figures). Every row links to its detail, to Trip for its exact span, and
 // to the place editor for the places it shows. The strip's answer folds short spans into their neighbour
 // (GET /activity); its CSV asks for every one (full=1). Live: "rows" events that reach the period build the
-// page again, with as many entries as were loaded.
+// page again, with as many entries as were loaded; so do Back and Forward. Each log sends one: for those alone the page
+// is built again every two minutes at most (at once when the car's state changed, or for another kind of change).
 
 import * as state from '../shared/state.js';
 import { h, replace, cover } from '../shared/dom.js';
@@ -12,6 +13,7 @@ import { format } from '../shared/units.js';
 import { formatTime, formatDate, formatDuration, dayKey, periodMoves } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { downloadCsv, timeColumn, csvFilename } from '../shared/csv.js';
+import { usualRows } from '../shared/live.js';
 import { get as apiGet } from '../shared/api.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, csvButton } from '../core/page.js';
@@ -21,7 +23,7 @@ import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { when, ago, statePill, spotText, dateTime } from '../core/fmt.js';
 import { srcText, srcTitle, isImported, hasKind } from '../core/source.js';
-import { firstReads, timelineFilters, timelineStatesRead, timelineActivityRead, timelineOverlapsRead, timelineQuery, timelineList, TIMELINE_PAGE as PAGE } from '../core/first-reads.js';
+import { firstReads, takeLeftList, timelineFilters, timelineStatesRead, timelineActivityRead, timelineOverlapsRead, timelineQuery, timelineList, TIMELINE_PAGE as PAGE } from '../core/first-reads.js';
 
 export const id = 'timeline';
 export const css = true;
@@ -165,10 +167,6 @@ export async function activityCsv(button, carId, period, save) {
   } finally { button.removeAttribute('aria-busy'); }
 }
 
-// The entries loaded on a page about to be built again for live data ({ key, count }): the next mount of the same
-// list takes it and loads as many, so the reader keeps the list and the place in it.
-let keep = null;
-
 export async function mount(ctx) {
   const { car, tz, period } = ctx;
   const cid = car.id;
@@ -177,9 +175,6 @@ export async function mount(ctx) {
   const kinds = new Set(f.kinds);
   let placeId = f.place;
   let text = f.text;
-  const listKey = () => JSON.stringify([cid, ctx.state.period ?? null, [...kinds].sort(), placeId, text]);
-  const kept = keep?.key === listKey() ? keep : null;
-  keep = null;
 
   const root = h('div', { class: 'timeline-page', cover: ['shots.states', 'shots.timeline'] });
   replace(ctx.view, root);
@@ -230,14 +225,37 @@ export async function mount(ctx) {
     nowExplain.textContent = [since ? `since ${when(since, tz)}` : null, live.stale ? 'last known; no upload for over an hour' : null,
       st === 'unknown' ? 'no recent log, so the state is not known (not the same as asleep)' : null].filter(Boolean).join(' · ');
   }
+  // When the page is built again for rows that changed. Every log says so, about once a minute while the car is awake,
+  // and most start or end nothing: for those alone every LOGS_MS at most, the last one never lost. At once for another
+  // kind of change, and when the car's state changed: the rows of a drive that ends come with a log, shortly before
+  // its state or (with a live stream) after it.
+  const LOGS_MS = 2 * 60_000, built = performance.now();
+  let rt = 0, rtAt = 0, turned = false;
+  const build = () => {
+    rt = 0;
+    if (!ctx.alive()) return;
+    if (document.hidden) rt = setTimeout(build, 5000); // (nobody looks: once somebody does)
+    else ctx.refresh();
+  };
+  const buildIn = (ms) => {
+    const at = performance.now() + ms;
+    if (rt && rtAt <= at) return;
+    clearTimeout(rt);
+    rtAt = at;
+    rt = setTimeout(build, ms);
+  };
+  ctx.onCleanup(() => clearTimeout(rt));
   // heard from before the load on (the stream sends a change once). `car` may have been read a moment before that, so
   // /now is read as well, with what was heard meanwhile over its answer (drawn when it is in: the page does not wait)
   const heard = {};
   ctx.events('now', (ev) => {
     if (ev.data?.car !== cid || !ev.data.now) return;
+    const was = live.state;
     Object.assign(heard, ev.data.now);
     Object.assign(live, ev.data.now);
     paintNow();
+    if (live.state === was) return;
+    if (rt) buildIn(2000); else turned = true;
   });
   ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }).then((n) => {
     if (!ctx.alive()) return;
@@ -290,13 +308,14 @@ export async function mount(ctx) {
   const filters = () => ({ kinds: [...kinds], place: placeId, text });
   let pager = null, gen = 0, shown = 0, lastDay = null;
   let asked = 0; // entries asked for and not answered yet (a page left meanwhile cancels the read: they stay asked for)
+  let goal = 0;  // and the entries the page being read again should have (Back, a live refresh)
 
   const dayHead = (ms) => h('div', { class: 'day-head', role: 'presentation' }, h('h3', null, formatDate(ms, tz, { weekday: 'long', year: true })));
   // the next page of entries; true when it was added
-  async function loadMore(my) {
+  async function loadMore(my, n = PAGE) {
     more.disabled = true;
     footErr.hidden = true;
-    asked = PAGE;
+    asked = n;
     try {
       const items = await pager.more();
       if (my !== gen || !ctx.alive()) return false;
@@ -343,15 +362,18 @@ export async function mount(ctx) {
     } finally { more.disabled = false; }
   }
   more.addEventListener('click', () => loadMore(gen));
-  // the list from its newest entry, with at least want() entries when there are as many
-  async function reload(want = () => 0) {
+  // the list from its newest entry; left: with as many entries as it was left with (takeLeftList), most of them in the
+  // first read
+  async function reload(left = null) {
     const my = ++gen;
-    shown = 0; lastDay = null;
+    shown = 0; lastDay = null; goal = left ? left.count() : 0;
     ctx.setQuery({ kinds: kinds.size === KIND_COUNT ? null : [...kinds].join(','), place: placeId || null, q: text || null });
-    pager = timelineList(ctx, filters());
+    pager = timelineList(ctx, filters(), left?.first);
     replace(csvSlot, csvButton({ href: ctx.api.csvUrl(`cars/${encodeURIComponent(cid)}/timeline`, timelineQuery(ctx, filters())), filename: csvFilename(car.name, 'timeline', period.label) }));
     list.replaceChildren(...Array.from({ length: 4 }, () => h('div', { class: 'tl-item tl-skel', 'aria-hidden': 'true' }, h('span', { class: 'skel skel--text' }), h('span'), h('span', { class: 'skel skel--text' }))));
-    while (await loadMore(my) && !pager.done && shown < want()) { /* one page after the other, as the reader loaded them */ }
+    let n = left?.first;
+    while (await loadMore(my, n) && !pager.done && shown < (left ? left.count() : 0)) n = PAGE; // (the rest one page after the other)
+    if (my === gen) goal = 0;
   }
 
   const help = h('details', { class: 'panel panel-pad tl-help' },
@@ -395,12 +417,9 @@ export async function mount(ctx) {
     overlapNote(), list, foot),
     help);
 
-  // the page is about to be built again: the next one loads as many entries (the page asked for just now too)
-  // (the key is the one when the page is built: a filter may change while the refresh waits its turn)
-  const mine = { get key() { return listKey(); }, count: () => shown + asked };
-  const keepEntries = () => { keep = mine; };
-  ctx.onCleanup(() => { if (keep === mine) keep = null; });
-  ctx.onDay(keepEntries);
+  // the page built for this address after this one (live, Back or Forward) loads as many entries (the page asked for just
+  // now too)
+  ctx.lists.set('Entries', { count: () => Math.max(shown + asked, goal) });
   // rows that changed outside the period leave the page alone. A period that ends now takes every later change, and an
   // entry that goes on past the period's end (the last parked spell) ends with a change after it.
   const reaches = ({ from_ms: a, to_ms: b }) => {
@@ -408,16 +427,14 @@ export async function mount(ctx) {
     return a == null || a < to || periodMoves(ctx.state.period) || (pager?.items || []).some((r) => r.end_ms == null || r.end_ms >= a);
   };
   // (heard from before the load on: rows that change while many entries load build the page again once it is ready)
-  let rt = 0;
   ctx.events('rows', (ev) => {
-    if (ev.data?.car !== cid || rt || !reaches(ev.data)) return;
-    rt = setTimeout(() => { rt = 0; if (ctx.alive()) { keepEntries(); ctx.refresh(); } }, 2000);
+    if (ev.data?.car !== cid || !reaches(ev.data)) return;
+    buildIn(turned || !usualRows(ev.data) ? 2000 : Math.max(2000, LOGS_MS - (performance.now() - built)));
   });
-  ctx.onCleanup(() => clearTimeout(rt));
 
   // GET states or activity failing fails the page (as before)
   try {
-    await Promise.all([paintSummary(), paintStrip(), paintOverlaps(), reload(kept?.count)]);
+    await Promise.all([paintSummary(), paintStrip(), paintOverlaps(), reload(takeLeftList(ctx, 'Entries', PAGE, 500))]);
   } catch (e) { ctx.fail(e); return; }
   if (!ctx.alive()) return;
   ctx.ready();

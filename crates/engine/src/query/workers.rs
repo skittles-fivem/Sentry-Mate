@@ -107,6 +107,11 @@ pub(crate) fn in_background<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether this thread asks for the background ([`in_background`]).
+pub(crate) fn is_background() -> bool {
+    BACKGROUND.get()
+}
+
 /// Runs `f` as if on a one-place machine: every piece on this thread, in order (tests: what several threads give is
 /// what one gives).
 #[cfg(test)]

@@ -147,7 +147,7 @@ async fn settled_car(c: &mut Client) -> String {
 }
 
 /// Every page's calls, as the packs make them (`{c}` the car, `{y}` a year before the end, `{m}` 30 days, `{d}` a
-/// day, `{to}` the end).
+/// day, `{to}` the end; `{w}` 7 days, and `{w6}` to `{to14}` a week from 6 h into a day to 14 h into another).
 const PAGES: &[(&str, &[&str])] = &[
     (
         "car",
@@ -234,6 +234,21 @@ const PAGES: &[(&str, &[&str])] = &[
             "/api/v1/cars/{c}/series?fields=soc_pct,range_km,speed_kph,power_kw,outside_c&from_ms=0&to_ms={to}&max_points=1000",
         ],
     ),
+    // (the charts of the Overview and of the Trip page)
+    (
+        "a week, whole days",
+        &[
+            "/api/v1/cars/{c}/series?fields=soc_pct,range_km,pack_v,pack_a&from_ms={w}&to_ms={to}&max_points=720",
+            "/api/v1/cars/{c}/series?fields=soc_pct,range_km,elevation_m,lat,lon&from_ms={w}&to_ms={to}&max_points=1500",
+        ],
+    ),
+    (
+        "a week, from inside a day",
+        &[
+            "/api/v1/cars/{c}/series?fields=soc_pct,range_km,pack_v,pack_a&from_ms={w6}&to_ms={to14}&max_points=720",
+            "/api/v1/cars/{c}/series?fields=soc_pct,range_km,elevation_m,lat,lon&from_ms={w6}&to_ms={to14}&max_points=1500",
+        ],
+    ),
 ];
 
 fn fill(path: &str, car: &str, end: u64) -> String {
@@ -241,6 +256,9 @@ fn fill(path: &str, car: &str, end: u64) -> String {
         .replace("{y}", &(end - 365 * DAY).to_string())
         .replace("{m}", &(end - 30 * DAY).to_string())
         .replace("{d}", &(end - DAY).to_string())
+        .replace("{w}", &(end - 7 * DAY).to_string())
+        .replace("{w6}", &(end - 8 * DAY + DAY / 4).to_string())
+        .replace("{to14}", &(end - DAY + 14 * DAY / 24).to_string())
         .replace("{to}", &end.to_string())
 }
 
@@ -465,4 +483,155 @@ async fn measure_pages() {
     }
     let (rows, restart, pages) = run(&data, &keys, fresh).await;
     println!("{}", table(&rows, &restart, &pages));
+}
+
+/// A week's charts (the Overview's and the Trip page's) with nothing new, and with one live sample stored before each
+/// call as while a car streams (docs/plans/performance.md, "A week's chart keeps its finished days"): the first call
+/// and the median of nine more, over whole days and from inside a day to inside another. On `PERF_DATA`'s folder (as
+/// [`measure_pages`] made it) or a new one; the second written over is put back at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement by hand: cargo test --release -p sentry-mate measure_week_chart -- --ignored --nocapture"]
+async fn measure_week_chart() {
+    use engine::query::series::{SeriesQuery, series};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::env::var_os("PERF_DATA").map_or_else(|| tmp.path().to_path_buf(), PathBuf::from);
+    let (data, keys) = (base.join("data"), base.join("keys"));
+    let end = end_ms();
+    if !data.exists() {
+        make(&data, &keys, &Size { smo_days: 75, history: history::Options::big(end) }).await;
+    }
+    let v = Arc::new(Vault::open(&data, &keys).unwrap());
+    let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+    let e = engine::Engine::new(db, Store::new(can_dir(&data), v), engine::Options::default());
+    e.start().unwrap();
+    e.idle().await;
+    let car = e.db().fleet(&db::FleetQuery { search: None, limit: 10, after: None }).unwrap().cars[0].car.id;
+    let charts =
+        [("Overview", "soc_pct,range_km,pack_v,pack_a", 720), ("Trip", "soc_pct,range_km,elevation_m,lat,lon", 1500)];
+    let weeks =
+        [("whole days", end - 7 * DAY, end), ("from inside a day", end - 8 * DAY + DAY / 4, end - DAY + 14 * DAY / 24)];
+    println!("| Chart | Week | First (ms) | Nothing new (ms) | A sample stored before each (ms) |");
+    println!("|---|---|---:|---:|---:|");
+    for (page, fields, max_points) in charts {
+        for (week, from, to) in weeks {
+            let q = SeriesQuery {
+                fields: fields.split(',').map(String::from).collect(),
+                from_ms: Some(from),
+                to_ms: Some(to),
+                max_points: Some(max_points),
+                ..Default::default()
+            };
+            let call = || {
+                let t = Instant::now();
+                let s = series(&e, car, &q, to).unwrap();
+                assert!(s.body.values["soc_pct"].iter().any(Option::is_some), "the week holds nothing");
+                t.elapsed().as_secs_f64() * 1000.0
+            };
+            let median = |before: &dyn Fn(u64)| {
+                let mut ms: Vec<f64> = (0..9)
+                    .map(|i| {
+                        before(i);
+                        call()
+                    })
+                    .collect();
+                ms.sort_by(f64::total_cmp);
+                ms[4]
+            };
+            let first = call();
+            let quiet = median(&|_| {});
+            // (the newest minute of the period: a sample at one second of it, another figure each time)
+            let (at, smo) = (to - 60_000, model::Stream::Smo);
+            let was = e.db().read_points::<model::Sample>(car, smo, at, at + 1000).unwrap();
+            let stored = median(&|i| {
+                let s = model::Sample { t_ms: at, soc: Some(50.0 + i as f64), ..Default::default() };
+                e.db().write_points(car, smo, at, at + 1000, &[s]).unwrap();
+            });
+            e.db().write_points(car, smo, at, at + 1000, &was).unwrap();
+            println!("| {page} | {week} | {first:.0} | {quiet:.0} | {stored:.0} |");
+        }
+    }
+    let ended = tokio::task::spawn_blocking(move || e.stop_writers(Duration::from_secs(60))).await.unwrap();
+    assert!(ended, "the engine's writers still ran a minute after it was stopped");
+}
+
+/// A Timeline that comes back as long as it was left (Back, a live refresh): its entries in one read of 300, and in six
+/// reads of 50 one after the other as the pages asked before. Both give the same rows.
+///
+/// `cargo test --release -p sentry-mate measure_a_long_timeline -- --ignored --nocapture`; `PERF_DATA=DIR` as above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement by hand: cargo test --release -p sentry-mate measure_a_long_timeline -- --ignored --nocapture"]
+async fn measure_a_long_timeline() {
+    const ROUNDS: usize = 9;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::env::var_os("PERF_DATA").map_or_else(|| tmp.path().to_path_buf(), PathBuf::from);
+    let (data, keys) = (base.join("data"), base.join("keys"));
+    let fresh = !data.exists();
+    let end = end_ms();
+    if fresh {
+        let history = history::Options {
+            days: 120,
+            end_ms: end,
+            seed: 3,
+            drives: 450,
+            charges: 170,
+            drive_step_s: 2,
+            teslafi_days: 30,
+            api_days: 10,
+            tesla_days: 0,
+            tesla_sentry: false,
+        };
+        make(&data, &keys, &Size { smo_days: 4, history }).await;
+    }
+    let mut s = start(&data, &keys, fresh).await;
+    let car = settled_car(&mut s.c).await;
+    let path = fill("/api/v1/cars/{c}/timeline?from_ms={y}&to_ms={to}", &car, end);
+    let (mut one, mut six) = (Vec::new(), Vec::new());
+    // (a round more, first: it warms what the server keeps)
+    for round in 0..=ROUNDS {
+        let t = Instant::now();
+        let r = s.c.get(&format!("{path}&limit=300")).await;
+        let one_ms = t.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let whole = r.json()["items"].as_array().unwrap().clone();
+        assert_eq!(whole.len(), 300, "the made-up history has more than 300 entries");
+
+        let (mut rows, mut after) = (Vec::new(), String::new());
+        let t = Instant::now();
+        for _ in 0..6 {
+            let r = s.c.get(&format!("{path}&limit=50{after}")).await;
+            assert_eq!(r.status, 200, "{}", r.text());
+            let page = r.json();
+            rows.extend(page["items"].as_array().unwrap().iter().cloned());
+            after = format!("&after={}", page["next"].as_str().unwrap_or_default());
+        }
+        let six_ms = t.elapsed().as_secs_f64() * 1000.0;
+        // (a row still going is as long as the time it is asked at: that alone may differ)
+        let still = |rows: &mut Vec<serde_json::Value>| {
+            for r in rows.iter_mut().filter(|r| r["end_ms"].is_null()) {
+                r["duration_ms"] = serde_json::Value::Null;
+                r["parked_ms"] = serde_json::Value::Null;
+            }
+        };
+        let mut whole = whole;
+        still(&mut rows);
+        still(&mut whole);
+        assert_eq!(rows.len(), whole.len(), "as many entries either way");
+        for (i, (x, y)) in rows.iter().zip(&whole).enumerate() {
+            assert_eq!(x, y, "entry {i} is the same either way");
+        }
+        if round > 0 {
+            one.push(one_ms);
+            six.push(six_ms);
+        }
+    }
+    for v in [&mut one, &mut six] {
+        v.sort_by(f64::total_cmp);
+    }
+    println!(
+        "perf: 300 entries of the Timeline: {:.1} ms in one read, {:.1} ms in six of 50 (the median of {ROUNDS})",
+        one[ROUNDS / 2],
+        six[ROUNDS / 2]
+    );
+    s.task.abort();
+    let _ = s.task.await;
 }

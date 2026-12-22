@@ -9,11 +9,14 @@
 //! are worked out for the cars most recently active before the logs waiting are decoded, without decoding a log for
 //! them ([`statistics_first`]).
 //!
+//! After an update, the parts an earlier version kept that have to be made again are made again here, once
+//! ([`make_again`]): a page is given those until then.
+//!
 //! One pass at a time; a car asked for meanwhile waits for the next pass. A failure only means a page makes the part
 //! itself.
 
 use crate::query::pack_logs::{light, panic_words};
-use crate::query::{Period, QResult, battery, reports, series};
+use crate::query::{Period, QResult, battery, charges, dayparts, reports, series};
 use crate::{Engine, lock, now_ms};
 use model::CarId;
 use std::collections::BTreeSet;
@@ -183,6 +186,21 @@ fn every_car(e: &Engine) -> Vec<CarId> {
     out
 }
 
+/// Makes the parts an earlier version kept again where they have to be, however old their days ([`warm_car`]'s answers
+/// go back a year): once a car, noted when all are done; cut off or failed, the next pass goes on with those left.
+fn make_again(e: &Engine, car: CarId) -> QResult<()> {
+    if dayparts::made_again(e, car) {
+        return Ok(());
+    }
+    // (both, whichever fails)
+    let (hours, fills) = (series::make_hours_again(e, car), charges::make_fills_again(e, car));
+    let (hours, fills) = (hours?, fills?);
+    if hours || fills {
+        dayparts::note_made_again(e, car);
+    }
+    Ok(())
+}
+
 /// The answers whose day parts the pages read most: over the last year (and the series over the whole history).
 fn warm_car(e: &Engine, car: CarId) -> QResult<()> {
     #[cfg(test)]
@@ -199,6 +217,7 @@ fn warm_car(e: &Engine, car: CarId) -> QResult<()> {
     let go = || !e.is_stopping();
     // (first; should it fail, the others are still worked out)
     let rows = if go() { statistics(e, car) } else { Ok(()) };
+    let again = if go() { make_again(e, car) } else { Ok(()) };
     if go() {
         series::series(e, car, &q, now)?;
     }
@@ -213,7 +232,7 @@ fn warm_car(e: &Engine, car: CarId) -> QResult<()> {
     if go() {
         battery::temperatures(e, car, &year, now)?;
     }
-    rows
+    rows.and(again)
 }
 
 #[cfg(test)]
@@ -459,6 +478,17 @@ mod tests {
             pass.join().unwrap();
         });
         assert!(series_kept(&e, cars[0]) > 0);
+    }
+
+    /// A pass over a car with parts kept makes those of an earlier version again, and notes it.
+    #[test]
+    fn a_pass_notes_that_the_parts_of_an_earlier_version_were_made_again() {
+        let (_dir, e, cars) = engine_with_days(1, 3, 30);
+        let _ = warm_car(&e, cars[0]);
+        assert!(!dayparts::made_again(&e, cars[0]), "none was kept before it");
+        assert!(series_kept(&e, cars[0]) > 0);
+        let _ = warm_car(&e, cars[0]);
+        assert!(dayparts::made_again(&e, cars[0]));
     }
 
     /// A panic while a car's long periods are worked out: the pass goes on with the other cars, ends, and a later

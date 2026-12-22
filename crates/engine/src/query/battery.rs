@@ -717,8 +717,15 @@ fn raw_slots(e: &Engine, car: CarId, a: u64, b: u64, cut: Option<u64>) -> QResul
         .filter(|&&d| d >= a && d.saturating_add(DAY) <= b && cut.is_none_or(|c| c <= d || c >= d + DAY))
         .map(|&d| (d, stamps.of_days(d.saturating_sub(DAY), d, key)))
         .collect();
-    let kept =
-        super::dayparts::parts(e, car, "raw-slots", &whole, || Ok(()), |_, d| raw_slots_of(e, car, d, d, d + DAY))?;
+    let kept = super::dayparts::parts(
+        e,
+        car,
+        "raw-slots",
+        super::dayparts::Keep::Stored,
+        &whole,
+        || Ok(()),
+        |_, d| raw_slots_of(e, car, d, d, d + DAY),
+    )?;
     let mut kept = kept.into_iter().zip(whole.iter().map(|x| x.0)).peekable();
     let mut out = Vec::new();
     for day in days {
@@ -2612,6 +2619,7 @@ fn temp_quantiles(e: &Engine, car: CarId, edges: &[u64], lo: u64, end: u64) -> Q
         e,
         car,
         "temp-quantiles",
+        super::dayparts::Keep::Stored,
         &whole,
         || Ok(()),
         |_, t| temp_quantiles_of(e, car, t, next(t)),

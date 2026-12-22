@@ -204,6 +204,14 @@ const FAST_PROBE_TIMEOUT_MS = 5000;
 const BACKOFF_MAX_MS = 60000;
 /** A Retry-After on /me is waited out in full; this only keeps a wild value from overflowing the timer. */
 const RETRY_AFTER_MAX_MS = 60 * 60 * 1000;
+// a tab hidden this long lets go of the live stream (`paused`) until it is looked at again
+const PAUSE_MS = 120000;
+// after an outage what was missed is read again this long after the stream is back, plus up to MISSED_SPREAD_MS at
+// random, so many open pages do not all read from a server that is just starting
+const MISSED_WAIT_MS = 2000;
+const MISSED_SPREAD_MS = 3000;
+// every kind of a car's rows (docs/ui-api.md, "Events")
+const ROW_KINDS = ['drives', 'charges', 'states', 'visits', 'updates'];
 
 /** The reads that decode stored logs (they take turns on the server). The battery and efficiency reads use the
  * days' pack values the server works out ahead: they do not take turns (docs/ui-api.md). */
@@ -858,7 +866,8 @@ export function createClient(options = {}) {
    * Page-at-a-time loading for a table with a "Show more" button:
    *   const p = api.pager(apiPath`cars/${car}/charges`, { from_ms }, { limit: 50 });
    *   await p.more(); p.items; p.done; p.last (the last page, with its summary or totals)
-   * more() while a page is loading returns the same promise. reset(params) starts again.
+   * opts.first: the limit of the first page alone (a list that comes back as long as it was left); the pages after it have
+   * opts.limit. more() while a page is loading returns the same promise. reset(params) starts again.
    */
   function pager(path, params = {}, opts = {}) {
     let q = { ...params }, after = null, done = false, busy = null, gen = 0, last = null;
@@ -872,7 +881,7 @@ export function createClient(options = {}) {
         if (done) return Promise.resolve([]);
         if (busy) return busy;
         const g = gen;
-        busy = page(path, q, { ...opts, after: after ?? undefined, limit: opts.limit })
+        busy = page(path, q, { ...opts, after: after ?? undefined, limit: after == null ? opts.first ?? opts.limit : opts.limit })
           .then((pg) => {
             if (g !== gen) return [];
             last = pg;
@@ -911,10 +920,20 @@ export function createClient(options = {}) {
   // once, unless the server asked for that wait. The server sends a `ping` event with every
   // keep-alive (every 15 s, crates/web/src/events.rs KEEP_ALIVE): a stream silent for WATCHDOG_MS is taken for
   // a half-dead socket (a frozen host, a dropped NAT entry) and opened again.
+  // A tab nobody looks at for PAUSE_MS (hidden, or opened in the background and never shown) closes its stream and
+  // asks for nothing: its state is 'paused' until it comes into view. A `rows` event is sent once, so those of the
+  // time without a stream are lost: once the next one is open and has sent its cars' Nows (`nows`), every car heard
+  // of gets one made-up `rows` event over all its kinds and all time, and each page reads what it shows again.
   const hub = {
     subs: new Set(), es: null, timer: null, failures: 0, state: 'closed', retryInMs: null,
     outageAt: null, backoff: 0, slow: false, notBefore: 0, lastByteAt: 0, watchdog: null,
+    pauseT: null,       // the timer of a hidden tab's pause
+    cars: new Set(),    // every car heard in a `now` since the page started
+    here: new Set(),    // and those heard on this very stream
+    missed: null,       // rows may have been missed: 'now' (tell as the stream is back) or 'later' (spread, an outage)
+    missedT: null,
   };
+  const hidden = () => docTarget?.visibilityState === 'hidden';
   function setEventState(state, retryInMs = null) {
     hub.state = state;
     hub.retryInMs = retryInMs;
@@ -932,9 +951,26 @@ export function createClient(options = {}) {
       for (const e of mem.values()) e.warmAt = 0;
       for (const e of inflight.values()) e.warm = false;
     }
+    if (t === 'now' && data?.car) { hub.cars.add(data.car); hub.here.add(data.car); }
+    if (t === 'fleet' && data?.change === 'removed') { hub.cars.delete(data.car); hub.here.delete(data.car); }
     for (const s of [...hub.subs]) {
       if (s.types && !s.types.includes(t)) continue;
       try { s.onEvent(msg); } catch (e) { console.error(e); }
+    }
+    if (t === 'nows') {
+      // (every car's Now was in it: a car not among them is not this account's any more)
+      if (data?.complete === true) hub.cars = new Set(hub.here);
+      if (hub.missed === 'now') tellMissed();
+      else if (hub.missed && !hub.missedT) hub.missedT = setT(tellMissed, Math.round(MISSED_WAIT_MS + random() * MISSED_SPREAD_MS));
+    }
+  }
+  function forgetMissedTimer() { if (hub.missedT) { clearT(hub.missedT); hub.missedT = null; } }
+  /** The made-up `rows` event of every car, for what the server sent while there was no stream. */
+  function tellMissed() {
+    forgetMissedTimer();
+    hub.missed = null;
+    for (const car of [...hub.cars]) {
+      deliver('rows', { data: JSON.stringify({ car, kinds: ROW_KINDS, from_ms: 0, to_ms: Number.MAX_SAFE_INTEGER }) });
     }
   }
   function heard() { hub.lastByteAt = localNow(); }
@@ -952,19 +988,40 @@ export function createClient(options = {}) {
   /** The stream is gone (an error, or the watchdog heard nothing): close it and come back (at once when `now`). */
   function streamLost(now = false) {
     stopWatchdog();
+    forgetMissedTimer();
     if (hub.es) { hub.es.close(); hub.es = null; }
+    hub.missed = 'later';
     if (hub.outageAt == null) hub.outageAt = localNow();
     if (now) connect();
     else scheduleReconnect();
+  }
+  function stopPauseTimer() { if (hub.pauseT) { clearT(hub.pauseT); hub.pauseT = null; } }
+  /** Hidden: pause in PAUSE_MS, unless the tab is looked at before that. */
+  function pauseSoon() {
+    if (hub.pauseT || !hidden() || !hub.subs.size || hub.state === 'paused') return;
+    hub.pauseT = setT(() => { hub.pauseT = null; if (hidden()) pause(); }, PAUSE_MS);
+  }
+  /** Let go of the stream and of every timer of it until wake(). A wait the server asked for (notBefore) still counts. */
+  function pause() {
+    if (!hub.subs.size || hub.state === 'signed_out' || hub.state === 'unsupported') return;
+    stopPauseTimer();
+    stopWatchdog();
+    forgetMissedTimer();
+    if (hub.timer) { clearT(hub.timer); hub.timer = null; }
+    if (hub.es) { hub.es.close(); hub.es = null; }
+    hub.missed = 'now';
+    setEventState('paused');
   }
   function connect() {
     if (hub.timer) { clearT(hub.timer); hub.timer = null; }
     if (!hub.subs.size) return;
     if (typeof EventSourceImpl !== 'function') { setEventState('unsupported'); return; }
+    pauseSoon(); // (a tab opened in the background never says it is hidden)
     setEventState('connecting');
     let es;
     try { es = new EventSourceImpl(url('events')); } catch { if (hub.outageAt == null) hub.outageAt = localNow(); scheduleReconnect(); return; }
     hub.es = es;
+    hub.here = new Set();
     heard();
     armWatchdog(); // also a connection that never opens
     for (const type of [...EVENT_TYPES, 'message']) es.addEventListener(type, (ev) => { heard(); deliver(type, ev); });
@@ -984,7 +1041,7 @@ export function createClient(options = {}) {
     });
   }
   function scheduleReconnect() {
-    if (!hub.subs.size || hub.timer) return;
+    if (!hub.subs.size || hub.timer || hub.state === 'paused') return;
     let delay;
     const young = hub.outageAt != null && localNow() - hub.outageAt < OUTAGE_FAST_MS;
     if (young && !hub.slow) {
@@ -1002,7 +1059,7 @@ export function createClient(options = {}) {
   }
   /** Ask /me whether the server is back (an EventSource cannot see a 401 or a 503), then connect. */
   async function attempt() {
-    if (!hub.subs.size || hub.es) return;
+    if (!hub.subs.size || hub.es || hub.state === 'paused') return;
     const young = hub.outageAt != null && localNow() - hub.outageAt < OUTAGE_FAST_MS;
     const meta = {};
     try {
@@ -1012,7 +1069,7 @@ export function createClient(options = {}) {
       // the service worker's kept copy (the network failed under it) is no answer: the server is still away
       if (meta.staleMs != null) throw new ApiError({ status: 0, code: 'network', method: 'GET', path: 'me' });
     } catch (e) {
-      if (!hub.subs.size || hub.es || hub.timer) return; // stopped, or connected meanwhile
+      if (!hub.subs.size || hub.es || hub.timer || hub.state === 'paused') return; // stopped, paused, or connected meanwhile
       if (e instanceof ApiError && e.status === 401) { setEventState('signed_out'); return; }
       // early in an outage a reverse proxy answers 502 or 504 (or another bare 5xx) for the restarting
       // server at once: that is no answer from the server, so the 1-2 s asks go on. Only a 5xx the server
@@ -1037,7 +1094,7 @@ export function createClient(options = {}) {
       if (e instanceof ApiError && e.status === 0) { scheduleReconnect(); return; } // no answer: still away
       // any other answer means the server is there: connect
     }
-    if (!hub.subs.size || hub.es || hub.state === 'signed_out') return;
+    if (!hub.subs.size || hub.es || hub.state === 'signed_out' || hub.state === 'paused') return;
     hub.failures = 0;
     hub.slow = false;
     hub.notBefore = 0;
@@ -1046,15 +1103,28 @@ export function createClient(options = {}) {
   /** The browser came online, the tab came into view, or the page was shown again: do not wait for a timer. */
   function wake() {
     if (!hub.subs.size || hub.state === 'signed_out' || hub.state === 'unsupported') return;
+    // (the browser came online, heard by a tab nobody looks at)
+    if (hub.state === 'paused' && hidden()) return;
     if (hub.es) {
       // an open stream that went quiet while the tab slept, or one the back-forward cache closed
-      if (hub.es.readyState === 2 || localNow() - hub.lastByteAt >= WATCHDOG_MS) streamLost(true);
-      return;
+      if (hub.es.readyState !== 2 && localNow() - hub.lastByteAt < WATCHDOG_MS) return;
+      if (hidden()) { streamLost(true); return; }
+      // (looked at again: as after a pause, whose timer slept with the computer)
+      pause();
     }
     // the server answered 429 or 5xx: the wait it asked for (or the backoff after a failure) stands, so many tabs
     // coming back into view do not all ask a busy server at once
-    if (hub.notBefore > localNow()) return;
+    const left = hub.notBefore - localNow();
+    if (left > 0) {
+      if (hub.state === 'paused') { // (its timer went with the pause)
+        setEventState('reconnecting', left);
+        hub.timer = setT(() => { hub.timer = null; return attempt(); }, left);
+      }
+      return;
+    }
     if (hub.timer) { clearT(hub.timer); hub.timer = null; }
+    // (what went wrong before the pause says nothing of the server now)
+    if (hub.state === 'paused') { hub.outageAt = null; hub.backoff = 0; }
     hub.failures = 0;
     hub.slow = false;
     connect();
@@ -1064,11 +1134,20 @@ export function createClient(options = {}) {
     winTarget.addEventListener('pageshow', wake);
   }
   if (typeof docTarget?.addEventListener === 'function') {
-    docTarget.addEventListener('visibilitychange', () => { if (docTarget.visibilityState !== 'hidden') wake(); });
+    docTarget.addEventListener('visibilitychange', () => { if (hidden()) pauseSoon(); else { stopPauseTimer(); wake(); } });
+  }
+  /** Nothing of the last stream is owed to the next one (nobody listened, or another account signs in). */
+  function forgetCars() {
+    forgetMissedTimer();
+    hub.missed = null;
+    hub.cars.clear();
+    hub.here.clear();
   }
   function closeHub() {
     if (hub.timer) { clearT(hub.timer); hub.timer = null; }
+    stopPauseTimer();
     stopWatchdog();
+    forgetCars();
     if (hub.es) { hub.es.close(); hub.es = null; }
     hub.failures = 0; hub.backoff = 0; hub.slow = false; hub.notBefore = 0; hub.outageAt = null;
     setEventState('closed');
@@ -1077,14 +1156,16 @@ export function createClient(options = {}) {
   /**
    * Follow /api/v1/events. onEvent({ type, data, id }) for every event (or only opts.types). One connection
    * is shared by every caller and closed when the last one stops. opts: types, signal, onStatus(info) with
-   * info.state 'connecting' | 'open' | 'reconnecting' (info.retryInMs) | 'signed_out' | 'closed'.
+   * info.state 'connecting' | 'open' | 'reconnecting' (info.retryInMs) | 'paused' (a tab nobody looks at) |
+   * 'signed_out' | 'closed'. A stream that comes back after a pause or an outage brings one `rows` event per car over
+   * all its kinds and all time, for the ones missed.
    * Returns stop(). After a sign-in, call reconnectEvents().
    */
   function events(onEvent, opts = {}) {
     const sub = { onEvent, types: opts.types ? [...opts.types] : null, onStatus: opts.onStatus || null };
     if (opts.signal?.aborted) return () => {};
     hub.subs.add(sub);
-    if (!hub.es && !hub.timer && hub.state !== 'signed_out') connect();
+    if (!hub.es && !hub.timer && hub.state !== 'signed_out' && hub.state !== 'paused') connect();
     else sub.onStatus?.({ state: hub.state, retryInMs: hub.retryInMs, failures: hub.failures });
     let stopped = false;
     const stop = () => {
@@ -1101,6 +1182,7 @@ export function createClient(options = {}) {
   function reconnectEvents() {
     if (hub.timer) { clearT(hub.timer); hub.timer = null; }
     stopWatchdog();
+    forgetCars();
     if (hub.es) { hub.es.close(); hub.es = null; }
     hub.failures = 0; hub.backoff = 0; hub.slow = false; hub.notBefore = 0;
     hub.state = 'closed';

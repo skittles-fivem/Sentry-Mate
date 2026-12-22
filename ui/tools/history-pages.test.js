@@ -2,7 +2,8 @@
 // long list, a long period and an answer that fails.
 // - the activity CSV of Timeline and Trip has every drive of a long period with its own times, not the strip's answer;
 // - Timeline leaves a page alone when rows changed outside its period, and keeps the entries loaded when they changed
-//   inside it; a failed "Show older entries" keeps the list and asks for the same page again;
+//   inside it, in one read, also when Back was drawn from answers that turn out changed; a failed "Show older entries"
+//   keeps the list and asks for the same page again;
 // - Trip offers every saved trip; Travel blames the number of drives only when that is the reason.
 // Run: node --test ui/tools/history-pages.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -127,14 +128,14 @@ function ownStream() {
   };
 }
 
-/** Timeline over ROWS; calls: every page asked for by its offset; fail: how many next answers are a 503. */
+/** Timeline over ROWS; calls: every page asked for by its offset, limits: and by its size; fail: how many next answers are a 503. */
 async function openList(page) {
-  const asked = { calls: [], fail: 0 };
+  const asked = { calls: [], limits: [], fail: 0 };
   await page.addInitScript(ownStream);
   await page.route(/\/api\/v1\/cars\/c1\/timeline\?/, async (route) => {
     const q = new URL(route.request().url()).searchParams;
     const at = Number((q.get('after') || 'p0').slice(1)), n = Number(q.get('limit'));
-    asked.calls.push(at);
+    asked.calls.push(at); asked.limits.push(n);
     if (asked.fail > 0) { asked.fail--; await route.fulfill({ status: 503, json: { error: { code: 'busy', message: 'Busy.' } } }); return; }
     await route.fulfill({ json: { car: 'c1', time_zone: 'America/Los_Angeles', items: ROWS.slice(at, at + n), next: at + n < ROWS.length ? `p${at + n}` : null } });
   });
@@ -159,14 +160,41 @@ test('Timeline: live rows outside the period change nothing, rows inside it keep
   assert.equal(await rows(TO - 2 * DAY, TO - DAY), true, 'a change inside the period builds the page again');
   await page.waitForFunction(() => !window.__old.isConnected, null, { timeout: 30000 });
   assert.equal(await entries(page), 150, 'with every entry that was loaded');
-  assert.deepEqual(asked.calls.slice(3), [0, 50, 100]);
+  assert.deepEqual([asked.calls.slice(3), asked.limits.slice(3)], [[0], [150]], 'in one read');
   await older(page).click();
   await entriesAre(page, 200);
+  assert.equal(asked.limits.at(-1), 50, 'the next press asks for one page');
 
   // another visit starts at the newest entries again
   await page.reload();
   await ready(page, 'timeline');
   assert.equal(await entries(page), 50);
+}));
+
+test('Timeline: Back on answers that turn out changed keeps the entries loaded, also once it is built again', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
+  const asked = await openList(page);
+  for (const n of [100, 150]) { await older(page).click(); await entriesAre(page, n); }
+  await page.evaluate(() => { const a = document.createElement('a'); a.href = '/help'; document.querySelector('main').append(a); a.click(); });
+  await ready(page, 'help');
+  // the states come once the page is drawn from the ones kept, and are others: it is built again
+  let letGo;
+  const gate = new Promise((r) => { letGo = r; });
+  await page.route((u) => u.pathname === '/api/v1/cars/c1/states', async (route) => {
+    const { 'if-none-match': _, ...headers } = route.request().headers(); // (whole, never a 304)
+    const res = await route.fetch({ headers });
+    const body = await res.json();
+    body.share_pct = { ...body.share_pct, asleep: 12.5 };
+    await gate;
+    await route.fulfill({ json: body }).catch(() => {}); // (the page may have left it)
+  });
+  await page.goBack();
+  await ready(page, 'timeline');
+  assert.equal(await entries(page), 150, 'as many as before');
+  await page.evaluate(() => { window.__old = document.querySelector('.tl-list'); });
+  letGo();
+  await page.waitForFunction(() => !window.__old.isConnected, null, { timeout: 30000 });
+  assert.equal(await entries(page), 150, 'and after it was built again');
+  assert.deepEqual([asked.calls.slice(3), asked.limits.slice(3)], [[0, 0], [150, 150]]);
 }));
 
 test('Timeline: a failed "Show older entries" keeps the list, and the next press goes on where it stopped', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {

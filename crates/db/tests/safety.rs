@@ -171,6 +171,128 @@ fn a_crash_while_folding_keeps_everything() {
     assert_eq!(t.db.read_points::<Sample>(car, Source::Live, 0, u64::MAX).unwrap(), pts);
 }
 
+/// A day with a snapshot and a journal after it, read once (so it is kept unpacked), then written whole with `new`,
+/// which stops once the new snapshot is in place and the old journal not yet removed. Returns the series' folder.
+fn stopped_before_the_journal_went(t: &TestDb, car: model::CarId, new: &[Sample]) -> std::path::PathBuf {
+    let old = samples(DAY0 + 1000, 180);
+    t.db.write_points(car, Source::Live, DAY0, DAY0 + DAY_MS, &old[..120]).unwrap();
+    let w = &old[120..];
+    t.db.write_points(car, Source::Live, w[0].t_ms, w[0].t_ms + 60_000, w).unwrap();
+    for _ in 0..2 {
+        assert_eq!(t.db.read_points::<Sample>(car, Source::Live, 0, u64::MAX).unwrap(), old);
+    }
+    t.db.crash_at(Some(Crash::BeforeJournalRemoved));
+    let r = t.db.write_points(car, Source::Live, DAY0, DAY0 + DAY_MS, new);
+    assert!(matches!(r, Err(Error::Crashed(Crash::BeforeJournalRemoved))), "{r:?}");
+    let dir = t.data.join("db/cars").join(car.to_string()).join("seg/samples.can");
+    assert!(dir.join("2026-11-16.snap").exists() && dir.join("2026-11-16.log").exists());
+    dir
+}
+
+#[test]
+fn a_whole_day_written_until_its_old_journal_was_to_go_reads_as_the_new_day() {
+    // (the new day, and the day emptied)
+    for new in [samples(DAY0 + 500, 50), Vec::new()] {
+        for reopened in [false, true] {
+            let mut t = test_db(quiet());
+            let car = t.db.create_car(new_car("Model Y", &[])).unwrap().id;
+            let log = stopped_before_the_journal_went(&t, car, &new).join("2026-11-16.log");
+            if reopened {
+                t.reopen(quiet());
+            }
+            // a reader of another process's files reads the new day and leaves the old journal to the owner
+            let reader = db::Reader::new(&t.data, t.vault.clone());
+            assert_eq!(reader.points::<Sample>(car, Source::Live.into(), 0, u64::MAX).unwrap(), new);
+            assert!(log.exists());
+            // so does the db itself, whatever it kept of the day before, and the old journal goes
+            assert_eq!(t.db.read_points::<Sample>(car, Source::Live, 0, u64::MAX).unwrap(), new);
+            assert!(!log.exists(), "the stale journal is recognised and removed");
+            let soc = t.db.read_fields::<Sample>(car, Source::Live, 0, u64::MAX, &["soc"]).unwrap();
+            assert_eq!(soc.t_ms.len(), new.len());
+            // a write after it follows the new day
+            let more = samples(DAY0 + DAY_MS / 2, 60);
+            t.db.write_points(car, Source::Live, more[0].t_ms, more[0].t_ms + 60_000, &more).unwrap();
+            t.reopen(quiet());
+            let want: Vec<Sample> = new.iter().chain(&more).cloned().collect();
+            assert_eq!(t.db.read_points::<Sample>(car, Source::Live, 0, u64::MAX).unwrap(), want);
+        }
+    }
+}
+
+#[test]
+fn an_old_journal_with_a_damaged_entry_does_not_keep_the_new_day_from_being_read() {
+    for settled in [false, true] {
+        let t = test_db(quiet());
+        let car = t.db.create_car(new_car("Model Y", &[])).unwrap().id;
+        let new = samples(DAY0 + 500, 50);
+        let log = stopped_before_the_journal_went(&t, car, &new).join("2026-11-16.log");
+        // (its last byte: its header still reads, and says the new snapshot came after it)
+        flip(&log, usize::MAX);
+        let reader = db::Reader::new(&t.data, t.vault.clone());
+        assert_eq!(reader.points::<Sample>(car, Source::Live.into(), 0, u64::MAX).unwrap(), new);
+        assert!(log.exists());
+        if settled {
+            t.db.settle(car, DAY0 + DAY_MS).unwrap();
+            assert!(!log.exists());
+        }
+        assert_eq!(t.db.read_points::<Sample>(car, Source::Live, 0, u64::MAX).unwrap(), new);
+        assert!(!log.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_day_whose_old_journal_can_not_be_removed_still_reads_as_the_new_day() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = test_db(quiet());
+    let car = t.db.create_car(new_car("Model Y", &[])).unwrap().id;
+    let new = samples(DAY0 + 500, 50);
+    let dir = stopped_before_the_journal_went(&t, car, &new);
+    let mode = |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    let probe = dir.join("probe");
+    // (root may write in any folder: then there is nothing to see here)
+    let refuses = std::fs::write(&probe, b"").is_err();
+    // read twice: the second time from what the first one kept
+    let reads: Vec<_> = (0..2).map(|_| t.db.read_points::<Sample>(car, Source::Live, 0, u64::MAX)).collect();
+    let left = dir.join("2026-11-16.log").exists();
+    mode(0o700);
+    for r in reads {
+        assert_eq!(r.unwrap(), new);
+    }
+    assert_eq!(left, refuses);
+}
+
+#[test]
+fn a_day_emptied_has_its_journal_gone_on_the_disk_before_its_snapshot_goes() {
+    use std::sync::{Arc, Mutex};
+    use vault::disk::{Op, watch};
+    let t = test_db(quiet());
+    let car = t.db.create_car(new_car("Model Y", &[])).unwrap().id;
+    // a journal with no snapshot: alone after a power cut, it would be the old day again
+    t.db.write_points(car, Source::Live, DAY0, DAY0 + 60_000, &samples(DAY0, 60)).unwrap();
+    let dir = t.data.join("db/cars").join(car.to_string()).join("seg/samples.can");
+    let (snap, log) = (dir.join("2026-11-16.snap"), dir.join("2026-11-16.log"));
+    assert!(log.exists() && !snap.exists());
+    // which of the two files are there each time the folder is synced
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let w = watch(&dir);
+    {
+        let (seen, dir, snap, log) = (seen.clone(), dir.clone(), snap.clone(), log.clone());
+        w.stop_at(move |op| {
+            if *op == Op::SyncDir(dir.clone()) {
+                seen.lock().unwrap().push((snap.exists(), log.exists()));
+            }
+            None
+        });
+    }
+    t.db.write_points::<Sample>(car, Source::Live, DAY0, DAY0 + DAY_MS, &[]).unwrap();
+    w.end();
+    assert_eq!(*seen.lock().unwrap(), [(true, true), (true, false)]);
+    assert!(!snap.exists() && !log.exists());
+    assert!(t.db.read_points::<Sample>(car, Source::Live, 0, u64::MAX).unwrap().is_empty());
+}
+
 #[test]
 fn a_half_written_entry_is_dropped_and_the_rest_kept() {
     let mut t = test_db(quiet());

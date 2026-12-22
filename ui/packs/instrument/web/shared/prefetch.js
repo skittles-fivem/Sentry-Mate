@@ -150,6 +150,15 @@ export function preloadModules(hrefs) {
 }
 const asked = new Set();
 
+// Where a page's style sheet goes: behind app.css and the page sheets there are, so that at the same specificity the page's
+// rule wins over the shared one. A pack may link app.css at the end of <body> (what is above it is painted without it);
+// where it stands in <head>, at the head's end.
+function addPageSheet(d, l) {
+  const last = [...d.querySelectorAll('link[rel="stylesheet"]')].filter((x) => 'pageCss' in x.dataset || /\/app\.css(?:[?#]|$)/.test(x.href)).pop();
+  if (last && last.parentNode !== d.head) last.after(l);
+  else d.head.append(l);
+}
+
 /**
  * A page's own style sheet (<link data-page-css="id">). Once loaded it stays in the document: on (media all)
  * while its page is shown, off (media "not all") otherwise, so coming back needs no request and applies at
@@ -158,7 +167,7 @@ const asked = new Set();
  */
 export function pageSheet(id, href, { on = true } = {}) {
   const d = globalThis.document;
-  let l = d.head.querySelector(`link[data-page-css="${id}"]`);
+  let l = d.querySelector(`link[data-page-css="${id}"]`);
   if (!l) {
     l = d.createElement('link');
     l.rel = 'stylesheet';
@@ -169,7 +178,7 @@ export function pageSheet(id, href, { on = true } = {}) {
     // (one that failed does not stay: the page asks for it again when it is opened)
     l.addEventListener('error', () => { done(); l.remove(); }, { once: true });
     l.href = href;
-    d.head.append(l);
+    addPageSheet(d, l);
   } else if (on) l.media = 'all';
   if (!on || 'loaded' in l.dataset) return Promise.resolve();
   return new Promise((resolve) => {
@@ -179,7 +188,7 @@ export function pageSheet(id, href, { on = true } = {}) {
 }
 /** Every page style sheet off but keep's (null: all off). */
 export function pageSheetsOff(keep = null) {
-  for (const l of globalThis.document.head.querySelectorAll('link[data-page-css]')) if (l.dataset.pageCss !== keep) l.media = 'not all';
+  for (const l of globalThis.document.querySelectorAll('link[data-page-css]')) if (l.dataset.pageCss !== keep) l.media = 'not all';
 }
 
 /**
@@ -204,7 +213,7 @@ export function prefetchApi(api, more = null) {
       async* [Symbol.asyncIterator]() { const pg = await first(); for (const x of (pg && pg.items) || []) yield x; },
     };
   };
-  const pager = (path, params = {}, opts = {}) => ({ more: () => page(path, params, { ...opts, after: undefined, limit: opts.limit }) });
+  const pager = (path, params = {}, opts = {}) => ({ more: () => page(path, params, { ...opts, after: undefined, limit: opts.first ?? opts.limit }) });
   return {
     get: warm, page, list, pager,
     prefetch: api.prefetch, url: api.url, csvUrl: api.csvUrl, now: api.now,

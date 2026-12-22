@@ -693,6 +693,134 @@ test('live events: a stream silent for more than twice the keep-alive is opened 
   assert.equal(api.eventsState().state, 'connecting');
 });
 
+/* a tab nobody looks at, and the rows a time without a stream missed */
+
+const hide = (doc, on) => { doc.visibilityState = on ? 'hidden' : 'visible'; doc.dispatchEvent(new Event('visibilitychange')); };
+/** Keeps the newest stream talking for ms (a ping every 15 s). */
+async function talk(t, ms) { for (let left = ms; left > 0; left -= 15_000) { await t.advance(Math.min(left, 15_000)); lastEs().fire('ping'); } }
+const ALL_ROWS = (car) => ({ car, kinds: ['drives', 'charges', 'states', 'visits', 'updates'], from_ms: 0, to_ms: Number.MAX_SAFE_INTEGER });
+
+test('live events: a tab hidden for 2 minutes lets go of the stream, and looked at again it connects once and hears of the rows it missed', async () => {
+  const { api, t, server, win, doc } = outageClient();
+  const rows = [], states = [], late = [];
+  api.events((m) => rows.push(m.data), { types: ['rows'], onStatus: (s) => states.push(s.state) });
+  const first = lastEs();
+  first.fire('open');
+  first.fire('now', { car: 'c1', now: {} });
+  first.fire('now', { car: 'c2', now: {} });
+  first.fire('now', { car: 'c1', now: {} });
+  first.fire('nows', { complete: false });
+  await talk(t, 10_000);
+  assert.deepEqual(rows, [], 'nothing was missed before the first stream');
+  // hidden for a minute: the stream stays
+  hide(doc, true);
+  await talk(t, 60_000);
+  assert.equal(first.closed, false);
+  hide(doc, false);
+  await talk(t, 150_000);
+  assert.equal(first.closed, false, 'looked at again before the 2 minutes were over');
+  assert.equal(FakeEventSource.all.length, 1);
+  // for two: it goes, with every timer of it
+  hide(doc, true);
+  await talk(t, 119_000);
+  assert.equal(first.closed, false);
+  await t.advance(1000);
+  assert.ok(first.closed);
+  assert.equal(states.at(-1), 'paused');
+  assert.deepEqual(t.pending(), [], 'nothing is left waiting');
+  // nothing opens it: not a caller that joins, not the browser coming online
+  api.events(() => {}, { onStatus: (s) => late.push(s.state) });
+  win.dispatchEvent(new Event('online'));
+  await t.advance(60 * 60_000);
+  assert.equal(FakeEventSource.all.length, 1);
+  assert.deepEqual(server.asked, []);
+  assert.deepEqual(late, ['paused']);
+  // looked at: one connection, and one `rows` per car once the new stream's `nows` came
+  hide(doc, false);
+  assert.equal(FakeEventSource.all.length, 2);
+  const second = lastEs();
+  second.fire('open');
+  second.fire('now', { car: 'c1', now: {} });
+  assert.deepEqual(rows, [], 'not before `nows`');
+  second.fire('nows', { complete: false });
+  assert.deepEqual(rows, [ALL_ROWS('c1'), ALL_ROWS('c2')]);
+  second.fire('nows', { complete: false });
+  await talk(t, 60_000);
+  assert.equal(rows.length, 2, 'told once');
+  assert.equal(FakeEventSource.all.length, 2);
+});
+
+test('live events: a tab opened in the background and never looked at lets go of the stream too', async () => {
+  const { api, t, doc } = outageClient();
+  doc.visibilityState = 'hidden'; // (no visibilitychange ever says so)
+  api.events(() => {});
+  lastEs().fire('open');
+  await talk(t, 119_000);
+  assert.equal(api.eventsState().state, 'open');
+  await t.advance(1000);
+  assert.equal(api.eventsState().state, 'paused');
+  assert.ok(lastEs().closed);
+  hide(doc, false);
+  assert.equal(FakeEventSource.all.length, 2);
+});
+
+test('live events: a wait the server asked for still counts after a pause', async () => {
+  const { api, t, server, doc } = outageClient({ meStatus: () => 429, meHeaders: () => ({ 'Retry-After': '600' }) });
+  api.events(() => {});
+  lastEs().fire('open');
+  lastEs().fire('error');
+  await t.advance(2000); // 429: not before 10 minutes from now
+  assert.equal(server.asked.length, 1);
+  hide(doc, true);
+  await t.advance(120_000);
+  assert.equal(api.eventsState().state, 'paused');
+  hide(doc, false);
+  assert.equal(FakeEventSource.all.length, 1, 'not at once');
+  assert.deepEqual({ ...api.eventsState(), failures: 0 }, { state: 'reconnecting', retryInMs: 480_000, failures: 0 });
+  await t.advance(479_000);
+  assert.equal(server.asked.length, 1);
+  await t.advance(1000);
+  assert.equal(server.asked.length, 2, 'asked once the wait is over');
+});
+
+test('live events: after a server restart the missed rows are told 2 to 5 s after the stream is back', async () => {
+  for (const [r, wait] of [[0, 2000], [1, 5000]]) {
+    const { api, t } = outageClient({ random: () => r });
+    const rows = [];
+    api.events((m) => rows.push(m.data.car), { types: ['rows'] });
+    for (const car of ['c1', 'c2']) lastEs().fire('now', { car, now: {} });
+    lastEs().fire('open');
+    lastEs().fire('fleet', { car: 'c2', change: 'removed' });
+    lastEs().fire('error');
+    await t.advance(2000);
+    lastEs().fire('open');
+    lastEs().fire('nows', { complete: false });
+    await t.advance(wait - 1);
+    assert.deepEqual(rows, []);
+    await t.advance(1);
+    assert.deepEqual(rows, ['c1'], 'a car taken away meanwhile is not told of');
+  }
+});
+
+test('live events: a complete `nows` says which cars there are, and a stream found dead on return is a pause', async () => {
+  const { api, t, doc } = outageClient();
+  const rows = [], states = [];
+  api.events((m) => rows.push(m.data.car), { types: ['rows'], onStatus: (s) => states.push(s.state) });
+  lastEs().fire('open');
+  for (const car of ['c1', 'c2']) lastEs().fire('now', { car, now: {} });
+  lastEs().fire('nows', { complete: true });
+  // the computer slept: no timer of the page ran, and the stream is long gone
+  lastEs().readyState = 2;
+  hide(doc, false);
+  assert.equal(FakeEventSource.all.length, 2);
+  assert.deepEqual(states.slice(-2), ['paused', 'connecting']);
+  lastEs().fire('open');
+  lastEs().fire('now', { car: 'c2', now: {} });
+  lastEs().fire('nows', { complete: true });
+  assert.deepEqual(rows, ['c2'], 'at once, and only the cars this account still sees');
+  assert.deepEqual(t.pending(), [35_000], 'only the watch for a silent stream');
+});
+
 test('reads that decode stored logs go at most two at a time; others are not held up; a cancelled wait leaves', async () => {
   const open = [];
   const f = fakeFetch((url, init) => {

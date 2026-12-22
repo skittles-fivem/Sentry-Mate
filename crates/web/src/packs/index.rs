@@ -91,6 +91,29 @@ pub fn rewrite(
     out
 }
 
+/// `html` with `/first.css` linked right before the page's link of `/app.css`, for an uploaded pack whose own page is
+/// laid over the built-in `app.css`: a page made before that sheet was parted in two links `app.css` alone, and the
+/// fonts stand in `first.css`. A page that names `first.css` itself, or links no `/app.css`, stays as it is.
+pub fn link_first_css(html: &str) -> String {
+    if html.contains("first.css") {
+        return html.to_string();
+    }
+    let mut at = 0;
+    while let Some(i) = html[at..].find('<') {
+        let start = at + i;
+        let rest = &html[start..];
+        let end = if rest.starts_with("<!--") { rest.find("-->") } else { rest.find('>') };
+        let Some(end) = end else { break };
+        let tag = &rest[..end + 1];
+        let app = ["\"/app.css", "'/app.css"].iter().any(|a| tag.contains(a));
+        if app && opens(tag, b"link") && tag.contains("stylesheet") {
+            return format!("{}<link rel=\"stylesheet\" href=\"/first.css\">{rest}", &html[..start]);
+        }
+        at = start + end + 1;
+    }
+    html.to_string()
+}
+
 /// What each page of `pages` needs beside its module and the modules the first page loads (`first`): the chunks by
 /// their hash, then each page's id with the places of its chunks in that list (`AAA BBB;car 0 1;drives 0`). A page
 /// that needs none is left out; empty when none needs any.
@@ -386,6 +409,20 @@ mod tests {
         assert!(out.contains(r#"data-src="/app.css""#), "only src and href");
         assert!(out.contains(r#"<!-- <script src="/boot.js"> -->"#), "comments stay");
         assert_eq!(run(&out), out, "rewriting twice changes nothing more");
+    }
+
+    #[test]
+    fn a_page_that_links_app_css_alone_gets_first_css_before_it() {
+        let first = r#"<link rel="stylesheet" href="/first.css">"#;
+        let app = r#"<link rel="stylesheet" href="/app.css">"#;
+        let old = format!("<head><!-- {app} --><link rel=\"icon\" href=\"/x.svg\">{app}</head>");
+        let new = format!("<head><!-- {app} --><link rel=\"icon\" href=\"/x.svg\">{first}{app}</head>");
+        assert_eq!(link_first_css(&old), new);
+        assert_eq!(link_first_css(&new), new, "once");
+        let mine = r#"<link rel="stylesheet" href="/mine.css">"#;
+        for other in ["<head><title>x</title></head>", "no tag", "a < b", mine] {
+            assert_eq!(link_first_css(other), other);
+        }
     }
 
     #[test]

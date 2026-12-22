@@ -148,10 +148,19 @@ impl<S: Logged> LoggedFile<S> {
         };
         let mut lf = LoggedFile { state, files, generation, journal: None, snap_bytes, snap_plain, snap_level };
         let log_label = ctx.label(&lf.files.log);
-        let found = if to_commit {
-            Journal::open(ctx, &lf.files.log)?.map(|o| (o.generation, o.entries, Some(o.journal)))
+        let read = if to_commit {
+            Journal::open(ctx, &lf.files.log).map(|o| o.map(|o| (o.generation, o.entries, Some(o.journal))))
         } else {
-            Journal::read_only(ctx, &lf.files.log, false)?.map(|r| (r.generation, r.entries, None))
+            Journal::read_only(ctx, &lf.files.log, false).map(|r| r.map(|r| (r.generation, r.entries, None)))
+        };
+        let found = match read {
+            // (an entry of it doesn't read, but its header may say that the snapshot came after it: then nothing of it
+            // is needed, and its damage is not the state's)
+            Err(e) if e.is_damage() => match Journal::read_only(ctx, &lf.files.log, true) {
+                Ok(Some(old)) if old.generation < lf.generation => Some((old.generation, Vec::new(), None)),
+                _ => return Err(e),
+            },
+            r => r?,
         };
         if let Some((generation, entries, journal)) = found {
             if generation < lf.generation {
@@ -159,7 +168,12 @@ impl<S: Logged> LoggedFile<S> {
                 // reader leaves it to the owner)
                 drop(journal);
                 if tidy {
-                    remove_if_exists(&lf.files.log)?;
+                    let removed = remove_if_exists(&lf.files.log);
+                    // (one that only reads has all it needs in the snapshot: a disk that refuses the removal is the
+                    // next write's error, not this read's)
+                    if to_commit {
+                        removed?;
+                    }
                 }
             } else if generation > lf.generation {
                 return Err(Error::Damaged {

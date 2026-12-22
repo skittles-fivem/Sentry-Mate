@@ -338,8 +338,9 @@ class ForcedRows(ServerCase):
         rows = [e["data"] for e in events if e["event"] == "rows" and e["data"]["car"] == "c1"]
         self.assertGreaterEqual(len(rows), 3, events)
         self.assertLess(took, 5)  # one a second, not one per piece of history
-        self.assertEqual(rows[0]["kinds"], ["charges", "drives", "states", "updates", "visits"])
-        self.assertLess(rows[0]["from_ms"], rows[0]["to_ms"])
+        # as after a log on the real server: the four kinds, from hours before it
+        self.assertEqual(rows[0]["kinds"], ["drives", "charges", "states", "visits"])
+        self.assertGreater(rows[0]["to_ms"] - rows[0]["from_ms"], 3_600_000)
         self.assertIn("c2", {e["data"]["car"] for e in events if e["event"] == "rows"})
 
 

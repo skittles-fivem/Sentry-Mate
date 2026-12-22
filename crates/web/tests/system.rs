@@ -630,7 +630,10 @@ async fn bounds_streamed_pages_arrival_times_and_local_days() {
     assert_eq!(r.json()["changed"]["start_ms"], json!(start));
     let mut rows = 0;
     while let Ok(ev) = rx.try_recv() {
-        if matches!(ev, engine::Event::Rows { car, .. } if car == k.id) {
+        if let engine::Event::Rows { car, kinds, .. } = ev
+            && car == k.id
+        {
+            assert!(kinds.contains(&"updates"), "never taken for a log's: {kinds:?}");
             rows += 1;
         }
     }

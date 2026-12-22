@@ -1619,7 +1619,8 @@ export async function mount(ctx) {
     const j = S.job;
     tick++;
     if (j && isCan(j) && j.status === 'importing') paintProgress();
-    if (!j || up.active || jobLive.live) return;
+    // (nor in a tab nobody looks at: its stream is let go of, and the job is read as it opens again)
+    if (!j || up.active || jobLive.live || document.hidden) return;
     if (j.status === 'checking' || j.status === 'importing') refreshJob();
     else if (j.status === 'uploading' && tick % 5 === 0) refreshJob(); // perhaps uploading from another tab
   });

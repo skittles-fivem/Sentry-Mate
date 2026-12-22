@@ -22,8 +22,9 @@
 //   values above apply. The theme copy works the same way. core/display.js owns these values
 // after start-up (window.uiRoot is its only link to this file).
 //
-// It also sends the first reads of a browser that was signed in at its last page, before the modules are in, and asks
-// for the first page's own files once the core's are (at the end of this file).
+// It also sends the first reads of a browser that was signed in at its last page, before the modules are in, says what of
+// the bars index.html draws is to be seen, and asks for the first page's own files once the core's are (at the end of this
+// file).
 (function () {
   var root = document.documentElement;
   var KEY = 'sentrymate.interface';
@@ -139,6 +140,9 @@
 // signed in (shared/prefetch.js SIGNED_IN_KEY): a signed-out one asks nothing here. A browser that lost its storage but
 // kept the session's cookie has no note: the server says "signed-in" beside the page it sends to a valid session
 // (Server-Timing). Not when a service worker answered: its kept page still carries the headers of the day it was kept.
+// A browser not known to be signed in likely goes on to the sign-in page: it sees none of what index.html draws in the
+// phone's bars (<html data-frame="empty">, first.css); the bars themselves stay, so nothing moves when it was signed in
+// after all and core/frame.js fills them.
 (function () {
   function signedIn() {
     if (localStorage.getItem('sentrymate.signed-in') === '1') return true;
@@ -151,8 +155,11 @@
     }
     return false;
   }
+  var known = false;
+  try { known = signedIn(); } catch (e) { /* storage blocked: not known */ }
+  if (!known) document.documentElement.setAttribute('data-frame', 'empty');
   try {
-    if (!window.fetch || !window.AbortController || !signedIn()) return;
+    if (!window.fetch || !window.AbortController || !known) return;
     var paths = ['setup', 'me', 'me/preferences', 'notices'];
     var car = /^\/cars\/([^/]+)/.exec(location.pathname);
     if (car) paths.push('cars/' + encodeURIComponent(decodeURIComponent(car[1])), 'maps/config');
@@ -173,9 +180,11 @@
 // in, so they take little of the line from the first paint. The router's own requests then join these.
 // The core is in when each of its preloads (<link rel="modulepreload">) has loaded or failed; the server writes them, and
 // after them the chunks of each page (<meta name="sentry-mate-page-files">, see pageParts in shared/prefetch.js). Not at
-// the style sheet's load: scripts wait for that sheet, so it may be told only once they have run. Where there are no
-// preloads (the dev server, a browser without them) that load is what there is.
+// the load of app.css: scripts wait for that sheet, so it may be told only once they have run. Where there are no
+// preloads (the dev server, a browser without them) that load is what there is (never first.css's, which is in long before).
 // Not when a service worker controls the page: the files are in this browser then.
+// The address also says two things the first paint needs, in every browser: whether its page has a period (the phone's dock
+// is higher then) and whether it is a screen without the frame. The router says both again as it opens the page.
 (function () {
   // the address -> its page, as shared/state.js ROUTES says (ui/tools/boot-files.test.js looks); an id is a *. The pages
   // of a signed-out browser (sign-in, setup) are left to the router
@@ -192,6 +201,10 @@
     'settings/car-control': 'settings-car-control', 'settings/server': 'settings-server', 'settings/import': 'import',
     'cars/*/health': 'health', 'system': 'health', 'help': 'help',
   };
+  // the pages with a period, as core/pages.js has them, and the addresses without the frame (the same test looks)
+  var PERIOD = ['car', 'timeline', 'drives', 'drive', 'trip', 'logbook', 'charges', 'charge', 'battery', 'efficiency', 'statistics',
+    'travel', 'wall-connector-report', 'software', 'health'];
+  var BARE = ['sign-in', 'setup'];
   function pageAt(path) {
     var s = path.split('/').filter(Boolean);
     var car = s[0] === 'cars' ? 1 : s[0] === 'settings' && s[1] === 'cars' ? 2 : 0;
@@ -201,13 +214,17 @@
     var key = s.join('/');
     return Object.prototype.hasOwnProperty.call(PAGES, key) ? PAGES[key] : null;
   }
+  // app.css, by its address (under the server's /_v/<version>/ too)
+  function isApp(l) { return l.rel === 'stylesheet' && /\/app\.css(?:[?#]|$)/.test(l.href); }
   try {
-    var script = document.currentScript, sw = navigator.serviceWorker, id = pageAt(location.pathname);
+    var script = document.currentScript, sw = navigator.serviceWorker, root = document.documentElement, id = pageAt(location.pathname);
+    if (PERIOD.indexOf(id) >= 0) root.setAttribute('data-has-period', '');
+    if (BARE.indexOf(location.pathname.split('/').filter(Boolean).join('/')) >= 0) root.setAttribute('data-screen', 'bare');
     if (!script || !id || (sw && sw.controller)) return;
     var base = script.src.slice(0, script.src.lastIndexOf('/') + 1);
     var can = document.createElement('link').relList;
     var preloads = !!(can && can.supports && can.supports('modulepreload'));
-    var done = [], sheetIn = false;
+    var done = [], sheetIn = false, app = null;
     var stop = function () { document.removeEventListener('load', seen, true); document.removeEventListener('error', seen, true); };
     var link = function (rel, href) {
       var l = document.createElement('link');
@@ -221,7 +238,9 @@
         l.addEventListener('error', function () { l.setAttribute('data-loaded', ''); l.remove(); });
       }
       l.href = href;
-      document.head.appendChild(l);
+      // (a page's sheet goes behind app.css, as pageSheet() puts it: its rules win over the shared ones)
+      if (rel === 'stylesheet' && app.parentNode !== document.head) app.parentNode.insertBefore(l, app.nextSibling);
+      else document.head.appendChild(l);
     };
     var ask = function (files) {
       link('modulepreload', base + 'pages/' + id + '.js');
@@ -237,11 +256,15 @@
       try {
         if (document.querySelector('link[data-page-css]')) { stop(); return; } // (the router was first)
         if (e.target.rel === 'modulepreload') done.push(e.target);
-        else if (e.target.rel === 'stylesheet' && e.type === 'load') sheetIn = true;
+        else if (e.type === 'load' && isApp(e.target)) sheetIn = true;
         var core = preloads ? document.querySelectorAll('link[rel="modulepreload"]') : [];
         var meta = document.querySelector('meta[name="sentry-mate-page-files"]');
         if (core.length ? !meta : !sheetIn) return;
         for (var i = 0; i < core.length; i++) if (done.indexOf(core[i]) < 0) return;
+        // (app.css stands at the end of the page: not read yet, its own load asks again)
+        var sheets = document.querySelectorAll('link[rel="stylesheet"]');
+        for (var j = 0; j < sheets.length; j++) if (isApp(sheets[j])) app = sheets[j];
+        if (!app) return;
         stop();
         ask(meta ? meta.content : '');
       } catch (err) { stop(); /* the router asks */ }

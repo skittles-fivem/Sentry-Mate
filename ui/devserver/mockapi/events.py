@@ -5,10 +5,11 @@ A ticker computes each featured car's "now" object every --sse-interval-ms and s
 to every stream whose account may see that car (a car whose Overview shows its live stream: every 250 ms while
 its values change, every 2 s while only their times move, as the server's live tick, `live_nows`). A stream's first
 `now` event for a car carries the whole object; later ones only the fields that changed (merge them into what you have).
-With --rows-every-s N every featured car also gets a `rows` event every N seconds with every row kind, as if
-its rows had changed: the pages load their lists again, so their refreshes can be watched (ui/tools/check.js
---stable) without waiting for a drive to end. With --rebuild-running that is every second unless --rows-every-s
-says otherwise, as while a long rebuild rewrites the car's rows window by window (ui/tools/scroll.js).
+With --rows-every-s N every featured car also gets a `rows` event every N seconds, the one the real server sends after
+each log (its four kinds, from hours before the log): the pages load their lists again, so their refreshes can be
+watched (ui/tools/check.js --stable) without waiting for a drive to end. With --rebuild-running that is every second
+unless --rows-every-s says otherwise, as while a long rebuild rewrites the car's rows window by window
+(ui/tools/scroll.js).
 
 The live figures are worked out with the same handlers as their GET routes, every LIVE_TICK_S while a stream is
 open, and each topic (a job's kind and id, a car's health, the connections, the storage) is sent only when its value
@@ -41,7 +42,10 @@ COMPACTION_NOTCH_S = 2.0
 # the live account the figures are read as (an admin that sees every car)
 _LIVE_ACCOUNT = {"id": "_live", "name": "server", "role": "admin", "cars": "all"}
 
-ALL_ROW_KINDS = ["charges", "drives", "states", "updates", "visits"]
+# what the real server says after every log, whatever it held (crates/engine/src/pipeline.rs), and how long before the
+# log its span starts (the real one's is the last settled piece before it)
+LOG_ROW_KINDS = ["drives", "charges", "states", "visits"]
+LOG_ROWS_BACK_MS = 6 * 3_600_000
 ROW_KINDS = {"drive": ["drives", "states"], "charge": ["charges", "states"], "parked": ["visits", "states"],
              "gap": ["states"], "update": ["updates", "states"]}
 
@@ -495,7 +499,7 @@ class EventHub:
             self.forced_rows_at = mono
         for car_id, h in app.ds.featured.items():
             if forced:
-                self.publish("rows", {"car": car_id, "kinds": ALL_ROW_KINDS, "from_ms": t - int(every * 1000), "to_ms": t},
+                self.publish("rows", {"car": car_id, "kinds": LOG_ROW_KINDS, "from_ms": t - LOG_ROWS_BACK_MS, "to_ms": t},
                              car=car_id)
             # rows: a piece started or finished since the last tick
             i = h.seg_index_at(t)

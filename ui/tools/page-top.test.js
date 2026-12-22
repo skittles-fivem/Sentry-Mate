@@ -4,6 +4,9 @@
 // before it), and Back puts the reader where they were once the page is tall enough. Desktop and phone sizes.
 // Also: Back after a live refresh of the page left, Back to a page after its own #section link, Prev / Next drive, and an
 // error page opened from the end of a long page each open or return at the right place.
+// And a list "Show more" was pressed on (Drives, Charges, Timeline) comes back as long, in the order picked and with the row
+// that was opened where it was, from one read; the next press asks for one page again, and a link opens it anew. Charges
+// built again live keeps its rows.
 // `PACKS=a,b` runs only those. Run: node --test ui/tools/page-top.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -218,6 +221,138 @@ for (const pack of BUILT_ON_INSTRUMENT) {
         assert.equal(await page.evaluate(() => document.querySelectorAll('[data-scroll-pad]').length), 0, `${name}: no room is kept under the error page`);
         const shown = await page.evaluate(() => { const r = document.querySelector('main')?.getBoundingClientRect(); return !!r && r.top < window.innerHeight && r.bottom > 0; });
         assert.ok(shown, `${name}: the error page is on screen`);
+      });
+    });
+
+    /* ---------- a long list comes back as long as it was, in the reader's order */
+    const LISTS = [
+      { id: 'drives', item: 'drive', page: 25, rows: '.drives-table tbody tr[data-href]', link: 'a.main', more: '.drives-table .tbl-foot button', sort: 'distance:desc' },
+      { id: 'charges', item: 'charge', page: 25, rows: '.charges-table tbody tr[data-href]', link: 'a.main', more: '.charges-table .tbl-foot button', sort: 'added:desc' },
+      { id: 'timeline', item: 'drive', page: 50, rows: '.tl-rows .tl-item:not(.tl-skel)', link: '[data-kind="drive"] a.tl-kind', more: '.tl-rows .list-foot button' },
+    ];
+    // every row, also one whose page is not there yet (it is no link)
+    const ALL = { drives: '.drives-table tbody tr:not(.tbl-skel)', charges: '.charges-table tbody tr:not(.tbl-skel)', timeline: '.tl-rows .tl-item:not(.tl-skel)' };
+    const rowsOf = (page, l) => page.locator(ALL[l.id]).count();
+    const rowsAre = (page, l, n) => page.waitForFunction(([sel, x]) => document.querySelectorAll(sel).length === x, [ALL[l.id], n], { timeout: 30000 });
+    // the car with the longest list, and the list's address there over all its history
+    const longest = async (origin, context, l) => {
+      let best = null;
+      for (const car of ['c1', 'c2', 'c3']) {
+        const { items } = await (await context.request.get(`${origin}/api/v1/cars/${car}/${l.id}?limit=200`)).json();
+        if (!best || items.length > best.n) best = { car, n: items.length };
+      }
+      assert.ok(best.n > l.page + 5, `a car with a list of more than one page of ${l.id} (${best.n})`);
+      return { ...best, url: `/cars/${best.car}/${l.id}?preset=all` };
+    };
+    // the reads of the list itself (Charges reads the same path for its statistics, both for the rows with missing data:
+    // those have no sort)
+    const listReads = (page, l, car) => {
+      const got = [];
+      page.on('request', (r) => {
+        const u = new URL(r.url());
+        if (u.pathname === `/api/v1/cars/${car}/${l.id}` && (l.id === 'timeline' || u.searchParams.has('sort'))) got.push(u.searchParams);
+      });
+      return got;
+    };
+    // a move inside the app (page.goto would load it whole)
+    const go = (page, href) => page.evaluate((to) => {
+      const a = document.createElement('a');
+      a.href = to; a.textContent = 'go';
+      document.querySelector('main').append(a);
+      a.click();
+    }, href);
+
+    for (const l of LISTS) for (const sort of [null, l.sort]) if (sort !== undefined) {
+      test(`${pack}: ${name}: ${l.id}${sort ? `, ordered by ${sort}` : ''}: Back brings a list loaded on back as long, in its order and at its place`, { skip: SKIP, timeout: 240000 }, async () => {
+        await session(viewport, [], async (page, origin, context) => {
+          const { car, n: all, url } = await longest(origin, context, l);
+          await page.goto(`${origin}${url}`);
+          await ready(page, l.id);
+          await rowsAre(page, l, l.page);
+          if (sort) {
+            const answer = page.waitForResponse((r) => { const u = new URL(r.url()); return u.pathname === `/api/v1/cars/${car}/${l.id}` && u.searchParams.get('sort') && u.searchParams.get('sort') !== 'start'; });
+            // (the phone's pick list; on a wide screen it is there too, hidden, beside the header that sorts)
+            await page.evaluate(([id, v]) => { const s = document.querySelector(`.${id}-table .tbl-sort-pick`); s.value = v; s.dispatchEvent(new Event('change')); }, [l.id, sort]);
+            await (await answer).finished();
+            await rowsAre(page, l, l.page);
+          }
+          for (const pages of [2, 3]) {
+            await page.locator(l.more).click();
+            await rowsAre(page, l, Math.min(all, pages * l.page));
+          }
+          const n = await rowsOf(page, l);
+
+          // a row near the end, past the first page, in the middle of the window
+          const href = await page.evaluate(([sel, link, from]) => {
+            const a = [...document.querySelectorAll(sel)].slice(from).map((x) => x.querySelector(link)).find(Boolean);
+            a.scrollIntoView({ block: 'center' });
+            return a.getAttribute('href');
+          }, [l.rows, l.link, Math.max(l.page, n - 20)]);
+          // (the link of that row: its place in the window, or a press on it)
+          const onRow = (press) => page.evaluate(([sel, link, to, click]) => {
+            const a = [...document.querySelectorAll(sel)].map((x) => x.querySelector(link)).find((x) => x?.getAttribute('href') === to);
+            if (click) a.click();
+            return a ? a.getBoundingClientRect().top : null;
+          }, [l.rows, l.link, href, press]);
+          await page.waitForTimeout(500);
+          const top = await onRow(false);
+          await onRow(true);
+          await ready(page, l.item);
+          await page.waitForTimeout(300);
+
+          const reads = listReads(page, l, car);
+          await page.goBack();
+          await ready(page, l.id);
+          await page.waitForTimeout(700);
+          assert.equal(await rowsOf(page, l), n, 'as many rows as were loaded');
+          const now = await onRow(false);
+          assert.ok(now != null && Math.abs(now - top) <= 40, `the row that was opened is where it was (${now}, not ${top})`);
+          assert.equal(reads.length, 1, `one read of the list: ${reads.map(String).join(' | ')}`);
+          assert.equal(reads[0].get('limit'), String(n));
+          if (sort) assert.equal(await page.evaluate((id) => document.querySelector(`.${id}-table .tbl-sort-pick`).value, l.id), sort, 'in the order that was picked');
+
+          // the list goes on by its own page, not by what it came back with
+          if (all > n) {
+            await page.locator(l.more).click();
+            await rowsAre(page, l, Math.min(all, n + l.page));
+            assert.equal(reads.length, 2);
+            assert.equal(reads[1].get('limit'), String(l.page));
+            assert.ok(reads[1].get('after'));
+          }
+
+          // a link to the same address is another visit: one page, newest first
+          await go(page, '/help');
+          await ready(page, 'help');
+          reads.length = 0;
+          await go(page, url);
+          await ready(page, l.id);
+          await rowsAre(page, l, l.page);
+          assert.deepEqual(reads.map((q) => q.get('limit')), [String(l.page)]);
+          if (l.id !== 'timeline') assert.deepEqual([reads[0].get('sort'), reads[0].get('dir')], ['start', 'desc']);
+        });
+      });
+    }
+
+    test(`${pack}: ${name}: Charges built again live keeps the rows "Show more" brought`, { skip: SKIP, timeout: 240000 }, async () => {
+      const l = LISTS[1];
+      await session(viewport, ['--rows-every-s', '2'], async (page, origin, context) => {
+        const { url } = await longest(origin, context, l);
+        const swap = async () => {
+          await page.evaluate(() => { window.__old = document.querySelector('#view').firstElementChild; });
+          await page.waitForFunction(() => document.querySelector('#view').firstElementChild !== window.__old, null, { timeout: 60000 });
+        };
+        await page.goto(`${origin}${url}`);
+        await ready(page, 'charges');
+        // (a press on a page about to be replaced may be lost: pressed again)
+        for (let i = 0; i < 10 && (await rowsOf(page, l)) <= l.page; i++) {
+          await page.locator(l.more).click({ timeout: 5000 }).catch(() => {});
+          await page.waitForTimeout(1000);
+        }
+        await swap();
+        const n = await rowsOf(page, l);
+        assert.ok(n > l.page, `the rows loaded are still there after the first time (${n})`);
+        await swap();
+        assert.equal(await rowsOf(page, l), n, 'and after the next');
       });
     });
   }

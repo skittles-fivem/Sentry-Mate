@@ -20,6 +20,34 @@ const carPath = (ctx) => `cars/${enc(ctx.car.id)}`;
 // the old source filter words still work on the server: read them from an old address as the new ones
 export const filterWord = (v) => ({ can: 'smo', teslamate: 'import:teslamate', all: '' }[v] ?? v ?? '');
 
+/* ------------------------------------------------------------------ a list as it was left */
+
+const LEFT_MOST = 500;       // rows asked for at once: the server's largest page
+const LEFT_MOST_PHONE = 200; // on a phone, for a page drawn from nothing (Back, Forward)
+/**
+ * How a page's first read of the list `name` starts: as the reader left the list (ctx.leftLists, which the router fills
+ * on Back, Forward and a live refresh), else with one page of it. first: the rows of the first read (at most `most`;
+ * the reads after it ask for `limit` as ever); sort: { key, dir, by } or null (by: the API's word for key); count():
+ * how many rows the reader had (the page still on screen while a live refresh builds the next: its rows now).
+ */
+export function leftList(ctx, name, limit, most = 0) {
+  const l = ctx.leftLists?.[name];
+  const cap = most || (!l?.now && globalThis.document?.documentElement.dataset.phone ? LEFT_MOST_PHONE : LEFT_MOST);
+  return { first: Math.max(limit, Math.min(cap, l?.count || 0)), sort: l?.sort || null, count: l?.now || (() => l?.count || 0) };
+}
+/** The same for the list itself, once: made again on the page (other filters, say), it starts with one page. */
+export function takeLeftList(ctx, name, limit, most = 0) {
+  const left = leftList(ctx, name, limit, most);
+  if (ctx.leftLists) delete ctx.leftLists[name];
+  return left;
+}
+// the first read of the table called `name`, as core/table.js asks for it (sort: the table's own first order)
+const tableRead = (ctx, name, path, params, limit, sort = null) => {
+  const left = leftList(ctx, name, limit), by = left.sort || sort;
+  return ctx.api.pager(path, { ...params, ...(by ? { sort: by.by, dir: by.dir } : {}) }, { limit, first: left.first }).more();
+};
+const NEWEST = { by: 'start', dir: 'desc' };
+
 /* ------------------------------------------------------------------ All cars (fleet) */
 
 /** The orders of the list, each with the direction it starts in. */
@@ -227,7 +255,8 @@ export const timelineOverlapsRead = (ctx) => ctx.api.get(`${carPath(ctx)}/overla
 export const timelineQuery = (ctx, f) => ({ from_ms: ctx.period.from_ms, to_ms: ctx.period.to_ms, kinds: f.kinds.join(','), place: f.place || null, q: f.text || null });
 /** Entries a page of the list has. */
 export const TIMELINE_PAGE = 50;
-export const timelineList = (ctx, f) => ctx.api.pager(`${carPath(ctx)}/timeline`, timelineQuery(ctx, f), { limit: TIMELINE_PAGE });
+/** first: the entries of its first read, when more than a page of them were loaded (leftList). */
+export const timelineList = (ctx, f, first = TIMELINE_PAGE) => ctx.api.pager(`${carPath(ctx)}/timeline`, timelineQuery(ctx, f), { limit: TIMELINE_PAGE, first });
 
 /* ------------------------------------------------------------------ Thermal */
 
@@ -277,8 +306,8 @@ const READS = {
   async drives(ctx) {
     const path = `${carPath(ctx)}/drives`, f = driveFilters(ctx.query);
     await Promise.all([
-      drivePlacesRead(ctx), ctx.api.pager(path, { ...drivesQuery(ctx, f), sort: 'start', dir: 'desc' }, { limit: 25 }).more(),
-      ctx.api.pager(path, { ...ctx.params, flags: 'gap,in_progress' }, { limit: 20 }).more(), patternsRead(ctx, f),
+      drivePlacesRead(ctx), tableRead(ctx, 'Drives', path, drivesQuery(ctx, f), 25, NEWEST),
+      tableRead(ctx, 'Drives with missing data', path, { ...ctx.params, flags: 'gap,in_progress' }, 20), patternsRead(ctx, f),
     ]);
   },
   async drive(ctx) {
@@ -299,15 +328,15 @@ const READS = {
     const f = chargeFilters(ctx.query), sp = chargeStatsQuery(ctx, f, carsParam);
     const listPath = cid ? `cars/${enc(cid)}/charges` : 'charges';
     reads.push(
-      ctx.api.pager(listPath, { ...chargesQuery(ctx, f, carsParam), sort: 'start', dir: 'desc' }, { limit: 25 }).more(), // the table, newest first
-      ctx.api.pager(listPath, { ...chargesBase(ctx, carsParam), flags: 'gap,in_progress' }, { limit: 20 }).more(),
+      tableRead(ctx, 'Charging sessions', listPath, chargesQuery(ctx, f, carsParam), 25, NEWEST), // the table, newest first
+      tableRead(ctx, 'Charges with missing data', listPath, { ...chargesBase(ctx, carsParam), flags: 'gap,in_progress' }, 20),
       ctx.api.get(cid ? `cars/${enc(cid)}/charging-stats` : 'charging-stats', sp), ctx.api.list(listPath, sp, { limit: 500 }).all());
     // the places tables (no sort of their own), the places map, and one car's settings and curve (with several cars the
     // charges decide whose curve it is)
     const pp = placesQuery(sp, cid || carsParam);
     reads.push(
-      ctx.api.pager('charging-stats/places', { ...pp, sort: 'energy' }, { limit: 10 }).more(),
-      ctx.api.pager('charging-stats/places', { ...pp, sort: 'cost' }, { limit: 10 }).more(),
+      tableRead(ctx, 'By energy', 'charging-stats/places', { ...pp, sort: 'energy' }, 10),
+      tableRead(ctx, 'By cost', 'charging-stats/places', { ...pp, sort: 'cost' }, 10),
       ctx.api.page('charging-stats/places', { ...pp, sort: 'energy' }, { limit: 200 }));
     if (cid) reads.push(ctx.api.get(`cars/${enc(cid)}/settings`), curveRead(ctx, cid, f, curveSpanOf(ctx.query)));
     await Promise.all(reads);

@@ -41,7 +41,7 @@ import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
 import { usualMinute } from './usual-minute.js';
 import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panelsFor, changedKeys, behindWords, logLagS, LIVE_FAST_MS } from './live-now.js';
-import { follow } from '../shared/live.js';
+import { follow, mergeRows, rowsSignature, rowsWait } from '../shared/live.js';
 import { linkNote, lastWords } from './link-words.js';
 import { packVolts, packAmps, lvVolts, lvCell, lvState as lvStateOf } from './pack-now.js';
 
@@ -1000,7 +1000,8 @@ export async function mount(ctx) {
   }
 
   /* ---------- today, newest first (beside the map on large screens) */
-  // quiet (a new day): a read that fails leaves the rows as they are; says whether it was read
+  // quiet (a new day): a read that fails leaves the rows as they are; gives what the rows say has started or ended
+  // (rowsSignature), or false when they could not be read
   async function paintToday(quiet = false) {
     try {
       const pg = await todayRead(ctx);
@@ -1008,7 +1009,7 @@ export async function mount(ctx) {
       redraw(todaySlot,
         h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('timeline'), 'Today, newest first'), panelLink(state.buildUrl('timeline', { car: cid, period: { preset: '24h' } }), 'Timeline')),
         h('div', { class: 'today-tl-body' }, h('div', { class: 'tl-list today-tl-list' }, pg.items.length ? pg.items.map((r) => timelineRow(r, { car: cid, tz, compact: true })) : h('p', { class: 'note today-empty' }, 'Nothing yet today.'))));
-      return true;
+      return rowsSignature(pg.items);
     } catch { if (!quiet) replace(todaySlot); return false; }
   }
 
@@ -1323,7 +1324,8 @@ export async function mount(ctx) {
   paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive();
   ctx.setTitle('Overview');
   const todayP = paintToday();
-  await Promise.all([windowP, todayP]);
+  // what had started and ended when the period was drawn for it last
+  let [, newsDrawn] = await Promise.all([windowP, todayP]);
   if (!ctx.alive()) return;
   ctx.ready();
   // the map (MapLibre's setup is the largest piece of work on this page) is made after ready, once it is in view,
@@ -1448,10 +1450,11 @@ export async function mount(ctx) {
   });
   // one drawing of the period at a time (each is built off screen and swapped in whole): asked for meanwhile, it is
   // drawn once more after, with the period as it is by then
-  let drawing = null, drawAgain = false, drawnTry = performance.now();
+  let drawing = null, drawAgain = false, drawnTry = performance.now(), rowsDue = 0;
   const drawWindow = (quiet = false) => {
     if (drawing) { if (!quiet) drawAgain = true; return; }
     drawnTry = performance.now();
+    clearTimeout(rowsDue); rowsDue = 0; // (this drawing has what was put off)
     drawing = paintWindow({ p: ctx.periodNow() || ctx.period, quiet }).catch(() => {}).finally(() => {
       drawing = null;
       if (drawAgain && ctx.alive()) { drawAgain = false; drawWindow(); }
@@ -1482,13 +1485,44 @@ export async function mount(ctx) {
   };
   ctx.every(5000, moveOn);
   ctx.on(document, 'visibilitychange', moveOn);
-  let rowsT = 0;
+  // The car's rows changed. Every log says so, about once a minute while the car is awake, and most start or end
+  // nothing: today's rows are read each time, and the period (five reads and every chart) is drawn at once only when
+  // they say that something started or ended, when they could not be read, or for another kind of change (a price, an
+  // update). For logs alone it is drawn as often as it moves on, at least every ROWS_DRAW_MS.
+  const ROWS_DRAW_MS = 5 * 60_000;
+  let rowsT = 0, rowsHeard = null, rowsReading = false;
+  // put off, and its time has come: not under the pointer (ROWS_DRAW_MS more at most), nor while nobody looks
+  const rowsDraw = (since) => {
+    if (!ctx.alive()) return;
+    if (document.hidden || (reading() && performance.now() - since < ROWS_DRAW_MS)) { rowsDue = setTimeout(rowsDraw, 5000, since); return; }
+    rowsDue = 0;
+    drawWindow();
+  };
+  const rowsRead = async () => {
+    rowsT = 0;
+    if (!ctx.alive()) return;
+    const rows = rowsHeard;
+    rowsHeard = null;
+    rowsReading = true;
+    const news = await paintToday();
+    rowsReading = false;
+    if (!ctx.alive()) return;
+    if (rowsHeard) rowsSoon();
+    const p = ctx.periodNow() || ctx.period;
+    const wait = rowsWait({ rows, news: !news || news !== newsDrawn, period: p, moves: !!ctx.periodNow(),
+      stepMs: Math.min(periodStepMs(p), ROWS_DRAW_MS), sinceMs: performance.now() - drawnTry });
+    newsDrawn = news;
+    if (wait === 0) drawWindow();
+    else if (wait != null && !rowsDue) rowsDue = setTimeout(rowsDraw, wait, performance.now() + wait);
+  };
+  // (words that keep coming, as in a rebuild, never put it off: they are taken together)
+  const rowsSoon = () => { if (!rowsT && !rowsReading) rowsT = setTimeout(() => afterScroll(rowsRead), 1500); };
   ctx.events('rows', (ev) => {
     if (ev.data?.car !== cid) return;
-    if (rowsT) return;   // (words that keep coming, as in a rebuild, never put it off)
-    rowsT = setTimeout(() => afterScroll(() => { rowsT = 0; if (ctx.alive()) { drawWindow(); paintToday(); } }), 1500);
+    rowsHeard = mergeRows(rowsHeard, ev.data);
+    rowsSoon();
   });
-  ctx.onCleanup(() => { clearTimeout(pend); clearTimeout(rowsT); });
+  ctx.onCleanup(() => { clearTimeout(pend); clearTimeout(rowsT); clearTimeout(rowsDue); });
   // the live stream's pill counts its age each second, and turns amber by itself when frames stop (the server's
   // "stopped" Now follows within a second); only the inputs line is drawn again (without a stream too: the status
   // beside the name counts its ages). As it turns, the whole Now is drawn (the note, the values no longer marked
@@ -1510,7 +1544,7 @@ export async function mount(ctx) {
     if (live !== wasLive) { wasLive = live; takeNow(() => {}); }
     if (!document.hidden) paintInputs();
     const t = performance.now();
-    if (liveOverdue(now.live, ctx.api.now()) && t - overdueRead > 10_000) {
+    if (!document.hidden && liveOverdue(now.live, ctx.api.now()) && t - overdueRead > 10_000) {
       overdueRead = t;
       ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }).then((v) => { if (v && ctx.alive() && liveOverdue(now.live, ctx.api.now())) takeNow(() => merge(now, copy(v))); }).catch(() => {});
     }

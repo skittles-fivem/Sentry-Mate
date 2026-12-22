@@ -21,14 +21,22 @@ server's versioned prefix (`/_v/<version>/...`) that `index.html` is rewritten t
 ## Files
 
 ```
-index.html          shell markup only: the icon sprite, #sidebar, #notices, #topbar, #view, #footer, #flash
+index.html          shell markup only: the icon sprite, #sidebar, #notices, #topbar, #view, #footer, #dock, #flash. In
+                    #topbar and #dock stands a drawing of the phone's bars (.frame-first), on screen before app.css and
+                    the scripts are in, until core/frame.js builds the real ones: change buildTopbar() or buildDock() and
+                    change it too (ui/tools/first-paint.test.js compares them)
 boot.js             runs in <head> before the first paint: Interface size (this device's own size from
-                    sentrymate.device-size when set, else the account's) and theme from this browser's copy; and,
+                    sentrymate.device-size when set, else the account's) and theme from this browser's copy, whether
+                    the page has a period (its list follows core/pages.js) or no frame (sign-in, set-up); and,
                     in a browser that was signed in at its last page, sends the session's and the car's first
                     reads (window.smEarly, taken by shared/api.js). Once the core's modules are in it asks for the
                     first page's module, chunks and style sheet (its table of addresses follows shared/state.js
                     ROUTES; not where a service worker has the files)
-app.css             tokens, light theme, root size, base, frame, shared components, tiers
+first.css           what the first paint needs, linked in <head>: the fonts (here alone), and a copy of the parts of app.css
+                    between the marks ">> first.css" and "<< first.css". After a change in one of them:
+                    node ui/tools/first-css.js
+app.css             tokens, light theme, root size, base, frame, shared components, tiers; linked at the end of <body>,
+                    so nothing waits for it to be painted. A page's own sheet goes behind it (shared/prefetch.js pageSheet)
 manifest.webmanifest, icons/   the app can be installed (home screen, standalone window)
 core/               the frame and the helpers (this folder); core/first-reads.js builds the pages' first reads
 pages/<id>.js       one module per page id (and sign-in, setup); pages/<id>.css when the page needs its own rules
@@ -116,6 +124,7 @@ them, and fetched on idle for the others. A page that starts to use `.mono`, `.k
 | `period`, `params` | The period resolved in `tz`: `{ preset, from_ms, to_ms, label }` (the address's, else this tab's, else the page's default), and `{ from_ms, to_ms }` for the API. `null` on pages without a period. |
 | `periodNow()`, `movePeriod(p)` | A period that ends now ("Last 24 hours") is worked out when the page is built: on a page left open, call `movePeriod()` before reading its lists again (it updates `period`, `params` and the top bar), so read `ctx.params` at each load, never a copy. `periodNow()` only works it out (`null`: it ends at a fixed time). The router builds a page again by itself once it is open into another day. |
 | `api` | A scoped API client (`shared/api.js` `scope()`): `get, page, list, pager, post, put, patch, del, events, csvUrl, url, now`. Everything it started is cancelled when the page is left. |
+| `lists`, `leftLists` | A long list keeps its length and order when the reader comes back to it (Back, Forward) and when a live refresh builds the page again. A `dataTable` with a title and a `path` (no `box`) does this by itself. A list the page draws itself registers `lists.set(name, { count() })` and starts with `takeLeftList(ctx, name, pageSize)` of `core/first-reads.js` (`first`: the limit of its first read, as `pager`'s `first`; `sort`; `count()`), as Timeline does. The page's `prefetch` must ask for the same first read (`leftList`, see `tableRead` there). The router keeps the lists of the last 20 addresses with their period and filters, in memory only, until sign-out. |
 | `me`, `prefs`, `admin` | The account (`/me`), the preferences, and whether it is an admin. |
 | `alive()` | False once the page was left. Check it after every `await`. |
 | `ready()` | Sets `<html data-ready="<id>">`. Call once, after the first render with data. |
@@ -135,7 +144,10 @@ them, and fetched on idle for the others. A page that starts to use `.mono`, `.k
 Live data: `ctx.events('now', (ev) => ...)` gets `now` deltas (`ev.data = { car, now }`, merge field by field); a
 stream sends a car's Now only with its next change, so a page that shows it reads `/cars/{car}/now` again each time
 the stream opens (`follow()` of `shared/live.js` with `type: 'now'`, as the Overview does);
-`ctx.events('rows', ...)` fires when a drive, charge, parked spell or gap starts or ends (reload the page's lists).
+`ctx.events('rows', ...)` fires when a drive, charge, parked spell or gap starts or ends (reload the page's lists), but
+also after every log, about once a minute while the car is awake: a page that is dear to draw goes by `usualRows()` and
+`rowsWait()` of `shared/live.js`, as the Overview and Timeline do. A tab hidden for 2 minutes has no stream and gets no
+events; once it is looked at again each car gets one `rows` event over all time.
 
 Stillness (the owner's rule, checked by `node ui/tools/check.js --pack instrument --stable`): a page must not jump,
 and nothing may show up, go away and come back, on first load or while live data arrives. So: call `ctx.ready()`
@@ -367,7 +379,8 @@ first paint, and again when the window changes:
 | (none) | anything else | the desktop frame |
 
 - The sidebar is hidden; the top bar holds the car (opens the switcher), the live dot and the account. The tab
-  bar has All cars, Overview, Drives, Charges and Menu (the finder: every page). `window` gets a
+  bar has All cars, Overview, Drives, Charges and Menu (the finder: every page). Both bars are on screen before the
+  scripts are in, drawn by `index.html` with `first.css`; a tap does nothing until then. `window` gets a
   `phonelayout` event when the attribute changes.
 - Tokens on a phone: `--fs-floor` 14px (text never below 14 px), `--tap` 44px, `--gutter` 16px (or the
   safe-area inset), `--dock-h` (the dock's height, the page keeps that much room at the bottom).

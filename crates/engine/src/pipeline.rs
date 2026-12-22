@@ -3780,7 +3780,8 @@ impl Engine {
             }
         }
         self.fw_sync_rows(car, &crate::firmware::history(db, car)?)?;
-        self.emit(Event::Rows { car, kinds: vec!["drives", "charges", "states", "visits"], from_ms, to_ms });
+        // (with `updates`: the four others alone are what every log says, and a page may wait minutes to draw those)
+        self.emit(Event::Rows { car, kinds: vec!["drives", "charges", "updates", "visits", "states"], from_ms, to_ms });
         Ok(())
     }
 }

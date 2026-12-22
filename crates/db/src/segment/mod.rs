@@ -36,7 +36,7 @@ pub use columns::{
 
 use crate::codec;
 use crate::error::{Error, Result};
-use crate::file::{Ctx, Kind, Which, check_header, header, remove_if_exists};
+use crate::file::{Ctx, Kind, Which, check_header, header, remove_if_exists, sync_dir};
 use crate::journal::{Files, Journal};
 use crate::logged::{LEVEL_COLD, LEVEL_SMALL, Logged, LoggedFile, append_only, snapshot_head};
 use columns::{Reader, put_varint};
@@ -293,8 +293,13 @@ fn write_whole_day<P: Point>(ctx: &Ctx, dir: &Path, day: u64, points: Vec<P>) ->
     b.extend_from_slice(&codec::compress(&encode(&points), ctx.level(which))?);
     ctx.write_atomic(&files.snap, &b)?;
     ctx.crash_point(crate::Crash::BeforeJournalRemoved)?;
-    remove_if_exists(&files.log)?;
+    let had_journal = remove_if_exists(&files.log)?;
     if points.is_empty() && !packed {
+        // (the journal's removal on the disk first: were only the snapshot's kept by a power cut, the journal would
+        // stand alone, and be the old day again or damage)
+        if had_journal {
+            sync_dir(dir);
+        }
         remove_if_exists(&files.snap)?;
     }
     Ok(())
@@ -483,9 +488,18 @@ fn snapshot_plain(ctx: &Ctx, dir: &Path, day: u64, files: &Files) -> Result<Opti
     Ok(found.map(|p| (p, label)))
 }
 
+/// What a day with a journal is kept by in the cache: its journal and its snapshot file, whichever changes. The
+/// journal alone is not enough: a whole day written new puts its snapshot in place first, and when it stops there (an
+/// error, a disk that refuses the removal) the old journal is still the same file beside it. `None`: no journal.
+fn journaled_stamp(files: &Files) -> Result<Option<crate::plain::Stamp>> {
+    let Some(log) = crate::plain::stamp(&files.log)? else { return Ok(None) };
+    Ok(Some(log.beside(crate::plain::stamp(&files.snap)?)))
+}
+
 /// A day with a journal, read whole (snapshot and journal) and kept in the same cache as an unpacked snapshot would
-/// be, while its journal is the same file (a write to the day appends to it, a fold replaces or removes it): days
-/// written by the minute (a live car's) are read again without opening every entry of their journal each time.
+/// be, while its journal and its snapshot are the same files ([`journaled_stamp`]; a write to the day appends to the
+/// journal, a fold replaces or removes it): days written by the minute (a live car's) are read again without opening
+/// every entry of their journal each time.
 /// `None`: the journal went meanwhile (the day is its snapshot alone now).
 pub(crate) fn journaled_plain<P: Point>(
     ctx: &Ctx,
@@ -495,7 +509,7 @@ pub(crate) fn journaled_plain<P: Point>(
 ) -> Result<Option<crate::plain::Plain>> {
     let dir = series_dir::<P>(car_dir, source);
     let files = &day_files(&dir, day);
-    let Some(st) = crate::plain::stamp(&files.log)? else { return Ok(None) };
+    let Some(st) = journaled_stamp(files)? else { return Ok(None) };
     if let Some(p) = ctx.plain.get(&files.log, st) {
         return Ok(Some(p));
     }
@@ -503,8 +517,8 @@ pub(crate) fn journaled_plain<P: Point>(
     let elsewhere = || pack::elsewhere(ctx, &dir, day);
     let state = LoggedFile::<DayLog<P>>::read_state_or(ctx, files.clone(), &elsewhere)?;
     let p = Arc::new((0, zeroize::Zeroizing::new(state.encode_state()?)));
-    // kept only when the journal read is the one looked at (a day written meanwhile is read again next time)
-    if crate::plain::stamp(&files.log)? == Some(st) {
+    // kept only when the files read are the ones looked at (a day written meanwhile is read again next time)
+    if journaled_stamp(files)? == Some(st) {
         ctx.plain.put(&files.log, st, p.clone());
     }
     Ok(Some(p))

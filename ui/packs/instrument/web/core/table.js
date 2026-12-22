@@ -5,6 +5,8 @@
 // Drawing stays cheap while lists load again (a rebuild sends `rows` events every second): with reuseRows, a row
 // whose data is the same as before keeps its element, and when no row changed the table is not touched at all. Rows the page
 // already has are drawn 200 at a time; the next 200 come as the foot scrolls into view (or "Show more").
+// A list from the API that was loaded on comes back as long and in the same order, in one read, when the reader comes
+// back to the page and when the page is built again live (see takeLeftList in first-reads.js).
 
 import * as state from '../shared/state.js';
 import { h, replace, replaceChanged, cover, holdScroll } from '../shared/dom.js';
@@ -14,6 +16,7 @@ import { formatNumber, compareText } from '../shared/i18n.js';
 import { icon } from './icons.js';
 import { csvButton } from './page.js';
 import { errorWords } from './states.js';
+import { takeLeftList } from './first-reads.js';
 import { windowList, dayJumpMs } from '../shared/vlist.js';
 
 /**
@@ -59,9 +62,10 @@ const LOCAL_STEP = 200; // rows the page already has, drawn at a time
 const chosenSorts = new Map();
 const sortKey = (opts) => { const n = opts.title || opts.label; return n && opts.keepSort !== false ? `${location.pathname}|${n}` : null; };
 export function forgetSorts() { chosenSorts.clear(); }
-function firstSort(opts, columns) {
-  const k = sortKey(opts), c = k && chosenSorts.get(k);
-  if (c && columns.some((x) => x.key === c.key && x.sort)) return { ...c };
+// left: the order the table was left in ({ key, dir }), on Back and Forward
+function firstSort(opts, columns, left = null) {
+  const k = sortKey(opts), c = k && (chosenSorts.get(k) || left);
+  if (c && columns.some((x) => x.key === c.key && x.sort)) return { key: c.key, dir: c.dir };
   return opts.sort ? { ...opts.sort } : null;
 }
 function rememberSort(opts, sort) { const k = sortKey(opts); if (k && sort) chosenSorts.set(k, { ...sort }); }
@@ -69,7 +73,14 @@ function rememberSort(opts, sort) { const k = sortKey(opts); if (k && sort) chos
 export function dataTable(ctx, opts) {
   const { columns, rowHref = null, limit = 50, csv = true } = opts;
   let params = { ...(opts.params || {}) };
-  let sort = firstSort(opts, columns);
+  // the table as it was left, or as it is on the page a live refresh takes away (only a list from the API that loads page
+  // by page into the page itself: a box is scrolled by itself, and opens at its top)
+  const listName = opts.path && !opts.rows && !opts.box ? opts.title || opts.label : null;
+  const left = listName ? takeLeftList(ctx, listName, limit) : null;
+  let first = left?.first || limit; // rows the first read asks for, until it is answered
+  let wanted = first;               // and the ones the last one asked for
+  let sort = firstSort(opts, columns, left?.sort);
+  if (left?.sort) rememberSort(opts, sort);
   let pager = null, loaded = [], done = false, total = null, busy = false, gen = 0;
   let fresh = false, freshQuiet = false, prevPager = null, answered = false;
   // the rows on screen are not the ones the reader asked for (another filter) until an answer is drawn: a load that
@@ -341,8 +352,10 @@ export function dataTable(ctx, opts) {
     prevPager = pager;
     // a live refresh asks for as many rows as are on screen (at most a server page): the list keeps its length, so
     // nothing below it moves and a page scrolled down the list is not cut back to the first page
-    const n = freshQuiet ? Math.min(500, Math.max(limit, loaded.length)) : limit;
-    pager = ctx.api.pager(opts.path, { ...params, ...sortParams() }, { limit: n, ...(anew ? { fresh: true } : {}) });
+    // (a list that comes back, or is built again live, has as many as it was left with, see leftList; "Show more" goes on
+    // by `limit` whatever the first page had)
+    wanted = freshQuiet ? Math.min(500, Math.max(limit, loaded.length)) : first;
+    pager = ctx.api.pager(opts.path, { ...params, ...sortParams() }, { limit, first: wanted, ...(anew ? { fresh: true } : {}) });
     if (!freshQuiet || csv === true) setCsv(); // (its link names the filters, which a period that moved on changes)
     await more(my);
   }
@@ -362,11 +375,12 @@ export function dataTable(ctx, opts) {
       loaded.push(...items);
       // the first page of a reload replaces the rows on screen, keeping the elements of rows that did not change
       if (reload) setBody(rowEls(items)); else tbody.append(...rowEls(items, true));
-      const first = !answered;
+      const firstAnswer = !answered;
       answered = true;
+      first = limit;
       done = !pg.next;
       // a box whose whole list came with the first page (before the page is shown) is only as high as its rows
-      if (box && first && done) scroller.classList.add('scroll-box--fit');
+      if (box && firstAnswer && done) scroller.classList.add('scroll-box--fit');
       if (pg.total != null) total = pg.total;
       if (!loaded.length) replace(tbody, emptyRow(opts.empty ? opts.empty(pg) : h('div', { class: 'empty' }, h('h3', null, 'Nothing in this period'))));
       setCount();
@@ -392,6 +406,14 @@ export function dataTable(ctx, opts) {
   }
 
   head();
+  // for the page that comes after this one at the same address (core/router.js): how many rows it has (asked for, while
+  // they load: leaving cancels the read) and its order
+  if (listName) {
+    ctx.lists?.set(listName, {
+      count: () => (fresh ? wanted : loaded.length + (busy ? limit : 0)),
+      sort: () => (sort && opts.keepSort !== false ? { ...sort, by: sortParams().sort } : null),
+    });
+  }
   const ready = opts.rows ? (renderLocal(), Promise.resolve()) : load();
   // a live refresh that comes before the first answer waits for it (several are one): it must not take that load's
   // place, or the page would say it is ready with nothing drawn, and jump as the rows came in after

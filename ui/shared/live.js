@@ -18,7 +18,8 @@
 // reconnect of the stream (what changed while it was down), then takes each matching event as it comes. Only while
 // the stream is down (connecting, reconnecting, signed out, no EventSource) does it read the endpoint every
 // pollMs, the fallback; never while the stream is open. A page paints what it is given into the elements it built
-// once, changing only the text that changed (setText, setNumber), so nothing on the page moves.
+// once, changing only the text that changed (setText, setNumber), so nothing on the page moves. While the stream is
+// `paused` (a tab nobody looks at, api.js) nothing is read; the read after it opens again brings what was missed.
 //
 //   const f = follow(ctx.api, { type: 'job', match: jobOf('full_rebuild'), pick: (d) => d.status,
 //     load: () => ctx.api.get('system/full-rebuild'), onValue: paint,
@@ -74,6 +75,7 @@ export function follow(api, opts = {}) {
   let given = load != null && 'initial' in opts;
   let value = given ? opts.initial : undefined;
   let live = false;
+  let paused = false;
   let stopped = false;
   let timer = null;
   let reading = null;
@@ -89,7 +91,7 @@ export function follow(api, opts = {}) {
   };
   function schedule() {
     if (timer) { clearT(timer); timer = null; }
-    if (stopped || live || !load) return;
+    if (stopped || live || paused || !load) return;
     const ms = pollOf(value);
     if (ms == null || !Number.isFinite(ms)) return;
     timer = setT(() => { timer = null; read(); }, Math.max(250, ms));
@@ -126,9 +128,11 @@ export function follow(api, opts = {}) {
     if (applied === openedAt || more) read();
   }
   function status(info) {
-    const up = info?.state === 'open';
+    const up = info?.state === 'open', was = paused;
+    paused = info?.state === 'paused';
     // still down (connecting, then reconnecting, again and again): a fallback read already planned keeps its time
-    if (up === live) { if (!up && !timer) schedule(); return; }
+    // (paused: that read goes, and is planned again once the stream is being opened)
+    if (up === live) { if (paused !== was || (!up && !timer)) schedule(); return; }
     live = up;
     onLive?.(up);
     unsettle();
@@ -188,6 +192,52 @@ export function onRows(api, { car = null, kinds = null, waitMs = 1500, run, sign
   return () => { if (t) clearT(t); t = null; stopEvents?.(); };
 }
 
+// what the server sends after each log, whatever it held (one window of the car built again); a price, an update, an
+// import or what api.js makes up for a time without a stream name other kinds
+const USUAL_ROWS = ['drives', 'charges', 'states', 'visits'];
+
+/** Whether a `rows` event is the one every log makes: it alone does not say that anything started or ended. */
+export function usualRows(d) {
+  const k = d?.kinds;
+  return Array.isArray(k) && k.length === USUAL_ROWS.length && USUAL_ROWS.every((x) => k.includes(x));
+}
+
+/**
+ * Several `rows` events of a car as one: { usual, from_ms, to_ms }. usual: every one was (the kinds alone, put
+ * together, would lose a price change); the span reaches over all of them, null where one had no such end. held: what
+ * this gave for the ones before, or null.
+ */
+export function mergeRows(held, d) {
+  const usual = usualRows(d), from = d?.from_ms ?? null, to = d?.to_ms ?? null;
+  if (!held) return { usual, from_ms: from, to_ms: to };
+  return {
+    usual: held.usual && usual,
+    from_ms: held.from_ms == null || from == null ? null : Math.min(held.from_ms, from),
+    to_ms: held.to_ms == null || to == null ? null : Math.max(held.to_ms, to),
+  };
+}
+
+/**
+ * What a list of timeline rows says has started or ended: the same for two reads between which nothing did. (Not by
+ * the gaps: one that says a log is being added comes and goes with each log.)
+ */
+export const rowsSignature = (items) => JSON.stringify((items || []).filter((r) => r.kind !== 'gap').map((r) => [r.id, !!r.flags?.in_progress]));
+
+/**
+ * When charts of a period are drawn again for `rows` that came: 0 at once, ms to wait, or null for not at all.
+ *   rows     mergeRows() of what came
+ *   news     something started or ended (rowsSignature() changed), or that is not known
+ *   period   { from_ms, to_ms } shown, and `moves`: whether it ends now
+ *   stepMs   how often it is drawn for logs alone; sinceMs: how long ago it was drawn last
+ */
+export function rowsWait({ rows, news, period, moves, stepMs, sinceMs }) {
+  if (!moves) {
+    if (rows.from_ms != null && period.to_ms != null && rows.from_ms >= period.to_ms) return null;
+    if (rows.to_ms != null && period.from_ms != null && rows.to_ms <= period.from_ms) return null;
+  }
+  return news || !rows.usual ? 0 : Math.max(0, stepMs - sinceMs);
+}
+
 /** Sets an element's text only when it changed (no style or layout work for a figure that stayed). */
 export function setText(el, text) {
   if (!el) return false;
@@ -226,6 +276,8 @@ export function liveWords(info) {
   switch (info?.state) {
     case 'open': return { tone: 'live', text: 'Live' };
     case 'connecting': return { tone: 'wait', text: 'Connecting' };
+    // (a tab nobody looks at: it connects as it comes into view)
+    case 'paused': return { tone: 'wait', text: 'Connecting' };
     case 'reconnecting': return { tone: 'wait', text: 'Reconnecting: figures are read every few seconds' };
     case 'signed_out': return { tone: 'off', text: 'Signed out' };
     case 'unsupported': return { tone: 'off', text: 'Not live: figures are read every few seconds' };

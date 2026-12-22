@@ -1,8 +1,8 @@
 // Tests for live.js: a figure follows its events while the stream is open, reads its endpoint once at the start and
-// after a reconnect, and polls only while the stream is down; rows bursts are folded; text is set only when changed.
+// after a reconnect, and polls only while the stream is down (never while it is paused); rows bursts are folded; text is set only when changed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { follow, onRows, jobOf, carOf, setText, patchFigures, liveWords } from '../live.js';
+import { follow, onRows, jobOf, carOf, setText, patchFigures, liveWords, usualRows, mergeRows, rowsSignature, rowsWait } from '../live.js';
 import * as F from '../fullrebuild.js';
 
 function fakeTimers() {
@@ -297,6 +297,76 @@ test('pollMs as a function: slower when idle, none when null', async () => {
   assert.equal(loads, 4);
   await t.advance(60000);
   assert.equal(loads, 4, 'nothing to poll for once done');
+});
+
+test('a paused stream (a tab nobody looks at): nothing is read, and once it opens again one read', async () => {
+  const api = fakeApi('open');
+  const t = fakeTimers();
+  let loads = 0;
+  const f = follow(api, { type: 'job', timers: t, load: async () => { loads++; return {}; }, pollMs: 1000 });
+  await tick();
+  assert.equal(loads, 1);
+  api.setState('paused');
+  await t.advance(60 * 60_000);
+  assert.equal(loads, 1);
+  assert.equal(t.pending(), 0, 'nothing is left waiting');
+  api.setState('connecting');
+  api.setState('open');
+  await tick();
+  assert.equal(loads, 2);
+  // paused in an outage: the reads that stood in for the stream end too, and go on when it is looked at again
+  api.setState('reconnecting');
+  await t.advance(2500);
+  assert.equal(loads, 4);
+  api.setState('paused');
+  await t.advance(60_000);
+  assert.equal(loads, 4);
+  api.setState('reconnecting');
+  await t.advance(1000);
+  assert.equal(loads, 5);
+  f.stop();
+  assert.equal(t.pending(), 0);
+  assert.equal(liveWords({ state: 'paused' }).text, 'Connecting');
+});
+
+test('rows of a log alone, and several events taken as one', () => {
+  const log = (from_ms, to_ms) => ({ car: 'c1', kinds: ['drives', 'charges', 'states', 'visits'], from_ms, to_ms });
+  const price = { car: 'c1', kinds: ['charges'], from_ms: 40, to_ms: 50 };
+  assert.equal(usualRows(log(1, 2)), true);
+  assert.equal(usualRows({ kinds: ['visits', 'states', 'charges', 'drives'] }), true, 'in any order');
+  for (const d of [price, { kinds: ['drives', 'charges', 'states', 'visits', 'updates'] }, { kinds: ['drives', 'states'] }, {}, null]) assert.equal(usualRows(d), false);
+  assert.deepEqual(mergeRows(mergeRows(null, log(100, 200)), log(50, 300)), { usual: true, from_ms: 50, to_ms: 300 });
+  // a price change among the logs is not lost, wherever it came
+  assert.deepEqual([log(100, 200), price, log(100, 210)].reduce(mergeRows, null), { usual: false, from_ms: 40, to_ms: 210 });
+  assert.deepEqual([price, log(100, 200)].reduce(mergeRows, null), { usual: false, from_ms: 40, to_ms: 200 });
+  assert.deepEqual([{ kinds: ['drives'] }, log(100, 200)].reduce(mergeRows, null), { usual: false, from_ms: null, to_ms: null });
+});
+
+test('what today\'s rows say has started or ended', () => {
+  const drive = { id: 'drive:5', kind: 'drive', flags: { in_progress: true }, distance_km: 3 };
+  const parked = { id: 'parked:1', kind: 'parked', flags: null };
+  const was = rowsSignature([drive, parked]);
+  assert.equal(rowsSignature([{ ...drive, distance_km: 9 }, { id: 'gap:7', kind: 'gap' }, parked]), was, 'the drive goes on, and a log is being added');
+  assert.notEqual(rowsSignature([{ ...drive, flags: { in_progress: false } }, parked]), was, 'it ended');
+  assert.notEqual(rowsSignature([{ id: 'charge:8', kind: 'charge', flags: { in_progress: true } }, drive, parked]), was, 'a charge began');
+  assert.ok(rowsSignature([]), 'an empty day is an answer too');
+});
+
+test('when the charts of a period are drawn again for rows', () => {
+  const MIN = 60_000, HOUR = 60 * MIN, NOW = 1_800_000_000_000;
+  const day = { period: { from_ms: NOW - 24 * HOUR, to_ms: NOW }, moves: true, stepMs: 2 * MIN };
+  const log = { usual: true, from_ms: NOW - 6 * HOUR, to_ms: NOW };
+  assert.equal(rowsWait({ ...day, rows: log, news: false, sinceMs: 30_000 }), 90_000, 'a log alone waits, however far back its span starts');
+  assert.equal(rowsWait({ ...day, rows: log, news: false, sinceMs: 10 * MIN }), 0);
+  assert.equal(rowsWait({ ...day, rows: log, news: true, sinceMs: 0 }), 0, 'something started or ended');
+  assert.equal(rowsWait({ ...day, rows: { ...log, usual: false }, news: false, sinceMs: 0 }), 0, 'a price');
+  // a period between two fixed times: only what reaches it
+  const past = { period: { from_ms: NOW - 72 * HOUR, to_ms: NOW - 48 * HOUR }, moves: false, stepMs: 2 * MIN, sinceMs: 0 };
+  assert.equal(rowsWait({ ...past, rows: log, news: true }), null);
+  assert.equal(rowsWait({ ...past, rows: { usual: false, from_ms: NOW - 90 * HOUR, to_ms: NOW - 72 * HOUR }, news: true }), null);
+  assert.equal(rowsWait({ ...past, rows: { usual: false, from_ms: NOW - 50 * HOUR, to_ms: NOW }, news: false }), 0);
+  assert.equal(rowsWait({ ...past, rows: { usual: true, from_ms: null, to_ms: null }, news: false }), 2 * MIN);
+  assert.equal(rowsWait({ ...past, rows: { usual: false, from_ms: 0, to_ms: Number.MAX_SAFE_INTEGER }, news: false }), 0, 'after a time without a stream');
 });
 
 test('rows bursts are folded into one read', async () => {

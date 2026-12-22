@@ -803,7 +803,8 @@ pub fn set_overlap(
     }
     e.emit(crate::Event::Rows {
         car,
-        kinds: vec!["drives", "charges", "states", "visits"],
+        // (all five: the four without `updates` are what every log says, and a page may wait minutes to draw those)
+        kinds: vec!["drives", "charges", "updates", "visits", "states"],
         from_ms: o.start_ms,
         to_ms: o.end_ms,
     });

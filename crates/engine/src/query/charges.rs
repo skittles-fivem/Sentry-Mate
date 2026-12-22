@@ -558,7 +558,12 @@ const FILL_NS: &str = "charge-fill";
 
 /// How charges are filled, in [`FillDone::stamp`]: a change to the filling rules ([`timeline::gapfill`]) moves it
 /// on, and every kept fill is made again.
-const FILL_VERSION: u32 = 1;
+const FILL_VERSION: u32 = 2;
+
+/// The one before (the same rules): a fill made while the filling was switched, or another import chosen, could be
+/// kept as one of the choice before. A page is given those until the background made them all again
+/// ([`super::dayparts::made_again`]).
+const FILL_BEFORE: u32 = 1;
 
 /// The API words a filled charge value can have ([`super::gapfill::Filled`]): a kept fill naming another is made
 /// again.
@@ -595,7 +600,9 @@ fn filled_charge(e: &Engine, car: CarId, ch: &Charge, fill: &super::gapfill::Gap
         return Ok(v.clone());
     }
     let v = match fill_done(e, car, ch, fill)? {
-        (Some(v), _) => v,
+        (Some((v, true)), _) => v,
+        // (an earlier version's: not kept in memory, where it would outlive the one made again)
+        (Some((v, false)), _) => return Ok(v),
         (None, stamp) => make_fill(e, car, ch, fill, stamp)?,
     };
     keep_fill(&kept, key, v.clone());
@@ -618,23 +625,32 @@ fn keep_fill(kept: &FillKept, key: u64, v: FilledCharge) {
     m.insert(key, v);
 }
 
-/// A charge's fill kept across restarts, if what it was made from is the same; and the stamp of that.
+/// A charge's fill kept across restarts, if what it was made from is the same, with whether this version made it (else
+/// the one before did, [`FILL_BEFORE`]); and the stamp of that.
 fn fill_done(
     e: &Engine,
     car: CarId,
     ch: &Charge,
     fill: &super::gapfill::Gaps,
-) -> QResult<(Option<FilledCharge>, String)> {
-    let stamp = fill_stamp(e, car, ch, fill)?;
+) -> QResult<(Option<(FilledCharge, bool)>, String)> {
+    let stamp = fill_stamp(e, car, ch, fill, FILL_VERSION)?;
     // (one that cannot be read is made again)
     let done = records::kept::<FillDone>(e.db(), FILL_NS, &fill_db_key(car, ch)).ok().flatten();
-    let done = done.filter(|d| d.stamp == stamp).and_then(|d| {
+    let now = done.as_ref().is_some_and(|d| d.stamp == stamp);
+    let done = match done {
+        Some(d) if now => Some(d),
+        Some(d) if !super::workers::is_background() && !super::dayparts::made_again(e, car) => {
+            (d.stamp == fill_stamp(e, car, ch, fill, FILL_BEFORE)?).then_some(d)
+        }
+        _ => None,
+    };
+    let done = done.and_then(|d| {
         let words: Option<Vec<_>> = d
             .filled
             .iter()
             .map(|(w, site)| FILL_WORDS.iter().find(|k| **k == w.as_str()).map(|k| (*k, *site)))
             .collect();
-        Some(Arc::new((d.charge, super::gapfill::Filled(words?))))
+        Some((Arc::new((d.charge, super::gapfill::Filled(words?))), now))
     });
     Ok((done, stamp))
 }
@@ -675,7 +691,9 @@ pub(crate) fn prefill(e: &Engine, car: CarId, a: u64, b: u64, fill: &super::gapf
                 continue;
             }
             match fill_done(e, car, &ch, fill)? {
-                (Some(v), _) => keep_fill(&kept, key, v),
+                (Some((v, true)), _) => keep_fill(&kept, key, v),
+                // (an earlier version's: read as its row comes)
+                (Some(_), _) => {}
                 (None, stamp) => todo.push((key, ch, stamp)),
             }
         }
@@ -684,8 +702,14 @@ pub(crate) fn prefill(e: &Engine, car: CarId, a: u64, b: u64, fill: &super::gapf
             None => break,
         }
     }
+    let as_asked = fill.key();
     super::parked::spread(&todo, |part| {
         let fill = super::gapfill::Gaps::new(e, car, None)?;
+        // (the filling switched, or another import chosen, since the stamps were taken: nothing is made of that under
+        // them; the pass over the rows makes each with the choice it began with)
+        if fill.key() != as_asked {
+            return Ok(Vec::<()>::new());
+        }
         for (key, ch, stamp) in part {
             // (one charge at a time: a cancelled query, or the engine stopping, ends here)
             super::decoding::go_on()?;
@@ -696,6 +720,19 @@ pub(crate) fn prefill(e: &Engine, car: CarId, a: u64, b: u64, fill: &super::gapf
     Ok(())
 }
 
+/// Makes the fills of the car's live charges again where the version before kept them (in the background:
+/// [`crate::warm`]). Whether it has any.
+pub(crate) fn make_fills_again(e: &Engine, car: CarId) -> QResult<bool> {
+    let fill = super::gapfill::Gaps::new(e, car, None)?;
+    if !fill.is_on() {
+        return Ok(false);
+    }
+    prefill(e, car, 0, u64::MAX, &fill)?;
+    let mut q = db::Query::between(0, u64::MAX).limit(1);
+    q.source = Some(Source::Live);
+    Ok(!e.db().list::<Charge>(car, &q)?.items.is_empty())
+}
+
 fn fill_one(ch: &Charge, fill: &super::gapfill::Gaps) -> QResult<FilledCharge> {
     let mut filled = ch.clone();
     let got = fill.charge(&mut filled)?;
@@ -704,7 +741,7 @@ fn fill_one(ch: &Charge, fill: &super::gapfill::Gaps) -> QResult<FilledCharge> {
 
 /// The stamp of a charge's fill ([`FillDone`]): the import days it may read are those around the charge, by the
 /// fuse margin ([`super::gapfill::Gaps::charge`]).
-fn fill_stamp(e: &Engine, car: CarId, ch: &Charge, fill: &super::gapfill::Gaps) -> QResult<String> {
+fn fill_stamp(e: &Engine, car: CarId, ch: &Charge, fill: &super::gapfill::Gaps, version: u32) -> QResult<String> {
     use sha2::{Digest, Sha256};
     const DAY: u64 = 86_400_000;
     let sizes = e.memo(car, "import-day-sizes", crate::memo::On::Imported, 0, || {
@@ -726,7 +763,7 @@ fn fill_stamp(e: &Engine, car: CarId, ch: &Charge, fill: &super::gapfill::Gaps) 
     let read: Vec<(model::ImportSite, Vec<(u64, u64)>)> =
         sizes.iter().map(|(site, d)| (*site, d.range(a / DAY * DAY..b).map(|(s, n)| (*s, *n)).collect())).collect();
     let mut h = Sha256::new();
-    h.update(FILL_VERSION.to_be_bytes());
+    h.update(version.to_be_bytes());
     h.update(fill.key().to_be_bytes());
     h.update(serde_json::to_vec(&(ch, p, &read)).unwrap_or_default());
     Ok(h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect())
@@ -3241,6 +3278,53 @@ mod tests {
         assert_eq!(more.total, 2);
         assert_eq!(all(), more);
         assert_eq!(curves(), start + 5);
+    }
+
+    /// A live charge with no battery % of its own, beside an import's samples at 40 %.
+    fn a_charge_to_fill(e: &Engine, car: CarId) -> Charge {
+        let ch: Charge = serde_json::from_value(serde_json::json!({
+            "id": 5, "car": car, "start_ms": T0, "end_ms": T0 + 3_600_000, "source": Source::Live, "rules_version": 0,
+        }))
+        .unwrap();
+        e.db().upsert(car, std::slice::from_ref(&ch)).unwrap();
+        let pts: Vec<model::Sample> = (0..60)
+            .map(|m| model::Sample { t_ms: T0 + m * 60_000, soc: Some(40.0), ..model::Sample::default() })
+            .collect();
+        e.db().write_points(car, Source::Teslamate, T0, T0 + 3_600_000, &pts).unwrap();
+        ch
+    }
+
+    #[test]
+    fn a_fill_made_while_the_filling_was_switched_off_is_not_kept_as_one_with_it_on() {
+        let (e, car, _, _dir) = two_cars();
+        let ch = a_charge_to_fill(&e, car);
+        let gaps = || super::super::gapfill::Gaps::new(&e, car, None).unwrap();
+        let on = gaps();
+        e.set_import_gap_fill(false);
+        prefill(&e, car, 0, u64::MAX, &on).unwrap();
+        e.set_import_gap_fill(true);
+        assert_eq!(filled_charge(&e, car, &ch, &gaps()).unwrap().0.start_soc, Some(40.0));
+    }
+
+    #[test]
+    fn a_fill_an_earlier_version_kept_is_shown_until_the_background_made_it_again() {
+        let (e, car, _, _dir) = two_cars();
+        assert!(!make_fills_again(&e, car).unwrap(), "none to fill");
+        let ch = a_charge_to_fill(&e, car);
+        let gaps = super::super::gapfill::Gaps::new(&e, car, None).unwrap();
+        // as that version could keep it: nothing filled, under the stamp of the filling on
+        let stamp = fill_stamp(&e, car, &ch, &gaps, FILL_BEFORE).unwrap();
+        let bare = FillDone { stamp, charge: ch.clone(), filled: Vec::new() };
+        records::put(e.db(), FILL_NS, &fill_db_key(car, &ch), &bare).unwrap();
+        let soc = || {
+            prefill(&e, car, 0, u64::MAX, &gaps).unwrap();
+            filled_charge(&e, car, &ch, &gaps).unwrap().0.start_soc
+        };
+        assert_eq!(soc(), None);
+        assert!(super::super::workers::in_background(|| make_fills_again(&e, car)).unwrap());
+        assert_eq!(soc(), Some(40.0));
+        let kept = records::kept::<FillDone>(e.db(), FILL_NS, &fill_db_key(car, &ch)).unwrap().unwrap();
+        assert_eq!(kept.charge.start_soc, Some(40.0), "on disk too");
     }
 
     #[test]

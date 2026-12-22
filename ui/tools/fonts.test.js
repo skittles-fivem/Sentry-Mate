@@ -13,7 +13,7 @@ const path = require('path');
 
 const WEB = path.join(path.dirname(__dirname), 'packs', 'instrument', 'web');
 const read = (...p) => fs.readFileSync(path.join(WEB, ...p), 'utf8');
-const sheets = [['app.css', read('app.css')], ...fs.readdirSync(path.join(WEB, 'pages')).filter((f) => f.endsWith('.css')).map((f) => [`pages/${f}`, read('pages', f)])];
+const sheets = [['first.css', read('first.css')], ['app.css', read('app.css')], ...fs.readdirSync(path.join(WEB, 'pages')).filter((f) => f.endsWith('.css')).map((f) => [`pages/${f}`, read('pages', f)])];
 const withoutFaces = (css) => css.replace(/\/\*[\s\S]*?\*\//g, '').replace(/@font-face\s*\{[^}]*\}/g, '');
 
 test('the light display face is drawn with only on the pages the router loads it for', () => {

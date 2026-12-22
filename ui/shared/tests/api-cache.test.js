@@ -1,7 +1,7 @@
 // Tests for api.js's kept answers with a fake fetch: kept by URL and accept with their tag, asked again with
 // If-None-Match (a 304 hands the kept answer over), no-store answers never kept (but for keep + maxAgeMs), everything forgotten on
 // sign-out and on a 401, every kept answer asked again after a change, the size bounds, prefetch() and its
-// sharing with reads under way, a similar answer for a period that ends now, and the stale tracker (kept
+// sharing with reads under way, a pager with a longer first page, a similar answer for a period that ends now, and the stale tracker (kept
 // answers at once, the worker's stale answers, changed or not); an answer kept under the account's own time zone is
 // never handed over under another.
 import { test } from 'node:test';
@@ -540,6 +540,30 @@ test('the reads of a page being opened are asked for at the usual priority and s
   assert.deepEqual(await Promise.all(reads), [null, null, null]);
   assert.equal(await own, 'AbortError');
   assert.ok(asked.every((i) => i.signal.aborted));
+});
+
+test('a pager whose first page is longer than the others, read ahead under the same address', async () => {
+  const f = server({ 'cars/c1/drives': (init, n, u) => {
+    const at = Number(u.searchParams.get('after') || 0), limit = Number(u.searchParams.get('limit'));
+    return { body: { items: Array.from({ length: limit }, (_, i) => at + i), next: String(at + limit) } };
+  } });
+  const api = createClient({ fetch: f });
+  const limits = () => f.calls.splice(0).map((c) => new URL(c.url, 'http://x').searchParams.get('limit'));
+  const ahead = prefetchApi(api).pager('cars/c1/drives', {}, { limit: 25, first: 75 }).more();
+  const p = api.pager('cars/c1/drives', {}, { limit: 25, first: 75 });
+  assert.equal((await p.more()).length, 75);
+  await ahead;
+  assert.deepEqual(limits(), ['75'], 'one read for both');
+  await p.more();
+  await p.more();
+  assert.equal(p.items.length, 125);
+  assert.deepEqual(limits(), ['25', '25']);
+  api.invalidate(); // (an answer read ahead is taken at once for a while)
+  p.reset();
+  await p.more();
+  assert.deepEqual(limits(), ['75'], 'from the start again: the first page is the long one');
+  await api.pager('cars/c1/drives', {}, { limit: 25 }).more();
+  assert.deepEqual(limits(), ['25'], 'without it every page is as long');
 });
 
 test('Instrument\'s boot.js sends the session\'s and the car\'s reads only for a browser that was signed in', () => {

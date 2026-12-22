@@ -11,10 +11,10 @@
   <link rel="manifest" href="/manifest.webmanifest" data-cover="shell.installable web.shell.installable">
   <!-- before the first paint: the Interface size and theme this browser used last (no jump on load) -->
   <script src="/boot.js"></script>
+  <link rel="stylesheet" href="/first.css">
   <link rel="preload" href="/fonts/inter-regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/fonts/inter-medium.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/fonts/inter-semibold.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/app.css">
   <script src="/core/app.js" type="module"></script>
 </head>
 <body>
@@ -115,12 +115,33 @@
     <aside class="sidebar" id="sidebar" aria-label="Main"></aside>
     <div class="main">
       <div class="notices" id="notices" role="region" aria-label="Server notices" hidden></div>
-      <header class="topbar" id="topbar"></header>
+      <!-- what stands in the bar here and in #dock is what core/frame.js builds there for a phone (buildTopbar, buildDock), to look at
+           only: it is on screen with first.css alone, and goes when the frame is built (first-paint.test.js compares the two) -->
+      <header class="topbar" id="topbar">
+        <span class="topbar-start frame-first" aria-hidden="true">
+          <span class="car-switch top-car"><span class="car-switch-dot"></span><span class="car-switch-text"><span class="car-switch-name">Choose a car</span><span class="car-switch-sub"><span class="car-switch-sub-text">No car open</span></span></span><svg class="ico ico--sm top-car-chev" viewBox="0 0 24 24"><path d="m6 9.5 6 6 6-6"/></svg></span>
+        </span>
+        <span class="topbar-tools frame-first" aria-hidden="true">
+          <span class="freshness is-late"><span class="live-dot"></span><svg class="ico freshness-late" viewBox="0 0 24 24"><path d="M10.3 4.6 2.9 17.8A2 2 0 0 0 4.6 20.8h14.8a2 2 0 0 0 1.7-3L13.7 4.6a2 2 0 0 0-3.4 0z"/><path d="M12 9.6v4.6M12 17.3h.01"/></svg><span class="freshness-text">Not connected: reload to update</span></span>
+          <span class="top-acct"><span class="avatar">&middot;</span></span>
+        </span>
+      </header>
       <main class="view" id="view" tabindex="-1" aria-busy="true"></main>
       <footer class="footer" id="footer"></footer>
     </div>
   </div>
-  <div class="dock" id="dock"></div>
+  <div class="dock" id="dock">
+    <span class="dock-period frame-first" aria-hidden="true"><span></span></span>
+    <span class="tabbar frame-first" aria-hidden="true">
+      <span class="tab"><svg class="ico" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.6"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.6"/></svg><span class="tab-label">All cars</span></span>
+      <span class="tab"><svg class="ico" viewBox="0 0 24 24"><path d="M4.2 17a8.5 8.5 0 1 1 15.6 0"/><path d="m12 14 3.6-4.4"/><circle cx="12" cy="14.2" r="1.3"/></svg><span class="tab-label">Overview</span></span>
+      <span class="tab"><svg class="ico" viewBox="0 0 24 24"><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="6" r="2.2"/><path d="M8.2 18h7.3a3 3 0 0 0 0-6h-7a3 3 0 0 1 0-6h7.3"/></svg><span class="tab-label">Drives</span></span>
+      <span class="tab"><svg class="ico" viewBox="0 0 24 24"><path d="M13.2 2.8 5.5 13.4h6l-1 7.8 7.8-10.6h-6z"/></svg><span class="tab-label">Charges</span></span>
+      <span class="tab tab--menu"><svg class="ico" viewBox="0 0 24 24"><path d="M4 6.5h16M4 12h16M4 17.5h16"/></svg><span class="tab-label">Menu</span></span>
+    </span>
+  </div>
   <div class="flash" id="flash" role="status" aria-live="polite" data-cover="shell.banner.flash web.shell.flash"></div>
+  <!-- last, so that what is above is painted without it; a page's own style sheet goes behind it (shared/prefetch.js pageSheet) -->
+  <link rel="stylesheet" href="/app.css">
 </body>
 </html>

@@ -23,7 +23,7 @@ import { openCarSwitcher, carLink, SWITCH_KEYS } from './carswitch.js';
 import { accountMenu, toggleAccountMenu, roleText } from './account.js';
 import { initNotices, loadNotices, onNotices, noticesPage } from './notices.js';
 import { initFlash } from './flash.js';
-import { applyPrefs, getMe, isAdmin, onPrefs } from './prefs.js';
+import { applyPrefs, getMe, getPrefs, isAdmin, onPrefs } from './prefs.js';
 import { onSession } from './session.js';
 import { signedInHint } from '../shared/prefetch.js';
 import { refreshAgo, stateLabel, carMeta } from './fmt.js';
@@ -236,7 +236,7 @@ function showFreshness(info) {
   // while the stream is down the pages read their figures every few seconds instead: the dot says which it is
   const w = liveWords(info);
   f.dataset.live = w.tone;
-  t.textContent = info.state === 'open' ? 'Connected' : info.state === 'connecting' ? 'Connecting'
+  t.textContent = info.state === 'open' ? 'Connected' : info.state === 'connecting' || info.state === 'paused' ? 'Connecting'
     : info.state === 'reconnecting' ? `Reconnecting${info.retryInMs ? ` in ${Math.ceil(info.retryInMs / 1000)} s` : ''}`
       : info.state === 'unsupported' ? w.text : 'Not connected: reload to update';
   freshTitle ??= f.title;
@@ -383,8 +383,22 @@ export function withHeard(car) {
   return { ...car, now: { ...car.now, ...word } };
 }
 
+// Looked at again after a pause (api.js): what the stream would have told the frame meanwhile is read once.
+async function afterPause() {
+  loadNotices();
+  loadCarCount();
+  if (shown.car) refreshCar(); // (renamed, or taken from the account)
+  const before = getPrefs();
+  try {
+    const p = await api.get('me/preferences', null, { maxAgeMs: 0 });
+    // (changed here meanwhile: that is the newer word)
+    if (started && getPrefs() === before && JSON.stringify(p) !== JSON.stringify(before)) applyPrefs(p);
+  } catch { /* the ones in effect stay */ }
+}
+
 function startEvents() {
   stopEvents?.();
+  let paused = false;
   stopEvents = api.events((ev) => {
     if (ev.type === 'prefs' && ev.data) applyPrefs(ev.data);
     else if (ev.type === 'notice') loadNotices();
@@ -398,7 +412,11 @@ function startEvents() {
       loadCarCount();
       if (shown.car) refreshCar();
     } else if (ev.type === 'now' && ev.data?.now) liveCar(ev.data.car, ev.data.now);
-  }, { types: ['prefs', 'notice', 'fleet', 'now'], onStatus: (info) => { if (info.state !== 'open') heard.clear(); } });
+  }, { types: ['prefs', 'notice', 'fleet', 'now'], onStatus: (info) => {
+    if (info.state !== 'open') heard.clear();
+    if (info.state === 'paused') paused = true;
+    else if (info.state === 'open' && paused) { paused = false; afterPause(); }
+  } });
 }
 // A live `now` delta carries what the side bar shows of the car (its state, and whether it is stale): take it from
 // the event instead of asking for the car again, which would repeat the router's GET of the page being loaded.

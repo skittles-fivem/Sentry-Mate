@@ -275,6 +275,9 @@ struct Acc {
     stride: u64,
 }
 
+/// One field's values over a stretch of time: `(count, sum, min, max, last)`.
+type Sums = (u64, f64, f64, f64, f64);
+
 impl Acc {
     fn add(&mut self, v: f64, keep: usize) {
         if keep > 0 {
@@ -298,14 +301,21 @@ impl Acc {
         self.last = Some(v);
     }
 
-    /// An hour's values ([`SlotAcc`]), after those before it.
-    fn merge(&mut self, s: &SlotAcc) {
-        let SlotAcc(_, n, sum, lo, hi, last) = *s;
+    /// The values of a kept hour ([`SlotAcc`]) or short bucket ([`FineAcc`]), after those before it.
+    fn merge(&mut self, (n, sum, lo, hi, last): Sums) {
         self.n += n;
         self.sum += sum;
         self.min = Some(self.min.map_or(lo, |m| m.min(lo)));
         self.max = Some(self.max.map_or(hi, |m| m.max(hi)));
         self.last = Some(last);
+    }
+
+    /// What [`Self::merge`] takes, when there are values.
+    fn sums(&self) -> Option<Sums> {
+        match (self.min, self.max, self.last) {
+            (Some(lo), Some(hi), Some(last)) => Some((self.n, self.sum, lo, hi, last)),
+            _ => None,
+        }
     }
 
     fn get(&mut self, how: &str) -> Option<f64> {
@@ -405,24 +415,11 @@ pub fn series(e: &Engine, car: CarId, q: &SeriesQuery, now_ms: u64) -> QResult<S
     if w.is_multiple_of(SLOT) && !quantiles {
         // buckets of whole hours: each day's sums per hour, kept for the days the window holds whole (made again when
         // the day's files, or those of the days beside it, change)
-        let key = day_key(e, car, &ctx)?;
-        let fuse = &e.inner.opts.fuse;
-        let near = fuse.lower_margin_ms().max(fuse.margin_ms() + SERIES_COVER_MS).div_ceil(DAY).max(1) * DAY;
         // (kept for `source=all`, what the pages ask for; one source's are worked out each time)
-        let whole: Vec<(u64, u64)> = days
-            .iter()
-            .filter(|&&d| source.is_none() && d >= a && d.saturating_add(DAY) <= b)
-            .map(|&d| (d, stamps.of_days(d.saturating_sub(near), d.saturating_add(near), key)))
-            .collect();
-        let kept = super::dayparts::parts(
-            e,
-            car,
-            "series-day",
-            &whole,
-            || Ok(super::gapfill::Gaps::new(e, car, source)?.for_days_apart()),
-            |gaps, d| Ok(day_part(&day_chunk(e, car, &ctx, gaps, d, d + DAY)?, d)),
-        )?;
-        let mut kept = kept.into_iter().zip(whole.iter().map(|x| x.0)).peekable();
+        let whole: Vec<u64> =
+            days.iter().copied().filter(|&d| source.is_none() && d >= a && d.saturating_add(DAY) <= b).collect();
+        let kept = hour_parts(e, car, &ctx, &stamps, &whole)?;
+        let mut kept = kept.into_iter().zip(whole).peekable();
         for day in days {
             let part = match kept.peek() {
                 Some((_, d)) if *d == day => kept.next().map(|x| x.0),
@@ -445,7 +442,8 @@ pub fn series(e: &Engine, car: CarId, q: &SeriesQuery, now_ms: u64) -> QResult<S
                         else {
                             continue;
                         };
-                        accs[fi][i].merge(s);
+                        let SlotAcc(_, n, sum, lo, hi, last) = *s;
+                        accs[fi][i].merge((n, sum, lo, hi, last));
                     }
                 }
                 if let Some(o) = part.origins.get(f.as_str()) {
@@ -462,7 +460,66 @@ pub fn series(e: &Engine, car: CarId, q: &SeriesQuery, now_ms: u64) -> QResult<S
             }
         }
     } else {
+        // buckets of 5 minutes to half an hour (a chart of a few days to some weeks): the days the window holds whole
+        // are kept in memory, for the fields asked for; the days at its ends are read each time
+        let fine = source.is_none()
+            && !quantiles
+            && (FINE_FROM..SLOT).contains(&w)
+            && DAY.is_multiple_of(w)
+            && q.fields.len() <= FINE_FIELDS
+            && keeps_fine_days();
+        let kept: Vec<(u64, std::sync::Arc<FineDay>)> = if fine {
+            let key_now = || -> QResult<u64> {
+                Ok(super::dayparts::key_of(&[&"series-fine 1", &day_key(e, car, &ctx, HOURS_RULES)?]))
+            };
+            let key = key_now()?;
+            let holds = || key_now().is_ok_and(|k| k == key);
+            let (before, after) = read_around(e);
+            let whole: Vec<u64> = days.iter().copied().filter(|&d| d >= a && d.saturating_add(DAY) <= b).collect();
+            let want: Vec<(u64, u64)> = whole
+                .iter()
+                .map(|&d| {
+                    let stamp = stamps.of_days(d.saturating_sub(before), d.saturating_add(after), key);
+                    (super::dayparts::key_of(&[&d, &w, &q.fields]), stamp)
+                })
+                .collect();
+            let day_of: std::collections::HashMap<u64, u64> =
+                want.iter().map(|x| x.0).zip(whole.iter().copied()).collect();
+            let parts = super::dayparts::parts(
+                e,
+                car,
+                "series-fine",
+                super::dayparts::Keep::Memory(FineDay::bytes, &holds),
+                &want,
+                || Ok(super::gapfill::Gaps::new(e, car, source)?.for_days_apart()),
+                |gaps, k| {
+                    let d = day_of[&k];
+                    Ok(fine_day(&whole_day(e, car, &ctx, gaps, d)?, d, w, &q.fields, &bits))
+                },
+            )?;
+            whole.into_iter().zip(parts).collect()
+        } else {
+            Vec::new()
+        };
+        let mut kept = kept.into_iter().peekable();
         for day in days {
+            // (the days in their order, kept or read)
+            if let Some((_, part)) = kept.next_if(|(d, _)| *d == day) {
+                super::decoding::go_on()?;
+                for (fi, (buckets, from)) in part.fields.iter().enumerate() {
+                    for FineAcc(slot, sums) in buckets {
+                        let t = day + u64::from(*slot) * w;
+                        let Some(i) = t.checked_sub(first).and_then(|d| usize::try_from(d / w).ok()).filter(|&i| i < n)
+                        else {
+                            continue;
+                        };
+                        accs[fi][i].merge(*sums);
+                    }
+                    by_field[fi].extend(from.iter().filter_map(|w| origin_of_word(w)));
+                }
+                gave.extend(part.gave.iter().filter_map(|w| origin_of_word(w)));
+                continue;
+            }
             // (a day at a time in a place of the process's few; a cancelled query ends here)
             let _place = super::workers::here()?;
             let (x, y) = (day.max(a), day.saturating_add(DAY).min(b));
@@ -516,6 +573,38 @@ pub fn series(e: &Engine, car: CarId, q: &SeriesQuery, now_ms: u64) -> QResult<S
 /// minima, maxima and last values are those of its slots).
 const SLOT: u64 = 3_600_000;
 
+/// The shortest buckets whose days are kept ([`FineDay`]): a day in shorter ones takes too much memory for what it
+/// saves (a period of so few days is mostly the days at its ends).
+const FINE_FROM: u64 = 300_000;
+
+/// The most fields asked for at once whose days are kept in short buckets.
+const FINE_FIELDS: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    static EVERY_DAY_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, whose series in short buckets keep no day and take none kept: every day is read (tests: what the kept
+/// days must give).
+#[cfg(test)]
+pub(crate) fn every_day_read<R>(f: impl FnOnce() -> R) -> R {
+    let before = EVERY_DAY_READ.replace(true);
+    let r = f();
+    EVERY_DAY_READ.set(before);
+    r
+}
+
+#[cfg(test)]
+fn keeps_fine_days() -> bool {
+    !EVERY_DAY_READ.get()
+}
+
+#[cfg(not(test))]
+fn keeps_fine_days() -> bool {
+    true
+}
+
 /// What a day of a series is read with: the source asked for and what it shows.
 struct DayCtx {
     source: Option<super::SourceFilter>,
@@ -524,17 +613,111 @@ struct DayCtx {
     flipped: Vec<(u64, u64)>,
 }
 
+/// The name a day's hours are kept under.
+const HOURS: &str = "series-day";
+
+/// The make-up of a day's hours: a change to how a day is read or summed, or to what its stamp stands for, takes a
+/// new number, and the one before becomes [`HOURS_BEFORE`] (with a new [`super::dayparts::made_again`]).
+const HOURS_RULES: &str = "series-day 4";
+
+/// The one before: its stamp stood for neither the order of the car's inputs nor the days the local TeslaMate's
+/// battery % is looked for in.
+const HOURS_BEFORE: &str = "series-day 3";
+
+/// How far before and after a day's start (whole days) the files lie that the day is read with: the days its samples
+/// are filled from, and those before it the local TeslaMate's carried battery % is looked for in.
+fn read_around(e: &Engine) -> (u64, u64) {
+    let fuse = &e.inner.opts.fuse;
+    let margin = fuse.lower_margin_ms().max(fuse.margin_ms() + SERIES_COVER_MS);
+    let before = (margin + crate::tesla_in::TESLAMATE_LOOK_BACK_MS).div_ceil(DAY) * DAY;
+    (before, margin.div_ceil(DAY).max(1) * DAY)
+}
+
+/// The hours of each of `days` (whole ones), kept, else made and kept.
+fn hour_parts(
+    e: &Engine,
+    car: CarId,
+    ctx: &DayCtx,
+    stamps: &super::dayparts::Stamps,
+    days: &[u64],
+) -> QResult<Vec<std::sync::Arc<DayPart>>> {
+    if days.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = day_key(e, car, ctx, HOURS_RULES)?;
+    let holds = || day_key(e, car, ctx, HOURS_RULES).is_ok_and(|k| k == key);
+    let (before, after) = read_around(e);
+    let want: Vec<(u64, u64)> =
+        days.iter().map(|&d| (d, stamps.of_days(d.saturating_sub(before), d.saturating_add(after), key))).collect();
+    let old_key = day_key(e, car, ctx, HOURS_BEFORE)?;
+    // (that version looked as far back as ahead)
+    let old = |d: u64| stamps.of_days(d.saturating_sub(after), d.saturating_add(after), old_key);
+    super::dayparts::parts(
+        e,
+        car,
+        HOURS,
+        super::dayparts::Keep::StoredWhile { holds: &holds, old: &old },
+        &want,
+        || Ok(super::gapfill::Gaps::new(e, car, ctx.source)?.for_days_apart()),
+        |gaps, d| Ok(day_part(&whole_day(e, car, ctx, gaps, d)?, d)),
+    )
+}
+
+/// The points of the whole day `d`, to be kept: filled as the choices are now, not as they were when the thread that
+/// makes it began ([`super::gapfill::Gaps::renew`]).
+fn whole_day(
+    e: &Engine,
+    car: CarId,
+    ctx: &DayCtx,
+    gaps: &mut super::gapfill::Gaps<'_>,
+    d: u64,
+) -> QResult<Vec<(Sample, Tag)>> {
+    gaps.renew(ctx.source)?;
+    day_chunk(e, car, ctx, gaps, d, d + DAY)
+}
+
+/// How many days' hours are made again at a time ([`make_hours_again`]): a whole history's are never all held.
+const AGAIN_RUN: usize = 64;
+
+/// Makes the hours kept of the car's days again where an earlier version kept them, the newest days first (in the
+/// background: [`crate::warm`]). Whether any are kept at all.
+pub(crate) fn make_hours_again(e: &Engine, car: CarId) -> QResult<bool> {
+    let ctx = DayCtx {
+        source: None,
+        streams: model::Stream::ALL.to_vec(),
+        sites: super::system::Sites::default(),
+        flipped: super::system::flipped_spans(e, car)?,
+    };
+    let stamps = super::dayparts::Stamps::of(e, car)?;
+    // (one of a day whose samples are gone is never asked for)
+    let mut days: Vec<u64> = Vec::new();
+    for &d in stamps.days(&ctx.streams, 0, u64::MAX).iter().rev() {
+        super::decoding::go_on()?;
+        if super::dayparts::is_kept(e, &format!("car/{car}/{HOURS}/{d}")) {
+            days.push(d);
+        }
+    }
+    // (a day that cannot be read leaves the others to be made)
+    let mut all: QResult<()> = Ok(());
+    for run in days.chunks(AGAIN_RUN) {
+        super::decoding::go_on()?;
+        all = all.and(hour_parts(e, car, &ctx, &stamps, run).map(drop));
+    }
+    all.map(|()| !days.is_empty())
+}
+
 /// A key of what a day's part rests on besides the days' files: the source, which import is shown where, the spans
-/// flipped to the imported side, whether imports fill gaps, how inputs are fused, and this part's own make-up (its
-/// name and number: a change to how a day is read or summed takes a new number, so kept days are made again).
-fn day_key(e: &Engine, car: CarId, ctx: &DayCtx) -> QResult<u64> {
+/// flipped to the imported side, whether imports fill gaps, how inputs are fused and the order they win in, and the
+/// part's own make-up ([`HOURS_RULES`]; with [`HOURS_BEFORE`], the key as that version made it).
+fn day_key(e: &Engine, car: CarId, ctx: &DayCtx, rules: &str) -> QResult<u64> {
     let gap_sites = match ctx.source {
         None => Some(super::system::Sites::new(e, car)?),
         Some(_) => None,
     };
     let fill = super::fleet::gap_fill_on(e, car)?;
-    Ok(super::dayparts::key_of(&[
-        &"series-day 3",
+    let order = e.source_order(car);
+    let mut on: Vec<&dyn std::fmt::Debug> = vec![
+        &rules,
         &ctx.source,
         &ctx.sites,
         &gap_sites,
@@ -543,7 +726,11 @@ fn day_key(e: &Engine, car: CarId, ctx: &DayCtx) -> QResult<u64> {
         &e.inner.opts.fuse,
         &SERIES_COVER_MS,
         &FIELDS,
-    ]))
+    ];
+    if rules != HOURS_BEFORE {
+        on.push(&order);
+    }
+    Ok(super::dayparts::key_of(&on))
 }
 
 /// The points of `[x, y)` (within one UTC day) of the series' source, in time order, each with where its values came
@@ -670,6 +857,66 @@ fn origin_of_word(w: &str) -> Option<model::Origin> {
     model::Stream::ALL.into_iter().find(|s| s.dir_name() == w).map(model::Stream::origin)
 }
 
+fn origin_words(o: &std::collections::BTreeSet<model::Origin>) -> Vec<String> {
+    o.iter().filter_map(|o| origin_word(*o)).map(str::to_string).collect()
+}
+
+/// One field's values in one bucket of a day, the buckets counted from the day's start.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct FineAcc(u16, Sums);
+
+/// A whole UTC day of a series in buckets shorter than an hour, for the fields asked for alone. In memory only (never
+/// written: its form can change freely).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct FineDay {
+    /// Per field asked for, in their order: its buckets with values, in order, and where the values came from (as in
+    /// [`DayPart`]).
+    fields: Vec<(Vec<FineAcc>, Vec<String>)>,
+    /// Where the points came from, the imports that filled one of the fields too.
+    gave: Vec<String>,
+}
+
+impl FineDay {
+    /// About how many bytes it takes.
+    fn bytes(&self) -> usize {
+        // (a word, and what a small allocation costs)
+        const WORD: usize = size_of::<String>() + 32;
+        let field = |(buckets, from): &(Vec<FineAcc>, Vec<String>)| {
+            size_of::<(Vec<FineAcc>, Vec<String>)>() + size_of_val(buckets.as_slice()) + from.len() * WORD
+        };
+        size_of::<FineDay>() + self.fields.iter().map(field).sum::<usize>() + self.gave.len() * WORD
+    }
+}
+
+/// A day's points in buckets of `w` (`day` its start; the points all in it, in time order), for `fields` (whose mask
+/// bits are `bits`).
+fn fine_day(chunk: &[(Sample, Tag)], day: u64, w: u64, fields: &[String], bits: &[u64]) -> FineDay {
+    let n = usize::try_from(DAY / w).unwrap_or(0);
+    let any_bit = bits.iter().fold(0, |a, b| a | b);
+    let mut accs: Vec<Vec<Acc>> = vec![vec![Acc::default(); n]; fields.len()];
+    let mut origins: Vec<std::collections::BTreeSet<model::Origin>> = vec![Default::default(); fields.len()];
+    let mut gave = std::collections::BTreeSet::new();
+    for (s, tag) in chunk {
+        let Some(i) = s.t_ms.checked_sub(day).and_then(|d| usize::try_from(d / w).ok()).filter(|&i| i < n) else {
+            continue;
+        };
+        for (fi, f) in fields.iter().enumerate() {
+            if let Some(v) = get(s, f).filter(|v| v.is_finite()) {
+                accs[fi][i].add(v, 0);
+                tag.origins(bits[fi], &mut origins[fi]);
+            }
+        }
+        tag.gave(any_bit, &mut gave);
+    }
+    let of_field = |(accs, origins): (Vec<Acc>, std::collections::BTreeSet<model::Origin>)| {
+        let mut buckets: Vec<FineAcc> =
+            (0u16..).zip(&accs).filter_map(|(i, acc)| acc.sums().map(|s| FineAcc(i, s))).collect();
+        buckets.shrink_to_fit();
+        (buckets, origin_words(&origins))
+    };
+    FineDay { fields: accs.into_iter().zip(origins).map(of_field).collect(), gave: origin_words(&gave) }
+}
+
 /// The hourly sums of a day's points (`day` its start; the points all in it, in time order).
 fn day_part(chunk: &[(Sample, Tag)], day: u64) -> DayPart {
     let slots = usize::try_from(DAY / SLOT).unwrap_or(24);
@@ -697,10 +944,7 @@ fn day_part(chunk: &[(Sample, Tag)], day: u64) -> DayPart {
             }
         }
     }
-    let words = |o: &std::collections::BTreeSet<model::Origin>| -> Vec<String> {
-        o.iter().filter_map(|o| origin_word(*o)).map(str::to_string).collect()
-    };
-    let mut part = DayPart { gave: words(&gave), ..DayPart::default() };
+    let mut part = DayPart { gave: origin_words(&gave), ..DayPart::default() };
     for (fi, f) in FIELDS.iter().enumerate() {
         let v: Vec<SlotAcc> = accs[fi]
             .iter()
@@ -716,7 +960,7 @@ fn day_part(chunk: &[(Sample, Tag)], day: u64) -> DayPart {
             part.fields.insert((*f).to_string(), v);
         }
         if !origins[fi].is_empty() {
-            part.origins.insert((*f).to_string(), words(&origins[fi]));
+            part.origins.insert((*f).to_string(), origin_words(&origins[fi]));
         }
     }
     for (k, m) in filled.iter().enumerate() {
@@ -826,6 +1070,82 @@ mod tests {
         assert_eq!(bucket_for(0, 86_400_000, 1000), 120_000);
         assert_eq!(bucket_for(500, 2500, 2), 2_000);
         assert!(bucket_for(0, 1000 * 86_400_000, 10).is_multiple_of(86_400_000));
+    }
+
+    /// The hours the version before kept: a page shows them, making none, until the background made them all again
+    /// (however old the day).
+    #[test]
+    fn hours_an_earlier_version_kept_are_made_again_in_the_background() {
+        use super::super::dayparts::{Stamps, tests as kit, write_kept};
+        use super::super::workers;
+        let (_dir, e) = kit::engine();
+        let car = kit::a_car(&e);
+        let day0 = 1_700_000_000_000 / DAY * DAY;
+        let end = day0 + 3 * DAY;
+        let pts: Vec<Sample> =
+            (0..72).map(|h| Sample { t_ms: day0 + h * SLOT, soc: Some(50.0), ..Sample::default() }).collect();
+        e.db().write_points(car, model::Source::Live, day0, end, &pts).unwrap();
+        assert!(!make_hours_again(&e, car).unwrap(), "none kept");
+        // as that version stamped them, their figures made up
+        let ctx = DayCtx {
+            source: None,
+            streams: model::Stream::ALL.to_vec(),
+            sites: super::super::system::Sites::default(),
+            flipped: Vec::new(),
+        };
+        let old_key = day_key(&e, car, &ctx, HOURS_BEFORE).unwrap();
+        let stamps = Stamps::of(&e, car).unwrap();
+        for d in [day0, day0 + DAY, day0 + 2 * DAY] {
+            let hours: Vec<SlotAcc> = (0..24).map(|h| SlotAcc(h, 1, 99.0, 99.0, 99.0, 99.0)).collect();
+            let part = DayPart { fields: BTreeMap::from([("soc_pct".to_string(), hours)]), ..DayPart::default() };
+            write_kept(&e, &format!("car/{car}/{HOURS}/{d}"), stamps.of_days(d - DAY, d + DAY, old_key), &part);
+        }
+        let q = SeriesQuery {
+            fields: vec!["soc_pct".into()],
+            from_ms: Some(day0),
+            to_ms: Some(end),
+            max_points: Some(72),
+            ..SeriesQuery::default()
+        };
+        let p = workers::own_places(1);
+        let ask = || {
+            let begun = p.pieces_begun();
+            let s = workers::in_places(p, || series(&e, car, &q, end)).unwrap().body;
+            assert_eq!(s.bucket_ms, SLOT);
+            assert_eq!(p.pieces_begun(), begun, "a page made a day");
+            s.values["soc_pct"].clone()
+        };
+        assert_eq!(ask(), vec![Some(99.0); 72]);
+        assert!(workers::in_background(|| make_hours_again(&e, car)).unwrap());
+        assert_eq!(ask(), vec![Some(50.0); 72]);
+        e.forget_stamped();
+        assert_eq!(ask(), vec![Some(50.0); 72], "on disk too");
+    }
+
+    /// A thread keeps one filling for all the days it makes: with one begun while the filling was off, a day made once
+    /// it is on again (its stamp says so) is filled.
+    #[test]
+    fn a_day_to_keep_is_filled_as_the_choice_is_now_not_as_its_thread_began() {
+        use super::super::{dayparts::tests as kit, gapfill::Gaps};
+        let (_dir, e) = kit::engine();
+        let car = kit::a_car(&e);
+        let day0 = 1_780_000_000_000 / DAY * DAY;
+        kit::three_inputs(&e, car, day0, 3);
+        let ctx = DayCtx {
+            source: None,
+            streams: model::Stream::ALL.to_vec(),
+            sites: super::super::system::Sites::default(),
+            flipped: Vec::new(),
+        };
+        let d = day0 + DAY;
+        let made = |gaps: &mut Gaps<'_>| day_part(&whole_day(&e, car, &ctx, gaps, d).unwrap(), d);
+        e.set_import_gap_fill(false);
+        let mut begun = Gaps::new(&e, car, None).unwrap().for_days_apart();
+        let off = made(&mut begun);
+        e.set_import_gap_fill(true);
+        let on = made(&mut Gaps::new(&e, car, None).unwrap().for_days_apart());
+        assert_ne!(on, off);
+        assert_eq!(made(&mut begun), on);
     }
 
     #[test]

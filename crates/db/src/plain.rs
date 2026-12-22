@@ -35,6 +35,15 @@ impl Stamp {
     pub(crate) fn packed(generation: u64, len: u64, hash: u64) -> Stamp {
         Stamp { ino: hash, len, mtime_ns: -1 - i128::from(generation) }
     }
+
+    /// The stamp of something read from two files, this one and `other` (`None`: it is not there): another one when
+    /// either is another file, or when the other comes or goes.
+    pub(crate) fn beside(self, other: Option<Stamp>) -> Stamp {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.ino, other).hash(&mut h);
+        Stamp { ino: h.finish(), ..self }
+    }
 }
 
 pub(crate) fn stamp(file: &Path) -> std::io::Result<Option<Stamp>> {
