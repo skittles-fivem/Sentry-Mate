@@ -151,6 +151,34 @@ fn every_action_is_pinned_to_a_commit() {
     assert!(bad.is_empty(), "unpinned actions:\n{}", bad.join("\n"));
 }
 
+/// The build folder kept between two builds holds compiled code: it comes from this repository's own runs on main
+/// only, and no other step reads files of another run.
+#[test]
+fn a_kept_build_folder_is_only_taken_from_our_own_runs() {
+    let mut takes = Vec::new();
+    for p in workflow_files() {
+        let text = std::fs::read_to_string(&p).unwrap();
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        takes.extend(
+            text.lines()
+                .filter(|l| l.trim_start().starts_with("run-id:"))
+                .map(|l| (name.clone(), l.trim().to_string())),
+        );
+    }
+    assert_eq!(takes, [("image.yml".to_string(), "run-id: ${{ steps.kept.outputs.run }}".to_string())]);
+    let flow = std::fs::read_to_string(repo().join(".github/workflows/image.yml")).unwrap();
+    let step = flow.split_once("id: kept\n").or_else(|| flow.split_once("id: kept\r\n")).unwrap().1;
+    let step = step.split("- name:").next().unwrap();
+    for must in [
+        r#"r.get("head_branch") == "main""#,
+        r#"bool(r.get("repository_id"))"#,
+        r#"r.get("head_repository_id") == r.get("repository_id")"#,
+        r#".get("artifacts", []) if ours(x)]"#,
+    ] {
+        assert!(step.contains(must), "the step that picks the kept build folder lost its check: {must}");
+    }
+}
+
 #[test]
 fn the_base_image_is_pinned_by_digest() {
     let text = std::fs::read_to_string(repo().join("Dockerfile")).unwrap();

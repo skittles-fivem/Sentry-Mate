@@ -265,6 +265,8 @@ jobs:
   # download-artifact; a run with none (the first, or after 14 days without
   # a push) builds everything once. Only a run on main keeps one; a branch
   # run by hand reads main's and keeps nothing.
+  # The folder is only taken from this repository's own runs: a branch name alone
+  # does not say whose run it was.
   build:
     needs: names
     runs-on: ${{ matrix.runner }}
@@ -291,13 +293,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           image="$(awk 'toupper($1) == "FROM" && $2 ~ /^rust:/ { print $2; exit }' Dockerfile)"
-          name="kept-build-${{ matrix.arch }}-$(printf %s "$image" | sha256sum | cut -c1-16)"
+          name="kept-build2-${{ matrix.arch }}-$(printf %s "$image" | sha256sum | cut -c1-16)"
           echo "name=$name" >> "$GITHUB_OUTPUT"
           run="$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=20" |
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=100" |
             python3 -c 'import json, sys
-          a = [x for x in json.load(sys.stdin).get("artifacts", [])
-               if not x.get("expired") and (x.get("workflow_run") or {}).get("head_branch") == "main"]
+          def ours(x):
+              r = x.get("workflow_run") or {}
+              return (not x.get("expired") and r.get("head_branch") == "main"
+                      and bool(r.get("repository_id")) and r.get("head_repository_id") == r.get("repository_id"))
+          a = [x for x in json.load(sys.stdin).get("artifacts", []) if ours(x)]
           print(a[0]["workflow_run"]["id"] if a else "")')" || run=""
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "$name: ${run:-none}"
