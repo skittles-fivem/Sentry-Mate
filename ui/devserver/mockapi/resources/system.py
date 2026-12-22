@@ -492,6 +492,25 @@ def geocode_status(req):
                        "last_error": None, "retry_ms": None}}
 
 
+# under this the disk is said to fill up; under the second one new logs are refused
+DISK_LOW, DISK_FULL = 5 << 30, 2 << 30
+
+
+def disk_notices(req):
+    """`disk_low`, as the server: a warning while logs still come in, an error once they are refused."""
+    free = free_bytes(req.app, req.now)
+    if free >= DISK_LOW:
+        return []
+    left = f"{free // 1_000_000} MB" if free < 1_000_000_000 else f"{free / 1e9:.1f} GB"
+    full = free < DISK_FULL
+    msg = (f"The server's disk is almost full: {left} free. New logs from the car are refused and wait in the car. "
+           "Free some space on the server's disk; they come in by themselves after that.") if full else \
+          (f"The server's disk is filling up: {left} free. Under about 2 GB, new logs from the car are refused. "
+           "Free some space on it.")
+    return [{"code": "disk_low", "level": "error" if full else "warning", "message": msg, "since_ms": None,
+             "fix_link": "/settings/server#storage", "detail": {"free_bytes": free}}]
+
+
 # where the vault's keys lie: told to an admin who sees every car only (as the server)
 KEY_NOTICES = ("recovery_key_unsaved", "key_file_open", "key_file_with_data")
 
@@ -533,8 +552,11 @@ def notices(req):
         from .stream_deck import notices as deck_notices
         items += deck_notices(req)
         if every:
+            items += disk_notices(req)
             from .mqtt_broker import notices as broker_notices
             items += broker_notices(req)
+            from .removal import notices as removal_notices
+            items += removal_notices(req)
         from .repair import notices as repair_notices
         items += repair_notices(req)
         from .car_control_settings import notices as control_notices

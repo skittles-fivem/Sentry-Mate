@@ -24,7 +24,7 @@ import { TRIM_LABEL, TRIM_ABOUT, TRIM_MIN_DAYS, TRIM_DAYS_WRONG, trimLine, trimW
 import * as state from '../shared/state.js';
 import { shownZone, getAccountZone } from '../shared/time.js';
 import { format } from '../shared/units.js';
-import { rhUrl } from '../shared/reach.js';
+import { rhUrl, rhLoopback } from '../shared/reach.js';
 import { addressPart } from '../core/address.js';
 import { icon } from '../core/icons.js';
 import { tip } from '../core/tip.js';
@@ -33,17 +33,18 @@ import { pageHead, panel, kv, tag, pill, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { field, form, once } from '../core/form.js';
 import { codeAttrs, codeValue, CODE_HINT } from '../core/code.js';
+import { copyBtn } from '../core/copy.js';
 import { cancelBtn as twoCancelBtn, ownPassword as twoOwnPassword, ownCode, ownWrong, recoveryDialog, confirmTwoStep } from './two-step-turn-on.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { saveQueue } from '../core/saves.js';
 import { openDialog, confirmDialog, passwordOk } from '../core/dialog.js';
 import { signOut } from '../core/session.js';
-import { dateTime, date, agoEl, tzName, DASH } from '../core/fmt.js';
+import { dateTime, wrapAtTime, date, agoEl, tzName, DASH } from '../core/fmt.js';
 import { timeColumn, downloadCsv, csvFilename } from '../shared/csv.js';
 import { storageGroups, shortName, shareText, groupWord } from '../shared/storage.js';
 import { AUDIT_GROUPS, actionLabel, auditItem } from '../shared/audit.js';
-import { serverUpdates, RELEASE_OFF_TEXT } from '../shared/release.js';
+import { serverUpdates, changeLines, RELEASE_OFF_TEXT } from '../shared/release.js';
 import { cover } from '../shared/dom.js';
 import { movePanel, showRecoveryKey, newRecoveryKey, markKeySaved, askPassword } from './settings-server-move.js';
 import { fullRebuild } from './full-rebuild.js';
@@ -491,7 +492,7 @@ export async function mount(ctx) {
   // one panel: the certificate's figures on the left, how the certificate, the recovery key and the encryption at rest
   // stand on the right (one line each; a warning keeps its words), one above the other when narrow
   let certLine = certRow();
-  const safety = panel({ title: 'Certificate, recovery key and backups', icon: 'lock', pad: true, cls: 'ss-safety', side: admin ? certSide : null },
+  const safety = panel({ title: 'Certificate, recovery key and backups', icon: 'lock', pad: true, cls: 'ss-safety', id: 'certificate', side: admin ? certSide : null },
     h('div', { class: 'ss-safety-grid' }, certBox, h('ul', { class: 'ss-checks ss-status' },
       certLine,
       checkRow('ok', 'Everything is encrypted at rest',
@@ -570,14 +571,15 @@ export async function mount(ctx) {
         h('span', null, c.name, c.model ? h('span', { class: 'faint' }, ` · ${c.model}`) : null), state.isSold(c) ? h('span', { class: 'tag tag--plain' }, 'Sold') : null);
       replace(list, shown.length ? [main.map(row), soldToggle(sold.length, soldOpen, () => { soldOpen = !soldOpen; paint(); }), soldOpen ? sold.map(row) : null] : h('p', { class: 'faint' }, S.cars.length ? 'No car matches.' : 'No cars yet.'));
     };
-    const paintCount = () => { count.textContent = all.value() ? 'Sees every car, now and later.' : `${format(chosen.size, 'count')} of ${format(S.cars.length, 'count')} cars chosen.`; };
+    const paintCount = () => { err.hidden = true; count.textContent = all.value() ? 'Sees every car, now and later.' : `${format(chosen.size, 'count')} of ${format(S.cars.length, 'count')} cars chosen.`; };
     const box = h('div', { class: 'ss-carpick' }, search, list);
     const toggle = () => { box.hidden = all.value(); paintCount(); };
     all.input.addEventListener('change', toggle);
     search.addEventListener('input', paint);
+    const err = h('p', { class: 'form-error', role: 'alert', hidden: true });
     paint(); toggle();
-    const err = h('p', { class: 'form-error', hidden: true });
     return {
+      focus: () => all.input.focus(),
       el: h('div', { class: 'form-row' }, h('span', { class: 'form-label' }, 'Cars it sees'), all.el, box, count, err),
       value: () => (all.value() ? 'all' : [...chosen]),
       setError: (t) => { err.hidden = !t; if (t) replace(err, icon('warn'), t); else err.replaceChildren(); },
@@ -607,6 +609,9 @@ export async function mount(ctx) {
 
   function editAccount(a) {
     const isNew = !a;
+    // where a new account signs in: the address this page was opened at, unless it is the server's own (localhost),
+    // which no other device can use
+    const signInAt = isNew && !rhLoopback(loc.hostname) ? loc.origin : null;
     let left = null;
     const name = field({ label: 'Name', name: 'name', value: a?.name || '', required: true, hint: 'What they type to sign in. 1 to 64 characters.', attrs: { maxlength: 64, autocomplete: 'off' } });
     const password = field({ label: isNew ? 'Password' : 'New password', name: 'password', type: 'password', required: isNew,
@@ -648,6 +653,12 @@ export async function mount(ctx) {
       fields: [name, password, role, carsField, effectField, own, code], submit: isNew ? 'Add account' : 'Save changes',
       secondary: h('button', { class: 'btn btn--ghost', type: 'button', onclick: (e) => e.target.closest('dialog')?.close() }, 'Cancel'),
       async onSubmit(v) {
+        // (a new account that sees nothing is a slip; one there is may have its cars taken away)
+        if (isNew && !v.cars.length && (S.cars.length || me.cars === 'all')) {
+          cars.setError(me.cars === 'all' ? 'Choose at least one car, or tick All cars.' : 'Choose at least one car.');
+          cars.focus();
+          return;
+        }
         const body = { name: v.name.trim(), role: v.role, cars: v.cars };
         if (v.password) {
           if (!(await passwordOk(body.name, v.password, password.input))) return;
@@ -658,7 +669,7 @@ export async function mount(ctx) {
         try {
           if (isNew) {
             await ctx.api.post('accounts', body);
-            flash(`${body.name} can sign in now, as ${ROLE[body.role].toLowerCase()}.`);
+            if (!signInAt || !ctx.alive()) flash(`${body.name} can sign in now, as ${ROLE[body.role].toLowerCase()}.`);
           } else {
             left = (await ctx.api.patch(`accounts/${enc(a.id)}`, { version: a.version, ...body }))?.still_on;
             flash(`${body.name} saved.`);
@@ -677,6 +688,11 @@ export async function mount(ctx) {
           throw e;
         }
         f.el.closest('dialog')?.close();
+        if (signInAt && ctx.alive()) {
+          openDialog({ title: `${body.name} can sign in now`,
+            body: h('p', { class: 'ss-signin' }, h('span', null, `${body.name} can sign in at `, h('code', { class: 'mono' }, signInAt), ` as ${body.role === 'admin' ? 'an admin' : 'watch-only'}.`), copyBtn(signInAt, 'Copy', 'the address')),
+            actions: [{ label: 'Done', value: null, kind: 'primary', focus: true }] });
+        }
         if (ctx.alive()) await refreshAccounts();
         sayStillOn(a?.name, left); // (said once, so also when the page was left meanwhile)
       },
@@ -902,13 +918,14 @@ export async function mount(ctx) {
     columns: [
       { key: 'device', label: 'Browser', sort: true, render: (s) => h('span', { class: 'row ss-acc' }, s.device || 'Not reported',
         s.this_one ? tag('this browser', 'live') : null, s.id === focusSession ? tag('from the audit log', 'warm') : null) },
-      { key: 'created_ms', label: 'Signed in', sort: true, render: (s) => dateTime(s.created_ms, tz), csv: timeColumn(`Signed in (${isoNote})`, 'created_ms', tz) },
+      { key: 'created_ms', label: 'Signed in', sort: true, render: (s) => wrapAtTime(dateTime(s.created_ms, tz)), csv: timeColumn(`Signed in (${isoNote})`, 'created_ms', tz) },
       { key: 'last_seen_ms', label: 'Last used', sort: true, render: (s) => (s.this_one ? 'Now' : agoEl(s.last_seen_ms, tz)), csv: timeColumn(`Last used (${isoNote})`, 'last_seen_ms', tz) },
       { key: 'act', label: 'End it', csv: false, render: (s) => h('button', { class: 'btn btn--sm', type: 'button', onclick: once(() => endSession(s)) },
         icon('signout', 'ico--sm'), s.this_one ? 'Sign out here' : 'Sign out') },
     ],
     empty: () => emptyState({ icon: 'check', title: 'No sessions', text: 'Only this browser is signed in.' }),
   });
+  sessionsTable.el.id = 'sessions';
   const sessionGone = focusSession && !S.sessions.some((s) => s.id === focusSession)
     ? h('p', { class: 'note ss-gone' }, icon('info', 'ico--sm'), ' The session from the audit log entry has ended since.') : null;
 
@@ -1414,10 +1431,13 @@ export async function mount(ctx) {
   function paintUpdates() {
     const u = serverUpdates(S.about, S.release, ctx.api.now(), tz);
     const busy = updChecking || u.busy;
+    const newer = S.release?.status === 'newer', lines = changeLines(S.release?.newest);
     replace(updBox,
       kv(u.rows.map((r) => [r.label, h('span', { class: ['ss-upd-val', `ss-upd-val--${r.tone || 'plain'}`] },
         h('span', { class: r.key === 'this' ? 'mono' : null, title: r.title || null }, r.text),
         r.badge ? pill(r.badge, { tone: r.tone === 'newer' ? 'warm' : 'live', ic: r.tone === 'newer' ? 'upload' : 'check' }) : null)])),
+      newer && lines.length ? h('ul', { class: 'ss-upd-new', 'aria-label': 'What the newer build changes' }, lines.map((x) => h('li', null, x))) : null,
+      newer && everyCar ? h('p', { class: 'ss-upd-copy' }, 'Want a copy first? ', h('a', { class: 'link', href: `${state.buildUrl('settings-server')}#move` }, 'Make an export file.')) : null,
       h('div', { class: 'ss-upd-check' },
         h('p', { class: 'ss-upd-on' }, 'Release check: ', h('b', null, u.on ? 'On' : 'Off'),
           !u.on ? [' ', admin ? '(the switch above).' : '(an admin can turn it on).'] : null,
@@ -1498,8 +1518,13 @@ export async function mount(ctx) {
   // its own box of fixed height
   const duo = panel({ title: admin ? 'Sessions and audit log' : 'Your sessions', icon: 'monitor', pad: true, id: admin ? 'audit' : null, cls: ['ss-duo', !admin && 'ss-duo--one'], cover: 'web.shell.access-model', side: youLine },
     h('div', { class: 'ss-duo-grid' }, h('div', { class: 'ss-duo-side' }, sessionGone, sessionsTable.el), auditTable ? auditTable.el : null));
+  // the page is long: a row of buttons, one for each section that is there, in the page's order
+  const jumps = [[updatesPanel, 'Updates'], [hostPanel, 'How it is reached'], [twoPanel, 'Two-step sign-in'], [admin ? safety : null, 'Certificate and keys'], [carCmdPanel, 'Car commands'],
+    [accountsTable?.el, 'Accounts'], [sessionsTable.el, 'Sessions'], [auditTable?.el, 'Audit log'], [storagePanel, 'Storage'], [fullPanel, 'Full rebuild'], [move?.el, 'Move']].filter(([el]) => el);
+  const jumpNav = h('nav', { class: 'ss-jump', 'aria-label': 'Sections of this page' },
+    jumps.map(([el, label]) => h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => landOn(el) }, label)));
   replace(ctx.view,
-    pageHead({ title: ctx.info.title, purpose: ctx.info.purpose }),
+    pageHead({ title: ctx.info.title, purpose: ctx.info.purpose }), jumpNav,
     h('div', { class: 'settings-stack ss' },
       // the short panels and the certificate in as few rows as the width allows (ss-top in settings-server.css)
       h('div', { class: ['ss-top', admin && 'ss-top--admin'] }, updatesPanel, hostPanel, twoPanel, admin ? safety : null, carCmdPanel),
@@ -1518,7 +1543,14 @@ export async function mount(ctx) {
   };
   const toHash = () => {
     const id = (globalThis.location?.hash || '').slice(1);
-    const el = id ? [storagePanel, fullPanel, move?.el, carCmdPanel].find((x) => x && (x.id === id || x.querySelector(`[id="${CSS.escape(id)}"]`))) : null;
+    // Change your password in the account menu: its window over the sessions it ends, once (not again at a reload)
+    if (id === 'change-password') {
+      globalThis.history.replaceState(globalThis.history.state, '', globalThis.location.pathname + globalThis.location.search);
+      landOn(sessionsTable.el);
+      if (!document.querySelector('dialog[open]')) changePassword();
+      return;
+    }
+    const el = id ? [sessionsTable.el, admin ? safety : null, storagePanel, fullPanel, move?.el, carCmdPanel].find((x) => x && (x.id === id || x.querySelector(`[id="${CSS.escape(id)}"]`))) : null;
     if (el) requestAnimationFrame(() => { if (ctx.alive()) landOn(el); });
   };
   ctx.on(globalThis, 'hashchange', toHash);

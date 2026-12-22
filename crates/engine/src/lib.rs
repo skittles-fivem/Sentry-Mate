@@ -77,6 +77,7 @@ pub mod placing;
 pub mod query;
 pub mod records;
 pub mod rehome;
+pub mod removal;
 pub mod repair;
 pub mod rezone;
 pub mod set_up;

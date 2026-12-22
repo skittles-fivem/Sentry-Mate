@@ -4,6 +4,7 @@
 import * as api from '../shared/api.js';
 import * as state from '../shared/state.js';
 import { initFrame } from './frame.js';
+import { initConnection } from './connection.js';
 import { watchTables } from './snap.js';
 import { markScrolling } from '../shared/dom.js';
 import { setLazy } from '../shared/lazy.js';
@@ -71,6 +72,7 @@ api.on('events', (info) => {
 // keep their height from the start, and the jump check (ui/tools/jumps.js) passes with it on
 setLazy(true);
 initFrame();
+initConnection(document.getElementById('notices'));
 watchTables();
 markScrolling(); // data-scrolling: app.css pauses the endless pulses while the page scrolls
 startRouter();

@@ -5,6 +5,8 @@
 //   - a TeslaFi import of several files lists each with its rows read, used and skipped; one file gets no such list;
 //   - one wrong file among several is told from an upload with no TeslaFi data at all;
 //   - a TeslaFi import starts in any time zone the browser knows, also one its list has under another name.
+//   - leaving the page while a file is sent is asked about first, and not once it is there;
+//   - the note under Progress says whether the page is needed, in each state of an import.
 // Run: node --test ui/tools/import-upload.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -170,6 +172,37 @@ test('a time zone the server knows by a name the list lacks is sent, and what is
   });
 });
 
+test('the note under Progress says whether the page may be left, in each state of an import', { skip, timeout: 120000 }, async () => {
+  await withPage([], async ({ origin, page }) => {
+    await openImport(page, origin);
+    // (a finished import, whose report is whole: any state can be put on it)
+    const { id } = (await api(page, 'GET', 'imports')).body.items.find((j) => j.status === 'done');
+    let status = null;
+    // (no live updates: they bring the dev server's own states over the one put in here)
+    await page.route('**/api/v1/events*', (route) => route.abort());
+    await page.route(/\/api\/v1\/imports(\/[^/?]+)?(\?|$)/, async (route) => {
+      if (route.request().method() !== 'GET') return route.continue();
+      const headers = { ...route.request().headers() };
+      delete headers['if-none-match'];
+      const r = await route.fetch({ headers });
+      const body = await r.json();
+      for (const j of body.items || [body]) if (j.id === id) Object.assign(j, { status, error: null });
+      await route.fulfill({ response: r, json: body });
+    });
+    for (const [s, first] of [['uploading', /^Keep this page open until the upload is done\. After that it is safe to leave\. If the server restarts/],
+      ['checking', /^Safe to leave: you can close this page or the browser while it runs\. If the server restarts/],
+      ['ready', /^Safe to leave: you can close this page/], ['importing', /^Safe to leave: you can close this page/],
+      ['done', /^If the server restarts/], ['failed', /^If the server restarts/]]) {
+      status = s;
+      await openImport(page, origin, `?import=${id}`);
+      const note = page.locator('.im-restart').first();
+      await note.waitFor({ timeout: 10000 });
+      assert.match((await note.innerText()).trim(), first, s);
+      assert.match(await note.innerText(), /So nothing is stored twice\./, s);
+    }
+  });
+});
+
 const FILES = 'table[aria-label="Rows read, used and skipped per uploaded file"]';
 test('a TeslaFi import of several files lists what each gave, and one wrong file among them is named as that', { skip, timeout: 120000 }, async () => {
   await withPage([], async ({ origin, page }) => {
@@ -240,5 +273,41 @@ test('a TeslaFi import of several files lists what each gave, and one wrong file
     // (a page opened before may be shown first from its kept answers, then from the new ones)
     await why.filter({ hasText: 'No TeslaFi data is in this upload' }).waitFor({ timeout: 10000 });
     assert.doesNotMatch(await why.innerText(), /one of them is not a TeslaFi export/);
+  });
+});
+
+test('leaving while a file is sent is asked about first, and not once every file is there', { skip, timeout: 120000 }, async () => {
+  await withPage([], async ({ origin, page }) => {
+    await openImport(page, origin);
+    const first = gate(), asked = gate();
+    let n = 0;
+    await page.route(PATCHED, async (route) => {
+      if (route.request().method() === 'PATCH' && n++ === 0) { asked.open(); await first.held; }
+      await route.continue();
+    });
+    await page.setInputFiles('.im-file-input', backup);
+    await asked.held;
+    assert.match(await page.locator('.im-restart').first().innerText(), /Keep this page open until the upload is done\. After that it is safe to leave\./);
+    // a link of the page: the page asks, and Cancel stays
+    const away = page.locator('.sidebar a[href="/places"]').first();
+    await away.click();
+    const ask = page.locator('dialog[open]');
+    assert.match(await ask.innerText(), /The upload stops if you leave\. Leave\?/);
+    await ask.getByRole('button', { name: 'Cancel' }).click();
+    await ask.waitFor({ state: 'detached', timeout: 5000 });
+    assert.equal(new URL(page.url()).pathname, '/settings/import');
+    // a load of another page: the browser asks
+    const kinds = [];
+    page.once('dialog', (d) => { kinds.push(d.type()); d.dismiss().catch(() => {}); });
+    await page.evaluate(() => { setTimeout(() => location.reload(), 0); });
+    for (let i = 0; i < 40 && !kinds.length; i++) await page.waitForTimeout(100);
+    assert.deepEqual(kinds, ['beforeunload']);
+
+    const done = allSent(page);
+    first.open();
+    await done;
+    await page.waitForFunction(() => !/Pause|Go on/.test(document.querySelector('.im-upload').textContent), null, { timeout: 10000 });
+    await away.click();
+    await isReady(page, 'places');
   });
 });

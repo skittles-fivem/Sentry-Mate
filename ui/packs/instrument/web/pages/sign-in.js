@@ -32,15 +32,16 @@ export async function mount(ctx) {
   };
   const wait = (err) => (err?.retryAfterMs ? ` Wait ${Math.ceil(err.retryAfterMs / 1000)} s, then try again.` : '');
 
-  function passwordStep() {
-    const name = field({ label: 'Name', name: 'name', required: true, attrs: { autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false' } });
+  // typed: the name, when the person starts again: the password alone is asked for
+  function passwordStep(typed = '') {
+    const name = field({ label: 'Name', name: 'name', required: true, value: typed, attrs: { autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false' } });
     const pass = field({ label: 'Password', name: 'password', type: 'password', required: true, attrs: { autocomplete: 'current-password' } });
     const f = form({
       fields: [name, pass], submit: 'Sign in',
       async onSubmit(v) {
         try {
           const r = await ctx.api.post('session', { name: v.name.trim(), password: v.password });
-          if (r.status === 'two_step_pending') { codeStep(r.pending); return; }
+          if (r.status === 'two_step_pending') { codeStep(r.pending, v.name.trim()); return; }
           await done();
         } catch (err) {
           if (err.code === 'wrong_credentials') { f.setMessage('That name and password do not match an account.'); pass.input.select(); return; }
@@ -55,21 +56,22 @@ export async function mount(ctx) {
       h('p', null, 'Sign in to see your cars.'),
       f.el,
       h('p', { class: 'auth-note' }, icon('lock', 'ico--sm'), ' Accounts are made by an admin in Settings: Server and access. Passwords are only sent over HTTPS.'));
-    name.input.focus();
+    (typed ? pass : name).input.focus();
   }
 
-  function codeStep(pending) {
+  function codeStep(pending, typed) {
     const code = field({ label: 'Code from your authenticator app', name: 'code', required: true, hint: 'Six digits from the app, or one of your recovery codes if you lost your phone.', attrs: codeAttrs() });
     const f = form({
       fields: [code], submit: 'Confirm',
-      secondary: h('button', { class: 'btn btn--ghost', type: 'button', onclick: passwordStep }, 'Start again'),
+      secondary: h('button', { class: 'btn btn--ghost', type: 'button', onclick: () => passwordStep(typed) }, 'Start again'),
       async onSubmit(v) {
         try {
           await ctx.api.post('session/two-step', { pending, code: codeValue(v.code) });
           await done();
         } catch (err) {
           if (err.code === 'wrong_code') { code.setError('That code is not right. Codes change every 30 seconds; a recovery code works once.'); return; }
-          if (err.code === 'sign_in_expired') { flash('That sign-in took too long. Start again.', { kind: 'info' }); passwordStep(); return; }
+          if (err.code === 'sign_in_expired') { flash('That sign-in took too long. Start again.', { kind: 'info' }); passwordStep(typed); return; }
+          if (err.status === 429) { f.setMessage(`Too many tries.${wait(err)}`); return; }
           throw err;
         }
       },

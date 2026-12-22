@@ -150,6 +150,7 @@ export async function mount(ctx) {
         lines.length ? h('ul', { class: 'help-release-titles' }, lines.map((x) => h('li', null, x))) : null,
         release.pull ? h('span', { class: 'explain' }, 'To update, run on the server: ', h('code', { class: 'mono help-release-pull' }, release.pull)) : null,
         h('span', { class: 'explain' }, when ? `${when[0].toUpperCase()}${when.slice(1)}. ` : '', 'Your data stays as it is when you update the container.'),
+        ctx.admin && ctx.me?.cars === 'all' ? h('span', { class: 'explain' }, 'Want a copy first? ', h('a', { class: 'link', href: `${state.buildUrl('settings-server')}#move` }, 'Make an export file.')) : null,
         isOutside(notes) ? h('span', { class: 'explain' }, outLink(notes, 'What changed')) : null,
         turnLink ? h('span', { class: 'explain' }, turnLink) : null);
     } else if (release.status === 'up_to_date') {

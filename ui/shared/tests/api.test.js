@@ -664,6 +664,7 @@ test('live events: a /me answered from the service worker’s kept copy is no an
   await t.advance(10_000);
   assert.ok(server.asked.length >= 5, `still asked every 1-2 s (${server.asked.length})`);
   assert.equal(FakeEventSource.all.length, 1, 'no connection on a kept answer');
+  assert.equal(api.network().ok, false, 'nor a sign of the server');
   assert.equal(api.eventsState().state, 'reconnecting');
 });
 

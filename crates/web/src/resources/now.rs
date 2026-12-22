@@ -288,7 +288,7 @@ async fn list_answer_as<T: Serialize + Send + 'static>(
         }
         None => app.blocking(move |_| all_pages()).await?,
     };
-    Ok(crate::csv::response(name, crate::csv::rows(&items)))
+    Ok(crate::csv::response(name, crate::csv::rows(&items, p.zones())))
 }
 
 /// `from_ms` and `to_ms`, each optional (the engine picks the resource's default window).

@@ -274,6 +274,7 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
       await dlg.waitFor({ timeout: 5000 });
       await dlg.locator('[name=name]').fill('viewer-nine');
       await dlg.locator('[name=password]').fill('correct horse battery staple 9');
+      await dlg.locator('[name=all_cars]').check(); // (a new account sees at least one car)
       await dlg.locator('[name=confirm_password]').fill('sentry-mate-dev');
       // (the last one is said under the name's field by the page: that field is wrong, so it takes the focus)
       for (const [status, body, want] of [[500, { error: { code: 'internal', message: 'Injected.' } }, 'BUTTON:Add account'], [403, { error: { code: 'forbidden', message: 'Admins only.' } }, 'BUTTON:Add account'],

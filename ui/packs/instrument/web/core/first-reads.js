@@ -148,14 +148,16 @@ export const notNegative = numberOf;
 const COST_MOST = 1e9, MINUTES_MOST = 1e6;
 const minutesOf = (f) => (f.min_dur ? Math.min(MINUTES_MOST, +f.min_dur) : null);
 export const chargeFilters = (q) => ({
-  places: q.places || '', place_kind: q.place_kind || '', kind: q.kind || '', q: q.q || '', min_cost: notNegative(q.min_cost),
-  unpriced: q.unpriced === '1', min_dur: notNegative(q.min_dur), source: filterWord(q.source), flags: q.flags || '',
+  // (`unpriced=1`, of an older address: the charges without a price too, beside those of a lowest cost)
+  priced: ['yes', 'no'].includes(q.priced) ? q.priced : '',
+  places: q.places || '', place_kind: q.place_kind || '', kind: q.kind || '', q: q.q || '', min_cost: q.priced === 'no' ? '' : notNegative(q.min_cost),
+  unpriced: q.unpriced === '1' && !['yes', 'no'].includes(q.priced), min_dur: notNegative(q.min_dur), source: filterWord(q.source), flags: q.flags || '',
 });
 export const chargesBase = (ctx, carsParam) => ({ ...ctx.params, cars: carsParam });
 export const chargesQuery = (ctx, f, carsParam) => ({
   ...chargesBase(ctx, carsParam), places: f.places || null, place_kind: f.place_kind || null, kind: f.kind || null, q: f.q || null,
   min_cost: f.min_cost !== '' ? Math.min(COST_MOST, +f.min_cost) : null, include_unpriced: f.min_cost !== '' && f.unpriced ? 'true' : null,
-  min_duration_min: minutesOf(f), source: f.source || null, flags: f.flags || null,
+  priced: f.priced || null, min_duration_min: minutesOf(f), source: f.source || null, flags: f.flags || null,
 });
 export const chargeStatsQuery = (ctx, f, carsParam) => ({ ...chargesBase(ctx, carsParam), places: f.places || null, min_duration_min: minutesOf(f) });
 export const chargePlacesRead = (ctx) => ctx.api.page('places', { sort: 'visits' }, { limit: 200 });

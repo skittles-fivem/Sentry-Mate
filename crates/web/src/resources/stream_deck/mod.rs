@@ -136,8 +136,8 @@ pub const WATCH_PER_MINUTE: u32 = 2 * (60_000 / WATCH_GAP_MS) as u32;
 /// A token starts with this (so a leaked one is recognisable).
 pub const TOKEN_PREFIX: &str = "smd_";
 
-const FILE: &str = "stream-deck.sealed";
-const LABEL: &str = "web/stream-deck";
+pub(crate) const FILE: &str = "stream-deck.sealed";
+pub(crate) const LABEL: &str = "web/stream-deck";
 const TARGET: &str = "stream-deck:link";
 
 /// The link as it is kept: the token's SHA-256 only, its cars, when it was made.

@@ -673,9 +673,10 @@ function windowTool(ctx, car, keysOf, keyNow) {
 
 // a connection's trouble (the overview row's reason) in plain words, with what to do; the button beside them is the
 // settings' own (`settings.fix(row)`: to the field to change, Replace token, Resume)
+const TESLA_SIGN_IN = 'Tesla stopped taking its sign-in, so its cars are not read. Sign in at Tesla again, or give it a new refresh token.';
 const FIX = {
   token_refused: 'TeslaFi does not take the token any more (a wrong token, or the subscription ended). Give it a new one with Replace token.',
-  sign_in_needed: 'Tesla stopped taking the sign-in. Give it a new refresh token with Replace token, or remove it and sign in at Tesla again.',
+  sign_in_needed: TESLA_SIGN_IN,
   tesla_refused: 'Tesla refused the token. Give it a new one with Replace token.',
   tesla_unreachable: 'Tesla did not answer. The server tries again by itself; nothing to do unless it lasts.',
   rate_limited: 'Asked to slow down. The server waits as long as it was asked, then goes on by itself: nothing to do.',
@@ -695,6 +696,7 @@ const FIX = {
   paused: 'Paused by an admin: nothing is asked meanwhile. Resume it to read it again.',
 };
 const FIX_KIND = {
+  tesla: { token_refused: TESLA_SIGN_IN },
   mqtt: { turned_off: 'Publishing is off: nothing goes to the broker. Turn it on with Publishing below.', unreachable: 'The broker could not be reached. Check the host, the port and TLS below, then press Test.' },
   teslamate_db: { turned_off: 'The database catch-up is off: only MQTT is read. Tick it below to turn it on (optional).' },
   mqtt_broker: { turned_off: 'The built-in broker is off: the web port serves no MQTT. Turn it on below.', no_clients: 'On, and no client is connected. Paste the settings below into the CAN Bridge app or Sentry USB. For car control, pair the Sentry USB under Controls › Car control instead.' },

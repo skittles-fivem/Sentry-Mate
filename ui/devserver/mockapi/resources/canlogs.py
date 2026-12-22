@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import lzma
 
-from ..conventions import Response, page
+from ..conventions import Response, page, readable
 from ..errors import ApiError, bad_input, invalid, not_found
 from ..util import DAY, MIN, h01
 
@@ -297,14 +297,15 @@ def window(req):
                 out.append(line)
         out.append(f"# end: {used} logs, {n} frames, {unknown} with an id the DBC does not know")
         return _attach(("\n".join(out) + "\n").encode(), "text/plain; charset=utf-8", f"can-{short}-{a}-{b}.log")
-    out = ["timestamp_utc,t_ms,signal,message,value,unit,value_name"]
+    zone = req.viewer_zone() or req.tz()
+    out = ["timestamp_utc,t_ms,signal,message,value,unit,value_name,t_time"]
     import datetime
     for r in logs:
         for t, cid, _ in _frames(r, a, b):
             if cid == 0x132:
                 ts = datetime.datetime.fromtimestamp(t / 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{t % 1000:03d}Z"
                 v = round(380 + 20 * h01(r["name"], t), 1)
-                out.append(f"{ts},{t},BattVoltage132,ID132HVBattAmpVolt,{v},V,")
+                out.append(f"{ts},{t},BattVoltage132,ID132HVBattAmpVolt,{v},V,,{readable(t, zone, millis=True)}")
     return _attach(("\n".join(out) + "\n").encode(), "text/csv; charset=utf-8", f"can-{short}-{a}-{b}-signals.csv")
 
 

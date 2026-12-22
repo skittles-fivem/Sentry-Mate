@@ -71,7 +71,7 @@ pub const MAX_PROBLEMS: usize = 500;
 pub const SAVE_EVERY_MS: u64 = 5 * 60_000;
 /// Their file, in the web folder (sealed).
 pub const FILE: &str = "overview.sealed";
-const LABEL: &str = "web/overview";
+pub(crate) const LABEL: &str = "web/overview";
 /// Ids of connections an older server listed (the online map tiles, the address lookup) and this one does not; what
 /// the file holds of them is dropped as it is read.
 const RETIRED: [&str; 2] = ["tiles", "geocoding"];

@@ -105,6 +105,8 @@ function idleFiles() {
 }
 const left = new Map();  // address -> where the window was scrolled on that page, for Back / Forward
 let popped = false;      // the address change under way is Back / Forward
+let replaced = false;    // the address change under way takes the entry of the page before (no Back to that one)
+const replacing = () => { replaced = true; setTimeout(() => { replaced = false; }, 0); };
 // (the #section too: /help and /help#qa are two places of one page, and Back from the one to the other must find its own)
 const addressNow = () => globalThis.location.pathname + globalThis.location.search + globalThis.location.hash;
 
@@ -129,7 +131,7 @@ function restoreScroll(y, rec) {
   };
   step();
 }
-let mounted = null;      // { key, queryKey, ctx, instance, cleanups, scope, cssHref }
+let mounted = null;      // { key, queryKey, opened, cameFrom, hash, ctx, instance, cleanups, scope, cssHref }
 let seq = 0;
 let firstMount = true;
 let warmedMain = false;
@@ -172,6 +174,14 @@ function takeLists(s, { live, back }) {
   }
   // (a copy: what the page takes from it is there again at the next Back)
   return back && leftLists.has(key) ? { ...leftLists.get(key) } : null;
+}
+
+/** The page a normal link to s was followed from, one step Back from it (ctx.cameFrom), or null. One built again keeps its own. */
+function openedFrom(s, { live, back, over }) {
+  const m = mounted;
+  if (!m) return null;
+  if (live || (!back && m.key === routeKey(s) && (m.ctx ? queryKey(m.ctx.query) : m.opened) === queryKey(s.query))) return m.hash === globalThis.location.hash ? m.cameFrom : null;
+  return back || over || BARE.has(m.id) ? null : { page: m.id, car: m.car };
 }
 
 /** The zone for pages without a car: the last car's, else this browser's. zoneHeard: a car has said its zone. */
@@ -688,12 +698,13 @@ const dropCss = pageSheetsOff;
 async function mount(s, { keepScroll = false, live = false, wall = false, retried = null } = {}) {
   const my = ++seq;
   const restoreY = popped && !keepScroll && !live ? left.get(addressNow()) ?? null : null;
-  const back = popped;
-  popped = false;
+  const back = popped, over = replaced; // (over: in place of the entry of the page before)
+  popped = replaced = false;
   // the wall page is no car's and no period's: it loads nothing of the address it stands at
   if (wall) s = { ...s, car: null, period: null };
   const listsLeft = retried ? retried.lists && { ...retried.lists } : takeLists(s, { live, back });
   const listsGiven = listsLeft && { ...listsLeft }; // (the page takes from its own)
+  const cameFrom = openedFrom(s, { live, back, over });
   const refreshing = live && !retried?.over; // the page itself is on screen, not its error
   // (the clean-up of what was there is handed to the stage alone: this page's own functions must not hold it)
   let finishOld = both(dropStage(live), unmountCurrent(live));
@@ -761,7 +772,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false, retrie
   const cleanups = [() => { gone = true; }];
   // the page is built in one go from kept answers: the whole-pixel snap runs once, when it is drawn (core/snap.js)
   // (gated: the session was asked, so the units are the person's; a live refresh keeps a page on screen that has them)
-  const rec = { id, key: routeKey(s), queryKey: queryKey(s.query), ctx: null, instance: null, mod: null, cleanups, scope, tracker, release: holdSnap(),
+  const rec = { id, car: s.car ?? null, key: routeKey(s), queryKey: queryKey(s.query), opened: queryKey(s.query), cameFrom, hash: globalThis.location.hash, ctx: null, instance: null, mod: null, cleanups, scope, tracker, release: holdSnap(),
     gated: live, saidReady: refreshing && document.documentElement.dataset.ready === id };
   mounted = rec;
   const alive = () => mounted === rec && my === seq;
@@ -806,7 +817,10 @@ async function mount(s, { keepScroll = false, live = false, wall = false, retrie
       if (info && id !== 'not-found') docTitle(err?.status === 404 ? 'Not found' : info.title, shownCar?.name);
     }
     toTop(); // (an error panel is a short page: the window must not stay down where the page before was scrolled)
-    replace(view, statePanel(errorState(err, { retry, page: true, home: id !== 'fleet' && !BARE.has(id) })));
+    // no answer, or a server that is busy or failing, may be over by the next try, stream or not: by the clock too. (What
+    // it refused stays refused: only as the stream opens. No stream before it is known who is signed in.)
+    const byClock = !isFinal(err) && (err?.status === 0 || err?.status === 429 || err?.status >= 500 || !session.status());
+    replace(view, statePanel(errorState(err, { retry, page: true, home: id !== 'fleet' && !BARE.has(id), again: byClock })));
     rec.release();
     shown();
     frame.view().removeAttribute('aria-busy');
@@ -816,10 +830,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false, retrie
     // the server is back, or the page heard of a change (ctx.refresh): it is built over its error, which stays until then
     if (isFinal(err) || rec.failed) return;
     rec.failed = true;
-    // no answer, or a server that is busy or failing, may be over by the next try, stream or not: by the clock too. (What
-    // it refused stays refused: only as the stream opens. No stream before it is known who is signed in.)
-    const passes = err?.status === 0 || err?.status === 429 || err?.status >= 500;
-    tryAgain(passes || !session.status() ? retried?.tries ?? 0 : null, scope.signal, (n) => mountAgain(n, true));
+    tryAgain(byClock ? retried?.tries ?? 0 : null, scope.signal, (n) => mountAgain(n, true));
   };
 
   // where may this page be shown?
@@ -834,7 +845,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false, retrie
   }
   if (!alive()) return;
   rec.gated = true;
-  if (gate.redirect) { state.navigate(gate.redirect, { replace: true }); return; }
+  if (gate.redirect) { replacing(); state.navigate(gate.redirect, { replace: true }); return; }
   if (gate.wall) { mount(s, { keepScroll: false, live: false, wall: true }); return; }
 
   if (id === 'not-found' || !info) {
@@ -933,6 +944,10 @@ async function mount(s, { keepScroll = false, live = false, wall = false, retrie
   let onDay = null;
   const ctx = {
     id, info, view, state: s, query: s.query, car, carId: s.car, tz, period,
+    // { page, car } of the page whose link opened this one: history.back() goes to it. Null after Back or Forward, for an
+    // address opened directly, where this page took the entry of the one before, and once a #section of the page was
+    // gone to (an entry more: one step back is then this page): read it when it is needed
+    get cameFrom() { return rec.hash === globalThis.location.hash ? cameFrom : null; },
     params: period ? periodParams(period) : {},
     // the page's lists: lists.set(name, { count(), sort() }) says how each is now, leftLists how they were when this
     // address was left (Back, Forward) or built again (see leftList in first-reads.js), until the page is ready
@@ -1012,7 +1027,11 @@ async function mount(s, { keepScroll = false, live = false, wall = false, retrie
       return next;
     },
     // (a page that was left moves nobody: a save of it may end long after)
-    navigate: (href, opts) => (gone ? undefined : state.navigate(href, opts)),
+    navigate: (href, opts) => {
+      if (gone) return undefined;
+      if (opts?.replace) replacing();
+      return state.navigate(href, opts);
+    },
     reload: () => (gone ? undefined : mount(state.current(), { keepScroll: true })),
     // live data changed (a 'rows' event): build the page again without taking the one on screen away first
     // (asked before this page was ready and on screen: once it is, so a slow load is never started over and over, and a

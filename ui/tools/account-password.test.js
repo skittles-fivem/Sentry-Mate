@@ -66,6 +66,7 @@ for (const pack of BUILTIN_PACKS) {
       await dlg.waitFor({ timeout: 5000 });
       await dlg.locator('[name=name]').fill('viewer-nine');
       await dlg.locator('[name=password]').fill('correct horse battery staple 9');
+      await dlg.locator('[name=all_cars]').check(); // (a new account sees at least one car)
       const own = dlg.locator('[name=confirm_password]');
       assert.equal(await own.getAttribute('type'), 'password');
       assert.equal(await own.getAttribute('autocomplete'), 'current-password');

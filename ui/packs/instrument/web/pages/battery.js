@@ -33,7 +33,7 @@ import { firstReads, batteryReads, batteryOpts, historyReads, levelRead, project
 import { onRows } from '../shared/live.js';
 import { prefetchApi } from '../shared/prefetch.js';
 import { packCard } from './battery-pack.js';
-const CL_IDLE = 'Point at the chart for the values at a time.';
+const clIdle = () => (document.documentElement.dataset.phone ? 'Slide a finger along the chart for its values.' : 'Point at the chart for the values at a time.');
 const LIFE_WORDS = { smo: 'SMO', smo_live: 'the live stream', tesla_api: 'the Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'local TeslaMate', import: 'imported history' };
 
 export const id = 'battery';
@@ -115,9 +115,9 @@ const REASONS = {
 };
 // why the parked energy has no cost (`cost_missing` of GET .../parked)
 const NO_COST = {
-  no_home_price: { why: 'No home price', explain: 'Set a home price in Places to see this.' },
-  energy_unknown: { why: 'Energy not known', explain: 'The energy lost in these spells is not known.' },
-  several_currencies: { why: 'Several currencies', explain: 'The home prices of this period are in more than one currency.' },
+  no_home_price: { why: 'No home price', explain: () => ['Set a home price in ', h('a', { class: 'link', href: state.buildUrl('places', {}) }, 'Places'), ' to see this.'] },
+  energy_unknown: { why: 'Energy not known', explain: () => 'The energy lost in these spells is not known.' },
+  several_currencies: { why: 'Several currencies', explain: () => 'The home prices of this period are in more than one currency.' },
 };
 const ENERGY_METHOD = { counter: 'pack energy counters', bms_energy: 'pack energy reading', range: 'range change (estimated)' };
 
@@ -538,8 +538,9 @@ export async function mount(ctx) {
     const slope = trend?.slope_kwh_per_10000_km;
     const fit = slope == null ? null : linFit(ofPack);
     const ys3 = all.map((p) => (fit && (swapX == null || p.x >= swapX) ? fit.a + fit.b * p.x : null));
-    const idle = perCharge ? 'Point at a reading for its figures; press it to open its charge.' : 'Point at a reading for its figures.';
+    const idle = perCharge ? 'Tap or point at a reading for its figures; tap it again, or click it, to open its charge.' : 'Point at a reading for its figures.';
     const readout = h('span', { class: 'val' }, idle);
+    let byTouch = false, tapped = null; // (a finger can't point: its first tap on a reading shows it, the second one opens it)
     const plotEl = h('div', { class: 'chart chart--cap' });
     const proj = trend?.projection;
     replace(capChartSlot,
@@ -595,13 +596,16 @@ export async function mount(ctx) {
           }],
           setCursor: [(u) => {
             const i = pick(u);
+            if (i !== tapped) tapped = null;
             if (i == null) { readout.textContent = idle; return; }
             const it = all[i].it;
-            readout.textContent = `${formatDate(it.t_ms, tz, { weekday: false })} · ${format(it.odometer_km, 'odometer')} · usable ${format(it.usable_kwh, 'energy')} (full pack ${format(it.full_pack_kwh, 'energy')}) · ${readingLabel(it)}${it.stored_kwh != null ? ` · stored ${format(it.stored_kwh, 'energy')} of ${format(it.energy_added_kwh, 'energy')} added` : ''} · ${srcShort(it) || 'source not known'}${it.charge ? ' · click to open the charge' : ''}`;
+            readout.textContent = `${formatDate(it.t_ms, tz, { weekday: false })} · ${format(it.odometer_km, 'odometer')} · usable ${format(it.usable_kwh, 'energy')} (full pack ${format(it.full_pack_kwh, 'energy')}) · ${readingLabel(it)}${it.stored_kwh != null ? ` · stored ${format(it.stored_kwh, 'energy')} of ${format(it.energy_added_kwh, 'energy')} added` : ''} · ${srcShort(it) || 'source not known'}${it.charge ? ` · ${byTouch ? 'tap again' : 'click'} to open the charge` : ''}`;
           }],
           ready: [(u) => {
+            u.over.addEventListener('pointerdown', (e) => { byTouch = e.pointerType === 'touch'; });
             u.over.addEventListener('click', () => {
               const i = pick(u);
+              if (byTouch && i !== tapped) { tapped = i; return; }
               const it = i != null ? all[i]?.it : null;
               if (it?.charge) ctx.navigate(state.buildUrl('charge', { car: cid, charge: it.charge }));
             });
@@ -631,7 +635,7 @@ export async function mount(ctx) {
     if (!current()) return;
     const bucket = d.bucket;
     const segB = segment([['hour', 'Hourly'], ['day', 'Daily']], bucket, (v) => { opt.clBucket = v; ctx.setQuery({ cl_bucket: v }); drawChargeLevel(); }, 'Bucket size', { cover: 'cl.control.bucket_width', disabled: longSpan ? ['hour'] : [], why: 'Hourly is for periods up to 62 days.' });
-    const mov = h('label', { class: 'check filter-check', cover: 'cl.control.include_moving', title: 'Show or hide the moving average, median and the 7.5 and 92.5 percentile lines' },
+    const mov = h('label', { class: 'check filter-check', cover: 'cl.control.include_moving', title: 'Show or hide the moving average, the median and the usual low and high' },
       h('input', { type: 'checkbox', checked: opt.clMoving, onchange: (e) => { opt.clMoving = e.currentTarget.checked; ctx.setQuery({ cl_moving: opt.clMoving ? null : '0' }); drawChargeLevel(); } }), h('span', null, 'Moving lines'));
     const segW = segment([['7d', '7 days'], ['30d', '30 days']], opt.clWindow, (v) => { opt.clWindow = v; ctx.setQuery({ cl_window: v === '30d' ? v : null }); drawChargeLevel(); }, 'Moving window', { cover: 'cl.control.window_width', disabledAll: !opt.clMoving, why: 'Turn the moving lines on first.' });
     const b = d.buckets || [];
@@ -661,8 +665,8 @@ export async function mount(ctx) {
       ...(opt.clMoving ? [
         { key: 'mean', label: `Moving average (${opt.clWindow})`, color: '--live', index: 2, cover: 'cl.chart.moving_avg', st: stat(mv.mean || []) },
         { key: 'median', label: `Moving median (${opt.clWindow})`, color: '--c-elev', index: 3, cover: 'cl.chart.moving_median', st: stat(mv.median || []) },
-        { key: 'p7_5', label: '7.5th percentile', color: '--text-3', index: 4, cover: 'cl.chart.moving_p075', st: stat(mv.p7_5 || []) },
-        { key: 'p92_5', label: '92.5th percentile', color: '--text-3', index: 5, cover: 'cl.chart.moving_p925', st: stat(mv.p92_5 || []) },
+        { key: 'p7_5', label: 'Usual low', help: `Of the ${opt.clWindow === '7d' ? 7 : 30} days up to each point, 7.5% were lower on average (the 7.5th percentile)`, color: '--text-3', index: 4, cover: 'cl.chart.moving_p075', st: stat(mv.p7_5 || []) },
+        { key: 'p92_5', label: 'Usual high', help: `Of the ${opt.clWindow === '7d' ? 7 : 30} days up to each point, 7.5% were higher on average (the 92.5th percentile)`, color: '--text-3', index: 5, cover: 'cl.chart.moving_p925', st: stat(mv.p92_5 || []) },
       ] : []),
       // (only of a car that sent its limit: else there is no such line)
       ...(limits.length ? [{ key: 'limit', label: 'Charge limit', color: '--warm', index: opt.clMoving ? 6 : 2, st: stat(lim) }] : []),
@@ -670,7 +674,7 @@ export async function mount(ctx) {
     const plotEl = h('div', { class: 'chart chart--cl' });
     const plot = {}, off = hiddenLines(cid);
     const chips = entries.map((e) => {
-      const btn = h('button', { class: 'legend-chip', type: 'button', 'aria-pressed': String(!off.has(e.key)), title: 'Show or hide this line', cover: e.cover || null },
+      const btn = h('button', { class: 'legend-chip', type: 'button', 'aria-pressed': String(!off.has(e.key)), title: e.help ? `${e.help}. Show or hide this line` : 'Show or hide this line', cover: e.cover || null },
         h('i', { class: ['legend-swatch', /^p/.test(e.key) && 'is-dashed'], vars: { '--c': `var(${e.color})` } }), h('span', null, e.label), steady(h('b', { class: 'legend-val' }, '—')));
       btn.addEventListener('click', () => { const on = btn.getAttribute('aria-pressed') !== 'true'; btn.setAttribute('aria-pressed', String(on)); if (on) off.delete(e.key); else off.add(e.key); plot.p?.u?.setSeries(e.index, { show: on }); });
       return btn;
@@ -682,7 +686,7 @@ export async function mount(ctx) {
     replace(clSlot,
       h('div', { class: 'cl-top' },
         h('div', { class: 'legend', role: 'group', 'aria-label': 'Charge level lines' }, chips),
-        steady(h('span', { class: 'cl-cursor faint', 'aria-live': 'off' }), [CL_IDLE, ...shapeTimes(ts, tz).map((i) => formatDateTime(ts[i], tz, { now: now() }))])),
+        steady(h('span', { class: 'cl-cursor faint', 'aria-live': 'off' }), [clIdle(), ...shapeTimes(ts, tz).map((i) => formatDateTime(ts[i], tz, { now: now() }))])),
       plotEl,
       h('div', { class: 'cl-foot' },
         h('div', { class: 'cl-shares' },
@@ -690,7 +694,7 @@ export async function mount(ctx) {
           metric(`Time below ${pct(20)}`, d.share_below_20_pct, 'percent', { size: 'sm', digits: 1, explain: 'Long stays low are hard on any pack.' }),
           metric('Median level', st.median, 'percent', { size: 'sm', digits: 1, explain: `Of the ${bucket === 'hour' ? 'hourly' : 'daily'} levels in the period.` })),
         statsTable),
-      h('p', { class: 'note', cover: 'cl.chart.band' }, h('i', { class: 'k-band', 'aria-hidden': 'true' }), ` Shaded band: the everyday range ${pct(lo)} – ${pct(hi)}${hi >= 100 ? ' (LFP packs are fine up to 100%)' : ''}. Moving lines use a fixed ${opt.clWindow === '30d' ? '30-day' : '7-day'} window of daily means ending each day, so they do not change when the period does. Shares count known time only.`));
+      h('p', { class: 'note', cover: 'cl.chart.band' }, h('i', { class: 'k-band', 'aria-hidden': 'true' }), ` Shaded band: the everyday range ${pct(lo)} – ${pct(hi)}${hi >= 100 ? ' (LFP packs are fine up to 100%)' : ''}. Moving lines use a fixed ${opt.clWindow === '30d' ? '30-day' : '7-day'} window of daily means ending each day, so they do not change when the period does.${opt.clMoving ? ' Usual low and Usual high: 7.5% of those days were lower, and 7.5% higher.' : ''} Shares count known time only.`));
 
     const xs = ts.map((t) => t / 1000);
     const spans = d.spans || [];
@@ -717,7 +721,7 @@ export async function mount(ctx) {
           setCursor: [(u) => {
             const i = u.cursor.idx;
             const out = clSlot.querySelector('.cl-cursor');
-            if (i == null || u.cursor.left < 0) { chips.forEach((ch) => { ch.querySelector('.legend-val').textContent = '—'; }); if (out) out.textContent = CL_IDLE; return; }
+            if (i == null || u.cursor.left < 0) { chips.forEach((ch) => { ch.querySelector('.legend-val').textContent = '—'; }); if (out) out.textContent = clIdle(); return; }
             entries.forEach((e, k) => { chips[k].querySelector('.legend-val').textContent = pct(u.data[e.index]?.[i], 1); });
             if (out) out.textContent = formatDateTime(ts[i], tz, { now: now() });
           }],
@@ -730,7 +734,7 @@ export async function mount(ctx) {
     // each value in its chip gets the room of the widest it can show, so pointing at the chart resizes no chip
     entries.forEach((e, k) => chips[k].querySelector('.steady').fit(['—', ...shapeValues(data[e.index] || [], 'percent', { digits: 1 }).map((v) => pct(v, 1))]));
     plot.p = mountPlot(plotEl, make, data, ctx);
-    clSlot.querySelector('.cl-cursor').textContent = CL_IDLE;
+    clSlot.querySelector('.cl-cursor').textContent = clIdle();
   }
 
   // asleep (blue) and unknown (grey) spans, and the everyday band, behind the lines
@@ -766,8 +770,10 @@ export async function mount(ctx) {
     const ts = d.t_ms || [];
     // (a car that never sends its usable %: no line, key, column or words of it)
     const hasUsable = (v.full_range_usable_km || []).some((x) => x != null);
+    // (nor one of the pack's own % where the car never sends it)
+    const hasPack = (v.soc_bms_pct || []).some((x) => x != null);
     const rows = ts.map((t, i) => ({ t_ms: t, ...Object.fromEntries(Object.keys(v).map((k) => [k, v[k][i]])), state: d.state?.[i], coverage: d.coverage_pct?.[i] }));
-    const csv = csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'projected-range', period.preset), rows, [timeColumn('Bucket start', 't_ms', tz), column('Full range from battery %', 'full_range_km', 'range', { digits: 1 }), column('Full range from energy', 'full_range_from_energy_km', 'range', { digits: 1 }), ...(hasUsable ? [column('Full range from usable %', 'full_range_usable_km', 'range', { digits: 1 })] : []), column('Battery % shown', 'soc_pct', 'percent', { digits: 1 }), column('Pack % (BMS)', 'soc_bms_pct', 'percent', { digits: 1 }), column('Odometer', 'odometer_km', 'odometer', { digits: 1 }), column('Outside', 'outside_c', 'temperature', { digits: 1 }), column('Battery temperature', 'battery_c', 'temperature', { digits: 1 }), column('State', 'state'), column('Coverage', 'coverage', 'percent')]) });
+    const csv = csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'projected-range', period.preset), rows, [timeColumn('Bucket start', 't_ms', tz), column('Full range from battery %', 'full_range_km', 'range', { digits: 1 }), column('Full range from energy', 'full_range_from_energy_km', 'range', { digits: 1 }), ...(hasUsable ? [column('Full range from usable %', 'full_range_usable_km', 'range', { digits: 1 })] : []), column('Battery % shown', 'soc_pct', 'percent', { digits: 1 }), ...(hasPack ? [column('Pack % (BMS)', 'soc_bms_pct', 'percent', { digits: 1 })] : []), column('Odometer', 'odometer_km', 'odometer', { digits: 1 }), column('Outside', 'outside_c', 'temperature', { digits: 1 }), column('Battery temperature', 'battery_c', 'temperature', { digits: 1 }), column('State', 'state'), column('Coverage', 'coverage', 'percent')]) });
     replace(prSide, seg, csv);
     if (!ts.length || !(v.full_range_km || []).some((x) => x != null)) { replace(prSlot, emptyState({ icon: 'gauge', title: 'No range readings in this period', text: 'Nothing was logged in this period. Choose a longer period in the period picker.' })); return; }
     const bucketText = d.bucket_ms ? (d.bucket_ms >= 7 * DAY ? 'week' : d.bucket_ms >= DAY ? 'day' : d.bucket_ms >= 3600000 ? `${formatNumber(d.bucket_ms / 3600000, { maximumFractionDigits: 0 })} h` : `${formatNumber(d.bucket_ms / 60000, { maximumFractionDigits: 0 })} min`) : '';
@@ -778,7 +784,7 @@ export async function mount(ctx) {
         right: { name: 'Odometer', kind: 'odometer', color: '--text-3', series: [{ label: 'Odometer', color: '--text-3', data: (v.odometer_km || []).map((x) => (x == null ? null : convert(x, 'odometer'))) }] } },
       { key: 'level', title: 'Against battery level', cover: ['pr.battery.projected_usable', 'pr.battery.projected_total', 'pr.battery.levels'],
         left: [...(hasUsable ? [{ label: 'From usable %', color: '--c-power', data: R('full_range_usable_km') }] : []), { label: 'From battery %', color: '--c-soc', data: R('full_range_km'), dash: hasUsable }],
-        right: { name: 'Level', kind: 'percent', series: [{ label: 'Battery % shown', color: '--c-elev', data: v.soc_pct || [] }, { label: 'Pack % (BMS)', color: '--text-3', data: v.soc_bms_pct || [], dash: true }] } },
+        right: { name: 'Level', kind: 'percent', series: [{ label: 'Battery % shown', color: '--c-elev', data: v.soc_pct || [] }, ...(hasPack ? [{ label: 'Pack % (BMS)', color: '--text-3', data: v.soc_bms_pct, dash: true }] : [])] } },
       { key: 'temp', title: 'Against temperature', cover: ['pr.temp.projected', 'pr.temp.outdoor'],
         left: [{ label: 'From battery %', color: '--c-soc', data: R('full_range_km') }, ...(hasUsable ? [{ label: 'From usable %', color: '--c-power', data: R('full_range_usable_km'), dash: true }] : [])],
         right: { name: 'Temperature', kind: 'temperature', series: [{ label: 'Outside', color: '--warm', data: (v.outside_c || []).map((x) => (x == null ? null : convert(x, 'temperature'))) }, { label: 'Battery', color: '--c-regen', data: (v.battery_c || []).map((x) => (x == null ? null : convert(x, 'temperature'))), dash: true }] } },
@@ -786,9 +792,11 @@ export async function mount(ctx) {
     const xs = ts.map((t) => t / 1000);
     const slept = (d.state || []).map((st) => st === 'asleep');
     for (const cfg of charts) for (const s of [...cfg.left, ...cfg.right.series]) s.data = carry(s.data, slept);
+    // (a phone has no pointer to find the values with: the empty line, there all the same, says how)
+    const noValue = document.documentElement.dataset.phone ? 'Slide a finger along the chart for its values.' : '';
     const blocks = charts.map((cfg, k) => {
       const el = h('div', { class: 'chart chart--pr' });
-      const vals = h('span', { class: 'val' });
+      const vals = h('span', { class: 'val' }, noValue);
       const rUnit = cfg.right.kind === 'percent' ? '%' : unitLabel(cfg.right.kind);
       const label = h('div', { class: 'chart-label pr-label', cover: k === 0 ? ['pr.axis.titles', 'pr.control.shared_crosshair'] : null },
         h('span', { class: 'name' }, cfg.title),
@@ -817,7 +825,7 @@ export async function mount(ctx) {
             drawClear: [stateBuckets(d.state, xs)],
             setCursor: [(u) => {
               const i = u.cursor.idx;
-              if (i == null || u.cursor.left < 0) { b.vals.textContent = ''; return; }
+              if (i == null || u.cursor.left < 0) { b.vals.textContent = noValue; return; }
               const fmt = (s, k) => (s.data[i] == null ? '—' : k === 'percent' ? pct(s.data[i], 1) : `${formatNumber(s.data[i], { maximumFractionDigits: k === 'temperature' ? 1 : 0 })} ${unitLabel(k)}`);
               b.vals.replaceChildren(h('b', null, (d.bucket_ms || DAY) < DAY ? formatDateTime(ts[i], tz, { now: now() }) : formatDate(ts[i], tz, { weekday: false })), ' · ', [...left.map((s) => `${s.label} ${fmt(s, 'range')}`), ...right.map((s) => `${s.label} ${fmt(s, cfg.right.kind)}`)].join(' · '));
             }],
@@ -859,16 +867,16 @@ export async function mount(ctx) {
       { key: 'start', label: 'Parked', cover: ['vd.col.start', 'vd.link.start_details'], render: (r) => h('span', { class: 'cell-text' },
         h('a', { class: 'link', href: tripHref(r), title: 'Open exactly this span as a trip (battery and state charts)' }, formatDateTime(r.start_ms, tz, { now: now() })),
         h('span', { class: 'sub' }, r.place?.name || r.address || 'Not a saved place')), csv: { label: 'Start', value: (r) => formatIso(r.start_ms) } },
-      { key: 'end', label: 'Until', cover: 'vd.col.end', render: (r) => h('span', { class: 'cell-text' }, r.end_ms == null ? h('span', { class: 'ok' }, 'Still parked') : h('span', null, startOf(r.end_ms, 'day', tz) === startOf(r.start_ms, 'day', tz) ? formatTime(r.end_ms, tz) : formatDateTime(r.end_ms, tz, { now: now() })),
+      { key: 'end', label: 'Until', cover: 'vd.col.end', render: (r) => h('span', { class: 'cell-text' }, stillParked(r) ? h('span', { class: 'ok' }, 'Still parked') : h('span', null, startOf(r.end_ms, 'day', tz) === startOf(r.start_ms, 'day', tz) ? formatTime(r.end_ms, tz) : formatDateTime(r.end_ms, tz, { now: now() })),
         h('a', { class: 'sub link', href: tlHref(r) }, 'Timeline')), csv: { label: 'End', value: (r) => formatIso(r.end_ms) } },
       { key: 'length', label: 'Length', num: true, cover: 'vd.col.period', render: (r) => h('span', { class: ['nowrap', r.duration_ms >= 12 * 3600000 && 'is-long'] }, formatDuration(r.duration_ms)), csv: column('Length (h)', (r) => (r.duration_ms == null ? null : Math.round(r.duration_ms / 36000) / 100)) },
       { key: 'standby', label: 'Asleep · awake', title: 'Time asleep (blue), awake and unknown (grey, no log)', cover: 'vd.col.standby', render: standbyCell,
         csv: column('Asleep (%)', (r) => (r.duration_ms ? Math.round(((r.asleep_ms || 0) / r.duration_ms) * 1000) / 10 : null)) },
       { key: 'energy', label: 'Energy lost', num: true, cover: 'vd.col.energy', render: (r) => h('span', { class: 'cell-text cell-num' }, format(r.energy_kwh, 'energy'), r.energy_method && r.energy_method !== 'counter' ? h('span', { class: 'sub' }, ENERGY_METHOD[r.energy_method] || r.energy_method) : null), csv: column('Energy lost', 'energy_kwh', 'energy') },
-      { key: 'power', label: 'Average power', num: true, cover: 'vd.col.avg_power', render: (r) => h('span', { class: 'cell-text cell-num' }, format(r.avg_power_w, 'power_w'), r.awake_avg_power_w != null ? h('span', { class: 'sub' }, `awake ${format(r.awake_avg_power_w, 'power_w')}`) : ratesUntilLast(r) ? h('span', { class: 'sub' }, 'until the last data') : null), csv: column('Average power (W)', 'avg_power_w') },
+      { key: 'power', label: 'Average power', num: true, cover: 'vd.col.avg_power', render: (r) => h('span', { class: 'cell-text cell-num' }, format(r.avg_power_w, 'power_w'), r.awake_avg_power_w != null ? h('span', { class: 'sub' }, `awake ${format(r.awake_avg_power_w, 'power_w')}`) : null, ratesUntilLast(r) ? h('span', { class: 'sub vd-measured' }, measuredText(r)) : null), csv: column('Average power (W)', 'avg_power_w') },
       { key: 'soc', label: 'Battery', num: true, cover: 'vd.col.soc_diff', render: (r) => h('span', { class: 'cell-text cell-num' }, signedPct(r.soc_start_pct, r.soc_end_pct), h('span', { class: 'sub' }, `${pct(r.soc_start_pct)} → ${pct(r.soc_end_pct)}`)), csv: column('Battery lost', (r) => (r.soc_start_pct == null || r.soc_end_pct == null ? null : Math.max(0, r.soc_start_pct - r.soc_end_pct)), 'percent', { digits: 2 }) },
       { key: 'range', label: 'Range lost', title: 'Range lost, and below it range lost per hour parked', num: true, cover: 'vd.col.range_loss', render: (r) => h('span', { class: 'cell-text cell-num' }, format(r.range_lost_km, 'range', { digits: 1 }),
-        h('span', { class: 'sub', cover: 'vd.col.range_per_hour', title: 'Range lost per hour parked' }, `${format(r.range_lost_per_hour_km, 'range_rate', { digits: 2 })}${ratesUntilLast(r) ? ' until the last data' : ''}`)),
+        h('span', { class: 'sub', cover: 'vd.col.range_per_hour', title: 'Range lost per hour parked' }, format(r.range_lost_per_hour_km, 'range_rate', { digits: 2 })), ratesUntilLast(r) ? h('span', { class: 'sub vd-measured' }, measuredText(r)) : null),
       csv: [column('Range lost', 'range_lost_km', 'range'), column('Range lost per hour', 'range_lost_per_hour_km', 'range_rate')] },
       { key: 'why', label: 'Kept awake by', cover: 'vd.flag.cold', render: (r) => h('span', { class: 'why-cell' },
         r.cold ? h('span', { class: 'tag tag--cold', title: `Coldest pack temperature ${format(r.battery_min_c, 'temperature')}: a cold pack reads lower and may keep itself warm` }, icon('thermo', 'ico--sm'), 'Cold pack') : null,
@@ -903,15 +911,22 @@ export async function mount(ctx) {
         metric('Parked spells', s.spells, 'count', { size: 'sm', explain: s.hours == null ? 'Parked off a charger in the period' : `Parked off a charger; the energy is known for ${formatNumber(s.hours, { maximumFractionDigits: 0 })} h` }),
         metric('Energy lost while parked', s.energy_kwh, 'energy', { size: 'sm', explain: 'Measured at the pack.' }),
         metric('Per day parked', s.kwh_per_day, 'energy', { size: 'sm', explain: 'Energy lost per 24 h parked.' }),
-        metric('What it cost', s.cost?.amount != null ? formatMoney(s.cost.amount, s.cost.currency) : null, null, { size: 'sm', explain: s.cost ? `An estimate: the energy lost at the ${s.cost.basis || 'home price per kWh'}.` : NO_COST[s.cost_missing]?.explain ?? null, why: NO_COST[s.cost_missing]?.why ?? 'Not known' }));
+        metric('What it cost', s.cost?.amount != null ? formatMoney(s.cost.amount, s.cost.currency) : null, null, { size: 'sm', explain: s.cost ? `An estimate: the energy lost at the ${s.cost.basis || 'home price per kWh'}.` : NO_COST[s.cost_missing]?.explain() ?? null, why: NO_COST[s.cost_missing]?.why ?? 'Not known' }));
     }
     replace(vdSlot, h('div', { class: 'vd-wrap' }, sumEl, t.el));
     await t.ready;
   }
 
+  // a spell still going: with no end, or cut at the end of a period that ends now (the page's now is a moment before the
+  // server's, which then takes the period to end first)
+  function stillParked(r) { return r.end_ms == null || (!!r.clipped && period.preset !== 'custom' && period.to_ms != null && r.end_ms >= period.to_ms); }
+
   // a spell still going whose car went silent early: its power and rate are of the short time with data (the server counts
   // them up to the newest reading), not of the length beside them
-  function ratesUntilLast(r) { return r.end_ms == null && (r.unknown_ms || 0) > (r.duration_ms || 0) / 2 && (r.avg_power_w != null || r.range_lost_per_hour_km != null); }
+  function ratesUntilLast(r) { return stillParked(r) && (r.unknown_ms || 0) > (r.duration_ms || 0) / 2 && (r.avg_power_w != null || r.range_lost_per_hour_km != null); }
+
+  // (how long that was; a server that does not say it yet: only that it is up to the last data)
+  function measuredText(r) { return r.measured_ms > 0 ? `over the ${formatDuration(r.measured_ms)} with data` : 'until the last data'; }
 
   // what stands for a spell with no reason among its readings: awake without one, time nobody logged, or asleep all along
   function noReason(r) {

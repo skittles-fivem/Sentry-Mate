@@ -304,6 +304,29 @@ impl Contacts {
         self.read_lock().book.logs.get(key).copied().filter(|t| !ahead(*t, now))
     }
 
+    /// Forgets the last contacts of these tokens and everything of these car keys (their car was removed), and writes
+    /// the file now if it held any (blocking: off the async threads).
+    pub fn forget(&self, token_ids: &[String], keys: &[String]) -> std::io::Result<()> {
+        {
+            let mut g = self.read_lock();
+            let mut had = false;
+            for id in token_ids {
+                had |= g.book.tokens.remove(id).is_some();
+            }
+            for k in keys {
+                had |= g.book.keys.remove(k).is_some();
+                had |= g.book.logs.remove(k).is_some();
+                had |= g.book.arrivals.remove(k).is_some();
+            }
+            if !had {
+                return Ok(());
+            }
+            g.dirty = true;
+            g.recorded = true;
+        }
+        self.save().map(drop)
+    }
+
     /// Writes the file now when something changed since the last save (blocking: off the async threads). Returns
     /// whether it wrote.
     pub fn save(&self) -> std::io::Result<bool> {
@@ -322,7 +345,11 @@ impl Contacts {
         let bytes = serde_json::to_vec(&book).map_err(other)?;
         if let Err(e) = vault.write_file(file, label, &bytes) {
             self.lock().dirty = true;
-            return Err(other(e));
+            // (the disk's own error as it is: a full one is told as one)
+            return Err(match e {
+                vault::Error::Io(e) => e,
+                e => other(e),
+            });
         }
         self.lock().stamp = stamp(file);
         Ok(true)

@@ -22,7 +22,7 @@ import { openFinder } from './finder.js';
 import { openCarSwitcher, carLink, SWITCH_KEYS } from './carswitch.js';
 import { accountMenu, toggleAccountMenu, roleText } from './account.js';
 import { initNotices, loadNotices, noticesUnread, forgetNotices, onNotices, noticesPage } from './notices.js';
-import { initFlash } from './flash.js';
+import { initFlash, flash } from './flash.js';
 import { applyPrefs, getMe, getPrefs, isAdmin, onPrefs } from './prefs.js';
 import { onSession } from './session.js';
 import { signedInHint } from '../shared/prefetch.js';
@@ -400,6 +400,56 @@ export function withHeard(car) {
   return { ...car, now: { ...car.now, ...word } };
 }
 
+/* ------------------------------------------------------------------ a car that is gone */
+
+// The car whose page follows its own removal (pages/settings-cars-remove.js): it leaves by itself, with its own words.
+let removing = null, removingBy = null;
+/** The open page removes this car and leaves by itself. Returns what ends that. */
+export function removalHere(id) {
+  const by = {};
+  removing = String(id);
+  removingBy = by;
+  // (a page built again says it anew before the one it takes the place of ends its own)
+  return () => { if (removingBy === by) removing = removingBy = null; };
+}
+
+/** Nothing of the car is kept in this browser or shown again: it was removed, or this account may not see it any more. */
+function forgetGone(id) {
+  heard.delete(id);
+  state.forgetCar(id);
+  if (shown.car?.id === id) { shown.car = null; showCarInSidebar(null); }
+  if (!state.current().car) otherCar();
+}
+// a page without a car goes on with the person's next car beside it
+async function otherCar() {
+  const c = withHeard(await lastCarForSidebar(0));
+  if (!c || !started || shown.car || state.current().car) return;
+  shown.car = c;
+  shown.tz = c.time_zone;
+  showCarInSidebar(c);
+  tickClock();
+  showAllowed();
+}
+// a page about it is left, once
+function leaveGone(id) {
+  if (removing === id || state.current().car !== id) return;
+  flash('This car is no longer here, or your account may not see it any more.', { kind: 'info', next: true });
+  state.navigate(state.buildUrl('fleet'), { replace: true });
+}
+// the page is left once the server itself says that the car is not there (while it does not answer: asked again)
+const GONE_AGAIN_MS = 3000;
+let goneTimer = 0;
+async function lookGone(id) {
+  clearTimeout(goneTimer);
+  if (!started || removing === id || state.current().car !== id) return;
+  try {
+    await api.get(api.apiPath`cars/${id}`, null, { fresh: true });
+  } catch (e) {
+    if (e?.status === 404) leaveGone(id);
+    else if (!e?.status || e.status === 429 || e.status >= 500) { clearTimeout(goneTimer); goneTimer = setTimeout(() => lookGone(id), GONE_AGAIN_MS); }
+  }
+}
+
 // Back after a pause or an outage (api.js): what the stream would have told the frame meanwhile is read once.
 const OUTAGE_WAIT_MS = 2000, OUTAGE_SPREAD_MS = 3000;
 // outage: the server itself may have been restarted, with another version
@@ -438,12 +488,9 @@ function startEvents() {
     if (ev.type === 'prefs' && ev.data) applyPrefs(ev.data);
     else if (ev.type === 'notice') loadNotices();
     else if (ev.type === 'fleet') {
-      // a car this account may not see any more: nothing kept of it is shown again
-      if (ev.data?.change === 'removed') {
-        heard.delete(ev.data.car);
-        if (shown.car?.id === ev.data.car) { shown.car = null; showCarInSidebar(null); }
-      }
       if (ev.data?.change === 'removed' || ev.data?.change === 'list_changed') api.invalidate('cars');
+      // a car this account may not see any more: nothing kept of it is shown again, and a page about it is left
+      if (ev.data?.change === 'removed') { forgetGone(ev.data.car); lookGone(ev.data.car); }
       // (which cars there are changed: whether there is only one is looked up again, where a link needs to know)
       if (['added', 'removed', 'list_changed', 'sold'].includes(ev.data?.change)) {
         onlyCarIs(null);
@@ -491,8 +538,8 @@ function refreshCar() {
       shown.car = car;
       showCarInSidebar(car);
     } catch (e) {
-      // not for this account any more: nothing of it stays; any other failure keeps the last one
-      if (e?.status === 404 && shown.car?.id === id) { shown.car = null; showCarInSidebar(null); }
+      // not there for this account any more: nothing of it stays, nor its page; any other failure keeps the last one
+      if (e?.status === 404 && shown.car?.id === id) { api.invalidate(); forgetGone(id); leaveGone(id); }
     }
   }, 2000);
 }
@@ -511,6 +558,8 @@ function onKey(e) {
     if (document.querySelector('dialog[open]')) return;
     e.preventDefault();
     openFinder();
+  } else if (e.key === 'Enter' && !e.defaultPrevented && !e.isComposing && t?.tagName === 'INPUT' && t.type === 'search' && document.documentElement.dataset.phone) {
+    t.blur(); // a phone: the list is filtered as it is typed, so Search on the keyboard puts the keyboard away
   }
 }
 

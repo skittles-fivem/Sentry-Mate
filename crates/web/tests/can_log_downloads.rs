@@ -184,7 +184,7 @@ async fn can_logs_are_filtered_added_up_and_downloaded_and_feeds_hide_positions(
     }
     let r = admin.get(&format!("{w}&as=signals")).await;
     assert_eq!(r.status, 200);
-    assert!(r.text().starts_with("timestamp_utc,t_ms,signal,message,value,unit,value_name\n"));
+    assert!(r.text().starts_with("timestamp_utc,t_ms,signal,message,value,unit,value_name,t_time\n"));
     assert!(r.text().lines().count() > 2);
     assert!(cut(&r.text()), "{cut_name}: {}", r.text().lines().last().unwrap_or(""));
     let r =

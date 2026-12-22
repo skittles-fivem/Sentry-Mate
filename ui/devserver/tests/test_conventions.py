@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import csv
+import datetime
+import io
 import json
 import os
 import time
 import unittest
 
 from .helpers import NOW, PACK, ServerCase
+from mockapi.conventions import readable  # noqa: E402  (helpers puts the devserver on the path)
 
 # a page loaded signed in, and every other answer
 CSP_START = ("default-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org "
@@ -216,11 +220,43 @@ class Csv(ServerCase):
         st, hd, raw = self.c.request("GET", "/api/v1/cars/c1/timeline?limit=5", headers={"Accept": "text/csv"})
         self.assertTrue(hd["content-type"].startswith("text/csv"))
 
+    def test_a_download_is_named_after_its_car_and_its_days(self):
+        days = "from_ms=1735819200000&to_ms=1735992000000"  # noon on 2 January to noon on 4 January 2025
+        for path, name in (("cars/c1/drives?format=csv", "drives-c1-all"),
+                           (f"cars/c1/drives?format=csv&{days}", "drives-c1-20250102-20250104"),
+                           (f"cars/c1/logbook?format=csv&{days}", "logbook-c1-20250102-20250104"),
+                           (f"charges?format=csv&cars=c1&{days}", "charges-c1-20250102-20250104"),
+                           ("cars?format=csv", "cars")):
+            st, hd, raw = self.c.request("GET", f"/api/v1/{path}")
+            self.assertEqual((st, hd["content-disposition"]), (200, f'attachment; filename="{name}.csv"'), path)
+
     def test_columns_as_csv(self):
         st, hd, raw = self.c.request("GET", "/api/v1/cars/c1/series?fields=soc_pct&format=csv")
         self.assertEqual(st, 200)
         head = raw.decode("utf-8-sig").splitlines()[0]
         self.assertTrue(head.startswith("t_ms,soc_pct"))
+        self.assertTrue(head.endswith(",t_time"))
+
+    def test_readable_times_come_last(self):
+        path = "/api/v1/cars/c2/drives?format=csv&from_ms=%d" % (NOW - 7 * 86_400_000)
+        st, hd, raw = self.c.request("GET", path)
+        rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+        heads = list(rows[0])
+        first = next(i for i, h in enumerate(heads) if h.endswith("_time"))
+        self.assertTrue(all(h.endswith("_time") for h in heads[first:]), heads)
+        self.assertNotIn("duration_time", heads)
+        for r in rows:
+            said = datetime.datetime.strptime(r["start_time"], "%Y-%m-%d %H:%M:%S %z")
+            self.assertEqual(int(said.timestamp()), int(r["start_ms"]) // 1000)
+            self.assertRegex(r["start_time"], r" -0[56]:00$")  # c2's own zone, Chicago
+
+    def test_a_readable_time(self):
+        first = 1_793_514_600_000  # 2026-11-01T06:30:00Z: 1:30 in Chicago, which comes twice
+        self.assertEqual(readable(first, "America/Chicago"), "2026-11-01 01:30:00 -05:00")
+        self.assertEqual(readable(first + 3_600_000, "America/Chicago"), "2026-11-01 01:30:00 -06:00")
+        self.assertEqual(readable(first + 7, "UTC", millis=True), "2026-11-01 06:30:00.007 UTC")
+        self.assertEqual(readable("", "UTC"), "")
+        self.assertEqual(readable(0, "UTC"), "")
 
     def test_not_a_list(self):
         e, _ = self.c.error("GET", "/api/v1/cars/c1/now?format=csv", 400, "bad_input")

@@ -38,3 +38,8 @@ pub use pi_logs::PiLogs;
 pub use store::Store;
 pub use tokens::Tokens;
 pub use trimmed::TrimNote;
+
+/// Whether `key` can be a car key: only such a one names a folder of a store (`can/<key>`, `app-logs/<key>`).
+pub fn is_car_key(key: &str) -> bool {
+    ledger::valid_key(key)
+}

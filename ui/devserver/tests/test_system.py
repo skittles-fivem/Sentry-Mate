@@ -184,6 +184,17 @@ class Settings(ServerCase):
             n = {x["code"]: x for x in self.c.get("/api/v1/notices")["items"]}
         finally:
             self.server.app.store.cert_own = False
+        # a disk running full: a warning, and an error once new logs are refused
+        self.assertNotIn("disk_low", n)
+        disk = self.server.app.store.storage
+        was = disk["free_bytes"]
+        try:
+            for free, level in ((4_300_000_000, "warning"), (1_100_000_000, "error")):
+                disk["free_bytes"] = free
+                low = {x["code"]: x for x in self.c.get("/api/v1/notices")["items"]}["disk_low"]
+                self.assertEqual((low["level"], low["fix_link"]), (level, "/settings/server#storage"))
+        finally:
+            disk["free_bytes"] = was
         self.assertEqual(n["certificate_expiring"]["detail"]["days"], 12)
         self.assertIn("12 days", n["certificate_expiring"]["message"])
         self.assertNotIn("release_available", n)  # the release check is off

@@ -142,6 +142,7 @@
 .sb-awake { background: var(--warm); }
 .sb-unknown { background: repeating-linear-gradient(135deg, var(--st-unknown) 0 round(0.125rem, var(--e)), transparent round(0.125rem, var(--e)) round(0.25rem, var(--e))); }
 .vd-table .standby .sub { white-space: normal; max-width: round(9.5rem, var(--e)); overflow: visible; }
+.vd-table .cell-text > .vd-measured { white-space: normal; max-width: round(6rem, var(--e)); overflow: visible; }
 .vd-side { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; }
 /* its own CSV button stands after the count, as in every table */
 .vd-table .tbl-bar > .tbl-count { order: 1; }
@@ -191,7 +192,7 @@
 :root[data-phone] .vd-table .cell-num { align-items: flex-start; }
 :root[data-phone] .vd-table .cell-text > * { white-space: normal; }
 :root[data-phone] .vd-table .cell-text > a { display: flex; align-items: center; width: fit-content; min-height: var(--tap); }
-:root[data-phone] .vd-table .standby .sub { max-width: none; }
+:root[data-phone] .vd-table :is(.standby .sub, .cell-text > .vd-measured) { max-width: none; }
 :root[data-phone] .vd-table .standby-bar { width: 100%; }
 :root[data-phone] .why-cell { min-width: 0; max-width: none; }
 :root[data-phone] .cl-stats { display: table; }

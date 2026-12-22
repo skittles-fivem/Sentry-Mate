@@ -40,6 +40,8 @@ the server only: the set-up code, passwords, move codes and recovery keys never 
 2. Press **Make a move code** and type your password again. The code shows in large letters, with **Copy** and the
    time it stops working: it works once, for 24 hours, and only from your home network unless you tick **from
    anywhere**. It is shown this once; if you lose it, make a new one (the old one stops working).
+   While a car is being removed, no code and no export file can be made; and while a code waits, no car can be removed
+   (cancel the code first).
 3. Keep the page open, or come back to it: once the new server uses the code, it shows what is being copied (how
    much, how many files, which step). At the end it says **Moved to 192.0.2.30: you can turn this server off**.
 

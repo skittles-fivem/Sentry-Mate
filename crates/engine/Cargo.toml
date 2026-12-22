@@ -25,9 +25,11 @@ tmlocal = { path = "../tmlocal" }
 timeline = { path = "../timeline" }
 trust = { path = "../trust" }
 vault = { path = "../vault" }
+wallconnector = { path = "../wallconnector" }
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
+getrandom = { version = "0.4", features = ["std"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"

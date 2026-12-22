@@ -43,7 +43,7 @@ import { usualMinute } from './usual-minute.js';
 import { stepDigits } from './axis-digits.js';
 import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panelsFor, changedKeys, lagSentence, logLagS, LIVE_FAST_MS } from './live-now.js';
 import { follow, mergeRows, rowsSignature, rowsWait } from '../shared/live.js';
-import { linkNote, lastWords } from './link-words.js';
+import { linkNote, linkHelp, queueWords, lastWords } from './link-words.js';
 import { goneWords } from './update-offer-words.js';
 import { packVolts, packAmps, lvVolts, lvCell, lvState as lvStateOf } from './pack-now.js';
 
@@ -84,7 +84,7 @@ const CHARGE_STATUS = { disconnected: 'Unplugged', no_power: 'Plugged in, no pow
 const TO_ADD_BY = { can: 'the car’s own figure', limit: 'from the battery %' };
 const TO_FULL_BY = { car: 'the car’s own estimate', learned: 'by this car’s past charges', power: 'at the power now' };
 const LIMIT_BY = { pilot: 'the station', station: 'the station', cable: 'the cable', car: 'the car', screen: "the car's setting" };
-const ACTIVITY = { driving: 'Driving', charging: 'Charging', online: 'Parked, awake', online_vehicle_bus_only: 'Awake, vehicle bus only', asleep: 'Asleep', unknown: 'Unknown (no data)', updating: 'Updating' };
+const ACTIVITY = { driving: 'Driving', charging: 'Charging', online: 'Parked, awake', online_vehicle_bus_only: 'Partly awake', asleep: 'Asleep', unknown: 'Unknown (no data)', updating: 'Updating' };
 const CLIMATE = { off: 'Off', on: 'On', precondition: 'Preconditioning', overheat_protect: 'Overheat protection' };
 const KEEP = { off: 'Off', on: 'Keep climate', dog: 'Dog mode', camp: 'Camp mode' };
 // the car's power state (the Now's flags.power_state)
@@ -112,6 +112,27 @@ function offRow(label, pair, text, { cover: cv = null } = {}) {
   if (pair == null) return null;
   return { label, value: h('span', { class: pair.stale ? 'off-old' : null }, text(pair.value)), src: offSrc(pair), cv };
 }
+
+/** A value of `off_can` while it is not stale (null when no input gives it, or it is older than its limit). */
+const fresh = (pair) => (pair?.stale ? null : val(pair));
+/** When the car starts charging by the schedule set in it, while it is plugged in and waits (null: not known, or past). */
+function plannedStart(n, nowMs) {
+  if (n.state === 'charging' || n.state === 'driving' || val(n.charge?.plugged) !== true) return null;
+  const t = fresh(n.off_can?.scheduled_charge_start_ms);
+  return t != null && t > nowMs ? t : null;
+}
+
+/* ------------------------------------------------------------------ the chart lines hidden on this device, per car */
+
+const linesKey = (car) => `sentry-mate:overview-lines:${car}`;
+const keptLines = (car) => { try { const v = JSON.parse(localStorage.getItem(linesKey(car))); return Array.isArray(v) ? v : []; } catch { return []; } };
+const keepLines = (car, off) => {
+  try { if (off.size) localStorage.setItem(linesKey(car), JSON.stringify([...off])); else localStorage.removeItem(linesKey(car)); } catch { /* storage blocked: kept until the page is left */ }
+};
+
+// the last answer of GET /cars/{car}/link while this app is open, per car, and when it came: { v, t }. It only keeps the
+// place of the word on it when the Overview is opened again (linkParts)
+const linkKept = new Map();
 
 /* ------------------------------------------------------------------ live values */
 
@@ -256,6 +277,13 @@ export async function mount(ctx) {
   let onFresh = null; // the live part runs: what the read above brings is drawn
   nowRead(ctx, { fresh: true }).then((v) => { freshNow = v; }, () => {}).then(() => { freshDone = true; if (ctx.alive()) onFresh?.(); });
   const nowP = nowRead(ctx);
+  // the word on the SMO app's connection (linkParts): asked for beside /now, so it is there with the first draw or soon after
+  let link = null, linkWaits = !state.isSold(car);
+  if (linkWaits) {
+    loadLink();
+    follow(ctx.api, { type: 'link', match: (d) => d?.car === cid, onValue: loadLink });
+    ctx.every(60_000, () => { if (!document.hidden) loadLink(); });
+  }
   const settingsP = settingsRead(ctx).catch(() => null);
   nowP.catch(() => {}); // handled below
 
@@ -267,7 +295,7 @@ export async function mount(ctx) {
   let statusShown = null; // the status's state as last drawn (near-live holds a little longer once shown)
   let statusSaid = null;  // what was last told, or would have been (the first status is not told)
   let statusText = null;  // the status's words as last drawn
-  const banner = h('div');
+  const banner = h('div'), openedAt = ctx.api.now();
   const htBanner = h('div'); // while the car runs Tesla's Service mode battery health test
   const gaugeSlot = h('section', { class: 'panel gauge-panel', 'aria-label': 'Battery and range' });
   const mapEl = h('div', { class: 'map', role: 'img', 'aria-label': `Map: where ${car.name} is` });
@@ -343,21 +371,40 @@ export async function mount(ctx) {
   }
 
   // how good the SMO app's own connection is (GET /cars/{car}/link): quiet words while it is good, a tag while it is not;
-  // nothing for a car whose app never said
-  let link = null;
-  function linkPart() {
-    const t = ctx.api.now(), note = linkNote(link, t);
+  // nothing for a car whose app never said. The tag leads an admin to the Logs, and a line says what helps
+  function linkPart(v, t) {
+    const note = linkNote(v, t);
     if (!note) return null;
-    const good = note.tone === 'live';
-    return h('span', { class: ['now-link', good && 'faint'], title: [note.title, lastWords(link, t)].filter(Boolean).join(' ') }, good ? `SMO: ${note.text}` : pill(`SMO: ${note.text}`, { tone: note.tone }));
+    const good = note.tone === 'live', to = !good && ctx.admin;
+    const queue = queueWords(v, t), text = `SMO: ${note.text}${queue ? ` · ${queue}` : ''}`;
+    return h(to ? 'a' : 'span', { class: ['now-link', good && 'faint'], href: to ? state.buildUrl('logs', { car: cid }) : null, title: [note.title, lastWords(v, t)].filter(Boolean).join(' ') }, good ? text : pill(text, { tone: note.tone }));
+  }
+  function linkHelpPart(v, t) {
+    const help = linkHelp(v, t, { logs: ctx.admin });
+    return help ? h('p', { class: 'faint now-link-help' }, help) : null;
+  }
+  // [the word, what helps]. Until the first answer is in, their place is kept unseen, so the page below does not move when
+  // they come (on a phone the word is a row of its own): as the last answer had them, else the word of a good connection
+  // for a car that has SMO logs
+  function linkParts() {
+    if (!linkWaits) return [linkPart(link, ctx.api.now()), linkHelpPart(link, ctx.api.now())];
+    const was = linkKept.get(cid);
+    const parts = was ? [linkPart(was.v, was.t), linkHelpPart(was.v, was.t)]
+      : [now.inputs?.some((i) => i?.kind === 'smo') ? h('span', { class: 'faint', 'aria-hidden': 'true' }, 'SMO: Connected · -60 dBm Wi-Fi') : null, null];
+    for (const el of parts) el?.classList.add('now-link-wait');
+    return parts;
   }
   async function loadLink() {
     try {
       const v = await ctx.api.get(`cars/${encodeURIComponent(cid)}/link`, null, { fresh: true });
       if (!ctx.alive()) return;
       link = v;
-      if (now) paintInputs();
-    } catch { /* an older server, or no answer: the last word stays and goes on by the clock */ }
+      linkKept.set(cid, { v, t: ctx.api.now() });
+    } catch { // an older server, or no answer: the last word stays and goes on by the clock
+      if (!linkWaits || !ctx.alive()) return;
+    }
+    linkWaits = false;
+    if (now) paint('inputs');
   }
 
   function paintInputs() {
@@ -372,14 +419,16 @@ export async function mount(ctx) {
     statusShown = lp.state; statusText = lp.text;
     if (statusSaid != null && statusSaid !== lp.spoken) liveSay.textContent = lp.spoken;
     statusSaid = lp.spoken;
+    const [linkWord, linkHint] = linkParts();
     redraw(inputsSlot,
       h('span', { class: 'now-live', dataset: { state: lp.state }, title: lp.title }, pill(h('span', null, statusWords(lp)), { tone: lp.tone }),
         // (the stream sends but this Overview does not show it: where an admin turns it on)
         lp.state === 'hidden' && ctx.admin ? panelLink(`${state.buildUrl('settings-cars', { car: cid })}#live-overview`, 'Show it here', { class: 'panel-link now-live-where', title: 'Settings: Cars, the car\'s Live stream: Show on the Overview' }) : null),
-      linkPart(),
+      linkWord,
       ins.length ? inputsLine(ins, ago, ctx.api.now()) : h('span', { class: 'src-inputs' }, h('span', { class: 'src-inputs-label' }, 'Live inputs'), h('span', { class: 'faint' }, 'none: no SMO log, and no API input set up for this car has sent data')),
       ctx.admin ? panelLink(`${state.buildUrl('settings-cars', { car: cid })}#data-sources`, 'Change order', { class: 'panel-link now-inputs-order', title: 'Which input wins when two cover the same time: Settings: Cars, Data sources' }) : null,
       car.sources?.length ? h('span', { class: 'now-inputs-hist' }, h('span', { class: 'faint' }, 'History: '), srcMark(car)) : null,
+      linkHint,
       dn ? h('p', { class: 'note warn now-inputs-data', role: 'status', dataset: { kind: dn.kind } }, icon('warn', 'ico--sm'), ' ', dn.text) : null);
   }
 
@@ -388,16 +437,22 @@ export async function mount(ctx) {
     const midDrive = n.state === 'driving' && n.stale;
     // no data: no sample at all (an unknown state with fresh values is not "no data")
     const none = !n.at_ms;
-    const show = n.stale || none;
+    // (nothing new comes of a sold car)
+    const show = (n.stale || none) && !state.isSold(car);
+    // no log for over a day, as the server said when this page opened (a log that came since ends it; an API's reading does not)
+    const silent = !none && !midDrive && (car.attention || []).includes('upload_silence') && !(n.smo_received_ms > openedAt);
+    // a car that sleeps sends nothing: that is no fault (one that no input reads, an import's alone, gets nothing new when it wakes)
+    const sleeps = !none && !silent && n.state === 'asleep' && n.inputs?.length > 0;
     redraw(banner, h('div', {
-      class: ['stale-banner', none && 'stale-banner--offline'], role: 'status', hidden: !show,
+      class: ['stale-banner', (none || sleeps) && 'stale-banner--offline'], role: 'status', hidden: !show,
       cover: ['summary.state.drive_offline', 'summary.data.restored_values'],
-    }, icon(none ? 'question' : 'clock'),
+    }, icon(none ? 'question' : sleeps ? 'moon' : 'clock'),
     h('p', null,
-      h('b', null, midDrive ? 'Data stopped during a drive. ' : none ? 'No data for now. ' : 'Old data. '),
+      h('b', null, midDrive ? 'Data stopped during a drive. ' : none ? 'No data for now. ' : sleeps ? 'The car is asleep. ' : 'Old data. '),
       `The newest values are from ${n.at_ms ? formatDateTime(n.at_ms, tz) : 'a while ago'} (${n.at_ms ? ago(n.at_ms) : '—'}). `,
       midDrive ? 'The drive is shown up to there and is finished when later logs arrive. ' : '',
-      'Values below are from then; one recorded earlier still shows its own age.')));
+      sleeps ? 'This is normal: new values come when it wakes.' : 'Values below are from then; one recorded earlier still shows its own age.',
+      silent ? [' No log for over a day. If the car was driven since, check the CAN Bridge’s power and network. ', h('a', { class: 'link', href: state.buildUrl('health', { car: cid }) }, 'What to check')] : null)));
   }
 
   // Tesla's Service mode battery health test: the car drains its pack on purpose while parked, so the draw is not a fault
@@ -436,6 +491,39 @@ export async function mount(ctx) {
       h('dl', null, row('Imbalance', lvCell(c.imbalance_v)), row('Temperature', format(c.temp_c, 'temperature')), row('Target', lvVolts(c.target_v))));
   }
 
+  // what was left open, low or unlocked while the car stands or charges with nobody in it, each a button to its panel
+  // below (two or more doors and lids: one for all). What was read a while ago says how old that is. A stale window or
+  // lock is no news of a car that is awake; of one asleep it is the last word, when it was current as the car fell
+  // asleep. An unlocked car is only while it sleeps (one awake may just have been left)
+  const ASLEEP_NEAR_MS = 60 * 60000;
+  const goPanel = (e) => document.getElementById(e.currentTarget.dataset.go)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  function leftSo(n) {
+    const f = n.flags || {}, o = n.off_can || {};
+    if (!['parked', 'asleep', 'charging'].includes(n.state) || val(f.user_present) === true || state.isSold(car)) return [];
+    const out = [];
+    const add = (go, text, pair = null) => {
+      const t = at(pair);
+      out.push(h('button', { class: ['pill pill--lg pill--warm pill--go', n.stale && 'is-stale'], type: 'button', dataset: { go }, title: 'Show it on this page', onclick: goPanel },
+        icon('warn'), text, t != null && ctx.api.now() - t > 10 * 60000 ? h('span', { class: 'pill-age' }, '· ', agoEl(t)) : null));
+    };
+    const doors = TYRES.filter(([k]) => val(f.doors?.[k]) === true).map(([k, name]) => [`${name} door`, f.doors[k]]);
+    const lids = [[lidName(), f.trunk], ['Frunk', f.frunk]].filter(([, pair]) => val(pair) === true);
+    const open = [...doors, ...lids];
+    if (open.length > 1) {
+      const names = [doors.length ? (doors.length > 1 ? 'doors' : 'door') : null, ...lids.map(([name]) => name.toLowerCase())].filter(Boolean);
+      const oldest = open.map(([, pair]) => pair).filter((p) => at(p) != null).sort((a, b) => at(a) - at(b))[0];
+      add('doors', `${open.length} open: ${names.join(', ')}`, oldest);
+    } else if (open.length) add('doors', `${open[0][0]} open`, open[0][1]);
+    const lastWord = (pair) => (pair?.stale && n.state === 'asleep' && n.at_ms != null && at(pair) >= n.at_ms - ASLEEP_NEAR_MS ? val(pair) : fresh(pair));
+    if (lastWord(o.windows_open) === true) add('locks', 'Window open', o.windows_open);
+    const tv = tyreView(n), low = [0, 1, 2, 3].filter((i) => tv.low[i] === true);
+    if (low.length) add('tyres', low.length > 1 ? `${low.length} tyres low` : tv.mapped ? `${TYRES[low[0]][1]} tyre low` : 'A tyre is low');
+    if (n.state === 'asleep' && lastWord(o.locked) === false) add('locks', 'Unlocked', o.locked);
+    return out;
+  }
+  // a Model Y's power liftgate is its trunk (one value, from the trunk latch or the liftgate): named as the car has it
+  const lidName = () => (/model y/i.test(car.model || '') ? 'Liftgate' : 'Trunk');
+
   function paintGauge() {
     const n = now, c = n.charge || {};
     // the % the car's screen and the app show: what can be used now, else (not known) the stored one. The stored one is
@@ -469,6 +557,7 @@ export async function mount(ctx) {
     // the car's Tow mode on: a small blue TOW beside the status (none while off or not known)
     if (val(n.flags?.tow_mode) === true) pills.push(h('span', { class: ['pill pill--tow', n.stale && 'is-stale'], title: 'Tow mode is on' }, 'TOW'));
     if (val(n.flags?.reduced_range)) pills.push(h('span', { class: 'pill pill--lg pill--warm', title: 'Part of the charge is locked by the cold battery, so the real range is lower.' }, icon('thermo'), 'Reduced range: cold'));
+    pills.push(...leftSo(n));
     const [g, label] = gauge(soc, limit, tone);
     // the cold battery's snowflake before the range, as the car shows it (the same one as beside the battery's
     // temperature on the Temperatures card)
@@ -504,6 +593,14 @@ export async function mount(ctx) {
 
   /* ---------- the map */
   let map = null, marker = null, markerKey = null, trailFor = null;
+  // the drive under way: how far, how long, its energy, and its consumption once 2 km make it mean something; a link to
+  // its page once it has one
+  function driveRow(n) {
+    const d = n.drive, km = d?.distance_km, kwh = d?.energy_kwh, driveId = trailDriveId(n);
+    const text = [format(km, 'distance'), dur((n.at_ms || 0) - (d?.start_ms ?? n.since_ms)), kwh != null ? format(kwh, 'energy') : null,
+      kwh > 0 && km >= 2 ? format((kwh * 1000) / km, 'efficiency') : null].filter(Boolean).join(' · ');
+    return driveId ? h('a', { class: 'link', href: state.buildUrl('drive', { car: cid, drive: driveId }), title: 'Open this drive' }, text) : text;
+  }
   function paintPlace() {
     const n = now, loc = n.location || {};
     const plat = val(loc.lat), plon = val(loc.lon);
@@ -513,8 +610,16 @@ export async function mount(ctx) {
     const detail = loc.place ? loc.address?.short : area || (known && !loc.address?.short ? spotText({ lat: plat, lon: plon }) : '');
     const c = n.charge || {};
     const rows = [];
-    if (n.state === 'driving') {
-      rows.push(['Started', formatTime(n.drive?.start_ms ?? n.since_ms, tz)], ['This drive', `${format(n.drive?.distance_km, 'distance')} · ${dur((n.at_ms || 0) - (n.drive?.start_ms ?? n.since_ms))}`]);
+    const still = n.state !== 'driving';
+    if (!still) {
+      rows.push(['Started', formatTime(n.drive?.start_ms ?? n.since_ms, tz)], ['This drive', driveRow(n)]);
+      const rt = n.off_can?.route, going = fresh(rt?.destination);
+      if (going) {
+        rows.push(['Going to', going]);
+        const mins = fresh(rt.minutes), left = fresh(rt.km), there = mins != null ? at(rt.minutes) + mins * 60000 : null;
+        const words = [there != null ? `about ${dayKey(there, tz) === dayKey(ctx.api.now(), tz) ? formatTime(there, tz) : when(there, tz)}` : null, left != null ? `${format(left, 'distance')} left` : null].filter(Boolean);
+        if (words.length) rows.push(['Arrives', words.join(' · ')]);
+      }
     } else if (n.state === 'charging') {
       rows.push(['Charging since', formatTime(n.since_ms, tz)]);
       // (the time is to the target the figures go to, as the Charging now card: 100 % in a battery health test)
@@ -525,20 +630,26 @@ export async function mount(ctx) {
       if (n.here_since_ms) rows.push(['Here since', when(n.here_since_ms, tz)]);
       const port = CHARGE_STATUS[val(c.status)] || (val(c.plugged) ? 'Plugged in' : null);
       if (port) rows.push(['Charge port', port]);
+      const start = plannedStart(n, ctx.api.now());
+      if (start != null) rows.push(['Charging starts', when(start, tz)]);
     }
     // (a value not known is left out, never a bare dash)
     if (val(loc.accuracy_m) != null) rows.push(['Accuracy', format(val(loc.accuracy_m), 'length')]);
     if (at(loc.lat) != null) rows.push(['Position', aged(loc.lat, agoEl(at(loc.lat), tz), null)]);
     redraw(placeCard,
       h('div', { class: 'place-card-top' }, h('span', { class: ['place-icon', n.state === 'charging' && 'place-icon--warm', (n.stale || n.state === 'unknown') && 'place-icon--muted'] }, icon(n.state === 'driving' ? 'route' : loc.place ? 'home' : 'pin')),
-        h('div', null, h('div', { class: 'place-name' }, placeName), detail ? h('div', { class: 'place-detail' }, detail) : null)),
+        h('div', null, h('div', { class: 'place-name' }, still && loc.place?.id ? h('a', { class: 'link', href: state.buildUrl('places', { query: { place: loc.place.id } }), title: 'Open this saved place' }, placeName) : placeName),
+          detail ? h('div', { class: 'place-detail' }, detail) : null,
+          still && known && !loc.place && ctx.admin ? h('div', { class: 'place-detail' }, h('a', { class: 'link', href: state.buildUrl('places', { query: { lat: plat.toFixed(5), lon: plon.toFixed(5), new: 1 } }), title: 'Make a saved place at this spot' }, 'Save as a place')) : null)),
       h('dl', { class: 'place-card-rows' }, rows.map(([k, v]) => [h('dt', null, k), h('dd', null, v)])));
     const lat = val(loc.lat), lon = val(loc.lon);
     const outside = !!settings?.outside_links?.maps;
     redraw(mapTools,
-      h('button', { class: 'btn btn--sm map-btn', type: 'button', cover: 'summary.map.fullscreen', onclick: () => toggleFull() }, icon('monitor', 'ico--sm'), document.fullscreenElement ? 'Back to the page' : 'Full screen'),
+      // (an iPhone shows no part of a page full screen: no button that does nothing)
+      document.fullscreenEnabled ? h('button', { class: 'btn btn--sm map-btn', type: 'button', cover: 'summary.map.fullscreen', onclick: () => toggleFull() }, icon('monitor', 'ico--sm'), document.fullscreenElement ? 'Back to the page' : 'Full screen') : null,
       outside && lat != null
         ? h('a', { class: 'btn btn--sm map-btn', href: `https://www.openstreetmap.org/?mlat=${lat.toFixed(5)}&mlon=${lon.toFixed(5)}#map=17/${lat.toFixed(5)}/${lon.toFixed(5)}`, target: '_blank', rel: 'noopener noreferrer external', cover: 'summary.map.external_link' }, icon('ext', 'ico--sm'), 'Open in OpenStreetMap')
+        : ctx.admin ? h('a', { class: 'map-chip', href: `${state.buildUrl('settings-maps')}#outside-links`, cover: 'summary.map.external_link', title: 'Links to outside map sites are off. Turn them on in Settings: Maps and addresses.' }, icon('lock', 'ico--sm'), 'Outside map links are off · ', h('span', { class: 'link' }, 'Change'))
         : h('span', { class: 'map-chip', cover: 'summary.map.external_link', title: 'Links to outside map sites are off. An admin can turn them on in Settings: Maps and addresses.' }, icon('lock', 'ico--sm'), 'Outside map links off'));
   }
   function toggleFull() {
@@ -810,7 +921,7 @@ export async function mount(ctx) {
         isLow ? h('span', { class: 'tire-note' }, `${format(tv.against[i] - v, 'pressure', pressure)} under`) : null);
     };
     const wheel = (i) => (byWheel && tv.low[i] === true ? 'wheel is-low' : 'wheel');
-    const tyrePanel = panel({ title: 'Tyres', icon: 'tire', cover: 'summary.flag.tire_pressure_warning', side: h('span', { class: 'faint' }, agoEl(at(n.tyres_kpa?.[0]) ?? newest, tz)) },
+    const tyrePanel = panel({ title: 'Tyres', icon: 'tire', id: 'tyres', cover: 'summary.flag.tire_pressure_warning', side: h('span', { class: 'faint' }, agoEl(at(n.tyres_kpa?.[0]) ?? newest, tz)) },
       h('div', { class: 'tires', title: tyresTitle(n) || null },
         tyre(TYRES[0], 0, false),
         svg('svg', { class: 'car-top', viewBox: '0 0 64 118', 'aria-hidden': 'true', focusable: 'false' },
@@ -858,11 +969,13 @@ export async function mount(ctx) {
     const reasons = [...new Set([...(n.awake_reasons || []), ...flagged])].filter((r, i, all) => r && AWAKE[r] && !(r === 'service_mode' && all.includes('service_mode_plus')));
     // a sold car, or one that sent nothing for a while, is described as it was when it last sent (never "now")
     const old = state.isSold(car) || n.stale;
-    const awakeText = n.state === 'asleep' ? 'Asleep: both buses are quiet.' : n.state === 'driving' ? 'Driving.' : n.state === 'unknown' ? 'Not known: no log for now.'
-      : buses.vehicle && !buses.chassis ? 'Parked, kept awake: only the vehicle bus is awake (the chassis bus sleeps).' : 'Awake.';
+    const awakeText = n.state === 'asleep' ? 'Asleep: the car has gone quiet.' : n.state === 'driving' ? 'Driving.' : n.state === 'unknown' ? 'Not known: no log for now.'
+      : buses.vehicle && !buses.chassis ? 'Parked, partly awake: some of the car’s computers are still on.' : 'Awake.';
+    const busTitle = n.state === 'asleep' ? 'Both buses are quiet: the vehicle bus and the chassis bus.'
+      : n.state !== 'driving' && n.state !== 'unknown' && buses.vehicle && !buses.chassis ? 'Only the vehicle bus is awake; the chassis bus sleeps.' : null;
     // (with no log for now it is not known to be awake: the title does not say so)
     const why = panel({ title: `${n.state === 'unknown' ? 'Whether' : 'Why'} the car ${old ? 'was' : 'is'} ${n.state === 'asleep' ? 'asleep' : 'awake'}`, icon: 'info', cover: 'web.settings.car.sleep-blockers' },
-      h('p', { class: 'why-state' }, old && n.state !== 'unknown' ? `At its last log: ${awakeText[0].toLowerCase()}${awakeText.slice(1)}` : awakeText),
+      h('p', { class: 'why-state', title: busTitle }, old && n.state !== 'unknown' ? `At its last log: ${awakeText[0].toLowerCase()}${awakeText.slice(1)}` : awakeText),
       reasons.length ? h('ul', { class: 'why-list' }, reasons.map((r) => h('li', null, h('b', null, AWAKE[r][0]), h('span', null, AWAKE[r][1]))))
         : n.state === 'parked' ? h('p', { class: 'note' }, old ? 'Nothing the car reported then kept it awake.' : 'Nothing the car reports keeps it awake; it should fall asleep soon.') : null,
       h('p', { class: 'note' }, 'Read from the car’s own messages. Reading the car’s messages never keeps it awake.'));
@@ -891,14 +1004,13 @@ export async function mount(ctx) {
     const eventCell = () => (!sentryOn ? null : val(f.sentry_event_guess) === true ? flagOf(f.sentry_event_guess, () => h('span', { class: 'warn' }, 'Likely'))
       : f.sentry_event_guess ? flagOf(f.sentry_event_guess, () => 'None') : h('span', { title: 'The centre display has not been read while Sentry was on, so no event is guessed.' }, 'None'));
     const doors = f.doors || {};
-    // a Model Y's power liftgate is its trunk (one value, from the trunk latch or the liftgate): named as the car has it
-    const lid = /model y/i.test(car.model || '') ? 'Liftgate' : 'Trunk';
+    const lid = lidName();
     const anyDoor = ['fl', 'fr', 'rl', 'rr'].some((k) => val(doors[k])) || val(f.trunk) || val(f.frunk);
     // (the panel holds every row's item: a row left out for this car still has its place here)
     // (a car with a paired Sentry USB, for an account that may use it: Controls has the locks and windows as well)
     const inControls = inMenu({ needs: 'control' }, cid);
     const controlsLink = () => h('a', { class: 'link', href: state.buildUrl('controls', { car: cid }) }, 'Controls');
-    const flags = panel({ title: 'Doors and modes', icon: 'lock', cover: ['summary.flag.doors_open', 'summary.flag.plugged_in', 'summary.flag.reduced_range', 'summary.flag.sentry_mode',
+    const flags = panel({ title: 'Doors and modes', icon: 'lock', id: 'doors', cover: ['summary.flag.doors_open', 'summary.flag.plugged_in', 'summary.flag.reduced_range', 'summary.flag.sentry_mode',
       'summary.flag.sentry_recording', 'summary.flag.preconditioning', 'summary.flag.dog_mode', 'summary.flag.driver_present', 'summary.flag.service_mode', 'summary.state.in_service'] },
       h('dl', { class: 'flag-grid' },
         [['Front left door', yes(doors.fl)], ['Front right door', yes(doors.fr)], ['Rear left door', yes(doors.rl)], ['Rear right door', yes(doors.rr)],
@@ -955,7 +1067,7 @@ export async function mount(ctx) {
     ].filter(Boolean);
     const offLabels = [...new Set(Object.values({ ...o, ...w, ...rt }).filter((x) => x && x.sources).map((x) => x.sources[0].label))];
     const anyOff = offLabels.length > 0;
-    const offPanel = panel({ title: 'Locks, windows and software', icon: 'lock', cls: 'off-panel', side: h('span', { class: 'faint' }, anyOff ? offLabels.join(' · ') : 'Not on the CAN bus') },
+    const offPanel = panel({ title: 'Locks, windows and software', icon: 'lock', id: 'locks', cls: 'off-panel', side: h('span', { class: 'faint' }, anyOff ? offLabels.join(' · ') : 'Not on the CAN bus') },
       anyOff ? h('dl', { class: 'off-grid' }, offRows.map((r) => {
         const el = h('div', { class: 'off-pair' }, h('dt', null, r.label), h('dd', null, r.value, r.src));
         if (r.cv) cover(el, r.cv);
@@ -968,12 +1080,14 @@ export async function mount(ctx) {
     const chg = n.charge || {};
     const charging = n.state === 'charging';
     const plugged = val(chg.plugged);
+    const planned = plannedStart(n, ctx.api.now());
     const usualStart = scheduleFor === n.location?.place?.id ? scheduleHint : null;
-    const chargePanel = panel({ title: 'Charging now', icon: 'bolt', cover: ['nr.dash.panel.charge-status', 'summary.stat.scheduled_charging'], cls: charging ? 'is-charging' : null,
+    const chargePanel = panel({ title: 'Charging now', icon: 'bolt', id: 'charging', cover: ['nr.dash.panel.charge-status', 'summary.stat.scheduled_charging'], cls: charging ? 'is-charging' : null,
       side: chg.charge_id ? panelLink(state.buildUrl('charge', { car: cid, charge: chg.charge_id }), 'Open the charge') : panelLink(ctx.link('charges'), 'Charges') },
     h('p', { class: 'charge-word' }, h('b', null, CHARGE_STATUS[val(chg.status)] || (plugged ? 'Plugged in' : plugged === false ? 'Not plugged in' : 'Not charging')),
       val(chg.kind) ? h('span', { class: 'tag tag--warm' }, String(val(chg.kind)).toUpperCase()) : null,
-      !charging && plugged && usualStart ? h('span', { class: 'faint' }, ` · usually starts at ${usualStart} here`) : null),
+      planned != null ? h('span', { class: 'faint' }, ` · starts ${when(planned, tz)} (the car's schedule)`)
+        : !charging && plugged && usualStart ? h('span', { class: 'faint' }, ` · usually starts at ${usualStart} here`) : null),
     chargeGrid(charging, plugged, [
       metric('Power', val(chg.power_kw) == null ? null : withVia(chg.power_kw, quantity(val(chg.power_kw), 'power')), null, { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: ['summary.stat.charger_power', 'nr.dash.charging-power', 'overview.stat.charging_power'] }),
       metric('Volts', val(chg.volts_v), 'voltage', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'overview.stat.ac_voltage', explain: val(chg.kind) === 'dc' ? "the charger's" : null }),
@@ -983,11 +1097,32 @@ export async function mount(ctx) {
       metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.to_full_kwh) != null && chargeTarget(chg) != null ? `to ${pct(chargeTarget(chg))}${chg.target_pct === 100 && val(chg.limit_pct) !== 100 ? ' (battery health test)' : ''}${TO_ADD_BY[chg.to_full_kwh_basis] ? `, ${TO_ADD_BY[chg.to_full_kwh_basis]}` : ''}` : null, why: charging ? 'Not known yet' : 'No charge under way' }),
       metric('Time to full', val(chg.to_full_min) != null ? withVia(chg.to_full_min, quantity(val(chg.to_full_min) * 60000, 'duration')) : null, null, { size: 'sm', cover: ['summary.stat.remaining_time', 'nr.dash.time-to-full'], explain: val(chg.to_full_min) != null ? TO_FULL_BY[chg.to_full_basis] || null : null, why: charging ? 'Not known yet' : 'No charge under way' }),
       metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (${getAccountZone() ? 'your own time zone' : "the car's time"})` : null, why: charging ? 'Not known yet' : 'No charge under way' })]),
+    charging ? null : lastChargeLine(),
     // the Wall Connector's live part only while this car is plugged in or charging (the server says the same)
     plugged || charging ? wallNowBlock(n.wall_connector) : null);
 
     redraw(rowLive, temps, tyrePanel, vehicle, why);
     redraw(rowMore, chargePanel, flags, offPanel);
+  }
+
+  // while it does not charge: the newest charge of the car, one line that opens it. Read once the page is drawn, and again
+  // when something started or ended, or a stored row changed (rowsRead)
+  let lastCharge = null, lastTurn = 0;
+  function lastChargeLine() {
+    const c = lastCharge;
+    if (!c) return null;
+    const words = [c.energy_added_kwh != null ? `+${format(c.energy_added_kwh, 'energy')}` : null,
+      c.start_soc_pct != null && c.end_soc_pct != null ? `${pct(c.start_soc_pct)} → ${pct(c.end_soc_pct)}` : null, `ended ${when(c.end_ms, tz)}`].filter(Boolean).join(', ');
+    return h('p', { class: 'note last-charge' }, 'Last charge: ', h('a', { class: 'link', href: state.buildUrl('charge', { car: cid, charge: c.id }) }, words));
+  }
+  async function loadLastCharge() {
+    const turn = ++lastTurn;
+    try {
+      const pg = await ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, {}, { limit: 1 });
+      if (!ctx.alive() || turn !== lastTurn) return;
+      lastCharge = historyRows(pg.items).find((c) => c.end_ms != null) || null;
+      paint('live');
+    } catch { /* the line is left as it was */ }
   }
 
   // "usually starts at HH:MM here": the middle start time of past charges at this place, around the clock
@@ -1122,7 +1257,8 @@ export async function mount(ctx) {
   // values at point i, and each value sits in a box as wide as the widest of them, so the chips keep their size (sized
   // from a few of an entry's `values`, written as its `kind`: shapeValues)
   // (a line hidden stays hidden when the charts are drawn again: lineOff, by the entry's key)
-  const lineOff = new Set();
+  // (and when the page is opened again on this device)
+  const lineOff = new Set(keptLines(cid));
   const lineOn = (key) => !lineOff.has(key);
   function legendChips(host, entries, plots, textsAt) {
     const chips = entries.map((e) => {
@@ -1133,6 +1269,7 @@ export async function mount(ctx) {
         const on = b.getAttribute('aria-pressed') !== 'true';
         b.setAttribute('aria-pressed', String(on));
         if (on) lineOff.delete(e.key); else lineOff.add(e.key);
+        keepLines(cid, lineOff);
         const u = plots[e.plot]?.u;
         if (u) u.setSeries(e.index, { show: on });
       });
@@ -1370,6 +1507,7 @@ export async function mount(ctx) {
   mountMap();
   learnSchedule();
   learnCold();
+  loadLastCharge();
 
   // live values: merge `now` deltas and draw them at once, then at most once a second (new data shows as it comes;
   // a burst of values, as in a rebuild, is drawn once a second). While the car's live stream is over the Now (its
@@ -1460,11 +1598,6 @@ export async function mount(ctx) {
     settleRead: () => now.state === 'charging' || !!val(now.charge?.plugged),
     onValue: (v, how) => { if (how === 'load' && v && ctx.alive()) takeNow(() => merge(now, copy(v))); },
   });
-  if (!state.isSold(car)) {
-    loadLink();
-    follow(ctx.api, { type: 'link', match: (d) => d?.car === cid, onValue: loadLink });
-    ctx.every(60_000, () => { if (!document.hidden) loadLink(); });
-  }
   // the Wall Connector's block is in /now only, so nothing on the stream ever changes it: it is read by itself while the
   // car is plugged in or charging and the page is in view (wallReadMs), at once when that begins or the page is looked
   // at again, and only that block is taken from the answer (the stream's values are the newer ones). One whose reading
@@ -1554,6 +1687,7 @@ export async function mount(ctx) {
     rowsReading = false;
     if (!ctx.alive()) return;
     if (rowsHeard) rowsSoon();
+    if (!read || read !== news || late || !rows.usual) loadLastCharge();
     if (read) news = read;
     const p = ctx.periodNow() || ctx.period;
     const wait = rowsWait({ rows, news: !read || news !== newsDrawn, period: p, moves: !!ctx.periodNow(),

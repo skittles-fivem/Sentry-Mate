@@ -13,6 +13,18 @@ import { format, formatMoney } from './units.js';
 export const CURRENCIES = ['USD', 'CAD', 'EUR', 'GBP', 'NOK', 'SEK', 'DKK', 'CHF', 'AUD', 'NZD', 'JPY', 'CNY'];
 const DAY_RX = /^\d{4}-\d{2}-\d{2}$/;
 const HM_RX = /^(([01]\d|2[0-3]):[0-5]\d|24:00)$/;
+/** Whether a text is a time of day as a rate has it: "07:30", or "24:00" for the end of the day. */
+export const isTime = (s) => HM_RX.test(s || '');
+/** The words for a rate's time that is none. */
+export const timeError = (n) => `Rate ${n}: a time such as 23:00 or 2300.`;
+/** A typed time of day as HH:MM: "2300" is 23:00, "730" 07:30, "7" 07:00, "7:30" 07:30 (a phone's keyboard of digits
+ *  has no colon). What is no time stays as it was typed. */
+export function typedTime(text) {
+  const s = String(text ?? '').trim();
+  const m = /^(\d{1,2})(?:[:.]?(\d{2}))?$/.exec(s);
+  const t = m ? `${m[1].padStart(2, '0')}:${m[2] || '00'}` : s;
+  return isTime(t) ? t : s;
+}
 const DAY_CHOICES = [['all', 'Every day'], ['mon-fri', 'Weekdays'], ['sat,sun', 'Weekends'],
   ['mon', 'Mon'], ['tue', 'Tue'], ['wed', 'Wed'], ['thu', 'Thu'], ['fri', 'Fri'], ['sat', 'Sat'], ['sun', 'Sun']];
 
@@ -138,7 +150,7 @@ export function checkPrices(list) {
     if (p.session_fee != null && (!Number.isFinite(p.session_fee) || p.session_fee < 0 || p.session_fee > 1000)) e[`${k}.price.session_fee`] = 'From 0 to 1,000.';
     (p.rates || []).forEach((r, j) => {
       if (!(r.name || '').trim()) e[`${k}.price.rates.${j}.name`] = `Rate ${j + 1} needs a name.`;
-      for (const t of ['from', 'to']) if (!HM_RX.test(r[t] || '')) e[`${k}.price.rates.${j}.${t}`] = `Rate ${j + 1}: a time as HH:MM.`;
+      for (const t of ['from', 'to']) if (!isTime(r[t])) e[`${k}.price.rates.${j}.${t}`] = timeError(j + 1);
       if (r.per_kwh == null && r.per_minute == null) e[`${k}.price.rates.${j}.per_kwh`] = `Rate ${j + 1} needs a price.`;
       for (const [f, max] of MAX) if (r[f] != null && (!Number.isFinite(r[f]) || r[f] < 0 || r[f] > max)) e[`${k}.price.rates.${j}.${f}`] = `Rate ${j + 1}: a price from 0 to ${max}.`;
     });
@@ -248,8 +260,13 @@ export function openPriceEditor({ client, place, admin = true, cls = {}, currenc
         const days = h('select', { class: C.select, 'aria-label': `Days, rate ${j + 1}` },
           [...DAY_CHOICES, ...(DAY_CHOICES.some(([v]) => v === r.days) ? [] : [[r.days, r.days]])].map(([v, l]) => h('option', { value: v, selected: v === (r.days || 'all') }, l)));
         days.addEventListener('change', () => { r.days = days.value; });
+        const timeIn = (key, label) => {
+          const el = inp(key, { type: 'text', placeholder: 'HH:MM', inputmode: 'numeric' }, label);
+          el.addEventListener('change', () => { r[key] = el.value = typedTime(el.value); });
+          return el;
+        };
         return h('div', { class: 'pp-rate' }, inp('name', { type: 'text', maxlength: '24' }, 'Name'), days,
-          inp('from', { type: 'text', placeholder: 'HH:MM', inputmode: 'numeric' }, 'From'), inp('to', { type: 'text', placeholder: 'HH:MM', inputmode: 'numeric' }, 'To'),
+          timeIn('from', 'From'), timeIn('to', 'To'),
           inp('per_kwh', { type: 'number', step: 'any', placeholder: '/kWh' }, 'Price per kWh'),
           btn('Remove', 'ghost', () => { d.price.rates.splice(j, 1); paintRates(); }, { 'aria-label': `Remove rate ${j + 1}` }));
       }) : h('p', { class: 'pp-none' }, 'No time-of-use rates: one price all day.'));

@@ -69,6 +69,8 @@ const BY_GROUP = {
     'car-settings-changed': 'Changed car settings',
     'car-rebuild': 'Rebuilt a car’s history',
     'car-full-rebuild': 'Ran a full rebuild',
+    'car-remove-started': 'Started removing a car',
+    'car-removed': 'Removed a car and its history',
     'table-repaired': 'Repaired a car’s drives table',
     'car-gps-fit-removed': 'Removed a past GPS layout fit of a car',
     'car-gps-layout': 'Set how a car’s Screenmate GPS frames are read',

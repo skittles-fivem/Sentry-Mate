@@ -45,6 +45,20 @@ test('entries are checked before saving, and only the typed ones are sent, with 
   assert.deepEqual(body, [{ from: null, price: usd(0.3) }, { from: '2026-06-01', price: usd(0.4) }]);
 });
 
+test('a typed time of day without a colon', () => {
+  for (const [typed, is] of [['2300', '23:00'], ['730', '07:30'], ['7', '07:00'], ['23', '23:00'], ['2400', '24:00'], ['0000', '00:00'], [' 7:30 ', '07:30'], ['23:00', '23:00']]) {
+    assert.equal(P.typedTime(typed), is, typed);
+    assert.equal(P.isTime(P.typedTime(typed)), true, typed);
+  }
+  for (const typed of ['2570', '2360', '2401', '31', '12345', 'noon', '']) {
+    assert.equal(P.typedTime(typed), typed, 'left as it was typed');
+    assert.equal(P.isTime(P.typedTime(typed)), false, typed);
+  }
+  const rate = (from) => P.checkPrices([{ from: null, price: usd(0.3, { rates: [{ name: 'Night', days: 'all', from, to: '24:00', per_kwh: 0.1 }] }) }]);
+  assert.deepEqual(rate('23:00'), {});
+  assert.deepEqual(rate('2570'), { 'prices.0.price.rates.0.from': 'Rate 1: a time such as 23:00 or 2300.' });
+});
+
 test('words, days and new places', () => {
   assert.equal(P.fromWord(null), 'From the start');
   assert.equal(P.fromWord('2026-03-01'), 'From 2026-03-01');

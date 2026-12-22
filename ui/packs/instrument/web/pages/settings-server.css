@@ -9,6 +9,11 @@
 .ss .tbl-bar { padding: round(0.5rem, var(--e)) round(1rem, var(--e)); flex-wrap: wrap; }
 .ss .tbl-note { padding: round(0.375rem, var(--e)) round(1rem, var(--e)); }
 .ss .tbl-note[title] { cursor: help; }
+/* the row of buttons to each section, over them all */
+.ss-jump { display: flex; flex-wrap: wrap; gap: round(0.375rem, var(--e)); margin: 0 0 round(0.75rem, var(--e)); }
+.ss-jump > .btn { border-color: var(--line-2); } /* (seen as buttons, and level with the panels' edge) */
+:root[data-phone] .ss-jump { gap: round(0.25rem, var(--e)); }
+:root[data-phone] .ss-jump > .btn { min-height: var(--tap); display: inline-flex; align-items: center; }
 .ss-top { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); align-items: stretch; }
 .ss-top > .panel { min-width: 0; }
 /* one setting under another inside a panel: a thin line, not a wide gap */
@@ -554,6 +559,8 @@
 .ss-upd-val { display: inline-flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: round(0.375rem, var(--e)) round(0.5rem, var(--e)); min-width: 0; overflow-wrap: anywhere; }
 .ss-upd-val--error { color: var(--warm-ink); }
 .ss-upd-val--off, .ss-upd-val--wait { color: var(--text-2); }
+.ss-upd-new { margin: 0; padding-left: round(1.25rem, var(--e)); list-style: disc; font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); overflow-wrap: anywhere; }
+.ss-upd-copy { margin: 0; color: var(--text-2); }
 .ss-upd-check { display: flex; align-items: center; flex-wrap: wrap; gap: round(0.375rem, var(--e)) round(0.75rem, var(--e)); padding-top: round(0.5rem, var(--e)); border-top: 1px solid var(--line); }
 .ss-upd-on { margin: 0; flex: 1 1 auto; color: var(--text-2); }
 .ss-upd-check > .btn { margin-left: auto; }
@@ -562,6 +569,8 @@
 .ss-names-btn, .ss-check .ss-names-btn { margin-left: auto; margin-top: 0; }
 .ss-names-dlg { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); }
 .ss-names-dlg > p { margin: 0; }
+/* where a new account signs in: the address with its Copy */
+.ss-signin { margin: 0; display: flex; align-items: center; flex-wrap: wrap; gap: round(0.375rem, var(--e)) round(0.5rem, var(--e)); overflow-wrap: anywhere; }
 /* the buttons beside the full rebuild (start now, tonight, pause) wrap on a narrow screen */
 .fr-acts { flex-wrap: wrap; }
 

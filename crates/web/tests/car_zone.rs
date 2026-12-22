@@ -75,6 +75,30 @@ async fn a_car_without_a_zone_set_follows_its_position_then_the_servers_default(
     assert_eq!(n.status, 200, "{}", n.text());
     assert_eq!(n.json()["time_zone"], json!("America/Chicago"));
 
+    // the readable times of a CSV follow it too (`last_activity_time`: each car's newest value), else the server's
+    let last_cells = |csv: String, column: &str| -> Vec<String> {
+        let mut lines = csv.trim_start_matches('\u{feff}').trim_end().split("\r\n");
+        let at = lines.next().unwrap().rsplit(',').position(|h| h == column).unwrap();
+        lines.map(|l| l.rsplit(',').nth(at).unwrap().to_string()).collect()
+    };
+    let csv = |r: web::testkit::Res| {
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.text()
+    };
+    let cars = last_cells(csv(admin.get("/api/v1/cars?format=csv&sort=name").await), "last_activity_time");
+    assert_eq!(cars.len(), 2, "{cars:?}");
+    assert!(cars.iter().any(String::is_empty), "a car with no value yet: {cars:?}");
+    assert!(cars.iter().any(|c| c.ends_with(" -05:00") || c.ends_with(" -06:00")), "Chicago's: {cars:?}");
+    let audit = last_cells(csv(admin.get("/api/v1/audit?format=csv").await), "at_time");
+    assert!(!audit.is_empty() && audit.iter().all(|t| t.ends_with(" +09:00")), "{audit:?}");
+    // an account's own zone wins over both
+    let r = admin.patch("/api/v1/me/preferences", json!({ "time_zone": "Asia/Kolkata" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let cars = last_cells(csv(admin.get("/api/v1/cars?format=csv").await), "last_activity_time");
+    assert!(cars.iter().any(|c| c.ends_with(" +05:30")), "{cars:?}");
+    let r = admin.patch("/api/v1/me/preferences", json!({ "time_zone": null })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+
     // the owner's zone wins, and the car keeps it
     let r = admin.patch("/api/v1/cars/c1", json!({ "version": 1, "time_zone": "Europe/Berlin" })).await;
     assert_eq!(r.status, 200, "{}", r.text());

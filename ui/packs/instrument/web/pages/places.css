@@ -1,6 +1,8 @@
 /* Places (pages/places.js): the list (intro, filters, table, map of every circle, suggestions) and the
    editor (map with the circle, which place wins, effect on history, details, price, reprice). */
 
+/* (a wide screen has the trail in the top bar) */
+:root:not([data-phone]) .places-page .eyebrow:has(> .pl-trail) { display: none; }
 .places-page .pl-trail { display: inline-flex; flex-wrap: wrap; align-items: center; gap: round(0.25rem, var(--e)); }
 .places-page .pl-trail a { color: inherit; }
 .places-page .pl-trail a:hover { color: var(--live-ink); }
@@ -128,6 +130,8 @@
 
 .pl-form > .form-message { margin-top: var(--gap); }
 .pl-actions-bar { position: sticky; bottom: 0; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; gap: round(0.625rem, var(--e)); margin-top: var(--gap); padding: round(0.75rem, var(--e)) round(1rem, var(--e)); border-radius: var(--radius); border: 1px solid var(--line-2); background: var(--panel-solid); }
+.pl-delete { display: flex; justify-content: flex-end; margin-top: var(--gap); }
+.pl-editor.pl-editor--one { grid-template-columns: minmax(0, 1fr); }
 .pl-save-state { font-size: max(0.8125rem, var(--fs-floor)); }
 .pl-lock { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); flex-basis: 100%; font-size: max(0.8125rem, var(--fs-floor)); }
 
@@ -176,7 +180,9 @@
 :root[data-phone] .places-page .tbl:not(.tbl--keep) > tbody > tr > td.col-actions::before { display: none; }
 :root[data-phone] .places-page .pl-actions { display: flex; gap: round(0.5rem, var(--e)); }
 :root[data-phone] .places-page .pl-actions > .btn { flex: 1 1 0; justify-content: center; }
-:root[data-phone] .places-page .tbl td .mono { font-size: max(0.875rem, var(--fs-floor)); }
+:root[data-phone] .places-page .tbl td .mono { font-family: inherit; font-size: max(0.875rem, var(--fs-floor)); font-variant-numeric: tabular-nums; letter-spacing: 0; }
+:root[data-phone] .places-page .tbl:not(.tbl--keep) > tbody > tr > td.col-circle { grid-column: 1 / -1; }
+:root[data-phone] .places-page .col-circle .mono { white-space: nowrap; }
 /* maps: fit the width; in landscape no taller than most of the screen */
 :root[data-phone="short"] .pl-map-panel, :root[data-phone="short"] .pl-edit-map { min-height: min(round(18rem, var(--e)), 60dvh); height: 60dvh; }
 :root[data-phone] .pl-map-card { max-width: round(14rem, var(--e)); }
@@ -193,6 +199,11 @@
 :root[data-phone] .pl-handle--edge { width: round(1.25rem, var(--e)); height: round(1.25rem, var(--e)); }
 :root[data-phone] .places-page .tbl:not(.tbl--keep) td .nowrap { white-space: normal; overflow-wrap: anywhere; }
 :root[data-phone] .pl-actions-bar { position: static; }
+/* something is not saved: the bar stays over the dock, and a field that is gone to comes to rest above it */
+:root[data-phone] .pl-actions-bar.is-dirty { position: sticky; bottom: var(--dock-h); padding: round(0.5rem, var(--e)) round(0.75rem, var(--e)); }
+:root[data-phone] .pl-actions-bar.is-dirty > .grow { display: none; }
+:root[data-phone] .pl-actions-bar.is-dirty > .btn { padding-inline: round(0.5rem, var(--e)); }
+:root[data-phone] .pl-form:has(> .pl-actions-bar.is-dirty) :is(.input, .select) { scroll-margin-bottom: calc(var(--dock-h) + round(8rem, var(--e))); }
 
 /* prices by date (the place price editor opens from here) */
 .pl-dated { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); margin-bottom: round(0.875rem, var(--e)); }

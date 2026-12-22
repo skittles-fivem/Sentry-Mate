@@ -42,6 +42,18 @@ pub enum StoreError {
     Damaged,
 }
 
+impl StoreError {
+    /// Whether the disk had no room for it.
+    pub fn is_full(&self) -> bool {
+        matches!(self, StoreError::Vault(vault::Error::Io(e)) | StoreError::Io(e) if vault::disk::is_full(e))
+    }
+
+    /// Whether a file is there that can't be read, now or later (not a passing error of the disk).
+    pub fn is_damage(&self) -> bool {
+        matches!(self, StoreError::Damaged | StoreError::Vault(vault::Error::Damaged | vault::Error::NotSealed))
+    }
+}
+
 /// A Wall Connector as an admin set it up, and what it said it is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Connector {
@@ -482,6 +494,67 @@ impl Store {
         Ok(true)
     }
 
+    /// Takes a removed car out: out of every connector's cars, and its sessions become none of ours (their energy
+    /// stays). A connector that named only this car is paused as well: with no car named it would charge every car
+    /// here, and so would its sessions no car was said for, which become none of ours too. Safe to do again.
+    /// Whether anything was written.
+    pub fn forget_car(&self, car: CarId) -> Result<bool, StoreError> {
+        let _g = lock(&self.inner.lock);
+        if !self.exists() {
+            return Ok(false);
+        }
+        let mut f = self.file()?;
+        let (mut wrote, mut damaged) = (false, None);
+        // the sessions first: until they are done the list still says which connector was this car's alone
+        for c in &f.items {
+            if !id_ok(&c.id) {
+                continue;
+            }
+            let alone = !c.cars.is_empty() && c.cars.iter().all(|x| *x == car);
+            let (p, l) = self.sessions_path(&c.id);
+            let mut s = match self.sessions_read(&p, &l) {
+                Ok((s, _)) => s,
+                // (what can be read first)
+                Err(e) if e.is_damage() => {
+                    damaged = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let mut changed = false;
+            for x in &mut s.sessions {
+                let its = match (x.car, x.auto_car) {
+                    (Some(c), _) | (None, Some(c)) => c == car,
+                    (None, None) => alone && !x.assigned,
+                };
+                if its {
+                    (x.car, x.assigned, x.auto_car, x.auto_charged) = (None, true, None, false);
+                    changed = true;
+                } else if x.auto_car == Some(car) {
+                    // (kept as another car's since)
+                    (x.auto_car, x.auto_charged) = (None, false);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.write(&p, &l, &s)?;
+                wrote = true;
+            }
+        }
+        let mut changed = false;
+        for c in f.items.iter_mut().filter(|c| c.cars.contains(&car)) {
+            c.cars.retain(|x| *x != car);
+            c.paused |= c.cars.is_empty();
+            c.version += 1;
+            changed = true;
+        }
+        if changed {
+            self.save(&f)?;
+        }
+        lock(&self.inner.summaries).clear();
+        damaged.map_or(Ok(wrote || changed), Err)
+    }
+
     /// Connector `id`'s sessions without their curves, oldest first (kept in memory once read).
     pub fn summaries(&self, id: &str) -> Result<Arc<Vec<Session>>, StoreError> {
         if let Some(s) = lock(&self.inner.summaries).get(id) {
@@ -651,5 +724,51 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert!(!st.mend(&id).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_removed_car_leaves_its_sessions_to_no_other_car() {
+        let (_t, st) = store();
+        assert!(!st.forget_car(1).unwrap());
+        assert!(!st.connectors_path().0.exists(), "nothing added: nothing written");
+        let named = |cars: Vec<CarId>| Connector { cars, ..connector() };
+        let alone = st.add(named(vec![1]), 1).unwrap().id;
+        let both = st.add(named(vec![1, 10]), 1).unwrap().id;
+        let every = st.add(named(vec![]), 1).unwrap().id;
+        let of = |id: &str, start: u64, car: Option<CarId>, auto: Option<CarId>| {
+            let mut s = kept(id, start, 30.0, 40.0, &[]);
+            (s.car, s.auto_car, s.auto_charged) = (car, auto, auto.is_some());
+            s
+        };
+        for id in [&alone, &both, &every] {
+            let sessions = vec![
+                of(id, 1_000, Some(1), None),
+                of(id, 100_000, None, Some(1)),
+                of(id, 200_000, Some(10), None),
+                of(id, 300_000, None, None),
+                of(id, 400_000, None, Some(10)),
+                of(id, 500_000, Some(10), Some(1)),
+            ];
+            let (path, label) = st.sessions_path(id);
+            st.write(&path, &label, &SessionsFile { sessions }).unwrap();
+        }
+        assert_eq!(st.summaries(&both).unwrap()[0].car, Some(1));
+        assert!(st.forget_car(1).unwrap());
+        let said = |id: &str| -> Vec<(Option<CarId>, bool, Option<CarId>)> {
+            st.summaries(id).unwrap().iter().map(|s| (s.car, s.assigned, s.auto_car)).collect()
+        };
+        let gone: (Option<CarId>, bool, Option<CarId>) = (None, true, None);
+        let other = (Some(10), false, None);
+        let (none, found) = ((None, false, None), (None, false, Some(10)));
+        // (no car was said for the fourth: the first connector was this car's alone)
+        assert_eq!(said(&alone), [gone, gone, other, gone, found, other]);
+        assert_eq!(said(&both), [gone, gone, other, none, found, other]);
+        assert_eq!(said(&every), [gone, gone, other, none, found, other]);
+        assert_eq!(st.sessions(&alone).unwrap()[0].energy_wh, Some(4_000.0), "the energy stays");
+        let c = |id: &str| st.get(id).unwrap();
+        assert_eq!((c(&alone).cars, c(&alone).paused), (vec![], true), "never every car");
+        assert_eq!((c(&both).cars, c(&both).paused), (vec![10], false));
+        assert_eq!((c(&every).paused, c(&every).version), (false, 1));
+        assert!(!st.forget_car(1).unwrap(), "done before");
     }
 }

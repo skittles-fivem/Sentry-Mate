@@ -5,7 +5,7 @@
 
 import * as state from '../shared/state.js';
 import { h, replace } from '../shared/dom.js';
-import { GROUPS, pagesIn, tabsIn } from './pages.js';
+import { GROUPS, pageInfo, pagesIn, tabsIn } from './pages.js';
 import { inMenu } from './control-access.js';
 import { icon } from './icons.js';
 import { carLink } from './carswitch.js';
@@ -46,8 +46,8 @@ function render() {
   const here = state.current().page, car = state.current().car || state.linkCar() || null;
   items = [];
   const groups = GROUPS.map((g) => {
-    // (a page that is a tab of another is not listed, and what is typed finds it)
-    const pages = [...shown(g.id, car), ...(q ? tabsIn(g.id, { admin: isAdmin() }) : [])].map((p) => ({ p, s: score(p, q) })).filter((x) => x.s > 0);
+    // (a page that is a tab of another is not listed, nor is Help, and what is typed finds them)
+    const pages = [...shown(g.id, car), ...(q ? [...tabsIn(g.id, { admin: isAdmin() }), ...(g.id === 'setup' ? [pageInfo('help')] : [])] : [])].map((p) => ({ p, s: score(p, q) })).filter((x) => x.s > 0);
     if (q) pages.sort((a, b) => b.s - a.s);
     if (!pages.length) return null;
     return h('div', { class: 'menu-group', role: 'group', 'aria-label': g.title },

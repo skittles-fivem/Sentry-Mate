@@ -232,7 +232,21 @@ async fn drives_list_detail_track_and_stats() {
     // CSV: every row, not one page
     let r = admin.get(&format!("{base}?format=csv&limit=1")).await;
     assert_eq!(r.status, 200);
-    assert_eq!(csv_lines(&r).len(), items.len() + 1);
+    let name = format!("attachment; filename=\"drives-{car}-all.csv\"");
+    assert_eq!(r.header("content-disposition"), Some(name.as_str()));
+    let lines = csv_lines(&r);
+    assert_eq!(lines.len(), items.len() + 1);
+    // after the columns there were: each time for people, which reads back as the moment it stands for
+    let heads: Vec<&str> = lines[0].split(',').collect();
+    let start = heads.iter().rev().position(|h| *h == "start_time").unwrap();
+    assert!(heads.iter().position(|h| *h == "start_ms").unwrap() < heads.len() - 1 - start, "{}", lines[0]);
+    assert!(!heads.contains(&"duration_time"), "a length of time is no time: {}", lines[0]);
+    for (l, x) in lines[1..].iter().zip(&items) {
+        // (from the end: a cell before may hold a comma)
+        let said = l.rsplit(',').nth(start).unwrap().replace(" UTC", " +00:00");
+        let back = chrono::DateTime::parse_from_str(&said, "%Y-%m-%d %H:%M:%S %:z").unwrap().timestamp_millis();
+        assert_eq!(back as u64, x["start_ms"].as_u64().unwrap() / 1000 * 1000, "{said}: {x}");
+    }
 
     // a drive: its neighbours are the list's, its speed bands add up to its moving time at most
     let mid = &items[1];
@@ -386,6 +400,15 @@ async fn purposes_rules_logbook_and_saved_trips() {
     let lines = csv_lines(&r);
     assert_eq!(lines.len(), rows.len() + 1);
     assert!(lines[0].contains("continuity_gap_km"));
+    // named after the car and its days (noon on 2 January to noon on 4 January 2025)
+    let of = |name: &str| format!("attachment; filename=\"{name}.csv\"");
+    assert_eq!(r.header("content-disposition"), Some(of(&format!("logbook-{car}-all")).as_str()));
+    let days = "from_ms=1735819200000&to_ms=1735992000000";
+    for what in ["logbook", "drives"] {
+        let r = watch.get(&format!("/api/v1/cars/{car}/{what}?format=csv&{days}")).await;
+        let name = of(&format!("{what}-{car}-20250102-20250104"));
+        assert_eq!(r.header("content-disposition"), Some(name.as_str()), "{}", r.text());
+    }
     // a page at a time, by cursor, by offset or from a date; filters, counts and the whole period's check
     let lbp = format!("/api/v1/cars/{car}/logbook");
     let pg = ok(&mut watch, &format!("{lbp}?limit=2")).await;

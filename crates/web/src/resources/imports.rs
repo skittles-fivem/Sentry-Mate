@@ -797,6 +797,7 @@ fn import_seen(v: &crate::ctx::Viewer, j: &Job) -> bool {
     let cars = named_cars(j);
     !cars.is_empty()
         && cars.iter().all(|c| v.sees(*c))
+        && j.holds.iter().all(|h| h["off_removed"] != true)
         && j.cars.iter().all(placed)
         && (!j.is_can() || report_cars(j).iter().all(|c| c["car"].is_string()))
 }
@@ -817,7 +818,8 @@ fn shown_to<'a>(v: &crate::ctx::Viewer, j: &'a Job) -> Cow<'a, Job> {
         c.car.suggested = c.car.suggested.filter(|s| v.sees(*s));
     }
     for rows in [&mut j.moves, &mut j.holds] {
-        rows.retain(|x| !hidden(&x["from_car"]) && !hidden(&x["to_car"]));
+        // (nor a lot off a car that was removed since: they may never have seen that one)
+        rows.retain(|x| x["off_removed"] != true && !hidden(&x["from_car"]) && !hidden(&x["to_car"]));
     }
     if let Some(r) = &mut j.report {
         for c in r.get_mut("cars").and_then(Value::as_array_mut).into_iter().flatten() {
@@ -836,6 +838,247 @@ fn shown_to<'a>(v: &crate::ctx::Viewer, j: &'a Job) -> Cow<'a, Job> {
         }
     }
     Cow::Owned(j)
+}
+
+/// What an import has of a car that is being removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Has {
+    Nothing,
+    /// The car and other history: its file stays, and never brings the car back.
+    Shared,
+    /// Nothing but the car: its file goes with it.
+    Only,
+}
+
+/// The cars of the file (their ids in it) whose rows are `car`'s: matched to it, gone to it as a new one, not matched
+/// yet but fitting it, or going with such a one.
+fn rows_of(j: &Job, car: model::CarId) -> std::collections::BTreeSet<i64> {
+    let slug = crate::ids::car(car);
+    let put = |tm: i64| j.went.get(&tm) == Some(&car) || j.made.get(&tm) == Some(&car);
+    let mut mine: std::collections::BTreeSet<i64> = j
+        .cars
+        .iter()
+        .filter(|c| match c.matched.as_deref() {
+            Some("new") => put(c.car.tm_car),
+            None => put(c.car.tm_car) || c.car.suggested == Some(car),
+            Some(m) => m == slug,
+        })
+        .map(|c| c.car.tm_car)
+        .collect();
+    // (one may go with one that goes with another)
+    loop {
+        let with: Vec<i64> = j
+            .cars
+            .iter()
+            .filter(|c| c.matched.as_deref() == Some(WITH) && !mine.contains(&c.car.tm_car))
+            .filter(|c| c.car.joins.is_some_and(|to| mine.contains(&to)))
+            .map(|c| c.car.tm_car)
+            .collect();
+        if with.is_empty() {
+            return mine;
+        }
+        mine.extend(with);
+    }
+}
+
+/// What import `j` has of `car` (`keys`: the CAN keys that are its own). When in doubt it is [`Has::Shared`]: a file
+/// is only taken for the car's alone when every row of it is.
+fn has(j: &Job, car: model::CarId, keys: &[String]) -> Has {
+    let slug = crate::ids::car(car);
+    let own_key = |c: &Value| c["key"].as_str().is_some_and(|k| keys.iter().any(|x| x == k));
+    if j.is_can() {
+        let rows = report_cars(j);
+        return match rows.iter().filter(|c| own_key(c)).count() {
+            0 if rows.iter().any(|c| c["car"].as_str() == Some(slug.as_str())) => Has::Shared,
+            0 => Has::Nothing,
+            n if n == rows.len() => Has::Only,
+            _ => Has::Shared,
+        };
+    }
+    let mine = rows_of(j, car);
+    let here = |x: &Value| x.as_str() == Some(slug.as_str());
+    let named = named_cars(j).contains(&car) || j.made.values().any(|c| *c == car);
+    if mine.is_empty() {
+        return if named { Has::Shared } else { Has::Nothing };
+    }
+    let empty = |c: &CarRow| {
+        c.car.drives == 0
+            && c.car.charges == 0
+            && c.car.rows == 0
+            && !c.car.needs_car
+            && matches!(c.matched.as_deref(), None | Some("leave_out"))
+    };
+    let of_others = |x: &Value| !x.is_null() && !here(x);
+    // (rows that were moved to another car, or that wait for one, are not this car's any more)
+    let only = j.cars.iter().all(|c| mine.contains(&c.car.tm_car) || empty(c))
+        && j.moves.iter().all(|m| here(&m["to_car"]) && !of_others(&m["from_car"]))
+        && j.holds.iter().all(|h| here(&h["to_car"]) && !of_others(&h["from_car"]))
+        && j.went.iter().chain(&j.made).all(|(_, c)| *c == car);
+    if only { Has::Only } else { Has::Shared }
+}
+
+/// Takes `car` out of an import whose file stays: none of its rows go to a car from it again. Rows moved off another
+/// car to this one stay noted as moved off that one, or a later reading of the file would put them back there.
+fn scrub(j: &mut Job, car: model::CarId, keys: &[String], now: u64) {
+    let slug = crate::ids::car(car);
+    let own_key = |c: &Value| c["key"].as_str().is_some_and(|k| keys.iter().any(|x| x == k));
+    let here = |x: &Value| x.as_str() == Some(slug.as_str());
+    // (a CAN file makes the car of each key it holds: one not done yet is not gone on with)
+    if j.is_can() && j.unfinished() {
+        let why = "A car of this file was removed from the server. To import the other cars of it, start a new import \
+                   of the same file: the removed car comes back with it.";
+        j.fail(now, "car_removed", why.into());
+    }
+    let mut mine = rows_of(j, car);
+    // (rows without a VIN that the import itself held, all of a car of the file, and that were given to it)
+    let held = j.holds.iter().filter(|h| here(&h["to_car"]) && h["from_car"].is_null());
+    let held: Vec<i64> = held.filter_map(|h| h["tm_car"].as_str()?.parse().ok()).collect();
+    let waits = |c: &&CarRow| c.matched.as_deref() == Some(NEEDS_CAR) && held.contains(&c.car.tm_car);
+    mine.extend(j.cars.iter().filter(waits).map(|c| c.car.tm_car));
+    for c in &mut j.cars {
+        // (one that goes with another of the file goes on doing so, nowhere now: rows of both that were moved to
+        // another car are read again by it)
+        if mine.contains(&c.car.tm_car) && c.matched.as_deref() != Some(WITH) {
+            c.matched = Some("leave_out".into());
+        }
+        c.car.suggested = c.car.suggested.filter(|s| *s != car);
+    }
+    j.went.retain(|_, c| *c != car);
+    j.made.retain(|_, c| *c != car);
+    j.moves.retain(|m| !here(&m["from_car"]));
+    for m in j.moves.iter_mut().filter(|m| here(&m["to_car"])) {
+        m["to_car"] = Value::Null;
+        m["to_name"] = Value::Null;
+    }
+    j.holds.retain(|h| !here(&h["to_car"]));
+    for h in j.holds.iter_mut().filter(|h| here(&h["from_car"])) {
+        h["from_car"] = Value::Null;
+        h["off_removed"] = json!(true);
+    }
+    let Some(r) = &mut j.report else { return };
+    if let Some(cars) = r.get_mut("cars").and_then(Value::as_array_mut) {
+        cars.retain(|c| !own_key(c));
+        for c in cars {
+            let tm = c["tm_car"].as_str().and_then(|t| t.parse::<i64>().ok());
+            if here(&c["match"]) || tm.is_some_and(|t| mine.contains(&t)) {
+                c["match"] = json!("leave_out");
+            }
+            // (a key that went to another car since)
+            if here(&c["car"]) {
+                for k in ["car", "car_name", "chain", "chain_gaps", "chain_forks"] {
+                    c[k] = Value::Null;
+                }
+            }
+        }
+    }
+    if let Some(cars) = r.pointer_mut("/time_zone_corrected/cars").and_then(Value::as_array_mut) {
+        cars.retain(|c| !here(c));
+    }
+    if let Some(logs) = r.get_mut("refused_logs").and_then(Value::as_array_mut) {
+        logs.retain(|l| {
+            let key = l["name"].as_str().and_then(|n| n.split_once('/')).map(|(k, _)| k);
+            !key.is_some_and(|k| keys.iter().any(|x| x == k))
+        });
+    }
+    let made_for = r.pointer("/manifest/vehicle_key").and_then(Value::as_str);
+    if made_for.is_some_and(|k| keys.iter().any(|x| x == k)) {
+        r["manifest"] = Value::Null;
+    }
+}
+
+/// Every import's folder and job under the web folder `dir`, with nothing running (`None`: a job that does not read).
+fn jobs_on_disk(dir: &std::path::Path, vault: &vault::Vault) -> Result<Vec<(PathBuf, Option<Job>)>, vault::Error> {
+    let rd = match std::fs::read_dir(dir.join("imports")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        rd => rd?,
+    };
+    let mut out = Vec::new();
+    for d in rd {
+        let d = d?;
+        if !d.file_type()?.is_dir() {
+            continue;
+        }
+        let id = d.file_name().to_string_lossy().into_owned();
+        match vault.read_file(&d.path().join("job"), &label(&id, "job")) {
+            Ok(Some(raw)) => out.push((d.path(), serde_json::from_slice(&raw).ok())),
+            // (what a discard that was cut off left: [`load`] removes it)
+            Ok(None) => {}
+            Err(vault::Error::Damaged | vault::Error::NotSealed) => out.push((d.path(), None)),
+            Err(e) => return Err(e),
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Removes an import's folder, its job last: cut off part way, it is still known what the rest is of.
+fn remove_folder(dir: &std::path::Path) -> io::Result<()> {
+    for f in std::fs::read_dir(dir)? {
+        let f = f?;
+        if f.file_name() == "job" {
+            continue;
+        }
+        if f.file_type()?.is_dir() {
+            std::fs::remove_dir_all(f.path())?;
+        } else {
+            std::fs::remove_file(f.path())?;
+        }
+    }
+    vault::disk::sync_dir(dir)?;
+    std::fs::remove_file(dir.join("job"))?;
+    std::fs::remove_dir(dir)?;
+    vault::disk::sync_dir(dir.parent().unwrap_or(dir))
+}
+
+/// A car is being removed, and the server is starting (nothing here is open): an import of only that car goes with its
+/// file, and one with other history stays without the car ([`scrub`]). `dir` is the web side's folder, `keys` the CAN
+/// keys that are the car's own. The ids of the imports whose job does not read: what their files hold is not known,
+/// and they are left as they are.
+pub(crate) fn forget_car(
+    dir: &std::path::Path,
+    vault: &vault::Vault,
+    car: model::CarId,
+    keys: &[String],
+    now: u64,
+) -> Result<Vec<String>, vault::Error> {
+    let mut unread = Vec::new();
+    for (folder, job) in jobs_on_disk(dir, vault)? {
+        let id = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let Some(mut j) = job else {
+            unread.push(id);
+            continue;
+        };
+        match has(&j, car, keys) {
+            Has::Nothing => {}
+            Has::Only => remove_folder(&folder)?,
+            Has::Shared => {
+                scrub(&mut j, car, keys, now);
+                let bytes = serde_json::to_vec(&j).map_err(io::Error::other)?;
+                vault.write_file(&folder.join("job"), &label(&id, "job"), &bytes)?;
+            }
+        }
+    }
+    Ok(unread)
+}
+
+/// What removing `car` would find among the imports: whether one runs now, and the names of those whose files stay,
+/// as they hold other history too.
+pub(crate) fn before_removal(app: &AppState, car: model::CarId, keys: &[String]) -> ApiResult<(bool, Vec<String>)> {
+    let Ok(all) = imports(app) else { return Ok((false, Vec::new())) };
+    load(app, &all)?;
+    let running = all.running() > 0 || all.repairing.load(Ordering::SeqCst);
+    let st = all.lock();
+    let shared = st.jobs.values().filter(|j| has(j, car, keys) == Has::Shared).map(|j| j.name.clone()).collect();
+    Ok((running, shared))
+}
+
+/// How many imports' jobs do not read: what their files hold is not known.
+pub(crate) fn unreadable(app: &AppState) -> usize {
+    let Ok(all) = imports(app) else { return 0 };
+    if let Err(e) = load(app, &all) {
+        tracing::warn!("reading the imports: {}", e.message);
+    }
+    all.lock().unreadable.len()
 }
 
 /// An import by id as it is now (`404 no_such_import`, also for one `v` may not know of: [`import_seen`]).
@@ -887,7 +1130,7 @@ async fn list(State(app): State<AppState>, Admin(v): Admin, p: Params) -> ApiRes
     .await?;
     if p.wants_csv()? {
         let items: Vec<Value> = rows.into_iter().map(|r| r.2).collect();
-        return Ok(crate::csv::response("imports", crate::csv::rows(&items)));
+        return Ok(crate::csv::response("imports", crate::csv::rows(&items, p.zones())));
     }
     let page = app.page(&p, rows, |r| (u64::MAX - r.0, r.1.clone()))?;
     let items: Vec<Value> = page.items.into_iter().map(|r| r.2).collect();
@@ -2487,12 +2730,13 @@ fn stalled(looks: u64, every_ms: u64, now: u64, since: u64) -> bool {
 /// cars is never told of another car's rows, by a list, an answer or an error). `GET /import-holds` lists only these;
 /// the POSTs answer any other lot as one that does not exist.
 fn lot_seen(v: &crate::ctx::Viewer, h: &engine::rehome::Held) -> bool {
-    [h.from_car, h.to_car].into_iter().flatten().all(|c| v.sees(c))
+    // (off a car that was removed since: whoever saw not every car may never have seen that one)
+    (!h.off_removed || v.sees_every_car()) && [h.from_car, h.to_car].into_iter().flatten().all(|c| v.sees(c))
 }
 
 /// A lot of rows that waits for a car, as `/imports` and `/import-holds` write it.
 fn lot_view(h: &engine::rehome::Held) -> Value {
-    json!({
+    let mut x = json!({
         "hold": h.id,
         "import": h.import,
         "tm_car": h.tm_car.map(|t| t.to_string()),
@@ -2511,7 +2755,11 @@ fn lot_view(h: &engine::rehome::Held) -> Value {
             (Some(a), Some(b)) => json!([a.round(), b.round()]),
             _ => Value::Null,
         },
-    })
+    });
+    if h.off_removed {
+        x["off_removed"] = json!(true);
+    }
+    x
 }
 
 /// A move as `/imports` lists it: where the rows went (`to_car` a car, or null with `hold`: they wait for one).
@@ -3118,15 +3366,18 @@ fn lot_span(h: &engine::rehome::Held) -> Option<(u64, u64)> {
 
 /// Which rows of an import's file are on `car`: those of the cars matched to it, then those of its lots that waited for
 /// a car and were given it (`lots`: [`engine::rehome::held_all`]), all of a car of the file when the import held them,
-/// else (moved off another car first) those of the lot's time.
+/// else (moved off another car first) those of the lot's time. A lot that names no car it left, of a car of the
+/// file that is left out, was moved off a car that was removed since ([`scrub`]): the rest of that car's rows is not
+/// `car`'s.
 fn on_car(j: &Job, lots: &[engine::rehome::Held], car: model::CarId) -> Vec<OnCar> {
     let matched = OnCar { mine: matched_to(j, car), lots: Vec::new(), part: false };
     let mut whole = OnCar { mine: Vec::new(), lots: Vec::new(), part: false };
     let mut part = OnCar { mine: Vec::new(), lots: Vec::new(), part: true };
     let given = |h: &&engine::rehome::Held| h.status == "assigned" && h.to_car == Some(car);
+    let left_out = |tm: i64| j.cars.iter().any(|c| c.car.tm_car == tm && c.matched.as_deref() == Some("leave_out"));
     for h in lots.iter().filter(given).filter(|h| h.import.as_deref() == Some(j.id.as_str())) {
         if let Some(tm) = h.tm_car {
-            let to = if h.from_car.is_none() { &mut whole } else { &mut part };
+            let to = if h.from_car.is_none() && !left_out(tm) { &mut whole } else { &mut part };
             to.mine.push(tm);
             to.lots.extend(lot_span(h));
         }
@@ -4184,5 +4435,169 @@ mod zone_tests {
         let chicago = json!({ "time_zone": { "name": "America/Chicago", "from": "default" } });
         assert!(!default_utc(Some(&chicago), Some("UTC")), "a default other than UTC: UTC typed is a choice");
         assert!(!default_utc(None, Some("UTC")));
+    }
+}
+
+#[cfg(test)]
+mod removal_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{Has, Job, forget_car, has, label, on_car, replay_plan, scrub};
+    use serde_json::{Value, json};
+
+    /// A made-up TeslaMate import: `cars` are `(its id in the file, its match, the car it fits)`.
+    fn job(id: &str, cars: &[(i64, Option<&str>, Option<u32>)]) -> Job {
+        let cars: Vec<Value> = cars
+            .iter()
+            .map(|(tm, matched, fits)| {
+                json!({ "matched": matched,
+                        "car": { "tm_car": tm, "name": format!("Made up {tm}"), "vin_prefix": null, "drives": 3,
+                                 "charges": 1, "first_ms": 1, "last_ms": 2, "suggested": fits } })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "id": id, "name": format!("{id}.sql"), "compression": "none", "status": "done", "pass": 2,
+            "bytes_total": 10, "uploaded_bytes": 10, "bytes_read": 10, "started_ms": 1, "checked_ms": 2,
+            "finished_ms": 3, "error": null, "cars": cars, "report": null, "kind": "teslamate",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_import_is_a_cars_alone_only_when_every_row_of_it_is() {
+        let only = job("a", &[(1, Some("c1"), Some(1))]);
+        assert_eq!(has(&only, 1, &[]), Has::Only);
+        assert_eq!(has(&only, 10, &[]), Has::Nothing, "car 1 is not car 10");
+        assert_eq!(has(&job("b", &[(1, Some("c10"), Some(10))]), 1, &[]), Has::Nothing);
+        assert_eq!(has(&job("c", &[(1, Some("c1"), None), (2, Some("c2"), None)]), 1, &[]), Has::Shared);
+        // a car left out of the import, or matched to none yet, may still be imported from the file
+        assert_eq!(has(&job("d", &[(1, Some("c1"), None), (2, Some("leave_out"), None)]), 1, &[]), Has::Shared);
+        assert_eq!(has(&job("e", &[(1, Some("c1"), None), (2, None, None)]), 1, &[]), Has::Shared);
+        // one that went to a new car
+        let mut made = job("f", &[(1, Some("new"), None)]);
+        assert_eq!(has(&made, 1, &[]), Has::Nothing);
+        made.went.insert(1, 1);
+        assert_eq!(has(&made, 1, &[]), Has::Only);
+        // rows of it that went on to another car
+        let mut moved = only.clone();
+        moved.moves.push(json!({ "from_car": "c1", "to_car": "c2", "to_name": "Red" }));
+        assert_eq!(has(&moved, 1, &[]), Has::Shared);
+        // rows that wait for a car, though nothing of the file is matched to it
+        let mut held = job("g", &[(1, Some("c2"), None)]);
+        held.holds.push(json!({ "from_car": null, "to_car": "c1", "status": "assigned" }));
+        assert_eq!(has(&held, 1, &[]), Has::Shared);
+        held.holds[0]["tm_car"] = json!("1");
+        scrub(&mut held, 1, &[], 9);
+        assert_eq!(has(&held, 1, &[]), Has::Nothing);
+        assert_eq!(held.cars[0].matched.as_deref(), Some("c2"), "c2 keeps its own");
+        // the import held them itself: with the car gone they go nowhere
+        let mut waited = job("h", &[(1, Some("needs_car"), None), (2, Some("c2"), None)]);
+        waited.holds.push(json!({ "from_car": null, "to_car": "c1", "status": "assigned", "tm_car": "1" }));
+        scrub(&mut waited, 1, &[], 9);
+        let matched: Vec<_> = waited.cars.iter().map(|c| c.matched.as_deref().unwrap()).collect();
+        assert_eq!(matched, ["leave_out", "c2"]);
+    }
+
+    #[test]
+    fn a_can_files_logs_are_told_by_their_keys() {
+        let mut can = job("a", &[]);
+        can.kind = Some("sentry_manager_can".into());
+        can.report = Some(json!({ "cars": [{ "key": "key-blue", "car": "c1" }, { "key": "key-red", "car": "c2" }] }));
+        let blue = ["key-blue".to_string()];
+        assert_eq!(has(&can, 1, &blue), Has::Shared);
+        assert_eq!(has(&can, 3, &["key-other".to_string()]), Has::Nothing);
+        scrub(&mut can, 1, &blue, 9);
+        assert_eq!(can.report.as_ref().unwrap()["cars"], json!([{ "key": "key-red", "car": "c2" }]));
+        assert_eq!((has(&can, 1, &blue), can.status.as_str()), (Has::Nothing, "done"));
+        let both = ["key-blue".to_string(), "key-red".to_string()];
+        can.report = Some(json!({ "cars": [{ "key": "key-blue", "car": "c1" }, { "key": "key-red", "car": "c1" }] }));
+        assert_eq!(has(&can, 1, &both), Has::Only);
+    }
+
+    #[test]
+    fn a_shared_import_never_brings_the_car_back_and_keeps_the_others() {
+        let mut j = job("a", &[(1, Some("c1"), Some(1)), (2, Some("c2"), Some(2)), (3, Some("with"), None)]);
+        j.cars[2].car.joins = Some(1);
+        j.went = [(1, 1), (2, 2)].into();
+        j.moves = vec![
+            json!({ "from_car": "c1", "to_car": "c2", "to_name": "Red" }),
+            json!({ "from_car": "c2", "to_car": "c1", "to_name": "Blue" }),
+            json!({ "from_car": "c2", "to_car": "c3", "to_name": "Grey" }),
+        ];
+        scrub(&mut j, 1, &[], 9);
+        let matched: Vec<_> = j.cars.iter().map(|c| c.matched.as_deref().unwrap()).collect();
+        assert_eq!(matched, ["leave_out", "c2", "with"]);
+        assert_eq!((j.cars[0].car.suggested, j.cars[1].car.suggested), (None, Some(2)));
+        assert_eq!(j.went, std::collections::BTreeMap::from([(2, 2)]));
+        assert_eq!(
+            j.moves,
+            [
+                json!({ "from_car": "c2", "to_car": null, "to_name": null }),
+                json!({ "from_car": "c2", "to_car": "c3", "to_name": "Grey" }),
+            ]
+        );
+        assert_eq!(has(&j, 1, &[]), Has::Nothing);
+        assert_eq!(has(&j, 2, &[]), Has::Shared);
+    }
+
+    #[test]
+    fn the_cars_own_file_goes_the_others_stay_and_an_unreadable_one_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let web = dir.path().join("data").join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        let (v, _) =
+            vault::Vault::create(&dir.path().join("data"), &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS)
+                .unwrap();
+        let keep = |j: &Job| {
+            let at = web.join("imports").join(&j.id);
+            std::fs::create_dir_all(&at).unwrap();
+            v.write_file(&at.join("job"), &label(&j.id, "job"), &serde_json::to_vec(j).unwrap()).unwrap();
+            std::fs::write(at.join("backup"), b"made up").unwrap();
+        };
+        keep(&job("own", &[(1, Some("c1"), Some(1))]));
+        keep(&job("shared", &[(1, Some("c1"), Some(1)), (2, Some("c2"), None)]));
+        keep(&job("other", &[(1, Some("c10"), Some(10))]));
+        let bad = web.join("imports").join("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("job"), b"not sealed").unwrap();
+        let read = |id: &str| std::fs::read(web.join("imports").join(id).join("job")).unwrap();
+        let other = read("other");
+        for _ in 0..2 {
+            assert_eq!(forget_car(&web, &v, 1, &[], 9).unwrap(), ["bad"]);
+            assert!(!web.join("imports").join("own").exists());
+            assert!(web.join("imports").join("shared").join("backup").exists());
+            assert_eq!(read("other"), other, "another car's import is not even written");
+            assert_eq!(read("bad"), b"not sealed");
+        }
+        let raw = v.read_file(&web.join("imports").join("shared").join("job"), &label("shared", "job")).unwrap();
+        let j: Job = serde_json::from_slice(&raw.unwrap()).unwrap();
+        assert_eq!((has(&j, 1, &[]), j.cars[1].matched.as_deref()), (Has::Nothing, Some("c2")));
+        // a server with no imports
+        assert!(forget_car(dir.path(), &v, 1, &[], 9).unwrap().is_empty());
+    }
+
+    /// Rows of the removed car's part of a file that another car was given: a repair of that car reads those again, and
+    /// nothing else of the removed car.
+    #[test]
+    fn another_car_gets_only_its_own_rows_back_from_a_file_the_car_was_taken_out_of() {
+        let mut j = job("a", &[(1, Some("c1"), Some(1)), (2, Some("c2"), Some(2)), (3, Some("with"), None)]);
+        j.cars[2].car.joins = Some(1);
+        // some rows of c1 were given to c2 before; with c1 gone the lot names no car it left
+        let lot: engine::rehome::Held = serde_json::from_value(json!({
+            "id": "h1", "import": "a", "tm_car": 1, "source": model::Source::Teslamate, "name": null, "from_car": 1,
+            "status": "assigned", "to_car": 2, "parts": 1,
+            "held": { "rows": 1, "drives": 1, "charges": 0, "owner_entries": 0, "first_ms": 10, "last_ms": 20 },
+            "first_odo_km": null, "last_odo_km": null, "why": "odometer", "at_ms": 5,
+        }))
+        .unwrap();
+        let before = on_car(&j, std::slice::from_ref(&lot), 2);
+        scrub(&mut j, 1, &[], 9);
+        let after = on_car(&j, &[engine::rehome::Held { from_car: None, ..lot.clone() }], 2);
+        assert_eq!(before, after);
+        assert!(after.iter().any(|o| o.mine == [1] && o.part && o.in_lots(15) && !o.in_lots(30)), "{after:?}");
+        assert_eq!(replay_plan(&j, 2, &[1]).joins, std::collections::HashMap::from([(3, 1)]));
+        // a lot the import itself held for a car is all of that car of the file, as before
+        let held = job("a", &[(1, Some("needs_car"), None)]);
+        let after = on_car(&held, &[engine::rehome::Held { from_car: None, ..lot }], 2);
+        assert!(after.len() == 1 && !after[0].part, "{after:?}");
     }
 }

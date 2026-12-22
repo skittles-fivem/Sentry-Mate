@@ -240,6 +240,8 @@ def seed(ds, now):
         (3 * DAY, S, "car-link-refused", "car:c1", "c1", "Closed the car-control connection of Comet: its login carlink-c1-0a1b2c3d tried to subscribe to sentrymate-cmd/#, which it may not."),
         (30 * DAY - HOUR, "admin", "car-settings-changed", "car:c3", "c3", "Changed Atlas's battery size when new to 87 kWh."),
         (29 * DAY, "admin", "car-rebuild", "car:c1", "c1", "Rebuilt Comet's drives, charges, states and visits from the stored logs (the whole history)."),
+        (320 * DAY, "admin", "car-remove-started", "car:c9", "c9", "Started removing Old Runabout and everything recorded for it."),
+        (320 * DAY - 3 * MIN, S, "car-removed", "car:c9", "c9", "Removed Old Runabout and everything recorded for it."),
         (5 * DAY, "admin", "table-repaired", "car:c1", "c1", "Asked for a repair of Comet's drives table."),
         (5 * DAY - 40_000, S, "table-repaired", "car:c1", "c1", "Repaired Comet's drives table: 212 rows kept, 3 imported rows put back from the kept uploads, 41 made again from the logs, 17 purposes put back on their drives; 1 thing could not be recovered."),
         (28 * DAY, "admin", "car-full-rebuild", "car:c1", "c1", "Started a full rebuild of Comet: everything worked out made again from the stored data, beside the history in use."),

@@ -17,7 +17,7 @@ import { format, formatMoney, formatMoneyList, unitLabel, convert } from '../sha
 import { formatTime, formatDate, formatDuration, buckets, bucketKey, shownZone, getAccountZone, zoneOwner } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
-import { spotText, costText, chargerLocation, CHARGER_TYPES, periodInWords } from '../core/fmt.js';
+import { spotText, costText, chargerLocation, chargePlace, CHARGER_TYPES, periodInWords } from '../core/fmt.js';
 import { pageHead, panel, metric, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
@@ -31,7 +31,7 @@ import { setPrice, priceInForce } from '../shared/prices.js';
 
 const PRICE_CLS = { btn: 'btn', primary: 'btn--primary', ghost: 'btn--ghost', input: 'input', select: 'select' };
 import { rpx } from '../core/display.js';
-import { srcTitle, sourceOptions } from '../core/source.js';
+import { srcTitle, sourceOptions, FILTER_WORDS } from '../core/source.js';
 import { firstReads, chargeFilters, chargesBase, chargesQuery, chargeStatsQuery, chargePlacesRead, chargeFleetRead, notNegative, carsInView, carsWords, placesQuery, curveSpanOf, curveRead } from '../core/first-reads.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
 import { costSourceLabel, taxNoteWords } from '../shared/invoices.js';
@@ -150,7 +150,7 @@ export async function mount(ctx) {
   const statsParams = () => chargeStatsQuery(ctx, f, carsParam);
   const queryOf = () => ({
     places: f.places || null, place_kind: f.place_kind || null, kind: f.kind || null, q: f.q || null, min_cost: f.min_cost || null,
-    unpriced: f.min_cost && f.unpriced ? '1' : null, min_dur: f.min_dur || null, source: f.source || null, flags: f.flags || null,
+    unpriced: f.min_cost && f.unpriced ? '1' : null, priced: f.priced || null, min_dur: f.min_dur || null, source: f.source || null, flags: f.flags || null,
   });
 
   const root = h('div', { class: 'charges-page', cover: ['shots.charges', 'shots.charging-stats'] });
@@ -213,6 +213,7 @@ export async function mount(ctx) {
     pop.addEventListener('toggle', (e) => btn.setAttribute('aria-expanded', String(e.newState === 'open')));
     paint();
     pops.push(pop);
+    btn.clearPicks = () => { sel.clear(); find.value = ''; paint(); };
     return btn;
   }
   ctx.onCleanup(() => { for (const p of pops) { if (p.matches(':popover-open')) p.hidePopover(); p.remove(); } });
@@ -253,7 +254,14 @@ export async function mount(ctx) {
   const textIn = h('input', { class: 'input', type: 'search', value: f.q, placeholder: 'Place or address', 'aria-label': 'Text in the place or address',
     title: 'Keeps charges whose saved place name, address or town contains this text.' });
   const costIn = h('input', { class: 'input input--sm', type: 'number', min: '0', step: '0.01', value: f.min_cost, 'aria-label': 'Lowest cost' });
-  const unpricedIn = h('input', { type: 'checkbox', checked: f.unpriced, 'aria-label': 'Keep charges without a price' });
+  // ("or without a price" is of an older address with a lowest cost: offered only there)
+  const orNone = !f.priced && f.unpriced && f.min_cost !== '';
+  const priceSel = h('select', { class: 'select', 'aria-label': 'Price' }, [['', 'Any price'], ['no', 'Without a price'], ['yes', 'With a price'], ...(orNone ? [['or-none', 'Or without a price']] : [])]
+    .map(([v, l]) => h('option', { value: v, selected: (f.priced || (orNone ? 'or-none' : '')) === v }, l)));
+  // (a charge without a price has no lowest cost)
+  const paintCostIn = () => { costIn.disabled = priceSel.value === 'no'; if (costIn.disabled) costIn.value = ''; };
+  paintCostIn();
+  priceSel.addEventListener('change', paintCostIn);
   const durIn = h('input', { class: 'input input--sm', type: 'number', min: '0', step: '1', value: f.min_dur, 'aria-label': 'Shortest charging time (minutes)' });
   const sourceSel = h('select', { class: 'select', 'aria-label': 'Source' }, sourceOptions(f.source).map(([v, l]) => h('option', { value: v, selected: f.source === v }, l)));
   const flagSel = h('select', { class: 'select', 'aria-label': 'Missing data' }, [['', 'Every charge'], ['gap', 'With missing data'], ['in_progress', 'Under way'], ['gap,in_progress', 'Missing data or under way']].map(([v, l]) => h('option', { value: v, selected: f.flags === v }, l)));
@@ -262,25 +270,82 @@ export async function mount(ctx) {
   function apply(nowNow = false) {
     clearTimeout(timer);
     timer = setTimeout(() => {
-      Object.assign(f, { place_kind: kindSel.value, q: textIn.value.trim(), min_cost: notNegative(costIn.value), unpriced: unpricedIn.checked, min_dur: notNegative(durIn.value), source: sourceSel.value, flags: flagSel.value });
+      Object.assign(f, { place_kind: kindSel.value, q: textIn.value.trim(), min_cost: notNegative(costIn.value), priced: ['yes', 'no'].includes(priceSel.value) ? priceSel.value : '', unpriced: priceSel.value === 'or-none', min_dur: notNegative(durIn.value), source: sourceSel.value, flags: flagSel.value });
       ctx.setQuery(queryOf());
+      paintFilters();
       table.reload(listParams(), { asked: true });
       loadStats();
     }, nowNow ? 0 : 350);
   }
   ctx.onCleanup(() => clearTimeout(timer));
-  for (const el of [kindSel, sourceSel, flagSel, unpricedIn]) el.addEventListener('change', () => apply(true));
+  for (const el of [kindSel, sourceSel, flagSel, priceSel]) el.addEventListener('change', () => apply(true));
   for (const el of [textIn, costIn, durIn]) el.addEventListener('input', () => apply());
 
-  const filters = h('div', { class: 'filter-bar' },
-    carBtn, placeBtn, kindSel, kindSeg,
-    h('label', { class: 'field field--search', cover: 'charges.filter.location' }, icon('search'), textIn),
-    h('span', { class: 'filter', cover: 'charges.filter.min_cost' },
-      h('label', { class: 'filter' }, h('span', null, 'Cost at least'), costIn, h('span', { class: 'faint' }, 'in its currency')),
-      h('label', { class: 'check filter-check', title: 'With a lowest cost set, also keep charges that have no price yet' }, unpricedIn, h('span', null, 'and unpriced'))),
-    h('label', { class: 'filter', cover: ['charges.filter.min_duration', 'cs.filter.min_duration'], title: 'Charging time only; waiting while plugged in does not count. This also applies to the statistics below.' },
-      h('span', null, 'Charging at least'), durIn, h('span', { class: 'faint' }, 'min')),
-    sourceSel, flagSel);
+  // every filter of the page off, in its field and in the address (the cars and the period stay)
+  function clearFilters() {
+    placeBtn.clearPicks();
+    f.places = ''; f.kind = '';
+    for (const b of kindSeg.children) b.setAttribute('aria-pressed', String(b === kindSeg.firstElementChild));
+    for (const el of [kindSel, textIn, costIn, priceSel, durIn, sourceSel, flagSel]) el.value = '';
+    paintCostIn();
+    apply(true);
+  }
+  const clearButton = () => h('button', { class: 'btn btn--sm', type: 'button', onclick: clearFilters }, icon('reset', 'ico--sm'), 'Clear filters');
+  const clearBtn = clearButton();
+  const textBox = h('label', { class: 'field field--search', cover: 'charges.filter.location' }, icon('search'), textIn);
+  const costBox = h('span', { class: 'filter', cover: 'charges.filter.min_cost' },
+    h('label', { class: 'filter' }, h('span', null, 'Cost at least'), costIn, h('span', { class: 'faint' }, 'in its currency')), priceSel);
+  const durBox = h('label', { class: 'filter', cover: ['charges.filter.min_duration', 'cs.filter.min_duration'], title: 'Charging time only; waiting while plugged in does not count. This also applies to the statistics below.' },
+    h('span', null, 'Charging at least'), durIn, h('span', { class: 'faint' }, 'min'));
+  // the filters used less often: in the bar on a wide screen, folded into "More filters" on a phone
+  const moreCount = h('span', { class: 'chg-more-count' });
+  const moreBody = h('div', { class: 'chg-more-body' });
+  const moreBox = h('details', { class: 'chg-more' }, h('summary', { class: 'btn chg-more-sum' }, 'More filters', moreCount, icon('chev-d', 'ico--sm chg-more-chev')), moreBody);
+  const filters = h('div', { class: 'filter-bar' });
+  let folded = null;
+  const layoutFilters = () => {
+    const phone = !!document.documentElement.dataset.phone;
+    if (phone === folded) return;
+    folded = phone;
+    if (phone) {
+      moreBody.append(kindSel, costBox, durBox, sourceSel, flagSel);
+      filters.append(carBtn, placeBtn, kindSeg, textBox, moreBox, clearBtn);
+    } else {
+      moreBox.remove();
+      filters.append(carBtn, placeBtn, kindSel, kindSeg, textBox, costBox, durBox, sourceSel, flagSel, clearBtn);
+    }
+  };
+  // how many of the folded filters are on, shown on the closed "More filters"
+  function paintFilters() {
+    const n = [f.place_kind, f.min_cost, f.priced, f.min_dur, f.source, f.flags].filter(Boolean).length;
+    moreCount.textContent = n ? `· ${formatNumber(n)} on` : '';
+    clearBtn.hidden = !n && !f.places && !f.kind && !f.q;
+  }
+  layoutFilters(); paintFilters();
+  const phoneWatch = new MutationObserver(layoutFilters);
+  phoneWatch.observe(document.documentElement, { attributes: true, attributeFilter: ['data-phone'] });
+  ctx.onCleanup(() => phoneWatch.disconnect());
+  function activeFilters() {
+    const names = f.places ? f.places.split(',').map((x) => places.find((p) => p.id === x)?.name || 'the place in the link') : [];
+    const kindOfPlace = PLACE_KINDS.find(([v]) => v === f.place_kind)?.[1] || f.place_kind;
+    return [
+      names.length && `${names.length === 1 ? 'place' : 'places'} ${names.join(', ')}`,
+      f.place_kind && `kind of place: ${kindOfPlace}`,
+      f.kind && `type ${KIND[f.kind] || f.kind}`,
+      f.q && `text "${f.q}"`,
+      f.min_cost && `cost at least ${formatNumber(+f.min_cost, { maximumFractionDigits: 2 })}${f.unpriced ? ', or without a price' : ''}`,
+      f.priced && (f.priced === 'yes' ? 'with a price' : 'without a price'),
+      f.min_dur && `charging at least ${formatNumber(+f.min_dur)} min`,
+      f.source && (FILTER_WORDS[f.source] || f.source),
+      f.flags && ({ gap: 'with missing data', in_progress: 'under way', 'gap,in_progress': 'missing data or under way' }[f.flags] || f.flags),
+    ].filter(Boolean);
+  }
+  // the listed charges without a price, as a list of their own
+  const unpricedText = (k) => {
+    const text = `${formatNumber(k)} without a price`;
+    return !k || f.priced === 'no' ? text : h('a', { class: 'link', title: 'List the charges without a price', href: state.buildUrl('charges', {
+      car: fixedCar?.id ?? null, period: state.current().period, query: { ...queryOf(), cars: fixedCar ? null : q.cars || null, min_cost: null, unpriced: null, priced: 'no' } }) }, text);
+  };
 
   /* ---------- summary tiles (the list's totals) */
   const summary = h('section', { class: 'panel charges-summary', 'aria-label': 'Totals of the listed charges' });
@@ -297,7 +362,7 @@ export async function mount(ctx) {
     const priced = n - (t.unpriced ?? 0);
     const sess = (k) => `${formatNumber(k)} ${k === 1 ? 'session' : 'sessions'}`;
     replace(summary, h('div', { class: 'charges-metrics' },
-      metric('Sessions', n, 'count', { explain: none ? 'match the filters' : `${formatNumber(priced)} priced, ${formatNumber(t.unpriced ?? 0)} without a price` }),
+      metric('Sessions', n, 'count', { explain: none ? 'match the filters' : [`${formatNumber(priced)} priced, `, unpricedText(t.unpriced ?? 0)] }),
       metric('Energy added', none ? null : t.energy_added_kwh, 'energy', { cover: 'charges.stat.energy_added', why: 'No charge matches', explain: `into the pack, over ${sess(n)}` }),
       metric('From the grid', none || !t.energy_grid_known ? null : t.energy_grid_kwh, 'energy', {
         cover: 'charges.stat.energy_used', why: none ? 'No charge matches' : 'No charge with a meter reading or a billed kWh',
@@ -305,7 +370,7 @@ export async function mount(ctx) {
       }),
       metric('Cost', none ? null : moneyStack(t.cost_by_currency), null, {
         cover: 'charges.stat.cost', why: none ? 'No charge matches' : 'No charge has a price',
-        explain: none ? 'per currency' : `per currency, never added across; ${formatNumber(priced)} of ${sess(n)} priced`,
+        explain: none ? null : `${(t.cost_by_currency || []).length > 1 ? 'per currency, never added across; ' : ''}${formatNumber(priced)} of ${sess(n)} priced`,
       }),
       metric('Average charging time', none ? null : t.avg_duration_ms, 'duration', { cover: 'charges.stat.avg_duration', why: 'No charge matches', explain: `per session, time actually charging (not plugged-in waiting)` })));
   };
@@ -362,8 +427,8 @@ export async function mount(ctx) {
     multi ? { key: 'car', label: 'Car', cls: 'col-car', render: (c) => h('span', { class: 'car-name', title: carName(c.car) }, carName(c.car)), csv: (c) => carName(c.car) } : null,
     { key: 'start', label: 'Start', sort: 'start', firstDir: 'desc', cover: ['charges.table.date', 'charges.link.view_details', 'charges.table.odometer'], title: 'Start, then end; the odometer in the date’s title', render: (c) => h('span', { class: 'cell-text' },
       // a charge under way the history has no row of yet (flags.provisional) has no page to open yet
-      c.flags?.provisional ? h('span', { class: 'main', title: 'Under way: its page opens once the car’s logs are worked on' }, `${formatDate(c.start_ms, shownZone(c.time_zone || tz), { year: false })}, ${formatTime(c.start_ms, shownZone(c.time_zone || tz))}`)
-        : h('a', { class: 'main', href: state.buildUrl('charge', { car: c.car, charge: c.id }), title: c.odometer_km != null ? `Odometer ${format(c.odometer_km, 'odometer')}` : null }, `${formatDate(c.start_ms, shownZone(c.time_zone || tz), { year: false })}, ${formatTime(c.start_ms, shownZone(c.time_zone || tz))}`),
+      c.flags?.provisional ? h('span', { class: 'main', title: 'Under way: its page opens once the car’s logs are worked on' }, `${formatDate(c.start_ms, shownZone(c.time_zone || tz), { year: 'auto', now: ctx.api.now() })}, ${formatTime(c.start_ms, shownZone(c.time_zone || tz))}`)
+        : h('a', { class: 'main', href: state.buildUrl('charge', { car: c.car, charge: c.id }), title: c.odometer_km != null ? `Odometer ${format(c.odometer_km, 'odometer')}` : null }, `${formatDate(c.start_ms, shownZone(c.time_zone || tz), { year: 'auto', now: ctx.api.now() })}, ${formatTime(c.start_ms, shownZone(c.time_zone || tz))}`),
       h('span', { class: 'sub start-sub' }, c.end_ms ? `to ${formatTime(c.end_ms, shownZone(c.time_zone || tz))}` : h('span', { class: 'tag tag--live' }, 'charging now'),
         c.has_gaps ? h('span', { class: 'flag-ico', title: `Data missing for ${formatDuration(c.flags?.gap_ms || 0)} inside this charge` }, icon('warn', 'ico--sm')) : null)),
       csv: (c) => iso(c.start_ms) },
@@ -371,7 +436,7 @@ export async function mount(ctx) {
     { key: 'place', label: 'Place', cls: 'col-place col-grow', cover: ['charges.table.location', 'charges.link.geofence'], render: (c) => {
       const href = placeHref(c);
       return h('span', { class: 'cell-text' },
-        href ? h('a', { class: 'main place-link', href, title: c.place ? `Edit the place ${c.place.name}` : `${placeLabel(c)}: save this spot as a place` }, placeLabel(c)) : h('span', { class: 'main' }, placeLabel(c)),
+        href ? h('a', { class: 'main place-link', href, title: c.place ? `Edit the place ${c.place.name}` : `${placeLabel(c)}: save this spot as a place` }, chargePlace(placeLabel(c), c)) : h('span', { class: 'main' }, chargePlace(placeLabel(c), c)),
         c.place && c.address?.short && chargerLocation(c.address.short) !== placeLabel(c) ? h('span', { class: 'sub' }, chargerLocation(c.address.short)) : null,
         // a narrow table has no Charger column: the tag goes under the place
         h('span', { class: 'sub place-charger' }, chargerTag(c)));
@@ -405,14 +470,15 @@ export async function mount(ctx) {
     title: 'Charging sessions', icon: 'bolt', path: listPath, params: listParams(), limit: 25, columns, sort: { key: 'start', dir: 'desc' }, csvName: 'charges', cls: 'charges-table',
     cover: 'charges.table', noteCover: 'charges.text.list_help',
     note: 'The totals above count exactly the listed charges. Open a row for its curve, cost and where its data came from.',
-    noteMore: 'Narrow the list with the period, cars, places, AC or DC, text, a lowest cost and a shortest charging time. Charging time leaves out time plugged in but not charging, so average power is not diluted. Energy added is measured at the pack (estimated for a charge with Tesla API data alone, or imported); hover a row to see where its data came from. DC efficiency is added ÷ the energy used its import kept (the car’s own inlet reading, marked “imported”) or the kWh its Supercharger invoice billed (marked “billed”) or entered with its cost (marked “entered”), when both are known; a TeslaFi fast charge with none of these has it over the charging power the car reported (marked “estimated”). The CSV says where each grid figure came from (energy_grid_source: measured, imported, invoice, typed or estimated) and what each efficiency is over (efficiency_basis: car, imported, billed, typed or estimated). The CSV has every figure, also the temperatures and the odometer.',
+    noteMore: 'Narrow the list with the period, cars, places, AC or DC, text, a lowest cost and a shortest charging time. Charging time leaves out time plugged in but not charging, so average power is not diluted. Energy added is measured at the pack (estimated for a charge with Tesla API data alone, or imported); open a row to see where its data came from. DC efficiency is added ÷ the energy used its import kept (the car’s own inlet reading, marked “imported”) or the kWh its Supercharger invoice billed (marked “billed”) or entered with its cost (marked “entered”), when both are known; a TeslaFi fast charge with none of these has it over the charging power the car reported (marked “estimated”). The CSV says where each grid figure came from (energy_grid_source: measured, imported, invoice, typed or estimated) and what each efficiency is over (efficiency_basis: car, imported, billed, typed or estimated). The CSV has every figure, also the temperatures and the odometer.',
     rowTitle: srcTitle,
     rowHref: (c) => (c.flags?.provisional ? null : state.buildUrl('charge', { car: c.car, charge: c.id })),
     onPage: (pg) => { if (pg.totals) paintSummary(pg.totals); },
     onError: () => paintSummary(null, true),
     empty: () => {
-      const why = f.q ? `the text "${f.q}"` : f.places ? 'the place filter' : f.place_kind ? 'the kind of place' : f.kind ? `the ${KIND[f.kind]} filter` : f.min_cost ? 'the lowest cost' : f.min_dur ? 'the shortest charging time' : f.flags ? 'the missing-data filter' : f.source ? 'the source filter' : null;
-      return emptyState({ icon: 'bolt', title: 'No charges', text: why ? `No charge in ${periodInWords(period)} passes ${why}. Clear it to see every charge.` : !viewCars.length ? 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.' : `${scopeName} did not charge in this period. Pick a longer period.` });
+      const active = activeFilters();
+      return emptyState({ icon: 'bolt', title: 'No charges', action: active.length ? clearButton() : null,
+        text: active.length ? `No charge in ${periodInWords(period)} passes every filter that is on: ${active.join('; ')}.` : !viewCars.length ? 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.' : `${scopeName} did not charge in this period. Pick a longer period.` });
     },
   });
 
@@ -426,7 +492,7 @@ export async function mount(ctx) {
     columns: [
       multi ? { key: 'car', label: 'Car', render: (c) => carName(c.car), csv: (c) => carName(c.car) } : null,
       // (the start opens the charge; its number is in the CSV)
-      { key: 'start', label: 'Start', cover: ['charges.incomplete.col.id', 'charges.incomplete.col.start_date'], render: (c) => { const z = shownZone(c.time_zone || tz); const t = `${formatDate(c.start_ms, z, { year: false })}, ${formatTime(c.start_ms, z)}`; return c.flags?.provisional ? h('span', { class: 'main' }, t) : h('a', { class: 'main', href: state.buildUrl('charge', { car: c.car, charge: c.id }), title: 'Open this charge' }, t); }, csv: (c) => iso(c.start_ms) },
+      { key: 'start', label: 'Start', cover: ['charges.incomplete.col.id', 'charges.incomplete.col.start_date'], render: (c) => { const z = shownZone(c.time_zone || tz); const t = `${formatDate(c.start_ms, z, { year: 'auto', now: ctx.api.now() })}, ${formatTime(c.start_ms, z)}`; return c.flags?.provisional ? h('span', { class: 'main' }, t) : h('a', { class: 'main', href: state.buildUrl('charge', { car: c.car, charge: c.id }), title: 'Open this charge' }, t); }, csv: (c) => iso(c.start_ms) },
       { key: 'end', label: 'Last recorded', cover: 'charges.incomplete.col.end_date', render: (c) => (c.end_ms ? formatTime(c.end_ms, shownZone(c.time_zone || tz)) : 'still going'), csv: (c) => iso(c.end_ms) },
       { key: 'why', label: 'What is missing', render: (c) => (c.flags?.in_progress || c.end_ms == null ? 'Under way; it ends when the next logs arrive' : `No data for ${formatDuration(c.flags?.gap_ms || 0)} inside it; open it to see where`) },
       { key: 'added', label: 'Added', num: true, cover: 'charges.incomplete.col.energy_added', render: (c) => format(c.energy_added_kwh, 'energy'), csv: column('Energy added', 'energy_added_kwh', 'energy') },
@@ -556,7 +622,7 @@ export async function mount(ctx) {
       h('div', { class: 'totals-grid' },
         metric('Sessions', s.count ?? 0, 'count', { cover: 'cs.stat.count', explain: `${formatNumber(ppk.priced ?? 0)} with a price` }),
         metric('Energy added', s.count ? s.energy_added_kwh : null, 'energy', { cover: 'cs.stat.energy_added', why: 'No charge', explain: 'into the pack' }),
-        metric('Total cost', moneyStack(s.cost_by_currency), null, { cover: 'cs.stat.total_cost', why: 'No charge has a price', explain: 'per currency, never added across' }),
+        metric('Total cost', moneyStack(s.cost_by_currency), null, { cover: 'cs.stat.total_cost', why: 'No charge has a price', explain: (s.cost_by_currency || []).length > 1 ? 'per currency, never added across' : s.cost_by_currency?.length ? 'of the charges with a price' : null }),
         metric('Supercharger cost', moneyStack(s.supercharger_cost), null, { cover: 'cs.stat.supercharger_cost', why: 'No priced Supercharger session', explain: 'charges priced by a Supercharger invoice' }),
         metric('Price per kWh', priceStack(ppk.all), null, { cover: 'cs.stat.cost_per_kwh', why: 'No priced charge', explain: 'all priced sessions: cost over the kWh billed (by an invoice, or as entered), the grid energy (AC) or the energy added' }),
         metric('AC price per kWh', priceStack(ppk.ac), null, { cover: 'cs.stat.cost_per_kwh_ac', why: 'No priced AC charge', explain: 'cost over the kWh billed as entered, else the grid energy, measured' }),
@@ -569,7 +635,8 @@ export async function mount(ctx) {
   /* AC and DC split */
   function paintSplit(s) {
     const bk = s.by_kind || {};
-    const kinds = ['ac', 'dc', 'unknown'];
+    // (Unknown only where a charge was)
+    const kinds = ['ac', 'dc', ...(bk.unknown?.kwh || bk.unknown?.ms ? ['unknown'] : [])];
     const sum = (k) => kinds.reduce((a, x) => a + (bk[x]?.[k] || 0), 0);
     const bar = (k, kind, cv, label) => {
       const total = sum(k);
@@ -726,7 +793,7 @@ export async function mount(ctx) {
       sort: { key: 'start', dir: 'desc' },
       columns: [
         multi ? { key: 'car', label: 'Car', sort: true, value: (r) => carName(r.car), render: (r) => carName(r.car), csv: (r) => carName(r.car) } : null,
-        { key: 'start', label: 'First start', sort: true, value: (r) => r.start_ms, render: (r) => `${formatDate(r.start_ms, carZone(r.car), { year: false })}, ${formatTime(r.start_ms, carZone(r.car))}`, csv: (r) => iso(r.start_ms) },
+        { key: 'start', label: 'First start', sort: true, value: (r) => r.start_ms, render: (r) => `${formatDate(r.start_ms, carZone(r.car), { year: 'auto', now: ctx.api.now() })}, ${formatTime(r.start_ms, carZone(r.car))}`, csv: (r) => iso(r.start_ms) },
         { key: 'charges', label: 'Charges', num: true, sort: true, render: (r) => formatNumber(r.charges) },
         { key: 'min_start_soc_pct', label: 'Lowest start', num: true, sort: true, render: (r) => pct(r.min_start_soc_pct) },
         { key: 'max_end_soc_pct', label: 'Highest end', num: true, sort: true, render: (r) => pct(r.max_end_soc_pct) },

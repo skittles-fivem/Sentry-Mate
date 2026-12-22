@@ -55,6 +55,7 @@ mod move_e2e;
 mod perf;
 #[cfg(test)]
 mod perf_engine;
+mod removal;
 #[cfg(any(test, feature = "dev-seed"))]
 mod seed;
 mod site;
@@ -905,7 +906,7 @@ async fn serve(
             tracing::info!("stopping");
             return Ok(());
         }
-        let Instance { mut server, housekeeping, offer, ticker, confirm, mut side } =
+        let Instance { mut server, housekeeping, offer, ticker, confirm, mut side, vault } =
             start(data, keys, &gate, net, names, env, hashing, &claim).await?;
         ctl.started(&side, &offer);
         let mut housekeeping = Some(housekeeping);
@@ -950,7 +951,7 @@ async fn serve(
                 _ = ctl.restart_asked() => break Next::Restart,
                 _ = &mut ready => break Next::Import,
                 _ = look.tick(), if !incoming.running() => {
-                    if incoming.look(data, keys).await {
+                    if incoming.look(data, keys).await || removal::asked(data, &vault).await {
                         break Next::Restart;
                     }
                 }
@@ -1227,6 +1228,8 @@ struct Instance {
     confirm: Option<tokio::task::JoinHandle<()>>,
     /// The engine and the web port.
     side: Side,
+    /// The data folder's.
+    vault: Arc<Vault>,
 }
 
 /// The engine and the web port of one start (neither on a server whose data moved away).
@@ -2317,6 +2320,8 @@ async fn start(
             tracing::info!("sealed {sealed} file(s) that were stored in the clear by an older version");
         }
     }
+    // the cars asked to be removed, before anything that knows a car or its keys is open
+    let pass = removal::at_start(data, &v, gate, pass).await?;
     let id = Identity::load_or_create(&tls_dir(data), names, &v)?;
     // what both ports serve: a new certificate made from the web pages is swapped in here, without a restart
     let live = ingest::server::LiveCert::new(&id, &tls_dir(data), v.clone())?;
@@ -2416,7 +2421,7 @@ async fn start(
         start_web(data, keys, &v, engine, renewer, net, hashing, claim.clone(), offer.clone(), gate, &up, pi_logs)
             .await?;
     let offer = Arc::new(OfferAndUploads { offer, uploads: up });
-    Ok(Instance { server, housekeeping, offer, ticker, confirm, side })
+    Ok(Instance { server, housekeeping, offer, ticker, confirm, side, vault: v })
 }
 
 /// The web port, over the engine (its cars, its live changes), with the certificate the upload port uses.
@@ -2494,6 +2499,8 @@ async fn start_web(
         writers.push(site::spawn_upkeep(app.clone(), announced));
         // the logs the server lost are looked for after the start and once a day
         writers.push(site::spawn_missing_scan(app.clone(), gate.clone()));
+        // what a car removed at the start left to do: its files deleted, and a look that nothing of it is left
+        writers.push(web::removal::spawn_finish(app.clone()));
         // a full rebuild's end into the audit log, and the one a new server version calls for started
         writers.push(web::resources::full_rebuild::spawn_watch(app.clone()));
         // a place's prices worked out from Supercharger invoices into the audit log
@@ -4728,5 +4735,126 @@ mod tests {
         assert_eq!(needs(&Cmd::Move { cmd: from }), Some((true, true)));
         assert_eq!(needs(&Cmd::Move { cmd: MoveCmd::Finish { recovery_key: true } }), Some((true, true)));
         assert_eq!(needs(&Cmd::Move { cmd: MoveCmd::Cancel { anyway: false } }), Some((true, true)));
+    }
+
+    /// Two made-up cars in the running server's history, a key with logs each.
+    fn two_cars(e: &engine::Engine, data: &Path) {
+        for (id, key) in [(1, "made-up-1"), (2, "made-up-2")] {
+            let car = model::Car {
+                id: 0,
+                name: format!("Made up {id}"),
+                vehicle_keys: vec![key.into()],
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: id,
+                inputs: model::Inputs::SMO,
+            };
+            assert_eq!(u64::from(e.db().create_car(car).unwrap().id), id);
+            let logs = can_dir(data).join(key);
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(logs.join("one"), key).unwrap();
+        }
+    }
+
+    fn remove_car_1(data: &Path, v: &Vault, asked_ms: u64) {
+        let note = engine::removal::Note {
+            car: 1,
+            name: "Made up 1".into(),
+            keys: vec!["made-up-1".into()],
+            asked_ms,
+            by: "owner".into(),
+            ..Default::default()
+        };
+        engine::removal::write(data, v, &note).unwrap();
+    }
+
+    /// Whether the start `n` (from 1) came within two minutes, and the cars it has.
+    async fn cars_of_start(ctl: &Control, n: usize) -> Vec<String> {
+        let mut starts = ctl.test.starts.subscribe();
+        let came = tokio::time::timeout(Duration::from_secs(120), starts.wait_for(|s| s.len() >= n)).await;
+        let Ok(Ok(s)) = came else { panic!("no start {n} within 120 s") };
+        let e = s[n - 1].0.clone();
+        drop(s);
+        let all = db::FleetQuery { search: None, limit: 10, after: None };
+        e.db().fleet(&all).unwrap().cars.into_iter().map(|c| c.car.name).collect()
+    }
+
+    /// A note of a car to be removed starts the server again, that start removes the car alone, and the running server
+    /// ends it: no note is left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_car_to_be_removed_is_removed_by_a_restart_of_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, d, k) = new_server(dir.path());
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            _ = async {
+                let (e, _) = first_start(&ctl).await;
+                two_cars(&e, &d);
+                let v = Vault::open(&d, &k).unwrap();
+                remove_car_1(&d, &v, 1);
+                assert_eq!(cars_of_start(&ctl, 2).await, ["Made up 2"]);
+                assert!(!can_dir(&d).join("made-up-1").exists());
+                assert_eq!(std::fs::read(can_dir(&d).join("made-up-2/one")).unwrap(), b"made-up-2");
+                for _ in 0..600 {
+                    if !engine::removal::any(&d) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert!(!engine::removal::any(&d), "{:?}", engine::removal::pending(&d, &v));
+                assert!(!d.join(engine::removal::MOVED).exists());
+                assert_eq!(ctl.test.starts.borrow().len(), 2);
+            } => {}
+        }
+        ctl.stop.send_replace(true);
+        let Ok(r) = tokio::time::timeout(Duration::from_secs(20), &mut serving).await else { panic!("still running") };
+        r.unwrap();
+    }
+
+    /// A removal that fails lets the server start, says why, and starts it again only once it is asked for again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_removal_that_fails_does_not_start_the_server_again_and_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, d, k) = new_server(dir.path());
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            _ = async {
+                let (e, _) = first_start(&ctl).await;
+                two_cars(&e, &d);
+                let v = Vault::open(&d, &k).unwrap();
+                let (w, logs) = (vault::disk::watch(&d), can_dir(&d).join("made-up-1"));
+                w.stop_at(move |op| match op {
+                    vault::disk::Op::Rename(from, _) if *from == logs => {
+                        Some(std::io::ErrorKind::PermissionDenied.into())
+                    }
+                    _ => None,
+                });
+                remove_car_1(&d, &v, 1);
+                assert_eq!(cars_of_start(&ctl, 2).await, ["Made up 1", "Made up 2"]);
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                assert_eq!(ctl.test.starts.borrow().len(), 2, "started again for nothing");
+                let left = engine::removal::pending(&d, &v).unwrap();
+                assert_eq!((left.len(), left[0].stage), (1, engine::removal::Stage::Asked));
+                assert!(left[0].error.as_deref().is_some_and(|e| e.contains("can/made-up-1")), "{left:?}");
+                w.end();
+                remove_car_1(&d, &v, 2);
+                assert_eq!(cars_of_start(&ctl, 3).await, ["Made up 2"]);
+            } => {}
+        }
+        ctl.stop.send_replace(true);
+        let Ok(r) = tokio::time::timeout(Duration::from_secs(20), &mut serving).await else { panic!("still running") };
+        r.unwrap();
     }
 }

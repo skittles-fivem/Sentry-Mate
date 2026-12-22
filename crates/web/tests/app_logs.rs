@@ -276,7 +276,9 @@ async fn lines_are_listed_filtered_and_summed_up() {
     let csv = r.text();
     let rows: Vec<&str> = csv.trim_start_matches('\u{feff}').trim_end().split("\r\n").collect();
     assert_eq!(rows.len(), 6, "{csv}");
-    assert_eq!(rows[0], "build,data,gap_ms,level,msg,received,run,run_start,seq,t,tag");
+    assert_eq!(rows[0], "build,data,gap_ms,level,msg,received,run,run_start,seq,t,tag,received_time,t_time");
+    assert!(rows[5].contains(&format!(",{T0},")), "{csv}");
+    assert!(rows[5].ends_with(",2026-12-17 19:00:00 +01:00"), "the app's time for people, in the car's zone: {csv}");
     let error = "180,\"{\"\"note\"\":\"\"Café\"\"}\",,error,<script>alert(1)</script> Frames lost,";
     assert!(rows[4].starts_with(error), "{csv}");
     assert!(rows[3].contains(",'=1+1,"), "{csv}");

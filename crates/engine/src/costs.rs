@@ -659,7 +659,8 @@ impl Cycles {
                 let shown = crate::query::system::Shown::new(e, car, None)?;
                 crate::query::drives::each::<Charge>(e, car, start, end, None, &shown, false, |o| {
                     let here = o.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.id);
-                    let kwh = grid_of(&o).or_else(|| priced_as(e, &o).energy_added_kwh);
+                    let as_priced = priced_as(e, &o);
+                    let kwh = grid_of(&as_priced).or(as_priced.energy_added_kwh);
                     let kwh = kwh.filter(|k| k.is_finite() && *k > 0.0);
                     if let (true, Some(kwh)) = (here == Some(place), kwh) {
                         all.push(((o.start_ms, o.car, o.id), kwh));
@@ -736,8 +737,8 @@ pub(crate) fn imports_own(ch: &Charge, k: &CostEntry) -> bool {
     ch.source.site().is_some_and(|s| k.source == s.word())
 }
 
-/// A charge with the energy it is priced over: an imported one's put right where its row holds another charge's, or none
-/// ([`crate::query::charge_mend::mended`]).
+/// A charge with the energies it is priced over: an imported one's put right where its row holds another charge's, or
+/// none ([`crate::query::charge_mend::mended`]).
 pub(crate) fn priced_as<'a>(e: &Engine, ch: &'a Charge) -> std::borrow::Cow<'a, Charge> {
     if ch.source == Source::Live {
         return std::borrow::Cow::Borrowed(ch);
@@ -920,10 +921,16 @@ pub(crate) fn part_of(k: &CostEntry, ch: &Charge, curve: &[ChargePoint]) -> Opti
 }
 
 /// The energy a cost typed per kWh is over, as the charge's page shows it: the grid's with that basis (the pack's
-/// where the charge did not measure the grid's), else the pack's, put right where the row's own is not the charge's
-/// ([`crate::query::charges::energy_into_pack`]). `live`: the charge is still going, and shown as it comes in.
+/// where the charge did not measure the grid's), else the pack's, each put right where the row's own is not the
+/// charge's ([`crate::query::charges::energy_from_grid`], [`crate::query::charges::energy_into_pack`]). `live`: the
+/// charge is still going, and shown as it comes in.
 pub(crate) fn typed_kwh(e: &Engine, ch: &Charge, grid_basis: bool, live: bool) -> Option<f64> {
-    match ch.energy_used_kwh.filter(|_| grid_basis) {
+    let grid = match (grid_basis, live) {
+        (false, _) => None,
+        (true, true) => ch.energy_used_kwh,
+        (true, false) => crate::query::charges::energy_from_grid(e, ch),
+    };
+    match grid {
         Some(grid) => Some(grid),
         None if live => crate::query::charges::energy_added_of(ch).0,
         None => crate::query::charges::energy_into_pack(e, ch),
@@ -1026,7 +1033,7 @@ pub fn set_manual_billed(
     if kwh_billed.is_some_and(|k| !k.is_finite() || k <= 0.0) {
         return Err(QueryError::invalid("kwh_billed", "the kWh billed are a number above 0"));
     }
-    let grid_basis = grid_basis && ch.energy_used_kwh.is_some();
+    let grid_basis = grid_basis && crate::query::charges::energy_from_grid(e, &ch).is_some();
     let minutes = ch.end_ms.saturating_sub(ch.start_ms) as f64 / 60_000.0;
     let total = match mode {
         Mode::Total => amount,

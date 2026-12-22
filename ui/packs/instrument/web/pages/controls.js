@@ -177,6 +177,14 @@ export async function mount(ctx) {
     b.removeAttribute('aria-disabled');
   };
   const LOCK = { id: 'lock' };
+  // why a grey button is off, as a note for whoever presses it: its title is never seen on a phone
+  let lastTold = null, toldAt = 0;
+  const tell = (text) => {
+    if (!text || (text === lastTold && Date.now() - toldAt < 4000)) return;
+    lastTold = text; toldAt = Date.now();
+    flash(text, { kind: 'info' });
+  };
+  const isOff = (b) => b.getAttribute('aria-disabled') === 'true';
   function paintBanners(list) {
     const have = [...bannerBox.children], canLock = !!cc.actionOf(C.verbs, 'lock');
     const key = (x) => `${x.code}|${x.tone}|${x.ack?.what}|${x.links.map((l) => l.label)}|${!!x.todo}|${!!x.age}|${!!x.lock && canLock}`;
@@ -185,7 +193,7 @@ export async function mount(ctx) {
         icon(x.tone === 'danger' ? 'warn' : 'info'),
         h('div', { class: 'ct-banner-text' }, h('b', null, x.title), h('span', { class: 'ct-banner-say' }, x.text), x.todo ? h('span', { class: 'ct-banner-todo' }, x.todo) : null, x.age ? h('span', { class: 'ct-banner-age' }, x.age) : null),
         x.links.length || x.ack || (x.lock && canLock) ? h('div', { class: 'ct-banner-acts' },
-          x.lock && canLock ? h('button', { class: 'btn btn--sm btn--primary', type: 'button', dataset: { act: 'lock' }, onclick: (e) => { if (e.currentTarget.getAttribute('aria-disabled') !== 'true') press(LOCK, { verb: 'lock', args: {} }); } }, 'Lock the car') : null,
+          x.lock && canLock ? h('button', { class: 'btn btn--sm btn--primary', type: 'button', dataset: { act: 'lock' }, onclick: (e) => { if (isOff(e.currentTarget)) tell(e.currentTarget.title); else press(LOCK, { verb: 'lock', args: {} }); } }, 'Lock the car') : null,
           x.links.map((l) => h('a', { class: ['btn btn--sm', l.primary && 'btn--primary'], href: HREFS[l.to] }, l.label)),
           x.ack ? h('button', { class: 'btn btn--sm', type: 'button', onclick: (e) => acknowledge(e.currentTarget, x.ack.what) }, x.ack.label) : null) : null)));
       bannerSaid.textContent = list.map((x) => [`${x.title}.`, x.text, x.todo].filter(Boolean).join(' ')).join(' ');
@@ -299,8 +307,8 @@ export async function mount(ctx) {
 
   /** A button of a row. `what()`: { verb, args, fields? } as it stands when pressed; `off()`: why its row can't send it yet. */
   function button(p, label, what, { danger = false, off = null } = {}) {
-    // (off by aria-disabled: a button that is disabled loses the focus, and nobody reads why)
-    const el = h('button', { class: ['btn', danger && 'btn--danger ct-danger'], type: 'button', 'aria-label': `${p.row.id === 'wake' ? '' : `${p.row.label}: `}${label}`, onclick: () => { if (el.getAttribute('aria-disabled') !== 'true') press(p.row, what()); } }, label);
+    // (off by aria-disabled: a button that is disabled loses the focus, and nobody reads why; pressed, it says why)
+    const el = h('button', { class: ['btn', danger && 'btn--danger ct-danger'], type: 'button', 'aria-label': `${p.row.id === 'wake' ? '' : `${p.row.label}: `}${label}`, onclick: () => { if (isOff(el)) tell(el.title); else press(p.row, what()); } }, label);
     p.buttons.push({ el, what, off });
     return el;
   }
@@ -566,8 +574,12 @@ export async function mount(ctx) {
     const list = cc.banners(C, v, t, { admin, formatTime: clock, lost_ms: lost });
     paintChips(v, t, list);
     paintBanners(list);
-    const lockStop = cc.blockedBy(list, 'lock') || (cc.actionOf(C.verbs, 'lock') && cc.heldBy([...cmds.values()], cc.actionOf(C.verbs, 'lock'), t, C.heard_ms));
-    for (const b of bannerBox.querySelectorAll('[data-act="lock"]')) if (lockStop) b.setAttribute('aria-disabled', 'true'); else b.removeAttribute('aria-disabled');
+    const lockStop = cc.blockedBy(list, 'lock'), lockHeld = !lockStop && cc.actionOf(C.verbs, 'lock') ? cc.heldBy([...cmds.values()], cc.actionOf(C.verbs, 'lock'), t, C.heard_ms) : null;
+    const lockWhy = lockStop ? lockStop.title : !lockHeld ? '' : cc.inFlight(lockHeld, t) ? 'The last command is still running.' : 'The last one got no answer: look at the car first';
+    for (const b of bannerBox.querySelectorAll('[data-act="lock"]')) {
+      if (lockStop || lockHeld) b.setAttribute('aria-disabled', 'true'); else b.removeAttribute('aria-disabled');
+      if (b.title !== lockWhy) b.title = lockWhy;
+    }
     const all = [...cmds.values()], whys = new Map();
     let unsaid = 0;
     for (const p of parts) {

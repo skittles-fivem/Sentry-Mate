@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Charges whose recorded energies are not their own, put right when read (`query::charge_mend`): the power at the
-//! wall counted as the pack's, the counter of the charge before, TeslaFi's 0 kW, and nothing to go by at all. Rows
-//! seeded straight into the database; made-up values, the open sea.
+//! wall counted as the pack's, the counter of the charge before, TeslaFi's 0 kW, a grid energy far over the charge's
+//! power, and nothing to go by at all. Rows seeded straight into the database; made-up values, the open sea.
 
 use engine::costs::{self, Mode};
 use engine::importer::imported_id_of;
@@ -105,12 +105,16 @@ impl Kit {
 
     /// A reading a minute over a TeslaFi charge: 0 kW throughout, 240 V and `amps`.
     fn curve(&self, ch: &Charge, amps: f64) {
+        self.curve_at(ch, 240.0, amps);
+    }
+
+    fn curve_at(&self, ch: &Charge, volts: f64, amps: f64) {
         let p: Vec<ChargePoint> = (ch.start_ms..=ch.end_ms)
             .step_by(60_000)
             .map(|t_ms| ChargePoint {
                 t_ms,
                 power_kw: Some(0.0),
-                voltage_v: Some(240.0),
+                voltage_v: Some(volts),
                 current_a: Some(amps),
                 ..ChargePoint::default()
             })
@@ -164,6 +168,22 @@ async fn a_top_up_holding_the_charge_befores_counter_has_its_own_energy_and_cost
     }
     let e = k.open();
     e.start().unwrap();
+    one_euro_a_kwh(&e, k.car);
+    e.idle().await;
+    for ch in [&stale, &none] {
+        let v = seen(&e, ch);
+        assert_eq!((v.energy_added_kwh, v.energy_grid_kwh), (Some(0.9), Some(0.96)), "{v:#?}");
+        assert_eq!((v.energy_grid_source, eff(&v)), (Some("estimated"), (Some(93.8), Some("estimated"))));
+        assert_eq!(v.cost.map(|c| c.amount), Some(0.9), "priced over its own energy");
+    }
+    // a whole charge keeps its own counter
+    let v = seen(&e, &whole);
+    assert_eq!((v.energy_added_kwh, v.energy_grid_kwh), (Some(9.1), Some(9.6)));
+    assert_eq!(eff(&v), (Some(94.8), Some("estimated")));
+}
+
+/// The place all charges here are at, at 1 EUR per kWh.
+fn one_euro_a_kwh(e: &Engine, car: CarId) {
     let d = Draft {
         name: "Somewhere".into(),
         kind: "other".into(),
@@ -182,18 +202,76 @@ async fn a_top_up_holding_the_charge_befores_counter_has_its_own_energy_and_cost
         session_fee: None,
         tiers: None,
     };
-    query::places::create(&e, &Asker::admin(vec![k.car]), d.with_price(Some(flat))).unwrap();
+    query::places::create(e, &Asker::admin(vec![car]), d.with_price(Some(flat))).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grid_energy_far_over_the_charges_power_gives_way_to_its_volts_and_amps() {
+    let k = kit();
+    // 17 min on a household socket: 120 V and 9.4 A are 0.32 kWh, the row says 3.2 (11 kW)
+    let mut slow = k.charge(Source::Teslafi, 10, 17, 1.0, Some(0.0), Some(3.2));
+    (slow.charger_phases_max, slow.charger_voltage_max_v) = (None, Some(121.0));
+    k.put(&slow);
+    k.curve_at(&slow, 120.0, 9.4);
+    let e = k.open();
+    e.start().unwrap();
+    one_euro_a_kwh(&e, k.car);
     e.idle().await;
-    for ch in [&stale, &none] {
-        let v = seen(&e, ch);
-        assert_eq!((v.energy_added_kwh, v.energy_grid_kwh), (Some(0.9), Some(0.96)), "{v:#?}");
-        assert_eq!((v.energy_grid_source, eff(&v)), (Some("estimated"), (Some(93.8), Some("estimated"))));
-        assert_eq!(v.cost.map(|c| c.amount), Some(0.9), "priced over its own energy");
+    // (a top power of 10 kW bears the 3.2 kWh out: priced over them, as a server before priced the charge below)
+    assert_eq!(seen(&e, &slow).cost.map(|c| c.amount), Some(3.2));
+    slow.power_max_kw = Some(1.1);
+    k.put(&slow);
+    e.place_costs_soon();
+    e.idle().await;
+    let v = seen(&e, &slow);
+    assert_eq!((v.energy_added_kwh, v.energy_grid_kwh), (Some(0.0), Some(0.32)), "{v:#?}");
+    assert_eq!((v.energy_grid_source, eff(&v)), (Some("estimated"), (Some(0.0), Some("estimated"))));
+    assert_eq!(v.cost.map(|c| c.amount), Some(0.32), "its place's price is over its own energy");
+    assert_eq!(charge(&e, k.car, slow.id).unwrap().energy_grid_kept_kwh, Some(0.32));
+    let typed = costs::set_manual(&e, k.car, slow.id, Mode::PerKwh, 0.50, "EUR", true).unwrap();
+    assert_eq!((typed.amount, typed.energy_basis.as_deref()), (0.16, Some("grid")));
+    // a total stays as typed
+    costs::set_manual(&e, k.car, slow.id, Mode::Total, 5.0, "EUR", true).unwrap();
+    assert_eq!(seen(&e, &slow).cost.map(|c| c.amount), Some(5.0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grid_energy_the_charge_can_have_taken_stays() {
+    let k = kit();
+    // 48 A for an hour, with its top power, and with the 0 kW TeslaFi can give throughout
+    let fast = k.charge(Source::Teslafi, 10, 60, 70.0, Some(10.8), Some(12.0));
+    let mut no_power = k.charge(Source::Teslafi, 11, 60, 70.0, Some(10.8), Some(12.0));
+    no_power.power_max_kw = Some(0.0);
+    // three phases at 16 A that nothing says: by one phase's volts and amps it would be a third
+    let mut three = k.charge(Source::Teslafi, 12, 60, 65.0, Some(9.8), Some(11.0));
+    (three.charger_phases_max, three.charger_voltage_max_v) = (None, Some(230.0));
+    three.power_max_kw = Some(3.0);
+    // no power, and amps that read far too low: the 10.8 kWh that went into the pack bear the 12 out
+    let mut low_amps = k.charge(Source::Teslafi, 15, 60, 70.0, Some(10.8), Some(12.0));
+    low_amps.power_max_kw = Some(0.0);
+    let imported = [(&fast, 240.0, 48.0), (&no_power, 240.0, 48.0), (&three, 230.0, 16.0), (&low_amps, 240.0, 16.0)];
+    for (ch, volts, amps) in imported {
+        k.put(ch);
+        k.curve_at(ch, volts, amps);
     }
-    // a whole charge keeps its own counter
-    let v = seen(&e, &whole);
-    assert_eq!((v.energy_added_kwh, v.energy_grid_kwh), (Some(9.1), Some(9.6)));
-    assert_eq!(eff(&v), (Some(94.8), Some("estimated")));
+    // logged here: 11 kW from the grid, most of it for heating, 1 kW into the pack
+    let mut heating = k.charge(Source::Live, 13, 60, 6.0, Some(1.0), Some(11.0));
+    heating.power_max_kw = Some(1.5);
+    k.put(&heating);
+    // the same with the pack's volts read as the line's: its grid energy is not known
+    let mut volts = k.charge(Source::Live, 14, 60, 6.0, Some(1.0), Some(11.0));
+    (volts.power_max_kw, volts.charger_voltage_max_v) = (Some(1.5), Some(350.0));
+    k.put(&volts);
+    let e = k.open();
+    for ch in [&fast, &no_power, &three, &low_amps, &heating] {
+        let v = seen(&e, ch);
+        assert_eq!((v.energy_grid_kwh, v.energy_grid_source), (ch.energy_used_kwh, Some("measured")), "{v:#?}");
+    }
+    let v = seen(&e, &volts);
+    assert_eq!((v.energy_added_kwh, v.energy_grid_kwh, v.energy_grid_source), (Some(1.0), None, None), "{v:#?}");
+    // (a rate typed over the grid's energy is over the pack's there)
+    let typed = costs::set_manual(&e, k.car, volts.id, Mode::PerKwh, 0.30, "EUR", true).unwrap();
+    assert_eq!((typed.amount, typed.energy_basis.as_deref()), (0.3, Some("pack")));
 }
 
 /// The charge's cost and the energy its breakdown says it is over.

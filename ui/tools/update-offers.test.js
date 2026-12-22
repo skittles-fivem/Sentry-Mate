@@ -97,6 +97,14 @@ test('the Software page lists the updates offered; the Overview and the Timeline
     await kinds.first().waitFor({ timeout: 20000 });
     assert.deepEqual(await kinds.evaluateAll((els) => els.map((e) => e.dataset.kind)), ['update_gone', 'update_offered', 'update_offered']);
     assert.match(await kinds.first().locator('a.tl-kind').getAttribute('href'), /#updates-offered$/);
+    // one that went between two moments has both and how long; one offered was seen at a moment: one time, no length
+    assert.match(plain(await kinds.first().locator('.tl-time').innerText()), /1:40 PM – 2:05 PM$/);
+    assert.match(plain(await kinds.first().locator('.tl-dur').innerText()), /25 min/);
+    for (const row of [kinds.nth(1), kinds.nth(2)]) {
+      assert.match(plain(await row.locator('.tl-time').innerText()), /\d+:\d\d [AP]M$/);
+      assert.doesNotMatch(plain(await row.locator('.tl-time').innerText()), /–/);
+      assert.equal(plain(await row.locator('.tl-dur').innerText()), '');
+    }
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

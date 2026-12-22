@@ -148,6 +148,33 @@ function keepTapReadout(target) {
   let touched = 0;
   target.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') touched = performance.now(); }, true);
   target.addEventListener('mouseleave', (e) => { if (performance.now() - touched < 1000) e.stopImmediatePropagation(); }, true);
+  slideToRead(target);
+}
+
+// A finger slid sideways reads the chart as a mouse moved over it does: each of its moves is given to uPlot as a
+// mousemove, and nothing is pressed, so no charge opens and no span is selected. (Up and down scrolls the page and two
+// fingers zoom it: app.css, .u-over's touch-action.) The value stays when the finger is lifted, as after a tap.
+const SLIDE_PX = 6;
+function slideToRead(target) {
+  let finger = null; // the one finger that is down: { id, x, y, on: it slides }
+  target.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'touch') finger = e.isPrimary && e.target.closest?.('.u-over') ? { id: e.pointerId, x: e.clientX, y: e.clientY, on: false } : null;
+  }, true);
+  target.addEventListener('pointermove', (e) => {
+    if (!finger || e.pointerId !== finger.id) return;
+    const over = target.querySelector('.u-over');
+    if (!over) return;
+    if (!finger.on) {
+      const dx = Math.abs(e.clientX - finger.x), dy = Math.abs(e.clientY - finger.y);
+      if (dx < SLIDE_PX || dx <= dy) return;
+      finger.on = true;
+      target.__smPlot?.u?.syncRect(); // (where the chart stands now: no mouse came in, which is when uPlot looks)
+    }
+    // past the chart's edge the value at the edge stays
+    const r = over.getBoundingClientRect(), within = (v, a, b) => Math.min(Math.max(v, a), b);
+    over.dispatchEvent(new MouseEvent('mousemove', { clientX: within(e.clientX, r.left, r.right - 1), clientY: within(e.clientY, r.top, r.bottom - 1) }));
+  }, { capture: true, passive: true });
+  for (const end of ['pointerup', 'pointercancel']) target.addEventListener(end, () => { finger = null; }, true);
 }
 
 /** Time ticks that read as whole minutes and hours (seconds). Those between days and months give a narrow chart (a phone)
@@ -277,7 +304,8 @@ export async function barChart(target, ctx, { t_ms, values, kind = null, color =
       scales: { x: { time: false, range: (_, a, b) => [a - 43200, b + 43200] }, y: { range: (_, a, b) => [0, Math.max(1, b * 1.12)] } },
       axes: [
         {
-          show: true, size: rpx(20), gap: rpx(2), stroke: c.axis, font: chartFont(), grid: { show: false }, ticks: { show: false },
+          // (with values up the side, their 0 stands at the corner: the dates keep clear of it)
+          show: true, size: rpx(scale ? 26 : 20), gap: rpx(scale ? 8 : 2), stroke: c.axis, font: chartFont(), grid: { show: false }, ticks: { show: false },
           splits: (u) => { const n = xs.length; const step = Math.max(1, Math.ceil(n / Math.max(4, u.width / rpx(110)))); return xs.filter((_, i) => (n - 1 - i) % step === 0); },
           values: (_, sp) => sp.map((v) => formatDate(v * 1000, tz, { weekday: false, year: false })),
         },

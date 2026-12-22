@@ -293,7 +293,8 @@ export function createClient(options = {}) {
     for (const fn of [...(listeners.get(type) || [])]) { try { fn(detail); } catch (e) { console.error(e); } }
   }
 
-  // Whether the server answers at all, for the frame's freshness note. Any HTTP answer counts.
+  // Whether the server answers at all, for the frame's freshness note and its no-connection line. Any HTTP answer
+  // counts; a kept answer of the service worker is none.
   const net = { ok: true, lastOkMs: null, lastFailMs: null };
   function markNet(ok) {
     const was = net.ok;
@@ -401,9 +402,12 @@ export function createClient(options = {}) {
       }
       // (a kept answer of the service worker tells the server's time too, a little less exactly: only for the first)
       // (an answer that waited for the modules came in when boot.js got it, not now)
-      if (!clock.known || res.headers?.get?.(STALE_HEADER) == null) clock.observeHeaders(res.headers, sent, (began && attempt === 0 && began.got) || localNow());
+      const kept = res.headers?.get?.(STALE_HEADER) != null;
+      if (!clock.known || !kept) clock.observeHeaders(res.headers, sent, (began && attempt === 0 && began.got) || localNow());
       observeBuild(res.headers?.get?.(BUILD_HEADER));
-      markNet(true);
+      // (a kept answer nobody asked for: the network failed under the worker; one asked for says nothing of it)
+      if (!kept) markNet(true);
+      else if (!staleOk) markNet(false);
       if (res.status === 429 && method === 'GET' && retry429 && attempt + 1 < (priority === 'low' ? BUSY_TRIES_AHEAD : BUSY_TRIES)) {
         const asked = parseRetryAfter(res.headers?.get?.('Retry-After'), clock.now());
         const wait = asked == null ? null : asked + Math.round(random() * BUSY_SPREAD_MS * 2 ** attempt);

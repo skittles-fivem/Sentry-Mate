@@ -11,6 +11,7 @@
 .daily-chart-side { display: inline-flex; flex: 1 1 round(20rem, var(--e)); min-width: 0; justify-content: flex-end; align-items: center; gap: round(0.875rem, var(--e)); }
 .daily-chart-side > span:first-child { flex: 1 1 0; min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .daily-chart-head b { color: var(--text); font-weight: 600; }
+.daily-chart-plot .u-over { cursor: pointer; } /* (a day opens its drives) */
 .daily-chart-plot { position: relative; height: round(6.5rem, var(--e)); margin-top: round(0.375rem, var(--e)); }
 
 .drives-table { margin-bottom: var(--gap); }
@@ -51,6 +52,7 @@
 .pick input { width: round(1rem, var(--e)); height: round(1rem, var(--e)); margin: 0; accent-color: var(--live); cursor: pointer; }
 .pick-bar { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); margin-left: auto; }
 .pick-bar[hidden] { display: none; }
+.pick-slot { display: contents; }
 .pick-text { font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); white-space: nowrap; }
 
 /* places left out of the patterns */
@@ -74,8 +76,9 @@
 /* a top speed links to its drive; at a large Interface size on a phone it may wrap rather than stick out */
 .pattern-grid .metric { min-width: 0; }
 .pattern-grid .metric-value .link { white-space: normal; overflow-wrap: anywhere; }
-.spark { display: flex; align-items: flex-end; gap: 1px; height: round(1.5rem, var(--e)); margin-top: round(0.25rem, var(--e)); }
-.spark i { flex: 1; min-width: 1px; height: max(1px, var(--h)); background: var(--live-line); border-radius: 1px 1px 0 0; }
+/* (a grid: the whole-pixel snap keeps its columns' total width, where it rounded each bar of a row up on its own) */
+.spark { display: grid; grid-template: 100% / repeat(var(--n), minmax(1px, 1fr)); align-items: end; column-gap: 1px; height: round(1.5rem, var(--e)); margin-top: round(0.25rem, var(--e)); }
+.spark i { height: max(1px, var(--h)); background: var(--live-line); border-radius: 1px 1px 0 0; }
 .pattern-lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(18rem, var(--e))), 1fr)); gap: round(1.5rem, var(--e)) round(2rem, var(--e)); margin-top: round(1.5rem, var(--e)); padding-top: round(1.25rem, var(--e)); border-top: 1px solid var(--line); }
 
 @container page (max-width: 85.375rem) {
@@ -103,6 +106,11 @@
 /* ------------------------------------------------------------ phone (<html data-phone>)
    The filter bar is one column of full-width controls: the place (and where), the text box,
    then "More filters" folding the rest (distance, speed, source, flags, basis, places left out, the hint). */
+/* (the day's figures and "tap again to open" have the whole width, under the title and the button, and take two lines at
+   most there: room for both always, so the chart stays put) */
+:root[data-phone] .daily-chart-head > span:first-child { flex: 1 1 0; min-width: 0; }
+:root[data-phone] .daily-chart-side { display: contents; }
+:root[data-phone] .daily-chart-side > span:first-child { order: 1; flex: 1 1 100%; text-align: left; white-space: normal; min-height: 2lh; }
 :root[data-phone] .drives-filters { display: grid; grid-template-columns: minmax(0, 1fr); gap: round(0.5rem, var(--e)); }
 :root[data-phone="short"] .drives-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :root[data-phone="short"] .drives-filters > :is(.filter-place, .drv-more) { grid-column: 1 / -1; }
@@ -140,9 +148,15 @@
 :root[data-phone] .drives-table .tbl td.col-route { grid-column: 1 / -1; }
 :root[data-phone] .drives-table .cell-text > * { white-space: normal; overflow: visible; }
 :root[data-phone] .drives-table .eff { grid-template-columns: minmax(0, 4.5rem) auto; }
-:root[data-phone] .drives-table .pick-bar { flex: 1 0 100%; flex-wrap: wrap; margin-left: 0; }
-:root[data-phone] .drives-table .pick-bar .pick-text { flex: 1 0 100%; }
-:root[data-phone] .drives-table .pick-bar .btn { flex: 1 1 auto; }
+/* the picks stay in view above the tabs, and the page has as much room more under it */
+:root[data-phone] { --pick-h: calc(var(--tap) + round(1rem, var(--e))); }
+:root[data-phone] .pick-bar--dock {
+  display: flex; position: fixed; z-index: 39; left: 0; right: 0; bottom: var(--dock-h); box-sizing: border-box; height: var(--pick-h); margin: 0;
+  padding: 0 max(round(1rem, var(--e)), var(--safe-r)) 0 max(round(1rem, var(--e)), var(--safe-l)); background: var(--bg-1); border-top: 1px solid var(--line-2);
+}
+:root[data-phone] .pick-bar--dock .pick-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:root[data-phone] .pick-bar--dock .btn { flex: none; }
+:root[data-phone] .drives-page.has-picks { padding-bottom: var(--pick-h); }
 :root[data-phone] .missing-table .tbl > tbody > tr > td:nth-child(3) { grid-column: 1 / -1; }
 
 /* the patterns: two columns of figures; the lists in one column */

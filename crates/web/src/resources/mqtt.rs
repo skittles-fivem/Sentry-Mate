@@ -1824,7 +1824,8 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                                     publish_events(&e, m, &mut dirty, &mut sent, &unnoted, app.now()).await;
                                 }
                             }
-                            // (the engine sends no `removed` yet: no car can be deleted)
+                            // (none comes from the engine today: a car is removed while the server is stopped, and what is
+                            // still on the broker of it is cleared by [`crate::removal::spawn_finish`])
                             Ok(engine::Event::Fleet { car, change: "removed", .. }) => {
                                 due.forget(car);
                                 m.forget_car(car);

@@ -42,7 +42,8 @@ import { windowList, dayJumpMs } from '../shared/vlist.js';
  *   onPage(page),                       after each API page (the first holds summary or totals)
  *   cover,                              item ids for the table panel
  *   note, noteCover, noteMore,          a line under the bar that explains the table (and its item ids);
- *                                       noteMore: the longer explanation, as the line's hover title
+ *                                       noteMore: the longer explanation, as the line's hover title (on a phone
+ *                                       folded under it, "More about this list")
  *   autoMore,                           an API list: the next page loads as the foot scrolls into view
  *                                       (IntersectionObserver); the button stays, for the keyboard
  *   moreLabel,                          the button's words (default "Show more")
@@ -112,6 +113,9 @@ export function dataTable(ctx, opts) {
   const footText = h('span');
   const foot = h('div', { class: 'tbl-foot', hidden: true }, footText, moreBtn);
   const noteEl = opts.note ? h('p', { class: 'note tbl-note', cover: opts.noteCover || null, title: opts.noteMore || null }, opts.note) : null;
+  // (a finger has no hover: on a phone the longer explanation is folded under the note)
+  const noteFold = opts.note && opts.noteMore && document.documentElement.dataset.phone
+    ? h('details', { class: 'tbl-more' }, h('summary', null, 'More about this list', icon('chev-d', 'ico--sm')), h('p', null, opts.noteMore)) : null;
   const scroller = h('div', { class: 'tbl-scroll' }, table);
   // box: the rows scroll in a box of about five rows; with autoMore its end marker asks for the next page
   const fit = opts.boxFit ?? !!opts.rows;
@@ -132,7 +136,7 @@ export function dataTable(ctx, opts) {
   }) : null;
   watchEdges(scroller, ctx, { below: false });
   const el = h('section', { class: ['panel', 'tbl-panel', opts.cls], 'aria-label': opts.label || opts.title || null },
-    bar, noteEl, scroller, foot);
+    bar, noteEl, noteFold, scroller, foot);
   if (opts.cover) cover(el, opts.cover);
 
   // autoMore (no box): the foot is the sentinel. New rows go under the ones on screen (appended, never

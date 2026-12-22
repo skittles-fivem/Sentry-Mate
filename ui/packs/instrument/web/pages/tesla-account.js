@@ -55,7 +55,7 @@ export const ACCOUNT_STATUS = {
   checking: ['Checking', 'plain', 'Just added: the server is asking Tesla for its cars.'],
   ok: ['Reading', 'live', 'Tesla takes its sign-in; its matched cars are read.'],
   paused: ['Paused', 'plain', 'Its cars are not read until you resume it. Nothing is asked of Tesla meanwhile.'],
-  sign_in_needed: ['Sign in again', 'warm', 'Tesla stopped taking its sign-in, so its cars are not read. Give it a new refresh token (Replace token), or remove it and sign in at Tesla again. Nothing is asked of Tesla meanwhile.'],
+  sign_in_needed: ['Sign in again', 'warm', 'Tesla stopped taking its sign-in, so its cars are not read. Sign in at Tesla again, or give it a new refresh token. Nothing is asked of Tesla meanwhile.'],
   error: ['Not read', 'warm', 'Tesla refuses it, or answers with errors. See the last error.'],
 };
 
@@ -369,7 +369,8 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
       h('p', { class: 'setting-note' }, 'A new account\'s cars are not read until you match each one to a car here, to a new car, or leave it out.'));
   }
 
-  async function signIn(btn, region, redirect) {
+  // again: the account whose sign-in Tesla stopped taking. It signs in once more under the name it has; its cars stay matched
+  async function signIn(btn, region, redirect, again = null) {
     const key = `${region}|${redirect}`;
     let s = openSignIns.get(key);
     if (s && s.expires_ms - ctx.api.now() < 120_000) { openSignIns.delete(key); s = null; }
@@ -394,16 +395,18 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
         h('li', null, h('b', null, 'Copy that whole address'), ' from the address bar and paste it below, with your own Sentry Mate password.')),
       h('p', { class: 'note ta-expiry' }, icon('clock', 'ico--sm'), ` This sign-in lasts ten minutes, until ${time(s.expires_ms, LOCAL)} on this computer's clock, and works once.`));
     const r = await askPassword(ctx, {
-      title: 'Sign in at Tesla', intro, submit: 'Add the account', extra: [label, pasted],
+      title: again ? `Sign in at Tesla again: ${again.label}` : 'Sign in at Tesla', intro, submit: again ? 'Sign in again' : 'Add the account', extra: again ? [pasted] : [label, pasted],
       run: async (cred, v) => {
         try {
-          const a = await ctx.api.post(`${BASE}/sign-in/${enc(s.sign_in)}`, withPw(cred, { pasted_url: v.pasted_url.trim(), label: v.label.trim() }));
+          const a = await ctx.api.post(`${BASE}/sign-in/${enc(s.sign_in)}`, withPw(cred, { pasted_url: v.pasted_url.trim(), label: again ? again.label : v.label.trim() }));
           openSignIns.delete(key);
           return a;
         } catch (e) { if (e?.code === 'no_such_sign_in') openSignIns.delete(key); throw words(e); }
       },
     });
-    if (await after(r, `${r?.label} added. Match its cars below to start reading them.`) && r.id) onAdded?.(r.id);
+    if (again && r?.id === again.id) { await after(r, `${again.label} is signed in again.`); return; }
+    // (signed in as somebody else: Tesla lists other cars, so it came in as an account of its own)
+    if (await after(r, `${r?.label} added${again ? ' as another account: its cars are not the ones of the account that needed a sign-in' : ''}. Match its cars below to start reading them.`) && r.id) onAdded?.(r.id);
   }
 
   async function addByToken(region) {
@@ -443,7 +446,7 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
     c.tokenBtn.classList.remove('btn--ghost');
     replace(parts.settings, every ? [
       // Remove at the end of the row of actions, where it is seen at once (its confirm says the history stays)
-      h('div', { class: 'row cd-actions' }, c.tokenBtn, c.pauseBtn, c.removeBtn),
+      h('div', { class: 'row cd-actions' }, c.signInBtn, c.tokenBtn, c.pauseBtn, c.removeBtn),
       renameForm(a),
       h('div', { class: 'panel panel-pad' }, locBlock(a, c)),
     ] : lock);
@@ -491,8 +494,15 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
       const a = accounts.find((x) => x.id === scope);
       if (a) controls(a)[which].click();
     } }, icon(ic, 'ico--sm'), label);
+    // (the row may tell it before the accounts are read again; its word for it is token_refused)
+    if (accounts.find((x) => x.id === scope).status === 'sign_in_needed' || ['sign_in_needed', 'token_refused'].includes(row?.status_reason)) {
+      return h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: (e) => {
+        const a = accounts.find((x) => x.id === scope);
+        if (a) signIn(e.currentTarget, a.region, a.redirect || 'app', a);
+      } }, icon('ext', 'ico--sm'), 'Sign in at Tesla again');
+    }
     switch (row?.status_reason) {
-      case 'sign_in_needed': case 'tesla_refused': case 'token_refused': return press('Replace token', 'lock', 'tokenBtn', true);
+      case 'tesla_refused': return press('Replace token', 'lock', 'tokenBtn', true);
       case 'paused': return press('Resume', 'live', 'pauseBtn');
       default: return null;
     }
@@ -574,7 +584,9 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
     const pauseBtn = h('button', { class: 'btn btn--sm', type: 'button', onclick: patch(a.paused ? `Resume ${a.label}?` : `Pause ${a.label}?`,
       a.paused ? 'Its matched cars are read again from now on.' : 'Its cars are not read until you resume it. Nothing is asked of Tesla meanwhile; the history already stored stays.',
       a.paused ? 'Resume' : 'Pause', () => ({ paused: !a.paused }), [], a.paused ? `${a.label} resumed.` : `${a.label} paused.`) }, icon(a.paused ? 'live' : 'moon', 'ico--sm'), a.paused ? 'Resume' : 'Pause');
-    const tokenBtn = h('button', { class: ['btn btn--sm', a.status === 'sign_in_needed' ? 'btn--primary' : 'btn--ghost'], type: 'button', onclick: () => {
+    // (first in the row, and only while Tesla does not take its sign-in)
+    const signInBtn = a.status === 'sign_in_needed' ? h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: (e) => signIn(e.currentTarget, a.region, a.redirect || 'app', a) }, icon('ext', 'ico--sm'), 'Sign in at Tesla again') : null;
+    const tokenBtn = h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => {
       const f = field({ label: 'New refresh token', name: 'refresh_token', path: 'refresh_token', type: 'textarea', required: true, hint: 'Checked with Tesla before it replaces the old one.', attrs: { spellcheck: 'false', autocomplete: 'off', rows: '3' } });
       return patch(`New token for ${a.label}`, 'For an account Tesla stopped taking (sign in again), or a token you renewed elsewhere. The old token is deleted.', 'Check with Tesla and replace', (v) => ({ refresh_token: v.refresh_token.trim() }), [f], 'Token replaced and checked with Tesla.')();
     } }, icon('lock', 'ico--sm'), 'Replace token');
@@ -595,7 +607,7 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
     const locSeg = h('div', { class: 'seg', role: 'group', 'aria-label': `When ${a.label}'s car positions are asked for` },
       LOCATION.map(([v, l, why]) => h('button', { class: 'seg-btn', type: 'button', title: why, 'aria-pressed': String(a.location === v),
         onclick: () => (a.location === v ? null : patch(`Position: ${l.toLowerCase()}?`, why, 'Save', () => ({ location: v }), [], 'When the position is asked for: saved.')()) }, l)));
-    return { pauseBtn, tokenBtn, removeBtn, locSeg };
+    return { signInBtn, pauseBtn, tokenBtn, removeBtn, locSeg };
   }
 
   /* ---------- an account's cars: match each one, and what the server does for it now */

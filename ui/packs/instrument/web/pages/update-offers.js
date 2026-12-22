@@ -9,8 +9,8 @@ import { offerWords } from './update-offer-words.js';
 
 const FIRST = 8;
 
-/** The block: { el, ready, reload }. */
-export function updateOffers(ctx) {
+/** The block: { el, ready, reload }. notesLink(version): the link to its release notes, or null (software.js). */
+export function updateOffers(ctx, { notesLink = () => null } = {}) {
   const path = `cars/${encodeURIComponent(ctx.car.id)}/update-offers`;
   const slot = h('div', { class: 'sw-offers-body' });
   const el = panel({ title: 'Updates offered', icon: 'clock', cls: 'sw-offers', id: 'updates-offered' }, slot,
@@ -21,8 +21,8 @@ export function updateOffers(ctx) {
     const now = ctx.api.now();
     const shown = all ? items : items.slice(0, FIRST);
     replace(slot, items.length ? h('ul', { class: 'sw-offers-list' }, shown.map((o) => {
-      const w = offerWords(o, ctx.tz, now);
-      return h('li', { dataset: { state: o.state, offer: o.id } }, h('span', null, w.text), w.facts.length ? h('span', { class: 'sub' }, w.facts.join(' ')) : null);
+      const w = offerWords(o, ctx.tz, now), notes = o.state === 'waiting' ? notesLink(o.version) : null;
+      return h('li', { dataset: { state: o.state, offer: o.id } }, h('span', null, w.text, notes ? [' ', notes] : null), w.facts.length ? h('span', { class: 'sub' }, w.facts.join(' ')) : null);
     })) : h('p', { class: 'note' }, 'None yet. One shows here as soon as the Tesla API, TeslaFi or your local TeslaMate says that an update waits.'),
     items.length > shown.length ? h('button', { class: 'btn btn--ghost btn--sm', type: 'button', onclick: () => { all = true; paint(); } }, `Show all ${items.length}`) : null);
   }

@@ -1112,7 +1112,7 @@ a.tl-kind:hover { color: var(--live-ink); }
 .u-select { background: rgba(63, 224, 208, 0.13); border-left: 1px solid var(--live-line); border-right: 1px solid var(--live-line); }
 .u-cursor-x { border-right: 1px solid rgba(232, 238, 247, 0.45) !important; }
 .u-cursor-y { display: none; }
-.u-over { cursor: crosshair; }
+.u-over { cursor: crosshair; touch-action: pan-y pinch-zoom; } /* (a finger slid sideways reads the chart, core/chart.js; up and down scrolls the page) */
 
 /* ------------------------------------------------------------------ lists grouped by day */
 .day-head { display: flex; align-items: baseline; justify-content: space-between; gap: round(0.75rem, var(--e)); padding: round(1.125rem, var(--e)) round(1.375rem, var(--e)) round(0.5rem, var(--e)); }
@@ -1263,6 +1263,13 @@ a.tl-kind:hover { color: var(--live-ink); }
 .notice-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .notice-when { color: var(--text-3); white-space: nowrap; }
 .notice .btn { flex: none; }
+/* a phone: the notices that are not errors in one line, "3 notices · Show"; the whole line can be pressed */
+.notice-fold { position: relative; gap: round(0.375rem, var(--e)); min-height: var(--tap); padding-block: 0; }
+.notice-fold > .ico { margin-right: round(0.375rem, var(--e)); }
+.notice-fold-btn { padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 0.1875rem; cursor: pointer; }
+.notice-fold-btn::after { content: ""; position: absolute; inset: 0; }
+.notice-fold-btn:focus-visible { outline: none; }
+.notice-fold-btn:focus-visible::after { outline: round(0.125rem, var(--e)) solid var(--focus); outline-offset: round(-0.125rem, var(--e)); }
 
 /* flash notes after an action (core/flash.js): under the top bar, in the middle */
 .flash { position: fixed; z-index: 60; top: calc(var(--topbar-h) + round(0.75rem, var(--e))); left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: round(0.5rem, var(--e)); width: min(round(36rem, var(--e)), calc(100vw - round(2rem, var(--e)))); pointer-events: none; }
@@ -1378,6 +1385,8 @@ a.tl-kind:hover { color: var(--live-ink); }
 :root:not([data-phone]) .tbl td:is(.col-grow, .col-route, .col-place, .col-name) > .cell-text { max-width: none; contain: inline-size; min-width: var(--min, round(9rem, var(--e))); }
 :root:not([data-phone]) .tbl:has(td:is(.col-grow, .col-route, .col-place, .col-name)) td.is-num { white-space: nowrap; }
 .tbl a.main { color: var(--text); }
+/* the word for the charger beside a saved place's own name (core/fmt.js chargePlace) */
+.place-word { font-weight: 400; color: var(--text-2); }
 .tbl a.main:hover { color: var(--live-ink); }
 .tbl-sort { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); padding: round(0.25rem, var(--e)) round(0.375rem, var(--e)); margin: 0 round(-0.375rem, var(--e)); border: 0; border-radius: round(0.375rem, var(--e)); background: none; font: inherit; line-height: var(--LH); letter-spacing: inherit; text-transform: inherit; color: inherit; }
 /* over numbers the arrow's place (empty until the column is sorted) is at the left, so the word ends where they do */
@@ -1458,6 +1467,9 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 .form-error .ico { width: round(0.875rem, var(--e)); height: round(0.875rem, var(--e)); }
 .form-error[hidden] { display: none; }
 .form-row .input, .form-row .select { width: 100%; }
+.form-secret { display: flex; align-items: center; gap: round(0.5rem, var(--e)); } /* a password and its Show button */
+.form-secret > .input { flex: 1 1 auto; min-width: 0; }
+.form-secret > .btn { flex: none; }
 .input[aria-invalid="true"], .select[aria-invalid="true"] { border-color: var(--danger); }
 .form-actions { display: flex; align-items: center; gap: round(0.625rem, var(--e)); flex-wrap: wrap; }
 .form-message { padding: round(0.625rem, var(--e)) round(0.875rem, var(--e)); border-radius: round(0.625rem, var(--e)); border: 1px solid rgba(255, 122, 133, 0.4); background: var(--danger-soft); color: var(--text); font-size: max(0.8125rem, var(--fs-floor)); }
@@ -1916,7 +1928,8 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 :root[data-phone] .footer { padding-left: var(--gutter); padding-right: var(--gutter); }
 :root[data-phone] .notice { padding-left: var(--gutter); padding-right: var(--gutter); }
 :root[data-phone] .notices { padding-top: var(--safe-t); }
-:root[data-phone] .notices:not([hidden]) + .topbar { padding-top: 0; height: var(--topbar-h); }
+:root[data-phone] .notices:not([hidden]) ~ :is(.notices, .topbar) { padding-top: 0; } /* (the no-connection line stands over them) */
+:root[data-phone] .notices:not([hidden]) ~ .topbar { height: var(--topbar-h); }
 /* small links and buttons under a finger: a larger area takes the press and nothing on the page moves. It ends before
    the next thing that can be pressed (pages add their own under the same query) */
 @media (pointer: coarse) {
@@ -1988,6 +2001,18 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 /* (a link in a panel's head reaches past the title's line, or the title stood lower than in the panel beside it) */
 :root[data-phone] .panel-head .panel-link { margin-block: round(-0.75rem, var(--e)); }
 :root[data-phone] .chart-label .key { margin-left: 0; }
+/* the value under the finger has a line of its own under the name and the keys, whole, over as many lines as it takes; the
+   line is there before a value comes (three where the values are long), so the chart stays where it is */
+:root[data-phone] .chart-label:has(> .val) { flex-wrap: wrap; row-gap: round(0.25rem, var(--e)); }
+:root[data-phone] .chart-label .val { flex: 1 1 100%; margin-left: 0; text-align: left; white-space: normal; min-height: 1lh; }
+:root[data-phone] .pr-label .val { min-height: 3lh; }
+/* a table's longer explanation, folded under its note (core/table.js): on a computer it is the note's hover title */
+:root[data-phone] .tbl-note:has(+ .tbl-more) { padding-bottom: 0; } /* (the fold is as tall as a finger: room enough) */
+.tbl-more { padding: 0 round(1rem, var(--e)); font-size: max(0.875rem, var(--fs-floor)); color: var(--text-3); }
+.tbl-more > summary { display: flex; align-items: center; gap: round(0.375rem, var(--e)); width: fit-content; min-height: var(--tap); list-style: none; cursor: pointer; color: var(--text-2); }
+.tbl-more > summary::-webkit-details-marker { display: none; }
+.tbl-more[open] > summary > .ico { transform: rotate(180deg); }
+.tbl-more > p { padding-bottom: round(0.5rem, var(--e)); overflow-wrap: anywhere; }
 :root[data-phone] .maplibregl-ctrl-group button { width: var(--tap) !important; height: var(--tap) !important; }
 :root[data-phone] .skip:not(:focus) { visibility: hidden; }
 
@@ -2074,7 +2099,7 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 @media print {
   :root { color-scheme: light; }
   html, body, .app { background: #fff !important; color: #000; }
-  #sidebar, #topbar, #dock, #notices, #flash, .skip, .tbl-foot, .tbl-csv { display: none !important; }
+  #sidebar, #topbar, #dock, #notices, #connection, #flash, .skip, .tbl-foot, .tbl-csv { display: none !important; }
   .app { display: block; }
   .app > .main { display: block; padding: 0 !important; }
   #view { overflow: visible; max-width: none; min-height: 0; }

@@ -48,6 +48,8 @@
   {"code":"car-picture-changed","group":"cars","item":"car"},
   {"code":"car-picture-removed","group":"cars","item":"car"},
   {"code":"car-rebuild","group":"cars","item":"car"},
+  {"code":"car-remove-started","group":"cars","item":"car"},
+  {"code":"car-removed","group":"cars","item":"car"},
   {"code":"car-sched-edit-conflict","group":"car-control","item":"car"},
   {"code":"car-sched-mirror-updated","group":"car-control","item":"car"},
   {"code":"car-sched-sharing-changed","group":"car-control","item":"car"},

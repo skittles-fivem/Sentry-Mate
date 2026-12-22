@@ -490,16 +490,14 @@ fn drop_note(db_dir: &Path) -> std::io::Result<()> {
     disk::sync_dir(db_dir)
 }
 
-/// The car was removed: no switch of it is owed any more.
-pub(crate) fn forget_switch(ctx: &Ctx, db_dir: &Path, car: CarId) {
-    if let Ok(Some(n)) = read_note(ctx, db_dir)
-        && n.car == car
-    {
-        if let Err(e) = drop_note(db_dir) {
-            tracing::warn!("the note of the removed car {car}'s switch stays: {e}");
-        }
+/// The car is being removed: no switch of it is owed any more. An error: the note may still be there, and the next open
+/// would put a folder of the car back.
+pub(crate) fn forget_switch(ctx: &Ctx, db_dir: &Path, car: CarId) -> Result<()> {
+    if read_note(ctx, db_dir)?.is_some_and(|n| n.car == car) {
+        drop_note(db_dir)?;
         ctx.set_away(None);
     }
+    Ok(())
 }
 
 /// A switch from before its note until its new folder is in place, the car's lock held: dropped before that (an error,

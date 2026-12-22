@@ -204,7 +204,9 @@ test('charges: Back-to-back charging shows each run in its car\'s time zone (Map
   try {
     const runs = (await json(page, still, '/charging-stats?cars=all&preset=all')).runs.filter((r) => r.car === 'c2');
     assert.ok(runs.length > 0, 'Maple has runs of back-to-back charges');
-    const want = (ms) => `${new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'America/Chicago' }).format(ms)}, ${new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'America/Chicago' }).format(ms)}`.replace(/\s/g, ' ');
+    // (a run of another year shows its year; the dev server's own time is in 2026)
+    const inYear = (ms) => new Intl.DateTimeFormat('en-US', { year: 'numeric', timeZone: 'America/Chicago' }).format(ms);
+    const want = (ms) => `${new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', ...(inYear(ms) === '2026' ? null : { year: 'numeric' }), timeZone: 'America/Chicago' }).format(ms)}, ${new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'America/Chicago' }).format(ms)}`.replace(/\s/g, ' ');
     const rows = await page.evaluate(() => [...document.querySelectorAll('.runs-table tbody tr')].map((r) => r.innerText.replace(/\s+/g, ' ')));
     const missing = runs.map((r) => want(r.start_ms)).filter((w) => !rows.some((t) => t.startsWith('Maple') && t.replace(/\s/g, ' ').includes(w)));
     assert.deepEqual(missing.slice(0, 3), [], 'run starts not shown in Maple\'s own time');

@@ -5,6 +5,7 @@
 //!
 //! No file: the input was never added (or was removed), and nothing connects anywhere.
 
+use model::CarId;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +24,18 @@ pub enum StoreError {
     Vault(#[from] vault::Error),
     #[error("the settings file is damaged")]
     Damaged,
+}
+
+impl StoreError {
+    /// Whether the disk had no room for it.
+    pub fn is_full(&self) -> bool {
+        matches!(self, StoreError::Vault(vault::Error::Io(e)) if vault::disk::is_full(e))
+    }
+
+    /// Whether a file is there that can't be read, now or later (not a passing error of the disk).
+    pub fn is_damage(&self) -> bool {
+        matches!(self, StoreError::Damaged | StoreError::Vault(vault::Error::Damaged | vault::Error::NotSealed))
+    }
 }
 
 /// The TeslaMate MQTT broker (read only).
@@ -302,6 +315,41 @@ impl Store {
         apply(&mut dp, db_password);
         let cursor = old.map(|f| f.cursor).unwrap_or_default();
         self.write(File { config, mqtt_password: mp, db_password: dp, cursor })
+    }
+
+    /// Leaves out ("not a car here") every TeslaMate car matched to the removed `car`, or waiting for its match to it
+    /// (the car was made for one of `asks`), so nothing of it is stored anywhere and no new car is made for it, and
+    /// drops its catch-up marks. Whether anything was written.
+    pub fn forget_car(&self, car: CarId, asks: &[String]) -> Result<bool, StoreError> {
+        let _g = self.inner.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut f = match self.read() {
+            Ok(f) => f,
+            Err(StoreError::NotFound) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let mut ids: Vec<i64> = Vec::new();
+        let mut changed = false;
+        let added_ms = f.config.added_ms;
+        for c in &mut f.config.cars {
+            let its = match c.matched {
+                Some(Match::Car { car: x }) => x == car,
+                Some(Match::New) => asks.contains(&crate::new_car_ask(added_ms, &c.teslamate_car)),
+                _ => false,
+            };
+            if its {
+                c.matched = Some(Match::LeaveOut);
+                ids.extend(c.teslamate_car.parse::<i64>().ok());
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        f.cursor.cars.retain(|id, _| !ids.contains(id));
+        f.cursor.ids.retain(|id, _| !ids.contains(id));
+        f.config.version += 1;
+        self.write(f)?;
+        Ok(true)
     }
 
     /// Changes the settings in place (not the passwords). `version`: the version the caller read (`None`: whatever

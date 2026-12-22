@@ -523,6 +523,13 @@ fn new_recovery(salt: &[u8]) -> Result<(RecoveryCodes, Vec<String>)> {
     Ok((shown, kept))
 }
 
+/// Takes a car that is being removed out of every account's list of cars, in the accounts folder `dir`. Only while no
+/// [`Accounts`] is open on it (the server is starting). An account left with no car sees none: it never becomes one
+/// that sees every car. How many accounts had the car; none when it is done again.
+pub fn forget_car(dir: &Path, vault: &Arc<Vault>, car: CarId) -> Result<usize> {
+    store::forget_car(dir, vault, car)
+}
+
 /// What [`restore_without_secrets`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoredAccounts {

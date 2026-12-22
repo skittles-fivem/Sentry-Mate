@@ -7,7 +7,8 @@
 //!
 //! - **Energy added** ([`mended`]): where the row's own is missing or cannot be, the rated range the charge gained
 //!   times the energy a km of range takes in this car, learnt from its measured charges ([`per_km`]).
-//! - **Grid energy** ([`finish`]): an imported AC charge's volts times amps, where its own is missing or too low.
+//! - **Grid energy** ([`finish`]): an imported AC charge's volts times amps, where its own is missing or too low. Where
+//!   its own is far more than its power and its time allow ([`grid_mended`]), its volts times amps too.
 //! - **Neither** ([`finish`]): the car's typical efficiency ([`typical`]), said to be that and never counted.
 
 use super::charges::{self, ChargeView, CurveStamps};
@@ -39,6 +40,17 @@ const LEARN_FROM: usize = 3;
 const GAP_MS: u64 = 3 * 60_000;
 /// Over this (V) it is the pack's voltage, on a fast charger.
 const AC_VOLTS_MOST: f64 = 300.0;
+/// A grid energy of less than this (kWh) is never judged too much.
+const GRID_JUDGED_KWH: f64 = 0.5;
+/// The average power of a grid energy may be this many times the charge's top power, and [`POWER_SLACK_KW`] more (the
+/// top power is a reading now and then, in whole kW from an import).
+const OVER_POWER: f64 = 1.5;
+const POWER_SLACK_KW: f64 = 1.0;
+/// An imported grid energy over this many times its volts times amps, and [`LINE_SLACK_KWH`] more, is not the charge's.
+const OVER_LINE: f64 = 1.5;
+const LINE_SLACK_KWH: f64 = 0.1;
+/// Under this (V) the charge is on one phase, whether or not anything says its phases.
+const ONE_PHASE_VOLTS: f64 = 150.0;
 
 const WORKED_NOTE: &str = "Worked out from the range the charge added: what was recorded for this charge is not the \
                            energy that went into the battery.";
@@ -95,11 +107,65 @@ fn per_km(e: &Engine, car: CarId) -> QResult<Option<f64>> {
     Ok(*own)
 }
 
-/// `ch` with its energy added worked out from the range it gained where the row's own is missing or not the charge's,
-/// and whether it was. A charge the car's CAN data measured keeps its own.
-pub(crate) fn mended<'a>(e: &Engine, car: CarId, ch: &'a Charge) -> QResult<(Cow<'a, Charge>, bool)> {
-    let as_is = (Cow::Borrowed(ch), false);
-    let Some(km) = range_gain(ch) else { return Ok(as_is) };
+/// Which of a charge's energies [`mended`] worked out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Worked {
+    /// From the range it gained.
+    pub added: bool,
+    /// From its volts and amps.
+    pub grid: bool,
+}
+
+/// `ch` with its energies put right where the row's own are not the charge's: the grid's first ([`grid_mended`]), as
+/// the energy added is judged by it ([`added_mended`]). And which of them were worked out.
+pub(crate) fn mended<'a>(e: &Engine, car: CarId, ch: &'a Charge) -> QResult<(Cow<'a, Charge>, Worked)> {
+    let mut out = Cow::Borrowed(ch);
+    let mut worked = Worked::default();
+    if let Some(c) = grid_mended(e, car, ch)? {
+        worked.grid = c.energy_used_kwh.is_some();
+        out = Cow::Owned(c);
+    }
+    if let Some(c) = added_mended(e, car, &out)? {
+        worked.added = true;
+        out = Cow::Owned(c);
+    }
+    Ok((out, worked))
+}
+
+/// The phases a charge says it was on.
+fn phases_of(ch: &Charge) -> Option<f64> {
+    ch.charger_phases_max.and_then(|p| model::api_phases(f64::from(p)))
+}
+
+/// `ch` with another grid energy, where the row's own would take far more power than the charge ever had: an imported
+/// charge's volts times amps, and none for a logged one whose volts were the pack's. `None`: the row's own stays.
+fn grid_mended(e: &Engine, car: CarId, ch: &Charge) -> QResult<Option<Charge>> {
+    let Some(grid) = ch.energy_used_kwh.filter(|g| *g > GRID_JUDGED_KWH) else { return Ok(None) };
+    let Some(top) = ch.power_max_kw.filter(|p| p.is_finite() && *p >= 0.0) else { return Ok(None) };
+    let hours = ch.end_ms.saturating_sub(ch.start_ms) as f64 / 3_600_000.0;
+    if hours <= 0.0 || grid / hours <= top * OVER_POWER + POWER_SLACK_KW || !charges::is_ac(ch) {
+        return Ok(None);
+    }
+    if !ch.source.is_imported() {
+        let of_pack = ch.charger_voltage_max_v.is_some_and(|v| v > AC_VOLTS_MOST);
+        return Ok(of_pack.then(|| Charge { energy_used_kwh: None, energy_spans: None, ..ch.clone() }));
+    }
+    // (three phases taken for one would leave a third of the energy)
+    let one_phase = ch.charger_voltage_max_v.is_some_and(|v| v > 0.0 && v < ONE_PHASE_VOLTS);
+    if phases_of(ch).is_none() && !one_phase {
+        return Ok(None);
+    }
+    // (an energy added that is over the line's too, and fits the grid's, bears the grid's out: the amps read low)
+    let added = charges::energy_added_of(ch).0.filter(|a| *a <= grid);
+    let most = |k: &f64| *k * OVER_LINE + LINE_SLACK_KWH;
+    let line = line_of(e, car, ch)?.filter(|k| grid > most(k) && added.is_none_or(|a| a <= most(k)));
+    Ok(line.map(|k| Charge { energy_used_kwh: r(Some(k), 3), ..ch.clone() }))
+}
+
+/// `ch` with its energy added worked out from the range it gained where the row's own is missing or not the charge's;
+/// `None` where it is the charge's. A charge the car's CAN data measured keeps its own.
+fn added_mended(e: &Engine, car: CarId, ch: &Charge) -> QResult<Option<Charge>> {
+    let Some(km) = range_gain(ch) else { return Ok(None) };
     let ms = ch.end_ms.saturating_sub(ch.start_ms);
     let most_of = |part: u64| part.saturating_mul(10) >= ms.saturating_mul(9);
     let (own, can) = (charges::energy_added_of(ch).0, has_can(ch));
@@ -113,19 +179,19 @@ pub(crate) fn mended<'a>(e: &Engine, car: CarId, ch: &'a Charge) -> QResult<(Cow
         && own.is_some_and(|a| !can || grid.is_some_and(|g| a / g > AC_EFF_MOST));
     let part = ch.energy_spans.is_some_and(|s| !most_of(s.added_ms) && most_of(s.grid_ms));
     if own.is_some() && !(doubted || none || wall || part) {
-        return Ok(as_is);
+        return Ok(None);
     }
-    let Some(k) = per_km(e, car)? else { return Ok(as_is) };
+    let Some(k) = per_km(e, car)? else { return Ok(None) };
     let worked = (km * k).max(0.0);
     if own.is_some_and(|a| a <= worked * OVER + SLACK_KWH) && !(none || wall || part) {
-        return Ok(as_is);
+        return Ok(None);
     }
     let mut ch = ch.clone();
     ch.energy_added_kwh = Some((worked * 1000.0).round() / 1000.0);
     if ch.energy_spans.is_some_and(|s| most_of(s.grid_ms)) {
         ch.energy_spans = None;
     }
-    Ok((Cow::Owned(ch), true))
+    Ok(Some(ch))
 }
 
 /// The car's usual charging efficiency (0 to 1), the middle of the charges both energies of which were measured.
@@ -201,7 +267,7 @@ fn line_of(e: &Engine, car: CarId, ch: &Charge) -> QResult<Option<f64>> {
     } else {
         // (points that can't be read give none, never an error for the whole list; tried again next time)
         let Ok(points) = costs::curve_of(e, car, ch) else { return Ok(None) };
-        let phases = ch.charger_phases_max.and_then(|p| model::api_phases(f64::from(p))).unwrap_or(1.0);
+        let phases = phases_of(ch).unwrap_or(1.0);
         let k = line_kwh(&points, ch.end_ms.saturating_sub(ch.start_ms), phases);
         super::dayparts::write_kept(e, &kv_key, stamp, &KeptLine(k));
         k
@@ -218,6 +284,14 @@ pub(crate) fn say_worked(v: &mut ChargeView) {
     }
 }
 
+/// Says a charge's grid energy was worked out from its volts and amps ([`grid_mended`]), and its efficiency with it.
+pub(crate) fn say_grid_worked(v: &mut ChargeView) {
+    v.energy_grid_source = Some("estimated");
+    if v.efficiency_basis == Some("car") {
+        v.efficiency_basis = Some("estimated");
+    }
+}
+
 /// Gives a finished charge still without an efficiency the best there is: over its volts times amps (`estimated`),
 /// 0 % where it only ran the car (heating), else the car's typical one (`typical`: no losses, in no total). One too
 /// short for any says so (`too_short`).
@@ -226,7 +300,7 @@ pub(crate) fn finish(e: &Engine, car: CarId, ch: &Charge, v: &mut ChargeView) ->
         return Ok(());
     }
     let dc = v.kind == Some("dc");
-    let mut worked = v.energy_note.is_some();
+    let mut worked = v.energy_note.is_some() || v.energy_grid_source == Some("estimated");
     if !dc && ch.source.is_imported() && matches!(v.energy_grid_source, None | Some("measured")) {
         let has = v.energy_grid_kwh.unwrap_or(0.0);
         let line = line_of(e, car, ch)?.filter(|k| *k >= TOO_LITTLE_KWH && *k > has);

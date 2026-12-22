@@ -252,7 +252,7 @@ pub fn rights_changed(app: &AppState) {
 
 /// Right before a car's pairing goes, and its login with it: its Pi is told to end everything (it can't be told after),
 /// and it is sent nothing more until [`rights_changed`]. From blocking work.
-pub(super) fn leaving(app: &AppState, car: CarId) {
+pub(crate) fn leaving(app: &AppState, car: CarId) {
     app.control.with(app, |st| {
         let told = st.system(app, car, "cancel", Map::from_iter([("all".into(), json!(true))]), "sys", None);
         let told = told.unwrap_or_else(|e| {

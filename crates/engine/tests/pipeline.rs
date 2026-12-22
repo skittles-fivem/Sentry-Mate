@@ -3379,3 +3379,57 @@ fn a_preferred_key_an_older_server_stored_is_followed_once_where_the_history_doe
         }
     });
 }
+
+/// A car removed at a start does not come back at the next one, and none of its data goes to the only car left: its
+/// logs are gone, its key waits no more, and a key no car had goes on waiting for an admin.
+#[test]
+fn a_removed_car_does_not_come_back_and_the_only_car_left_gets_none_of_it() {
+    let rt = rt();
+    let (dir, v) = rt.block_on(async {
+        let k = kit();
+        send(&k, 0).await;
+        k.engine.idle().await;
+        let c = k.db.car(the_car(&k)).unwrap().unwrap();
+        let other = model::Car { id: 0, name: "Other".into(), vehicle_keys: Vec::new(), vin: None, created_ms: 1, ..c };
+        k.db.create_car(other).unwrap();
+        for i in 0..2 {
+            send_of(&k, KEY3, i, LON).await;
+        }
+        k.engine.idle().await;
+        assert_eq!(k.db.car_for_key(KEY3).unwrap(), None);
+        assert!(k.engine.stop_writers(std::time::Duration::from_secs(30)));
+        let Kit { _dir, vault, .. } = k;
+        (_dir, vault)
+    });
+    let data = dir.path().join("data");
+    let note = engine::removal::Note { car: 1, name: "Model Y".into(), ..Default::default() };
+    engine::removal::write(&data, &v, &note).unwrap();
+    let others = engine::removal::Others {
+        exports: &|_| Ok(()),
+        settings: &|_, _| Ok(()),
+        files: &|_, _, _| Ok(()),
+        after: &|_| Ok(()),
+    };
+    let ended = engine::removal::run(&data, &v, rt.handle(), &others).unwrap();
+    assert_eq!((ended.len(), ended[0].error.clone()), (1, None));
+    rt.block_on(async {
+        for _ in 0..2 {
+            let store = Store::with_limits(data.join("can"), v.clone(), 0, 200_000, |_| u64::MAX);
+            let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+            let e = Engine::new(db.clone(), store, Options { workers: 2, ..Options::default() });
+            e.start().unwrap();
+            e.idle().await;
+            let cars = db.fleet(&db::FleetQuery { search: None, limit: 10, after: None }).unwrap().cars;
+            let cars: Vec<_> = cars.into_iter().map(|c| (c.car.id, c.car.name, c.car.vehicle_keys)).collect();
+            assert_eq!(cars, [(2, "Other".to_string(), Vec::<String>::new())]);
+            let drives = query::drives::drives(&e, 2, &Default::default(), &Paging::default()).unwrap().body.items;
+            assert!(drives.is_empty());
+            assert!(query::timeline::states(&e, 2, &Period::all(), &Paging::first(5)).unwrap().body.items.is_empty());
+            let waiting = e.waiting_keys().unwrap();
+            assert_eq!(waiting.keys().collect::<Vec<_>>(), [KEY3], "its own key is gone, the other waits");
+            assert!(waiting[KEY3].held);
+            assert!(e.stop_writers(std::time::Duration::from_secs(30)));
+        }
+    });
+    assert!(!data.join("can").join(KEY).exists());
+}

@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use vault::Vault;
 
-const LABEL: &str = "web/prefs";
+pub(crate) const LABEL: &str = "web/prefs";
 pub const MAX_CAR_ORDER: usize = 10_000;
 pub const MAX_PINNED: usize = 50;
 pub const THEMES: &[&str] = &["light", "dark", "device"];

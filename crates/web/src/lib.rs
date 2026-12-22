@@ -67,6 +67,7 @@ pub mod policy;
 pub mod prefs;
 pub mod query;
 pub mod recovery;
+pub mod removal;
 pub mod resources;
 pub mod restore;
 pub mod server;
@@ -609,6 +610,7 @@ pub fn router_with(app: AppState, extra: Router<AppState>) -> Router {
         .merge(packs::routes())
         .merge(moving::routes())
         .merge(recovery::routes())
+        .merge(removal::routes())
         .merge(control::routes())
         .merge(resources::routes())
         // (an integration's settings changed: the engine reads again which API inputs each car has set up)

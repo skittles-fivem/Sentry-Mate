@@ -15,7 +15,7 @@
 // Live: a drive or charge of a car shown that starts or ends ("rows" events) builds the page again.
 
 import * as state from '../shared/state.js';
-import { h, replace, cssVar, steady, cover } from '../shared/dom.js';
+import { h, replace, cssVar, steady, cover, dropHold } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { format, convert, shapeValues, toMetric, unitLabel, getUnits } from '../shared/units.js';
 import { formatDateTime, formatDate, shapeTimes, getAccountZone, zoneOwner } from '../shared/time.js';
@@ -105,7 +105,7 @@ export async function mount(ctx) {
   const factorSide = h('span', { class: 'panel-side' });
   const factorPanel = panel({ title: 'Energy factor', icon: 'gauge', cls: 'ef-factor', side: factorSide }, factorSlot);
   const byTempSlot = h('div', { class: 'ef-bytemp-slot' });
-  const groupSlot = h('div', { class: 'ef-group-slot' });
+  const groupSlot = h('div', { class: 'ef-group-slot', id: 'ef-group' });
   const compareSlot = h('div', { class: 'ef-compare-slot' });
 
   const tSumSlot = h('div', { class: 'tp-sum-body' });
@@ -282,7 +282,7 @@ export async function mount(ctx) {
         { key: 'temp', label: 'Outside', sort: true, value: (g) => g.temp_c, cover: 'ef.temp.col.temperature', title: 'The drive’s average outside temperature falls in this group',
           render: (g) => h('span', { class: 'nowrap' }, groupLabel(g)), csv: false },
         { key: 'drives', label: 'Drives', num: true, sort: true, value: (g) => g.drives, title: 'Open the drives in this group',
-          render: (g) => h('button', { class: ['btn', 'btn--sm', 'btn--ghost', opt.group === g.temp_c && 'is-on'], type: 'button', 'aria-pressed': String(opt.group === g.temp_c), onclick: () => openGroup(g, d) }, n0(g.drives), icon('chev-r', 'ico--sm')) },
+          render: (g) => h('button', { class: ['btn', 'btn--sm', 'btn--ghost', opt.group === g.temp_c && 'is-on'], type: 'button', 'aria-pressed': String(opt.group === g.temp_c), dataset: { group: g.temp_c }, onclick: () => openGroup(g, d) }, n0(g.drives), icon('chev-r', 'ico--sm')) },
         { key: 'wh', label: 'Consumption', num: true, sort: true, value: (g) => g.wh_per_km, cover: 'ef.temp.col.consumption', title: 'Pack energy over distance, driving only',
           render: (g) => h('span', { class: 'ef-whcell' }, h('span', { class: 'bar', 'aria-hidden': 'true', vars: { '--w': `${((g.wh_per_km || 0) / maxWh) * 100}%` } }, h('i')), format(g.wh_per_km, 'efficiency')) },
         { key: 'eff', label: `Of ${word} range`, num: true, sort: true, value: (g) => rangeEff(g, d.factor), cover: 'ef.temp.col.efficiency', title: `Distance driven as a share of the ${word} range used. 100% matches the car’s estimate.`,
@@ -307,12 +307,25 @@ export async function mount(ctx) {
       nt.drives ? h('p', { class: 'note ef-nt' }, icon('info', 'ico--sm'), ` ${n0(nt.drives)} ${nt.drives === 1 ? 'drive' : 'drives'} (${format(nt.distance_km, 'distance')}) had no outside temperature and are counted in the figures above but in no group.`) : null);
   }
 
-  function openGroup(g, d) {
+  // a group's drives, opened or closed by a press (never on a load): the page goes to the list, under the table and often
+  // out of sight, and Close (closed) goes back to the group
+  function openGroup(g, d, { closed = false } = {}) {
     opt.group = opt.group === g.temp_c ? null : g.temp_c;
     ctx.setQuery({ group: opt.group == null ? null : String(opt.group) });
     paintByTemp(d);
-    if (opt.group == null) { replace(groupSlot); return; }
-    paintGroup(d);
+    // (the table was drawn again: the group's button in it is another one)
+    const btn = byTempSlot.querySelector(`[data-group="${g.temp_c}"]`);
+    if (opt.group == null) {
+      groupSlot.style.minHeight = '';
+      replace(groupSlot);
+      if (closed) { dropHold(); btn?.scrollIntoView({ block: 'center' }); btn?.focus({ preventScroll: true }); }
+      return;
+    }
+    // (room for the list while it loads: the page could not go so far down yet)
+    groupSlot.style.minHeight = '100dvh';
+    paintGroup(d).finally(() => { groupSlot.style.minHeight = ''; });
+    dropHold(); // (the page goes on purpose: what is drawn again here must not put it back)
+    groupSlot.scrollIntoView({ block: 'start' });
   }
 
   async function paintGroup(d) {
@@ -329,7 +342,7 @@ export async function mount(ctx) {
       if (my !== groupGen || !ctx.alive() || opt.group !== g.temp_c) return;
       const rows = drivesCache.items.filter((x) => inGroup(x, g));
       const off = rows.length !== g.drives;
-      const close = h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => openGroup(g, d), title: 'Close this list' }, icon('x', 'ico--sm'), 'Close');
+      const close = h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => openGroup(g, d, { closed: true }), title: 'Close this list' }, icon('x', 'ico--sm'), 'Close');
       const t = dataTable(ctx, {
         title: `Drives at ${groupLabel(g)}`, icon: 'route', cls: 'ef-group', rows, side: close,
         sort: { key: 'start', dir: 'desc' },

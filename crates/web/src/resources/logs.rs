@@ -455,9 +455,10 @@ async fn window(
     let turn = app.heavy.download_turn(v.id()).await?;
     v.audit(&app, "can-window-downloaded", Some(&target("car", Some(car), "")), &summary).await?;
     let short: String = key.chars().take(16).collect();
+    let z = crate::prefs::account_zone(&app, v.id());
     let res = streamed(move |sink| {
         let _turn = turn;
-        if let Err(err) = q::can_window::write(&e, car, &key, a, b, how, sink) {
+        if let Err(err) = q::can_window::write(&e.for_viewer(z.as_deref()), car, &key, a, b, how, sink) {
             let _ = sink(format!("# stopped: {err}\n").as_bytes());
         }
     });

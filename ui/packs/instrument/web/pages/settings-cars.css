@@ -186,3 +186,26 @@
 /* the Overview switch under the stream: its own part of the panel */
 .sc-live-overview { margin-top: round(0.875rem, var(--e)); padding-top: round(0.25rem, var(--e)); border-top: 1px solid var(--line); }
 .sc-live .sc-live-overview .setting-note { margin-top: round(0.375rem, var(--e)); }
+
+/* remove this car (settings-cars-remove.js): the panel, the dialog's words, following it, and the list of those not done */
+.sc-rm > p { margin: 0; max-width: round(46rem, var(--e)); color: var(--text-2); }
+.sc-rm > p b { color: var(--text); font-weight: 600; }
+.sc-rm > p + p, .sc-rm > .sc-rm-now + p { margin-top: round(0.5rem, var(--e)); }
+.sc-rm > .sc-rm-last { display: flex; align-items: flex-start; gap: round(0.5rem, var(--e)); color: var(--warm-ink); overflow-wrap: anywhere; }
+.sc-rm-last > .ico, .sc-rm-never > .ico { flex: none; height: 1lh; } /* (beside the first line) */
+.sc-rm-act { margin-top: round(1rem, var(--e)); }
+.sc-rm-now { display: flex; align-items: flex-start; gap: round(0.75rem, var(--e)); overflow-wrap: anywhere; }
+.sc-rm-now p { margin: 0; color: var(--text-2); }
+.sc-rm-now b { color: var(--text); font-weight: 600; }
+.sc-rm-dot { flex: none; width: round(0.625rem, var(--e)); height: round(0.625rem, var(--e)); margin-top: round(0.375rem, var(--e)); border-radius: 50%; background: var(--warm-ink); animation: sc-rm-beat 1.6s ease-in-out infinite; }
+@keyframes sc-rm-beat { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .sc-rm-dot { animation: none; } }
+.sc-rm-ask { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); margin-bottom: round(1rem, var(--e)); color: var(--text-2); overflow-wrap: anywhere; }
+.sc-rm-ask p, .sc-rm-ask .dialog-list { margin: 0; }
+.sc-rm-ask .dialog-list { color: var(--text-2); }
+.sc-rm-ask b { color: var(--text); font-weight: 600; }
+.sc-rm-ask h3 { margin: round(0.5rem, var(--e)) 0 0; font-size: 0.875rem; font-weight: 600; color: var(--text); }
+.sc-rm-never { display: flex; align-items: flex-start; gap: round(0.5rem, var(--e)); }
+.sc-rm-never > .ico { color: var(--warm-ink); }
+.sc-rm-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); color: var(--text-2); overflow-wrap: anywhere; }
+.sc-rm-list b { color: var(--text); font-weight: 600; }

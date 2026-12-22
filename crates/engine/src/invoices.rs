@@ -260,6 +260,22 @@ fn read_all(e: &Engine) -> Result<BTreeMap<String, Session>> {
     Ok(records::get(&e.inner.db, NS, SESSIONS)?.unwrap_or_default())
 }
 
+/// Deletes the removed `car`'s sessions and their PDFs (one no car was found for stays: it may be another's). No
+/// engine runs. Safe to do again.
+pub(crate) fn forget_car(db: &db::Db, car: CarId) -> Result<()> {
+    let Some(mut all) = records::get::<BTreeMap<String, Session>>(db, NS, SESSIONS)? else { return Ok(()) };
+    let its: Vec<String> = all.iter().filter(|(_, s)| s.car == Some(car)).map(|(k, _)| k.clone()).collect();
+    if its.is_empty() {
+        return Ok(());
+    }
+    // (the PDFs first: the sessions say which are its)
+    for k in &its {
+        db.kv().delete(NS, &pdf_key(k))?;
+        all.remove(k);
+    }
+    records::put(db, NS, SESSIONS, &all)
+}
+
 /// The same session with nothing new: the times this server read it set aside.
 fn same(a: &Session, b: &Session) -> bool {
     let strip = |s: &Session| Session {

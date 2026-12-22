@@ -46,6 +46,11 @@ export const time = (ms, tz) => (ms == null ? DASH : formatTime(ms, tz));
 export const date = (ms, tz, opts) => (ms == null ? DASH : formatDate(ms, tz, { now: api.now(), ...opts }));
 /** 'Mon, Nov 16, 5:30 PM' in the zone. */
 export const dateTime = (ms, tz, opts) => (ms == null ? DASH : formatDateTime(ms, tz, { now: api.now(), ...opts }));
+/** A date and time ('Mon, Nov 16, 5:30 PM PST') for a narrow cell: it wraps only between the date and the time. */
+export const wrapAtTime = (text) => {
+  const i = text.lastIndexOf(', ');
+  return i < 0 ? text : [text.slice(0, i + 1), text.slice(i + 2)].map((s) => s.replaceAll(' ', '\u00a0')).join(' ');
+};
 /** 'Today, 5:30 PM', 'Yesterday, 9:02 AM', or the date and time. */
 export const when = (ms, tz) => (ms == null ? DASH : formatWhen(ms, tz, api.now()));
 /** '2 h 05 min' from milliseconds. */
@@ -148,6 +153,17 @@ export function chargerLocation(name) {
 }
 /** The kinds of charger, as the tags say them (the server's `charger_type`). */
 export const CHARGER_TYPES = Object.freeze({ supercharger: 'Supercharger', service_center: 'Service center', destination: 'Destination', home: 'Home', work: 'Work', other: 'Other' });
+/**
+ * A saved place's name as a charge shows it, with the word "Supercharger" beside it when the charge was at one (chargerLocation
+ * takes that word off the name). `c`: the charge. An own name that says it itself is shown as it was written, as on every other
+ * page; a spot that is not saved stays as it is.
+ */
+export function chargePlace(name, c) {
+  if (c?.charger_type !== 'supercharger' || !c.place) return name;
+  const own = c.place.full ?? c.place.name;
+  if (/\bsupercharger\b/i.test(own || '')) return own;
+  return h('span', null, name, ' ', h('span', { class: 'place-word' }, CHARGER_TYPES.supercharger));
+}
 /** Where a point is when it has no place and no address (address lookup is off): its position, '0.3000, 0.2180'. */
 export function spotText(p) {
   if (!p || typeof p !== 'object') return null;

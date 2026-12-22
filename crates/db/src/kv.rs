@@ -930,6 +930,21 @@ impl Kv {
         Ok(n)
     }
 
+    /// How many namespaces have a file, also those none of whose files open ([`Kv::usage`] leaves these out: a
+    /// difference says records are there that no key names).
+    pub fn namespaces(&self) -> Result<usize> {
+        let mut n = 0;
+        for dir in self.namespace_dirs()? {
+            for f in std::fs::read_dir(dir)? {
+                if f?.path().extension().is_none_or(|x| x != "tmp") {
+                    n += 1;
+                    break;
+                }
+            }
+        }
+        Ok(n)
+    }
+
     fn namespace_dirs(&self) -> Result<Vec<PathBuf>> {
         let rd = match std::fs::read_dir(&self.dir) {
             Ok(rd) => rd,

@@ -778,6 +778,7 @@ impl PlainSnapshot {
         watch: &Watch,
         logical: &dyn Logical,
     ) -> Result<PlainSnapshot, Error> {
+        crate::no_removal(data)?;
         watch.begin(Phase::Counting, 0, 0);
         let counts = count(data, watch)?;
         remove_unused_snapshots(data);

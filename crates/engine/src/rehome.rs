@@ -492,6 +492,10 @@ pub struct Held {
     pub name: Option<String>,
     /// The car the rows were taken off, when they were moved here from one.
     pub from_car: Option<CarId>,
+    /// They were taken off a car that was removed since (`from_car` names none then): as before, only who sees every
+    /// car is told of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off_removed: bool,
     /// `waiting`, `ignored` (left aside, still kept) or `assigned`.
     pub status: String,
     pub to_car: Option<CarId>,
@@ -546,6 +550,64 @@ pub fn held_all(db: &Db) -> Result<Vec<Held>> {
     }
     out.sort_by_key(|h| (h.at_ms, h.id.trim_start_matches('h').parse::<u64>().unwrap_or(0)));
     Ok(out)
+}
+
+/// Takes the removed `car` out of the held lots: one assigned to it goes. One that left it stays (its rows are most
+/// likely another car's, or no one knows whose), without the car it left. Of one that came off another car by its
+/// odometer and went to this one, that other car's side stays: `assigned`, with no car and no rows. It says which rows
+/// are not that car's, so that a repair of it from an import's file does not put them back. Also the VIN tags told for
+/// the car. No engine runs. Safe to do again.
+pub(crate) fn forget_car(db: &Db, car: CarId) -> Result<()> {
+    let _h = holding();
+    let mut ix = index(db)?;
+    let (mut gone, mut damaged) = (BTreeSet::new(), None);
+    for id in ix.ids.clone() {
+        let mut h = match held(db, &id) {
+            Ok(Some(h)) => h,
+            // (cut off after its meta went)
+            Ok(None) => {
+                gone.insert(id);
+                continue;
+            }
+            // (told once the others are done)
+            Err(e) if crate::removal::damaged_record(&e) => {
+                damaged = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let its = h.to_car == Some(car);
+        // (kept for the other car it came off, which goes now too)
+        let of_none = h.status == "assigned" && h.to_car.is_none() && h.from_car == Some(car);
+        if its || of_none {
+            for n in 0..h.parts {
+                db.kv().delete(NS, &part_key(&id, n))?;
+            }
+            // (one of an import is told by that import's moves)
+            if its && h.import.is_none() && h.from_car.is_some_and(|c| c != car) {
+                (h.to_car, h.name, h.parts) = (None, None, 0);
+                records::put(db, NS, &meta_key(&id), &h)?;
+                continue;
+            }
+            db.kv().delete(NS, &meta_key(&id))?;
+            gone.insert(id);
+        } else if h.from_car == Some(car) {
+            (h.from_car, h.off_removed) = (None, true);
+            records::put(db, NS, &meta_key(&id), &h)?;
+        }
+    }
+    if !gone.is_empty() {
+        ix.ids.retain(|id| !gone.contains(id));
+        ix.by_import.retain(|_, id| !gone.contains(id));
+        records::put(db, NS, "held/index", &ix)?;
+    }
+    let mut tags = reported_vin_tags(db)?;
+    let n = tags.len();
+    tags.retain(|_, c| *c != car);
+    if tags.len() != n {
+        put_reported_vin_tags(db, &tags)?;
+    }
+    damaged.map_or(Ok(()), Err)
 }
 
 /// The drives held lots keep, as (source, start, end, lot): rows that left a car and wait for one.
@@ -613,6 +675,7 @@ pub fn open_lot(db: &Db, source: Source, how: &HoldAs, fresh: bool) -> Result<St
         source,
         name: how.name.clone(),
         from_car: how.from_car,
+        off_removed: false,
         status: "waiting".into(),
         to_car: None,
         parts: 0,

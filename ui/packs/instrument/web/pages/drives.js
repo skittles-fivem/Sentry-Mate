@@ -12,7 +12,7 @@ import * as state from '../shared/state.js';
 import { h, replace, holdScroll, setVars, quantity, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column } from '../shared/csv.js';
 import { format, toMetric, unitLabel, convert } from '../shared/units.js';
-import { formatTime, formatDate, formatDuration, formatDayKey, isoWeek, getAccountZone } from '../shared/time.js';
+import { formatTime, formatDate, formatDuration, formatDayKey, isoWeek, getAccountZone, dayRange } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { spotText, placeDetail } from '../core/fmt.js';
@@ -160,6 +160,11 @@ export async function mount(ctx) {
     placeSel.value = ''; sideSel.value = 'any'; textIn.value = ''; distIn.value = ''; speedIn.value = ''; sourceSel.value = ''; flagSel.value = '';
     apply(true);
   }
+  // the bar's own: the places left out of the patterns too, so nothing on the page is narrowed any more
+  const clearBtn = h('button', { class: 'btn btn--sm', type: 'button', onclick: () => {
+    if (excluded.size) { excluded.clear(); paintExcl(); applyExclude(); }
+    clearFilters();
+  } }, icon('reset', 'ico--sm'), 'Clear filters');
   ctx.onCleanup(() => { clearTimeout(timer); if (exclPop.matches(':popover-open')) exclPop.hidePopover(); exclPop.remove(); });
   for (const el of [placeSel, sideSel, sourceSel, flagSel]) el.addEventListener('change', () => apply(true));
   for (const el of [textIn, distIn, speedIn]) el.addEventListener('input', () => apply());
@@ -182,12 +187,13 @@ export async function mount(ctx) {
   const paintMoreCount = () => {
     const n = [f.min_distance, f.min_speed, f.source, f.flags, f.exclude].filter(Boolean).length;
     moreCount.textContent = n ? `${formatNumber(n)} on` : '';
+    clearBtn.hidden = !n && !f.places && !f.q;
   };
   const layoutFilters = () => {
-    if (document.documentElement.dataset.phone) { moreBody.append(...moreFilters, filterHint); filters.append(moreBox); } else { moreBox.remove(); filters.append(...moreFilters, filterHint); }
+    if (document.documentElement.dataset.phone) { moreBody.append(...moreFilters, filterHint); filters.append(moreBox, clearBtn); } else { moreBox.remove(); filters.append(...moreFilters, clearBtn, filterHint); }
   };
   layoutFilters(); paintMoreCount();
-  const phoneWatch = new MutationObserver(layoutFilters);
+  const phoneWatch = new MutationObserver(() => { layoutFilters(); placePicks(); });
   phoneWatch.observe(document.documentElement, { attributes: true, attributeFilter: ['data-phone'] });
   ctx.onCleanup(() => phoneWatch.disconnect());
 
@@ -230,9 +236,20 @@ export async function mount(ctx) {
   const pickTrip = h('a', { class: 'btn btn--sm btn--primary', href: '#' }, icon('flag', 'ico--sm'), 'Open as a trip');
   const pickBar = h('span', { class: 'pick-bar', hidden: true }, pickText, pickTrip,
     h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => { clearPicks(); } }, 'Clear'));
+  // over the list on a wide screen; on a phone fixed above the tabs, in view whatever row was ticked (outside the page's
+  // own boxes, which a fixed bar would be held in)
+  const pickSlot = h('span', { class: 'pick-slot' });
+  function placePicks() {
+    const phone = !!document.documentElement.dataset.phone;
+    pickBar.classList.toggle('pick-bar--dock', phone);
+    (phone ? document.body : pickSlot).append(pickBar);
+  }
+  placePicks();
+  ctx.onCleanup(() => pickBar.remove());
   function paintPicks() {
     const ds = [...picked.values()];
     pickBar.hidden = !ds.length;
+    root.classList.toggle('has-picks', ds.length > 0);
     if (!ds.length) return;
     const from = Math.min(...ds.map((d) => d.start_ms));
     const ends = ds.map((d) => d.end_ms);
@@ -240,7 +257,7 @@ export async function mount(ctx) {
     const km = ds.reduce((a, d) => a + (d.distance_km || 0), 0);
     pickText.textContent = `${formatNumber(ds.length)} picked · ${format(km, 'distance')}`;
     pickTrip.setAttribute('href', state.buildUrl('trip', { car: cid, period: { from, to } }));
-    pickTrip.title = `The trip page for ${formatDate(from, tz, { year: false })}, ${formatTime(from, tz)} to ${to ? `${formatDate(to, tz, { year: false })}, ${formatTime(to, tz)}` : 'now'}, with everything in between`;
+    pickTrip.title = `The trip page for ${formatDate(from, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(from, tz)} to ${to ? `${formatDate(to, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(to, tz)}` : 'now'}, with everything in between`;
   }
   function clearPicks() {
     picked.clear();
@@ -249,13 +266,13 @@ export async function mount(ctx) {
   }
   const columns = [
     { key: 'pick', label: '', cls: 'col-pick', csv: false, title: 'Pick drives to open them together as one trip', render: (d) => h('label', { class: 'pick', title: 'Pick this drive for a trip' },
-      h('input', { type: 'checkbox', checked: picked.has(d.id), 'aria-label': `Pick the drive of ${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`,
+      h('input', { type: 'checkbox', checked: picked.has(d.id), 'aria-label': `Pick the drive of ${formatDate(d.start_ms, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(d.start_ms, tz)}`,
         onchange: (e) => { if (e.target.checked) picked.set(d.id, d); else picked.delete(d.id); paintPicks(); } })) },
     // the end under the start, with the flags: a cold battery, missing data, still driving
     { key: 'start', label: 'Start', sort: 'start', firstDir: 'desc', cover: ['drives.table.date', 'drives.table.reduced_range'], title: 'Start, then end. A thermometer marks a cold battery, a warning sign missing data.', render: (d) => h('span', { class: 'cell-text' },
       // a drive under way the history has no row of yet (flags.provisional) has no page to open yet
-      d.flags?.provisional ? h('span', { class: 'main', title: 'Under way: its page opens once the car’s logs are worked on' }, `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`)
-        : h('a', { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }) }, `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`),
+      d.flags?.provisional ? h('span', { class: 'main', title: 'Under way: its page opens once the car’s logs are worked on' }, `${formatDate(d.start_ms, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(d.start_ms, tz)}`)
+        : h('a', { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }) }, `${formatDate(d.start_ms, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(d.start_ms, tz)}`),
       h('span', { class: 'sub start-sub' }, d.end_ms && !d.flags?.in_progress ? `to ${formatTime(d.end_ms, tz)}` : h('span', { class: 'tag tag--live' }, 'driving now'),
         d.flags?.reduced_range ? h('span', { class: 'flag-ico', title: 'Cold battery: part of the charge was locked, so range and consumption read high' }, icon('thermo', 'ico--sm')) : null,
         d.flags?.gap_ms || framesLost(d) ? h('span', { class: 'flag-ico', title: d.flags.gap_ms ? `Data missing for ${formatDuration(d.flags.gap_ms)}` : 'Some frames were lost, but no long stretch' }, icon('warn', 'ico--sm')) : null)),
@@ -277,9 +294,9 @@ export async function mount(ctx) {
   ];
   const table = dataTable(ctx, {
     title: 'Drives', icon: 'route', path, params: apiParams(), limit: 25, columns, sort: { key: 'start', dir: 'desc' }, csvName: 'drives', cls: 'drives-table',
-    cover: ['drives.table', 'drives.table.link.details', 'drives.empty_states'], side: pickBar,
+    cover: ['drives.table', 'drives.table.link.details', 'drives.empty_states'], side: pickSlot,
     note: 'Energy is measured at the pack, regen taken off (≈ marks an estimate). Tick drives to open them together as a trip.',
-    noteMore: `Drives whose energy is an estimate (Tesla API data alone, or imported) are marked ≈; hover a row to see where its data came from (SMO, the Tesla API, an import), and open it for the details. Efficiency is the rated consumption against the drive's own; a drive under ${format(CONSUMPTION_MIN_KM, 'distance')} is too short for either and shows "—". A thermometer by the end time marks a cold battery (part of the charge was locked, so range and consumption read high), a warning sign missing data. The CSV has every figure.`,
+    noteMore: `Drives whose energy is an estimate (Tesla API data alone, or imported) are marked ≈; open a row to see where its data came from (SMO, the Tesla API, an import) and its details. Efficiency is the rated consumption against the drive's own; a drive under ${format(CONSUMPTION_MIN_KM, 'distance')} is too short for either and shows "—". A thermometer by the end time marks a cold battery (part of the charge was locked, so range and consumption read high), a warning sign missing data. The CSV has every figure.`,
     rowTitle: srcTitle,
     rowHref: (d) => (d.flags?.provisional ? null : state.buildUrl('drive', { car: cid, drive: d.id })),
     reuseRows: true, // reloads every 2 s while a rebuild runs: a drive that did not change keeps its row
@@ -323,7 +340,7 @@ export async function mount(ctx) {
     cover: ['drives.incomplete.table', 'drives.incomplete.id', 'drives.incomplete.start', 'drives.incomplete.end', 'drives.incomplete.distance', 'drives.incomplete.duration'],
     side: isAdmin() ? h('button', { class: 'btn btn--sm rebuild-btn', type: 'button', onclick: rebuild, title: 'Read the stored logs again for this period and rebuild drives, charges, states and stops' }, icon('reset', 'ico--sm'), 'Rebuild the period') : null,
     columns: [
-      { key: 'start', label: 'Start', render: (d) => { const t = `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`; return d.flags?.provisional ? h('span', { class: 'main' }, t) : h('a', { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }), title: 'Open this drive' }, t); }, csv: (d) => new Date(d.start_ms).toISOString() },
+      { key: 'start', label: 'Start', render: (d) => { const t = `${formatDate(d.start_ms, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(d.start_ms, tz)}`; return d.flags?.provisional ? h('span', { class: 'main' }, t) : h('a', { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }), title: 'Open this drive' }, t); }, csv: (d) => new Date(d.start_ms).toISOString() },
       { key: 'end', label: 'Last recorded', render: (d) => (d.end_ms ? formatTime(d.end_ms, tz) : 'still going'), csv: (d) => (d.end_ms ? new Date(d.end_ms).toISOString() : '') },
       { key: 'why', label: 'What is missing', render: (d) => (d.flags?.in_progress ? 'Under way; it ends when the next logs arrive'
         : d.flags?.gap_ms ? `No data for ${formatDuration(d.flags.gap_ms)} inside it${framesLost(d) ? ', and frames were lost' : ''}` : 'Some frames were lost, but no long stretch') },
@@ -369,6 +386,23 @@ export async function mount(ctx) {
 
   /* ---------- driving patterns */
   let now = null;
+  // a day's bar opens the drives of that day; a finger's first tap shows its figures, a second one on the same day opens it
+  let dayAt = null, dayTapped = null, byTouch = false;
+  // (not every browser says it of a click; a mouse says so as it moves, before the chart hears it)
+  for (const type of ['pointerdown', 'pointermove']) dailyEl.addEventListener(type, (e) => { byTouch = e.pointerType === 'touch'; }, true);
+  // what the bar pointed at is of, and what a press on it does: a finger is told once it tapped the day, not as it slides
+  function paintDay(i) {
+    const d = perDay[i];
+    if (!d) return;
+    replace(dailyRead, `${formatDate(Date.parse(`${d.date}T12:00:00Z`), 'UTC', { year: false })} · `, h('b', null, format(d.distance_km, 'distance')), ` · ${d.count} ${d.count === 1 ? 'drive' : 'drives'}`,
+      !byTouch ? ' · click to open' : d.date === dayTapped ? ' · tap again to open' : '');
+  }
+  dailyEl.addEventListener('click', (e) => {
+    const day = dayAt == null || !e.target.closest('.u-over') ? null : perDay[dayAt]?.date;
+    if (!day) return;
+    if (byTouch && day !== dayTapped) { dayTapped = day; paintDay(dayAt); return; }
+    ctx.navigate(state.buildUrl('drives', { car: cid, period: dayRange(day, day, tz), query: { exclude: f.exclude || null } }));
+  });
   let patternsAsk = 0;   // the newest question: an older one's late answer is for other places left out
   const patterns = h('section', { class: 'panel panel-pad patterns', 'aria-label': 'Driving patterns', cover: 'ds.empty_states' });
   async function loadPatterns() {
@@ -399,7 +433,7 @@ export async function mount(ctx) {
     const sparkSpan = days.length ? `${formatDayKey(days[0].date, { weekday: false })} to ${formatDayKey(days[days.length - 1].date, { weekday: false })}` : '';
     const spark = (key) => {
       const max = Math.max(1e-9, ...groups.map((d) => d[key] || 0));
-      return h('span', { class: 'spark', 'aria-hidden': 'true' }, groups.map((d) => { const i = h('i'); setVars(i, { '--h': `${((d[key] || 0) / max) * 100}%` }); return i; }));
+      return setVars(h('span', { class: 'spark', 'aria-hidden': 'true' }, groups.map((d) => { const i = h('i'); setVars(i, { '--h': `${((d[key] || 0) / max) * 100}%` }); return i; })), { '--n': groups.length });
     };
     const sparkWhat = (what) => (days.length ? `bars: ${what} per ${unit}, ${sparkSpan}` : 'no days in the period');
     const endMs = Math.min(ctx.params.to_ms ?? ctx.api.now(), ctx.api.now());
@@ -470,7 +504,7 @@ export async function mount(ctx) {
     const idle = () => replace(dailyRead, best ? ['busiest day ', h('b', null, format(best.distance_km, 'distance'))] : 'no driving');
     idle();
     dailyEl.hidden = !days.length;
-    if (days.length) barChart(dailyEl, ctx, { t_ms: xs, values: days.map((d) => d.distance_km), kind: 'distance', tz: 'UTC', label: 'Distance driven on each day of the period, as bars', onCursor: (i) => { if (i == null) { idle(); return; } const d = days[i]; replace(dailyRead, `${formatDate(xs[i], 'UTC', { year: false })} · `, h('b', null, format(d.distance_km, 'distance')), ` · ${d.count} ${d.count === 1 ? 'drive' : 'drives'}`); } });
+    if (days.length) barChart(dailyEl, ctx, { t_ms: xs, values: days.map((d) => d.distance_km), kind: 'distance', tz: 'UTC', label: 'Distance driven on each day of the period, as bars', onCursor: (i) => { dayAt = i ?? null; if (i == null) { dayTapped = null; idle(); return; } paintDay(i); } });
   }
 
   // a drive started or ended: load the lists and patterns again, a moment after the first word of it (so a burst

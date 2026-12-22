@@ -7,6 +7,7 @@
 - [The TeslaFi input](#the-teslafi-input)
 - [Supercharger invoices](#supercharger-invoices)
 - [The local TeslaMate input](#the-local-teslamate-input)
+- [Removing a car](#removing-a-car)
 - [No way back without a backup](#no-way-back-without-a-backup)
 - [The export without encryption](#the-export-without-encryption)
 - [Privacy](#privacy)
@@ -607,6 +608,30 @@ The server can tell its admins when a newer image is published (Settings → Ser
   account. GitHub sees the server's (or the proxy's) address and this build's commit, which is public. A local build
   (no commit) asks nothing.
 - `/network` lists it (`release_check`, `api.github.com`, on or off, last used).
+
+## Removing a car
+
+An admin who sees every car can remove one, for good: Settings → Cars, the car, with its name typed again, your
+password, and a code when two-step sign-in is on. An admin of some cars can't: other people's lists of cars change
+with it. Nothing brings the car back but a backup made before.
+
+- **The server starts again for it**, and removes the car before anything else of it runs, so nothing writes to the car
+  while it goes. The other cars' pages and uploads pause meanwhile. What takes long is done after that in the background.
+  A power cut or a full disk half way only delays it: the server goes on at its next start, or says on the pages why it
+  can't.
+- **What goes:** the car's history, its CAN logs and signing keys here, its upload tokens, its Sentry USB's pairing and
+  logs, its picture, its schedules, imports that held only this car, and its place in everyone's lists and preferences.
+  Export files waiting on the server are deleted, as each holds the car. With MQTT publishing on, its topics are
+  cleared on your broker.
+- **Lists never widen.** An account, or MQTT publishing, that had only this car has no car after, never every car.
+- **What stays:** the audit log keeps the car's name, with who removed it and when. An import file that holds other
+  cars too stays, with this car left out for good. A Wall Connector's energy figures stay, without the car. CAN logs
+  under a key that belongs to no car stay, as they may be another's. Files that can't be read stay, and the audit log
+  or the notice says so.
+- **What the server can't reach:** backups, export files you downloaded and a server you moved from still hold the car.
+  Tesla, TeslaFi and TeslaMate keep their own data; the car is not read from them here again until an admin matches it
+  again. A CAN Bridge that still has a token of the car is refused. On most file systems and SSDs deleted data can be
+  recovered for a while from the raw disk; it was stored encrypted.
 
 ## No way back without a backup
 

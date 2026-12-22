@@ -789,6 +789,7 @@ dependencies = [
  "db",
  "dbc",
  "gate",
+ "getrandom 0.4.4",
  "hex",
  "import",
  "ingest",
@@ -813,6 +814,7 @@ dependencies = [
  "trust",
  "tzf-rs",
  "vault",
+ "wallconnector",
  "zeroize",
 ]
 

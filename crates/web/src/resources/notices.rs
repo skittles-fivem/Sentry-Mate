@@ -103,6 +103,7 @@ async fn list(State(app): State<AppState>, v: crate::Viewer, q: crate::Params) -
                 if v.sees_every_car() {
                     // (a full rebuild's notices name the cars of the run: any car)
                     out.extend(super::full_rebuild::notices(app));
+                    out.extend(crate::removal::notices(app));
                     out.extend(super::system::notices(app));
                 } else {
                     // a car's notices (a rebuild that failed, damaged or repaired files) only when every car they name
@@ -360,8 +361,8 @@ pub fn notices(s: &Sources, now_ms: u64) -> Vec<Notice> {
         out.push(Notice {
             code: "recovery_key_unsaved",
             level: "warning",
-            message: "The vault's recovery key file is still on the server. Copy the key somewhere safe away from \
-                      this server (a password manager, paper), then delete RECOVERY-KEY.txt from the keys folder."
+            message: "The vault's recovery key is not saved yet. Press Show the key again, keep the key in a password \
+                      manager or on paper, then press I have saved it already."
                 .into(),
             since_ms: modified_ms(r),
             fix_link: Some("/settings/server".into()),

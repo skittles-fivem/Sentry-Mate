@@ -25,11 +25,11 @@ import { createMap, mapFallback, boundsOf } from '../core/map.js';
 import { field, once } from '../core/form.js';
 import { openDialog, confirmDialog } from '../core/dialog.js';
 import { flash } from '../core/flash.js';
-import { openPriceEditor, pricesOf, priceOnDay, priceLine, fromWord, dayIn, sourceWord, invoiceNote, isFree } from '../shared/prices.js';
+import { openPriceEditor, pricesOf, priceOnDay, priceLine, fromWord, dayIn, sourceWord, invoiceNote, isFree, isTime, typedTime, timeError } from '../shared/prices.js';
 
 const PRICE_CLS = { btn: 'btn', primary: 'btn--primary', ghost: 'btn--ghost', input: 'input', select: 'select' };
 import { rpx } from '../core/display.js';
-import { dur, ago, dateTime, DASH, zoneTail } from '../core/fmt.js';
+import { dur, ago, dateTime, wrapAtTime, DASH, zoneTail } from '../core/fmt.js';
 
 export const id = 'places';
 export const css = true;
@@ -48,7 +48,6 @@ const DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
 const DAY_NAME = { mon: 'Mon', tue: 'Tue', wed: 'Wed', thu: 'Thu', fri: 'Fri', sat: 'Sat', sun: 'Sun' };
 const DAY_CHOICES = [['all', 'Every day'], ['mon-fri', 'Weekdays (Mon–Fri)'], ['sat,sun', 'Weekends (Sat, Sun)'], ...DAYS.map((d) => [d, `${DAY_NAME[d]} only`])];
 const R_MIN = 10, R_MAX = 5000, R_NEW = 100;
-const HM_RX = /^(([01]\d|2[0-3]):[0-5]\d|24:00)$/;
 
 const listUrl = (query = null) => state.buildUrl('places', { query });
 const editUrl = (pid) => state.buildUrl('places', { query: { place: pid } });
@@ -123,7 +122,7 @@ async function driveTotals(ctx) {
   }
 }
 const fix5 = (v) => (v == null ? DASH : Number(v).toFixed(5));
-const posText = (lat, lon) => `${fix5(lat)}, ${fix5(lon)}`;
+const posText = (lat, lon) => `${fix5(lat)},\u00a0${fix5(lon)}`; // (a pair stays on one line)
 /** A first name for a suggested spot: its label, else its street, else its town. */
 const suggName = (s) => (s.address?.short || s.label || s.address?.locality || '').replace(/^near /i, '').slice(0, 64) || null;
 
@@ -257,7 +256,7 @@ async function mountList(ctx, q) {
   const newBtn = admin
     ? h('a', { class: 'btn btn--primary', href: newUrl(), cover: ['web.geofences.list.create', ...EDITOR_ITEMS] }, icon('plus', 'ico--sm'), 'New place')
     : h('button', { class: 'btn', type: 'button', disabled: true, title: 'Only an admin can add, change or delete places.', cover: ['web.geofences.list.create', ...EDITOR_ITEMS] }, icon('lock', 'ico--sm'), 'New place');
-  const trail = h('span', { class: 'pl-trail', cover: 'web.geofences.list.breadcrumb' }, h('a', { href: '/' }, 'All cars'), icon('chev-r', 'ico--sm'), 'Places');
+  const trail = h('span', { class: 'pl-trail', cover: 'web.geofences.list.breadcrumb' }, 'Set-up', icon('chev-r', 'ico--sm'), 'Places'); // (phone: the top bar has it on a wide screen)
 
   const head = pageHead({
     eyebrow: trail, title: 'Places',
@@ -346,7 +345,7 @@ async function mountList(ctx, q) {
       { key: 'history', label: 'History, all time', sort: 'visits', firstDir: 'desc', cls: 'col-hist',
         title: 'Charges (every car), drives that start or end here (by car) and stops inside the circle, all time. Sorting puts the most stops first.',
         render: historyCell },
-      { key: 'last', label: 'Last visit', sort: 'last_visit', firstDir: 'desc', render: (p) => (p.last_visit_ms ? h('span', { class: 'cell-text' }, h('span', null, ago(p.last_visit_ms)), h('span', { class: 'sub' }, dateTime(p.last_visit_ms, shownZone(p.time_zone || ctx.tz)) + zoneTail(p.last_visit_ms, shownZone(p.time_zone || ctx.tz), shownZone(ctx.tz)))) : h('span', { class: 'faint' }, 'Not visited')) },
+      { key: 'last', label: 'Last visit', sort: 'last_visit', firstDir: 'desc', render: (p) => (p.last_visit_ms ? h('span', { class: 'cell-text' }, h('span', null, ago(p.last_visit_ms)), h('span', { class: 'sub' }, wrapAtTime(dateTime(p.last_visit_ms, shownZone(p.time_zone || ctx.tz)) + zoneTail(p.last_visit_ms, shownZone(p.time_zone || ctx.tz), shownZone(ctx.tz))))) : h('span', { class: 'faint' }, 'Not visited')) },
       { key: 'price', label: 'Price', title: 'The charging price here; a charge that ends here gets its cost from it', render: priceCell },
       { key: 'actions', label: 'Change', cls: 'col-actions pl-sticky', cover: ['web.geofences.list.edit', 'web.geofences.list.delete'],
         render: (p) => h('span', { class: 'pl-actions' },
@@ -554,7 +553,7 @@ async function mountEditor(ctx, q) {
   if (!isNew) {
     try { cur = await ctx.api.get(`places/${enc(q.place)}`); } catch (e) {
       if (!ctx.alive()) return;
-      if (e.status === 404) { state.navigate(listUrl({ missing: q.place }), { replace: true }); return; }
+      if (e.status === 404) { ctx.navigate(listUrl({ missing: q.place }), { replace: true }); return; }
       ctx.fail(e, { retry: () => ctx.reload() });
       return;
     }
@@ -622,7 +621,6 @@ async function mountEditor(ctx, q) {
   const nameText = () => d.name.trim() || (isNew ? 'New place' : 'Unnamed place');
   const crumbName = h('span', { class: 'pl-trail-name' }, nameText());
   const trail = h('span', { class: 'pl-trail', cover: 'web.geofences.form.breadcrumb' },
-    h('a', { href: '/' }, 'All cars'), icon('chev-r', 'ico--sm'),
     h('a', { href: listUrl() }, 'Places'), icon('chev-r', 'ico--sm'), crumbName);
   const titleEl = h('span', null, nameText());
   const setNames = () => {
@@ -634,13 +632,19 @@ async function mountEditor(ctx, q) {
   let asking = null;
   ctx.beforeLeave(() => !dirty || (asking ||= confirmDialog('Your changes to this place are not saved. Leave and lose them?', { title: 'Leave without saving?', ok: 'Leave', danger: true })
     .then((ok) => { asking = null; if (ok) dirty = false; return ok; })));
+  // done with this place: back to the page that opened the editor (a drive, a charge, the timeline), as it was left, or
+  // on to the list
+  const elsewhere = () => !!ctx.cameFrom && ctx.cameFrom.page !== 'places';
+  const leave = () => { if (elsewhere()) history.back(); else ctx.navigate(listUrl()); };
   const backLink = h('a', { class: 'back', href: listUrl(), cover: 'web.geofences.form.back' }, icon('arrow-l', 'ico--sm'), 'All places');
   ctx.on(window, 'beforeunload', (e) => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
 
   const subs = cur
     ? [kindLabel(cur.kind), plural(cur.counts?.drives || 0, 'drive', 'drives'), plural(cur.counts?.charges || 0, 'charge', 'charges'), plural(cur.counts?.visits || 0, 'stop', 'stops'), cur.last_visit_ms ? `last visit ${ago(cur.last_visit_ms)}` : 'not visited yet']
     : ['Not saved yet'];
-  const head = h('div', { class: 'pl-head' }, backLink, pageHead({ eyebrow: trail, title: titleEl, sub: subs }));
+  // (a phone: its parts in one text over the lines it needs, not a line each: the name's field is on the first screen)
+  const onPhone = !!document.documentElement.dataset.phone;
+  const head = h('div', { class: 'pl-head' }, backLink, pageHead({ eyebrow: trail, title: titleEl, sub: onPhone ? subs.join(', ') : subs }));
 
   /* ---------- fields */
   const L = unitLabel('length');
@@ -763,14 +767,20 @@ async function mountEditor(ctx, q) {
         });
         return el;
       };
+      // (a phone's keyboard of digits has no colon: "2300" is 23:00 once the field is left)
+      const timeIn = (key, label, none) => {
+        const el = inp(key, { type: 'text', value: r[key] || none, inputmode: 'numeric', placeholder: 'HH:MM' }, label);
+        el.addEventListener('change', () => { r[key] = el.value = typedTime(el.value); changed(); });
+        return el;
+      };
       const daySel = h('select', { class: 'select', 'aria-label': `Days, rate ${i + 1}`, disabled: lock, dataset: { path: `price.rates.${i}.days` } },
         [...DAY_CHOICES, ...(DAY_CHOICES.some(([v]) => v === r.days) ? [] : [[r.days, daysLabel(r.days)]])].map(([v, l]) => h('option', { value: v, selected: v === (r.days || 'all') }, l)));
       daySel.addEventListener('change', () => { r.days = daySel.value; changed(); });
       return h('div', { class: 'pl-rate' },
         h('label', { class: 'pl-rate-cell pl-rate-name' }, h('span', null, 'Name'), inp('name', { type: 'text', value: r.name || '', maxlength: '40' }, 'Name')),
         h('label', { class: 'pl-rate-cell pl-rate-days' }, h('span', null, 'Days'), daySel),
-        h('label', { class: 'pl-rate-cell pl-rate-time' }, h('span', null, 'From'), inp('from', { type: 'text', value: r.from || '00:00', inputmode: 'numeric', placeholder: 'HH:MM', pattern: HM_RX.source.slice(1, -1) }, 'From')),
-        h('label', { class: 'pl-rate-cell pl-rate-time' }, h('span', null, 'To'), inp('to', { type: 'text', value: r.to || '24:00', inputmode: 'numeric', placeholder: 'HH:MM', pattern: HM_RX.source.slice(1, -1) }, 'To')),
+        h('label', { class: 'pl-rate-cell pl-rate-time' }, h('span', null, 'From'), timeIn('from', 'From', '00:00')),
+        h('label', { class: 'pl-rate-cell pl-rate-time' }, h('span', null, 'To'), timeIn('to', 'To', '24:00')),
         showK ? h('label', { class: 'pl-rate-cell pl-rate-num' }, h('span', null, `${d.currency}/kWh`), inp('per_kwh', { type: 'number', step: '0.0001', value: r.per_kwh ?? '', placeholder: '—' }, 'Price per kWh')) : null,
         showM ? h('label', { class: 'pl-rate-cell pl-rate-num' }, h('span', null, `${d.currency}/min`), inp('per_minute', { type: 'number', step: '0.0001', value: r.per_minute ?? '', placeholder: '—' }, 'Price per minute')) : null,
         lock ? null : h('button', { class: 'btn btn--ghost btn--icon btn--sm pl-rate-x', type: 'button', 'aria-label': `Remove rate ${r.name || i + 1}`, onclick: () => { d.rates.splice(i, 1); paintRates(); changed(); } }, icon('x')));
@@ -994,8 +1004,8 @@ async function mountEditor(ctx, q) {
       d.rates.forEach((r, i) => {
         if (!(r.name || '').trim()) e[`price.rates.${i}.name`] = `Rate ${i + 1} needs a name.`;
         for (const [key, v, max] of [['per_kwh', d.mode !== 'minute' ? r.per_kwh : null, 100000], ['per_minute', byMinute() ? r.per_minute : null, 100]]) if (v != null && (!Number.isFinite(v) || v < 0 || v > max)) e[`price.rates.${i}.${key}`] = `Rate ${i + 1}: a price from 0 to ${max}.`;
-        for (const t of ['from', 'to']) if (!HM_RX.test(r[t] || '')) e[`price.rates.${i}.${t}`] = `Rate ${i + 1}: a time as HH:MM (24:00 ends the day).`;
-        if (HM_RX.test(r.from || '') && r.from === r.to) e[`price.rates.${i}.to`] = `Rate ${i + 1}: the end must differ from the start.`;
+        for (const t of ['from', 'to']) if (!isTime(r[t])) e[`price.rates.${i}.${t}`] = timeError(i + 1);
+        if (isTime(r.from) && r.from === r.to) e[`price.rates.${i}.to`] = `Rate ${i + 1}: the end must differ from the start.`;
       });
     }
     if (!quiet) showErrors(e);
@@ -1022,6 +1032,7 @@ async function mountEditor(ctx, q) {
 
   function changed() {
     dirty = true;
+    actions.classList.add('is-dirty');
     saveState.textContent = 'Not saved';
     saveState.classList.add('warn');
     previewSoon();
@@ -1054,7 +1065,11 @@ async function mountEditor(ctx, q) {
     if (await removePlace(ctx, cur, null)) { dirty = false; ctx.navigate(listUrl()); }
   }) }, icon('x', 'ico--sm'), 'Delete place') : null;
   const actions = h('div', { class: 'pl-actions-bar', cover: 'web.geofences.form.save' },
-    saveBtn, h('a', { class: 'btn btn--ghost', href: listUrl(), cover: 'web.geofences.form.back' }, 'Leave without saving'), h('span', { class: 'grow' }), saveState, delBtn,
+    saveBtn, h('a', { class: 'btn btn--ghost', href: listUrl(), cover: 'web.geofences.form.back', onclick: (e) => {
+      if (!elsewhere() || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      leave();
+    } }, 'Leave without saving'), h('span', { class: 'grow' }), saveState,
     lock ? h('p', { class: 'faint pl-lock' }, icon('lock', 'ico--sm'), 'View only: an admin can change places.') : null);
 
   function patchBody() {
@@ -1071,7 +1086,7 @@ async function mountEditor(ctx, q) {
     const errs = validate();
     if (Object.keys(errs).length) return;
     let body = isNew ? draftBody() : patchBody();
-    if (!isNew && !Object.keys(body).length) { flash('Nothing to save: no field changed.', { kind: 'info' }); dirty = false; return; }
+    if (!isNew && !Object.keys(body).length) { flash('Nothing to save: no field changed.', { kind: 'info' }); dirty = false; actions.classList.remove('is-dirty'); return; }
     if (!isNew) body = { ...body, version: cur.version };
     saveBtn.disabled = true; saveBtn.setAttribute('aria-busy', 'true');
     let res;
@@ -1086,7 +1101,7 @@ async function mountEditor(ctx, q) {
           h('button', { class: 'btn btn--sm', type: 'button', onclick: () => { dirty = false; ctx.reload(); } }, icon('reset', 'ico--sm'), 'Load their version (yours is lost)'));
         return;
       }
-      if (e.status === 404) { dirty = false; state.navigate(listUrl({ missing: cur.id }), { replace: true }); return; }
+      if (e.status === 404) { dirty = false; ctx.navigate(listUrl({ missing: cur.id }), { replace: true }); return; }
       if (e.fields) { showErrors(Object.fromEntries(Object.entries(e.fields).map(([k, v]) => [k, String(v)]))); return; }
       formMsg.hidden = false; formMsg.textContent = e.message || 'The place could not be saved. Try again.';
       return;
@@ -1105,15 +1120,15 @@ async function mountEditor(ctx, q) {
         actions: [{ label: 'Keep their costs', value: 'keep' }, { label: 'Choose a span first', value: 'span' }, { label: `Reprice all ${formatNumber(eff.charges_repriced)}`, value: 'all', kind: 'primary' }],
       });
       if (choice === 'all') {
-        try { const r = await ctx.api.post(`places/${enc(res.id)}/reprice`, {}); flash(`Saved ${res.name} and repriced ${plural(r.repriced, 'charge', 'charges')}.`, { next: true }); ctx.navigate(listUrl()); return; } catch (e) { if (e.name === 'AbortError') return; flash(`Saved ${res.name}, but repricing failed: ${e.message || 'try again from the editor'}.`, { kind: 'error', next: true }); ctx.navigate(editUrl(res.id)); return; }
+        try { const r = await ctx.api.post(`places/${enc(res.id)}/reprice`, {}); flash(`Saved ${res.name} and repriced ${plural(r.repriced, 'charge', 'charges')}.`, { next: true }); if (ctx.alive()) leave(); return; } catch (e) { if (e.name === 'AbortError') return; flash(`Saved ${res.name}, but repricing failed: ${e.message || 'try again from the editor'}.`, { kind: 'error', next: true }); ctx.navigate(editUrl(res.id)); return; }
       }
-      if (choice === 'span') { flash(`Saved ${res.name}. Pick the span to reprice below.`, { next: true }); state.navigate(state.buildUrl('places', { query: { place: res.id, reprice: 1 } }), { replace: true }); return; }
+      if (choice === 'span') { flash(`Saved ${res.name}. Pick the span to reprice below.`, { next: true }); ctx.navigate(state.buildUrl('places', { query: { place: res.id, reprice: 1 } }), { replace: true }); return; }
     }
     const words = isNew ? `Added ${res.name}.` : `Saved ${res.name}.`;
     const named = (eff.drives_named || 0) + (eff.charges_named || 0);
     const priced = eff.charges_priced ? ` ${plural(eff.charges_priced, 'past charge', 'past charges')} without a cost ${eff.charges_priced === 1 ? 'gets' : 'get'} its price.` : '';
     flash(`${words} ${named ? `${plural(eff.drives_named || 0, 'drive', 'drives')} and ${plural(eff.charges_named || 0, 'charge', 'charges')} now show its name.` : ''}${priced}`.trim().replace(/  +/g, ' '), { next: true });
-    ctx.navigate(listUrl());
+    if (ctx.alive()) leave();
   }
 
   /* ---------- reprice past charges (a saved place with a saved price) */
@@ -1164,6 +1179,11 @@ async function mountEditor(ctx, q) {
       note(`${cur.name} has no saved price, so there is nothing to reprice past charges with. Give it a price and save: past charges here without a cost then get it by themselves.`))
       : panel({ title: 'Reprice past charges', icon: 'reset', cls: 'pl-reprice', id: 'reprice', cover: 'web.geofences.form.retro-costs' },
       note(`Past charges without a cost already get this price by themselves. This also replaces the costs of those that have one, for the days you pick (in ${tz.replace(/_/g, ' ')}; blank for no limit). Costs typed by hand, from an invoice or of an import stay. Check shows the change first; nothing changes until you confirm.`),
+      h('div', { class: 'row pl-reprice-spans', role: 'group', 'aria-label': 'Days to reprice' },
+        [['This month', (day) => [`${day.slice(0, 8)}01`, day]],
+          ['Last month', (day) => { const end = addDays(`${day.slice(0, 8)}01`, -1); return [`${end.slice(0, 8)}01`, end]; }],
+          ['This year', (day) => [`${day.slice(0, 5)}01-01`, day]]].map(([label, days]) => h('button', { class: 'btn btn--sm', type: 'button', disabled: lock,
+          onclick: () => { [fromIn.value, toIn.value] = days(dayKey(ctx.api.now(), tz)); } }, label))),
       h('div', { class: 'pl-row pl-reprice-row' },
         h('label', { class: 'form-row' }, h('span', { class: 'form-label' }, 'First day'), fromIn),
         h('label', { class: 'form-row' }, h('span', { class: 'form-label' }, 'Last day'), toIn),
@@ -1179,10 +1199,13 @@ async function mountEditor(ctx, q) {
     h('span', null, cur ? `Created ${cur.created_ms ? dateTime(cur.created_ms, shownZone(cur.time_zone || ctx.tz)) : 'before records began'}. Move the circle on the map or type the centre.` : startNote));
   const entryNote = h('p', { class: 'faint pl-entry', cover: 'web.geofences.form.entry-from-dashboards' },
     cur ? 'A place name on a drive, charge or stop opens this editor.' : 'A drive, charge or stop without a place opens a new place at its spot; a place name opens its editor.');
+  // (a saved place on a phone: its name first, the note over the centre it speaks of)
+  const noteLater = onPhone && !!cur;
   const detailsPanel = panel({ title: 'Place', icon: 'pin', cls: 'pl-details' },
-    defaultsNote,
+    noteLater ? null : defaultsNote,
     h('div', { cover: 'web.geofences.form.name' }, fName.el),
     h('div', { class: 'pl-row' }, fKind.el, fRadius.el),
+    noteLater ? defaultsNote : null,
     h('div', { class: 'pl-row' }, fLat.el, fLon.el),
     addrLine, fZone.el, entryNote);
   // the place's prices by date (each from its first day), edited in the place price editor
@@ -1208,10 +1231,13 @@ async function mountEditor(ctx, q) {
     h('div', { class: 'form-row' }, pricedSeg), priceMsg, priceBody);
 
   const formEl = h('form', { class: 'pl-form', novalidate: true, cover: 'web.geofences.form.validation', onsubmit: (e) => { e.preventDefault(); save(); } },
-    h('div', { class: 'pl-editor' },
-      h('div', { class: 'pl-col' }, mapPanel, matchPanel, effPanel),
-      h('div', { class: 'pl-col' }, detailsPanel, pricePanel, repricePanel)),
-    formMsg, actions);
+    // (a phone: one column, a saved place's fields before its map; a new place is put on the map first)
+    onPhone
+      ? h('div', { class: 'pl-editor pl-editor--one' }, h('div', { class: 'pl-col' }, cur ? [detailsPanel, mapPanel] : [mapPanel, detailsPanel], pricePanel, effPanel, matchPanel, repricePanel))
+      : h('div', { class: 'pl-editor' },
+        h('div', { class: 'pl-col' }, mapPanel, matchPanel, effPanel),
+        h('div', { class: 'pl-col' }, detailsPanel, pricePanel, repricePanel)),
+    formMsg, actions, delBtn ? h('div', { class: 'pl-delete' }, delBtn) : null);
   replace(ctx.view, h('div', { class: 'places-page places-page--edit' }, head, formEl));
   setNames();
   paintPrice();

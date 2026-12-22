@@ -508,3 +508,27 @@ pub fn remove_trip(e: &Engine, account: &str, visible: &[CarId], id: &str) -> QR
     records::put(e.db(), NS, &key(account), &all)?;
     view(e, &gone)
 }
+
+/// Takes the removed `car`'s saved trips out of every account's. No engine runs. Safe to do again.
+pub(crate) fn forget_car(db: &db::Db, car: CarId) -> crate::Result<()> {
+    let _one = WRITES.lock().unwrap_or_else(|x| x.into_inner());
+    let mut damaged = None;
+    for k in db.kv().keys_readable(NS)? {
+        let mut all = match records::get::<Saved>(db, NS, &k) {
+            Ok(Some(all)) => all,
+            Ok(None) => continue,
+            // (told once the other accounts' are done)
+            Err(e) if crate::removal::damaged_record(&e) => {
+                damaged = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let n = all.items.len();
+        all.items.retain(|t| t.car != car);
+        if all.items.len() != n {
+            records::put(db, NS, &k, &all)?;
+        }
+    }
+    damaged.map_or(Ok(()), Err)
+}

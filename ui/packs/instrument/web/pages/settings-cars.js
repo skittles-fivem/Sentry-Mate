@@ -8,7 +8,8 @@
 // Overview shows the stream (#live-overview: only while the stream is on, on and off with it), its time zone, battery
 // chemistry, reference values, free Supercharging as dated ranges, and its data sources (#data-sources: the
 // live inputs' priority order, gap filling from an import, a link to the overlaps). Every change saves at once
-// (PATCH with the object's version) and a short note confirms it. The index also holds the time zone a new car
+// (PATCH with the object's version) and a short note confirms it. Last on it, for an admin who sees every car: "Remove
+// this car" (#remove-car, settings-cars-remove.js). The index also holds the time zone a new car
 // starts in (#default-tz: the server's default_time_zone).
 
 import { h, replace, keepFocus, builtWith, setTitle as docTitle } from '../shared/dom.js';
@@ -31,6 +32,7 @@ import { dateTime, date, time, ago, agoEl, tzName, carMeta, statePill } from '..
 import { deviceText, deviceWords, renameKeyButton } from './can-key-name.js';
 import { deviceName } from '../shared/devices.js';
 import { askPassword } from './settings-server-move.js';
+import { askRemove, carWords, followRemoval, leaveRemoved, loadRemovals, mayRemove, removalFailed, removalsPanel, removePanel } from './settings-cars-remove.js';
 import { carThumb, pictureUrl } from './car-picture.js';
 import { readPicture, openFit, PictureError, cropText } from './car-picture-fit.js';
 import { paintOf, paintWords } from './car-paint.js';
@@ -152,12 +154,13 @@ export async function mount(ctx) {
 
 async function mountIndex(ctx) {
   const admin = ctx.admin;
-  let status = null, waiting = null, fresh = null;
+  let status = null, waiting = null, fresh = null, removals = [];
   try {
-    [status, waiting, fresh] = await Promise.all([
+    [status, waiting, fresh, removals] = await Promise.all([
       ctx.api.get('setup/status').catch(() => null),
       admin ? ctx.api.get('can-keys', { assigned: 'false', limit: 100 }) : Promise.resolve(null),
       admin ? ctx.api.get('upload-tokens', { limit: 100 }) : Promise.resolve(null),
+      loadRemovals(ctx),
     ]);
   } catch (e) { if (!ctx.alive()) return; ctx.fail(e); return; }
   if (!ctx.alive()) return;
@@ -195,6 +198,7 @@ async function mountIndex(ctx) {
     h('div', { class: 'settings-stack' },
       h('p', { class: 'note saving-note', cover: 'web.settings.car.autosave' }, icon('check', 'ico--sm'),
         admin ? ' Every change on these pages is saved at once, but for the default price of a car, which has a Save button. A short note confirms it.' : ' Car settings are changed by an admin; you can read them here.'),
+      mayRemove(ctx) ? removalsPanel(ctx, removals) : null,
       empty,
       noCars ? newTokens : null,
       table ? table.el : null,
@@ -362,8 +366,14 @@ async function mountCar(ctx) {
     // the currency for an empty default price: the one the car's charges cost most in
     if (!S.currency) S.currency = settings.default_price_per_kwh?.currency || topCurrency(await ctx.api.get(`cars/${enc(cid)}/charges`, { limit: 1 }).catch(() => null));
   }
-  try { await load(true); } catch (e) { if (!ctx.alive()) return; ctx.fail(e); return; }
+  let removal = null; // this car's own removal, not done yet
+  let following = false; // it is being removed: the page shows that alone
+  try {
+    [, removal] = await Promise.all([load(true), loadRemovals(ctx).then((xs) => xs.find((x) => x.car === cid) || null)]);
+  } catch (e) { if (!ctx.alive()) return; ctx.fail(e); return; }
   if (!ctx.alive()) return;
+
+  if (removal && !removalFailed(removal)) { followRemoval(ctx, S.car); ctx.ready(); return; }
 
   const car = () => S.car;
   const tz = () => S.car.time_zone || ctx.tz;
@@ -458,12 +468,13 @@ async function mountCar(ctx) {
     });
   }
   async function refresh() {
+    if (following) return;
     try { await load(); } catch (e) { if (!left(e)) flash(`Could not load the car again: ${errText(e)}`, { kind: 'error' }); return; }
     if (ctx.alive()) paintAll();
   }
 
   /* ---- slots, painted again after each change */
-  const slots = { car: h('div'), look: h('div'), uploads: h('div', { class: 'settings-stack' }), tz: h('div'), battery: h('div'), refs: h('div'), charging: h('div'), sources: h('div') };
+  const slots = { car: h('div'), look: h('div'), uploads: h('div', { class: 'settings-stack' }), tz: h('div'), battery: h('div'), refs: h('div'), charging: h('div'), sources: h('div'), remove: h('div') };
   for (const x of Object.values(slots)) {
     ctx.on(x, 'pointerdown', (e) => { pressed = e.button === 0; });
     ctx.on(x, 'focusout', drawSoon);
@@ -472,7 +483,7 @@ async function mountCar(ctx) {
   for (const t of ['pointerup', 'pointercancel']) ctx.on(window, t, () => { pressed = false; drawSoon(); });
 
   function paintAll() {
-    if (!ctx.alive()) return;
+    if (!ctx.alive() || following) return;
     drawOwed = busy();
     if (drawOwed) return;
     const kept = typedText();
@@ -483,7 +494,7 @@ async function mountCar(ctx) {
     const sig = was && was !== root && root.contains(was) ? signature(was) : null;
     const slot = sig && Object.values(slots).find((x) => x.contains(was));
     keepFocus(root, () => {
-      paintHead(); paintCar(); paintLook(); paintUploads(); paintSources(); paintTz(); paintBattery(); paintRefs(); paintCharging();
+      paintHead(); paintCar(); paintLook(); paintUploads(); paintSources(); paintTz(); paintBattery(); paintRefs(); paintCharging(); paintRemove();
       putText(kept);
       // the same control by its name or its words (a panel that gained or lost a line moved it); if it is gone, the
       // first control of its panel
@@ -1368,13 +1379,29 @@ async function mountCar(ctx) {
     }
   }
 
+  /* ---- Remove this car (settings-cars-remove.js): last on the page, and only for an admin who sees every car */
+  function paintRemove() {
+    if (mayRemove(ctx)) replace(slots.remove, removePanel(car, removal, remove));
+  }
+  async function remove() {
+    // what was changed here a moment ago is saved first: it counts in the car's version
+    await Promise.all([saves.car.run(async () => {}), saves.settings.run(async () => {})]);
+    if (!ctx.alive()) return;
+    const out = await askRemove(ctx, car);
+    if (!out || !ctx.alive()) return;
+    if (out === 'gone') { leaveRemoved(ctx, S.car, `${carWords(S.car)} was removed already.`, 'info'); return; }
+    if (out === 'changed') { await refresh(); flash('Someone else changed this car; the page shows their change now. Nothing was removed. Try again.', { kind: 'info' }); return; }
+    following = true;
+    followRemoval(ctx, S.car, { unsure: out === 'unsure' });
+  }
+
   /* ---- the page */
   paintAll();
   replace(ctx.view, head,
     h('div', { class: 'settings-stack' },
       h('p', { class: 'note saving-note', cover: 'web.settings.car.autosave' }, icon('check', 'ico--sm'),
         ro ? ' These settings are changed by an admin; you can read them here.' : ' Every change here is saved at once, but for the default price per kWh, which has a Save button. A short note confirms it.'),
-      slots.car, slots.look, slots.uploads, slots.sources, h('div', { class: 'sc-two' }, slots.tz, slots.battery), slots.charging, slots.refs));
+      slots.car, slots.look, slots.uploads, slots.sources, h('div', { class: 'sc-two' }, slots.tz, slots.battery), slots.charging, slots.refs, mayRemove(ctx) ? slots.remove : null));
   ctx.events(['fleet'], (ev) => { if (ev.data?.car === cid && ev.data?.change === 'renamed' && ev.data.name !== S.car.name && !saves.car.waiting) refresh(); });
   ctx.ready();
 }

@@ -106,6 +106,8 @@ pub const CODES: &[Code] = &[
     c("car-picture-changed", CARS, Some("car"), "Changed a car's picture"),
     c("car-picture-removed", CARS, Some("car"), "Removed a car's picture"),
     c("car-rebuild", CARS, Some("car"), "Rebuilt a car's history"),
+    c("car-remove-started", CARS, Some("car"), "Started removing a car and everything recorded for it"),
+    c("car-removed", CARS, Some("car"), "Removed a car and everything recorded for it"),
     c("car-sched-edit-conflict", CTRL, Some("car"), "Did not change a schedule that had changed meanwhile"),
     c("car-sched-mirror-updated", CTRL, Some("car"), "A car's schedules changed"),
     c("car-sched-sharing-changed", CTRL, Some("car"), "A car's Sentry USB started or stopped sharing its schedules"),

@@ -284,6 +284,57 @@ pub(crate) fn follow_the_files(index: &mut Index, files: &Files, vault: &Vault) 
     Ok(())
 }
 
+/// Takes `car` out of every account's list of cars, with nothing open on the folder ([`crate::forget_car`]). How many
+/// lists had it.
+///
+/// Each account's file is written and then its index line at once, one account after the other: [`mend_index`] takes one
+/// account whose file says something else than the index for a line that was lost, never two. So an index that would
+/// have to be mended first is refused, and nothing is changed.
+pub(crate) fn forget_car(dir: &Path, vault: &Arc<Vault>, car: model::CarId) -> Result<usize> {
+    let path = dir.join("index.journal");
+    if !path.try_exists()? {
+        return Ok(0);
+    }
+    let (found, _) = journal::examine(vault, &path, INDEX, |_| {})?;
+    if matches!(found, Condition::Empty) {
+        return Ok(0);
+    }
+    if !matches!(found, Condition::Whole) {
+        return Err(corrupt(format!(
+            "{}, the list of accounts, is damaged: nothing in it was changed",
+            path.display()
+        )));
+    }
+    let files = Files::new(dir.to_path_buf(), vault.clone());
+    let mut index = Index::open(vault, &path)?;
+    let mut all: Vec<Summary> = index.by_id.values().cloned().collect();
+    all.sort_by_key(|s| s.id);
+    let mut had = 0;
+    for s in all {
+        let set = match files.load_cars(s.id, s.cars) {
+            Ok(Cars::Known(CarAccess::Only(set))) => set,
+            // every car, or a list that is gone: neither names a car
+            Ok(_) => continue,
+            // a list that does not read names no car to anyone, and a new one would have to guess the others
+            Err(e) if e.is_damage() || matches!(e, Error::Corrupt(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        let left: Vec<model::CarId> = set.iter().copied().filter(|c| *c != car).collect();
+        // (an empty list is no car at all, never every car)
+        let left = CarAccess::from_list(Some(left));
+        if set.contains(&car) {
+            files.save_cars(s.id, &left, s.cars)?;
+            had += 1;
+        }
+        // (also what a stop between an earlier file and its line left)
+        let count = left.count().map(|n| n as u64);
+        if count != s.cars {
+            index.put(vault, Summary { cars: count, ..s })?;
+        }
+    }
+    Ok(had)
+}
+
 pub(crate) struct Index {
     pub by_id: HashMap<AccountId, Summary>,
     pub by_key: BTreeMap<String, AccountId>,

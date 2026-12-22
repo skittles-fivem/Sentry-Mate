@@ -10,7 +10,7 @@
 //! - `format=csv` / `Accept: text/csv` ([`Params::wants_csv`]).
 
 use crate::error::{ApiError, ApiResult};
-use crate::{AppState, ids};
+use crate::{AppState, Viewer, csv, ids};
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use base64::Engine;
@@ -32,6 +32,8 @@ pub struct Params {
     path: String,
     pairs: Vec<(String, String)>,
     accept: Option<String>,
+    /// The zones a CSV's readable times are in (looked up only for a request that asks for CSV).
+    zones: csv::Zones,
 }
 
 fn decode(s: &str) -> Option<String> {
@@ -67,7 +69,8 @@ impl Params {
             }
             pairs.push((k, v));
         }
-        Ok(Params { path: path.to_string(), pairs, accept: accept.map(str::to_string) })
+        let accept = accept.map(str::to_string);
+        Ok(Params { path: path.to_string(), pairs, accept, zones: csv::Zones::default() })
     }
 
     /// The value of `name` (the last one), `None` when absent. An empty value counts as absent.
@@ -81,6 +84,10 @@ impl Params {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    pub(crate) fn zones(&self) -> &csv::Zones {
+        &self.zones
     }
 
     /// Text of at most `max_chars`.
@@ -237,11 +244,18 @@ impl Params {
     }
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for Params {
+impl FromRequestParts<AppState> for Params {
     type Rejection = ApiError;
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Params, ApiError> {
+    async fn from_request_parts(parts: &mut Parts, app: &AppState) -> Result<Params, ApiError> {
         let accept = parts.headers.get(http::header::ACCEPT).and_then(|v| v.to_str().ok());
-        Params::parse(parts.uri.path(), parts.uri.query(), accept)
+        let mut p = Params::parse(parts.uri.path(), parts.uri.query(), accept)?;
+        // (a `format` of the resource's own, or a wrong one, is the handler's to answer)
+        if matches!(p.wants_csv(), Ok(true))
+            && let Some(v) = parts.extensions.get::<Viewer>().cloned()
+        {
+            p.zones = csv::Zones::of(app, v, &p.path).await;
+        }
+        Ok(p)
     }
 }
 

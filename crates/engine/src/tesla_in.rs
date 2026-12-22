@@ -46,6 +46,22 @@ pub const SMO_LIVE_MS: u64 = 5 * 60_000;
 /// its car was made.
 const NEW_CARS_KEY: &str = "source/new_cars";
 
+/// The new cars asked for that made the car made at `created_ms` (no other car was): of a vehicle whose match may still
+/// ask for a new car.
+pub(crate) fn new_car_asks(db: &db::Db, created_ms: u64) -> Result<Vec<String>> {
+    let asks = records::get::<BTreeMap<String, u64>>(db, records::NS, NEW_CARS_KEY)?.unwrap_or_default();
+    Ok(asks.into_iter().filter(|(_, at)| *at == created_ms).map(|(ask, _)| ask).collect())
+}
+
+/// Takes the ask that made the removed car (at `created_ms`) out of the new cars asked for, so that nothing makes it
+/// again. No engine runs.
+pub(crate) fn forget_new_car(db: &db::Db, created_ms: u64) -> Result<()> {
+    let Some(mut asks) = records::get::<BTreeMap<String, u64>>(db, records::NS, NEW_CARS_KEY)? else { return Ok(()) };
+    let n = asks.len();
+    asks.retain(|_, at| *at != created_ms);
+    if asks.len() == n { Ok(()) } else { records::put(db, records::NS, NEW_CARS_KEY, &asks) }
+}
+
 /// How far before a read of the local TeslaMate's samples the newest battery % stored is looked for
 /// ([`Engine::teslamate_judged`]): a % carried after a longer quiet than this is judged within the read alone.
 pub const TESLAMATE_LOOK_BACK_MS: u64 = 2 * 86_400_000;

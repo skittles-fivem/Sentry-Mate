@@ -45,10 +45,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use vault::Vault;
 
-const STREAMS_FILE: &str = "live-streams.sealed";
-const STREAMS_LABEL: &str = "web/live-streams";
+pub(crate) const STREAMS_FILE: &str = "live-streams.sealed";
+pub(crate) const STREAMS_LABEL: &str = "web/live-streams";
 /// The file of the cars' live links, which an older version kept ([`forget_old_links`]).
-const OLD_LINKS_FILE: &str = "live-links.sealed";
+pub(crate) const OLD_LINKS_FILE: &str = "live-links.sealed";
 const TARGET: &str = "live-link";
 /// The end of the stream id of a car's upload tokens (one stream at a time per car).
 const UPLOAD_STREAM: &str = ":upload";

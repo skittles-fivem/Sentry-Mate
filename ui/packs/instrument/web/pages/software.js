@@ -152,6 +152,7 @@ export async function mount(ctx) {
     replace(nowSlot,
       h('div', { class: 'sw-version' },
         h('span', { class: ['sw-version-text', (!v || changed) && 'is-unknown'] }, changed ? 'Not named yet' : v || 'Not known'),
+        !changed ? notesLink(v) : null,
         installing ? pill('Installing now', { tone: 'warm', ic: 'clock' }) : null,
         changed ? pill('Software changed', { tone: 'warm', ic: 'warn' }) : null),
       h('dl', { class: 'kv sw-kv' },
@@ -191,6 +192,11 @@ export async function mount(ctx) {
   const timelineHref = (r) => state.buildUrl('timeline', { car: cid, period: { from: r.start_ms - HOUR, to: (r.end_ms ?? ctx.api.now()) + HOUR } });
   const onVersion = (r) => ({ from: r.end_ms ?? r.start_ms, to: r.until_ms ?? ctx.api.now() });
   const notesHref = (v) => `https://www.notateslaapp.com/software-updates/version/${enc(v)}/release-notes`;
+  /** "Release notes" beside a version: only while an admin allows these links, and for a version written as Tesla's. */
+  function notesLink(v) {
+    if (!notesOn || !VERSION_RX.test(v || '')) return null;
+    return h('a', { class: 'link sw-notes-link', href: notesHref(v), target: '_blank', rel: 'noopener noreferrer external', title: 'Release notes of this version on an outside site (opens in a new tab)' }, 'Release notes ', icon('ext', 'ico--sm'));
+  }
 
   function versionCell(r) {
     const src = SOURCE[r.version_source];
@@ -660,7 +666,7 @@ export async function mount(ctx) {
       h('div', { class: 'sw-fh-axis', 'aria-hidden': 'true' }, h('span', null, fhDay(from)), h('span', null, fhDay(to))));
   }
 
-  const offers = updateOffers(ctx);
+  const offers = updateOffers(ctx, { notesLink });
   replace(ctx.view, root);
   root.append(head, summary, offers.el, fpPanel, table.el, fwPanel, fhTable.el, fleetTable.el);
 

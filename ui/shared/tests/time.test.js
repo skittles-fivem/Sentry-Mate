@@ -240,6 +240,34 @@ test('moving a period back and forth keeps whole days across a clock change', ()
   assert.equal(T.shiftPeriod(T.resolvePeriod('all', { now: NOW, tz }), -1, { tz, now: NOW }), null);
 });
 
+test('a whole month moves by whole months, and this month up to now steps back to the last one', () => {
+  const tz = CHI;
+  const first = (m, y = 2026) => T.dayStart(`${y}-${String(m).padStart(2, '0')}-01`, tz);
+  const step = (r, n) => {
+    const p = T.shiftPeriod(r, n, { tz, now: NOW });
+    return T.resolvePeriod({ from: p.from_ms, to: p.to_ms }, { now: NOW, tz });
+  };
+  let r = T.resolvePeriod({ from: first(10), to: first(11) }, { now: NOW, tz });
+  for (const [n, m] of [[-1, 9], [-1, 8], [1, 9], [1, 10], [1, 11]]) {
+    r = step(r, n);
+    assert.deepEqual([r.from_ms, r.to_ms], [first(m), first(m + 1)], String(m));
+  }
+  // over a new year
+  const jan = T.shiftPeriod({ preset: 'custom', from_ms: first(1), to_ms: first(2) }, -1, { tz, now: NOW });
+  assert.deepEqual([jan.from_ms, jan.to_ms], [first(12, 2025), first(1)]);
+  // from the 1st of this month with no end: the last month, also when the page was built a while ago
+  const soFar = T.resolvePeriod({ from: first(11), to: null }, { now: NOW - 5 * T.MINUTE, tz });
+  const oct = T.shiftPeriod(soFar, -1, { tz, now: NOW });
+  assert.deepEqual([oct.from_ms, oct.to_ms], [first(10), first(11)]);
+  // the last 7 days are 7 days, also on the 7th
+  const on7th = Date.parse('2026-11-07T18:00:00Z');
+  const week = T.shiftPeriod(T.resolvePeriod('7d', { now: on7th, tz }), -1, { tz, now: on7th });
+  assert.deepEqual([week.from_ms, week.to_ms], [T.dayStart('2026-10-25', tz), first(11)]);
+
+  assert.equal(T.isWholeMonth(first(10), first(11), tz), true);
+  assert.equal(T.isWholeMonth(first(11), NOW, tz), false);
+});
+
 test('stepping on from a whole year stays on whole years, also over a leap year', () => {
   const tz = CHI;
   const jan1 = (y) => T.dayStart(`${y}-01-01`, tz);

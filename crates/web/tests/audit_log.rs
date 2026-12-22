@@ -187,6 +187,7 @@ const ROUTES: &[(&str, &str, Case)] = &[
     ("PATCH", "/api/v1/can-keys/{key}", Elsewhere("../../sentry-mate/src/e2e.rs")),
     ("POST", "/api/v1/upload-tokens", Elsewhere("../../sentry-mate/src/e2e.rs")),
     ("DELETE", "/api/v1/upload-tokens/{token}", Elsewhere("../../sentry-mate/src/e2e.rs")),
+    ("DELETE", "/api/v1/cars/{car}", Elsewhere("remove_car.rs")),
     ("POST", "/api/v1/cars/{car}/upload-tokens", Elsewhere("../../sentry-mate/src/e2e.rs")),
     ("DELETE", "/api/v1/cars/{car}/upload-tokens/{token}", Elsewhere("../../sentry-mate/src/e2e.rs")),
 ];

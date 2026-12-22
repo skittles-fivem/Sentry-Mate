@@ -274,12 +274,18 @@ pub(crate) fn view(e: &Engine, c: &Car, ch: &Charge, x: &Ctx) -> QResult<ChargeV
 /// grid side and the efficiency.
 fn read_view(e: &Engine, c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> QResult<ChargeView> {
     // (one still going is shown as it comes in)
-    let (ch, worked) =
-        if x.live == Some(ch.id) { (std::borrow::Cow::Borrowed(ch), false) } else { charge_mend::mended(e, c.id, ch)? };
+    let (ch, worked) = if x.live == Some(ch.id) {
+        (std::borrow::Cow::Borrowed(ch), charge_mend::Worked::default())
+    } else {
+        charge_mend::mended(e, c.id, ch)?
+    };
     let ch = ch.as_ref();
     let mut v = view_with(c, ch, x, kept);
-    if worked {
+    if worked.added {
         charge_mend::say_worked(&mut v);
+    }
+    if worked.grid {
+        charge_mend::say_grid_worked(&mut v);
     }
     name_unnamed(e, c, ch, x, &mut v)?;
     charger_type(e, c.id, ch, x, &mut v)?;
@@ -929,6 +935,12 @@ pub fn energy_into_pack(e: &Engine, ch: &Charge) -> Option<f64> {
     energy_added_of(&m).0
 }
 
+/// The energy a finished charge took from the grid, put right where the row's own is not the charge's
+/// ([`charge_mend::mended`]).
+pub(crate) fn energy_from_grid(e: &Engine, ch: &Charge) -> Option<f64> {
+    charge_mend::mended(e, ch.car, ch).map_or(ch.energy_used_kwh, |m| m.0.energy_used_kwh)
+}
+
 fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeView {
     let live = x.live == Some(ch.id);
     let ms = ch.end_ms.saturating_sub(ch.start_ms);
@@ -1318,6 +1330,8 @@ pub struct ChargesQuery {
     pub q: Option<String>,
     pub min_cost: Option<f64>,
     pub include_unpriced: Option<bool>,
+    /// Only charges with a cost (`true`), or only those without one (`false`).
+    pub priced: Option<bool>,
     pub min_duration_min: Option<f64>,
     pub source: Option<String>,
     pub flags: Option<String>,
@@ -1440,6 +1454,9 @@ impl<'a> Filter<'a> {
             if !text.contains(n.as_str()) {
                 return false;
             }
+        }
+        if q.priced.is_some_and(|want| v.cost.is_some() != want) {
+            return false;
         }
         if let Some(m) = q.min_cost {
             match &v.cost {
@@ -2039,7 +2056,7 @@ pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
     let mut v = filled_with(e, &c, &ch, &x, kept.as_ref(), &fill)?;
     v.has_gaps = !gaps.is_empty();
     v.flags.gap_ms = covered_ms(&gaps);
-    let energy_grid_kept_kwh = r(ch.energy_used_kwh, 3);
+    let energy_grid_kept_kwh = r(if live { ch.energy_used_kwh } else { energy_from_grid(e, &ch) }, 3);
     // the drives around it, as the timeline lists them: by their start, nothing that starts after now
     let drive = |a: u64, b: u64, newest: bool| -> QResult<Option<String>> {
         Ok(super::parked::first_of::<Drive>(e, car, a, b, &shown, newest)?.map(|d| d.id.to_string()))

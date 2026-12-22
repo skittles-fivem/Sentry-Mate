@@ -22,12 +22,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/cars", get(list))
         .route("/api/v1/fleet/summary", get(summary))
         .route("/api/v1/fleet/attention", get(attention))
-        .route("/api/v1/cars/{car}", get(detail).patch(patch_car))
+        .route("/api/v1/cars/{car}", get(detail).patch(patch_car).delete(crate::removal::remove))
         .route("/api/v1/cars/{car}/settings", get(settings).patch(patch_settings))
 }
 
 /// The contract's answer to a query's failure (a hidden car and an unknown one alike: `404 no_such_car`).
-pub(super) fn failed(e: QueryError) -> ApiError {
+pub(crate) fn failed(e: QueryError) -> ApiError {
     match e {
         QueryError::NoSuchCar => ApiError::no_such_car(),
         QueryError::NotFound(code) => ApiError::not_found(code),

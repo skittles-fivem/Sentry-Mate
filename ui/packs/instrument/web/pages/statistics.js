@@ -446,12 +446,18 @@ export async function mount(ctx) {
     for (const r of rows) spanOf.set(r.car, (spanOf.get(r.car) || 0) + (r.period_end_ms - r.period_start_ms) / DAY);
     const days = Math.max(1, ...spanOf.values());
     const priced = rows.some((r) => r.charges_priced != null) ? sum(rows.map((r) => r.charges_priced)) : null;
-    const costExplain = [
-      priced != null ? `priced ${formatNumber(priced)} of ${formatNumber(charges)} ${charges === 1 ? 'charge' : 'charges'}` : 'per currency, never added across',
+    const pricedText = priced == null ? (tagCur ? 'per currency, never added across' : null) : `priced ${formatNumber(priced)} of ${formatNumber(charges)} ${charges === 1 ? 'charge' : 'charges'}`;
+    const costMore = [
       est.size ? `${[...est].map(([c, a]) => curText(a, c)).join(', ')} estimated` : null,
       logged > 1 ? costList.map((x) => curText((x.amount / logged) * 100, x.currency, 'money_per_distance')).join(', ') : null,
       `${costList.map((x) => curText(x.amount / days, x.currency)).join(', ')} per day`,
     ].filter(Boolean).join(' · ');
+    // (some have no price: the words lead to those)
+    const costExplain = [
+      priced != null && priced < charges ? h('a', { class: 'link', title: 'List the charges without a price', href: state.buildUrl('charges', {
+        car: fixedCar?.id ?? null, period: state.current().period, query: { cars: fixedCar ? null : q.cars || null, priced: 'no' } }) }, pricedText) : pricedText,
+      pricedText ? ` · ${costMore}` : costMore,
+    ];
     const odoDropped = sum(rows.map((r) => r.completeness?.odometer_dropped));
     // over the drives with energy alone, as each row's own figures: a drive without any would make them too low
     const kmE = sum(rows.map(kmWithEnergy));
@@ -495,7 +501,7 @@ export async function mount(ctx) {
     table = dataTable(ctx, {
       title: `Per ${GROUP_NAME[group]}`, icon: 'calendar', side: h('span', { class: 'st-filter' }, h('span', { class: 'faint' }, 'One row per'), groupSeg), rows: sorted, columns: shownColumns, sort: { key: 'period', dir: 'desc' }, cls: 'st-table', cover: 'statistics.table',
       csv: { filename: csvFilename(scopeName, 'statistics', group), columns: csvColumns },
-      note: `One row per ${GROUP_NAME[group]}${multi ? ' and car' : ''}, newest first; drives and charges count by their start, so a ${GROUP_NAME[group]} adds up to Drives and Charges for the same dates. Open a period as a trip, or its drives, charges and charging habits. Efficiency is the rated consumption over the measured one (above 100% beats the rating). The CSV adds the parts this table folds into second lines. There is no precision switch: net and gross consumption come from the pack’s own energy counters, so they are exact for a day as much as for a year. Rows at the edges of the period can be part periods; they say so.`,
+      note: `One row per ${GROUP_NAME[group]}${multi ? ' and car' : ''}, newest first; drives and charges count by their start, so a ${GROUP_NAME[group]} adds up to Drives and Charges for the same dates. Open a period as a trip, or its drives, charges and charging habits. Efficiency is the rated consumption over the measured one (above 100% beats the rating). The CSV adds the parts this table folds into second lines. Net and gross consumption come from the pack’s own energy counters, so they are exact for a day as much as for a year. Rows at the edges of the period can be part periods; they say so.`,
       noteCover: 'statistics.filter.high_precision',
       empty: () => emptyState({ icon: 'stats', title: 'Nothing in this period', text: !viewCars.length ? 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.' : `${scopeName} has no recorded data in ${periodInWords(period)}. Pick a longer period, or another car.` }),
     });

@@ -47,6 +47,7 @@ fn query(p: &Params) -> ApiResult<q::charges::ChargesQuery> {
         q: text(p, "q")?,
         min_cost: p.float("min_cost", 0.0, 1e9)?,
         include_unpriced: p.bool("include_unpriced")?,
+        priced: p.one_of("priced", &["yes", "no"])?.map(|v| v == "yes"),
         min_duration_min: p.float("min_duration_min", 0.0, 1e6)?,
         source: p.source()?.map(str::to_string),
         flags: p.list("flags", Some(&["gap", "in_progress"]), 2)?.map(|f| f.join(",")),
@@ -72,14 +73,24 @@ fn charge_id(path: &HashMap<String, String>) -> ApiResult<u64> {
 async fn list_all(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {
     super::travel::load_towns(&app).await;
     let (query, access) = (query(&p)?, v.cars().clone());
-    list_answer(&app, &p, "charges", move |e, pg| q::charges::charges(e, &cars_of(e, &access, &named)?, &query, pg))
-        .await
+    let mut name = "charges".to_string();
+    if p.wants_csv()? {
+        let (access, named) = (access.clone(), named.clone());
+        let only = run(&app, move |e| {
+            let cars = cars_of(e, &access, &named)?;
+            Ok(cars.first().copied().filter(|_| cars.len() == 1))
+        });
+        let one = only.await?.as_u64().and_then(|c| model::CarId::try_from(c).ok());
+        name = p.zones().file_name("charges", one, &query.period, app.now());
+    }
+    list_answer(&app, &p, &name, move |e, pg| q::charges::charges(e, &cars_of(e, &access, &named)?, &query, pg)).await
 }
 
 async fn list_car(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     super::travel::load_towns(&app).await;
     let query = query(&p)?;
-    list_answer(&app, &p, "charges", move |e, pg| q::charges::car_charges(e, car, &query, pg)).await
+    let name = p.zones().file_name("charges", Some(car), &query.period, app.now());
+    list_answer(&app, &p, &name, move |e, pg| q::charges::car_charges(e, car, &query, pg)).await
 }
 
 async fn detail(

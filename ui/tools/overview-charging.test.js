@@ -150,7 +150,8 @@ test('"usually starts at" is written in the account\'s language', { skip, timeou
     assert.equal((await language('en-GB')).status(), 200);
     const pair = (value) => ({ value, at_ms: Date.now(), sources: [{ kind: 'smo', label: 'SMO' }] });
     await answer(page, '/api/v1/cars/c1/now', (d) => ({ ...d, state: 'parked', driving: false, drive: null, live: null, wall_connector: null,
-      location: { ...(d.location || {}), place: { id: 'p1', name: 'Home', kind: 'home' } }, charge: { ...d.charge, status: null, plugged: pair(true) } }));
+      location: { ...(d.location || {}), place: { id: 'p1', name: 'Home', kind: 'home' } }, charge: { ...d.charge, status: null, plugged: pair(true) },
+      off_can: { ...d.off_can, scheduled_charge_start_ms: null } })); // (the car's own schedule would be said instead)
     // five evenings at 23:30 in Los Angeles, the car's zone
     await answer(page, '/api/v1/cars/c1/charges', (d, url) => (url.searchParams.get('places')
       ? { ...d, items: [10, 11, 12, 13, 14].map((day) => ({ ...d.items[0], id: `e${day}`, start_ms: Date.UTC(2026, 10, day, 7, 30), end_ms: Date.UTC(2026, 10, day, 9) })), next: null } : d));

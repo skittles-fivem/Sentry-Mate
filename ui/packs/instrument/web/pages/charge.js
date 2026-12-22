@@ -13,14 +13,15 @@ import { formatTime, formatDate, formatDuration, zoneName, dayRange, dayKey, DAY
 import { formatNumber } from '../shared/i18n.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { icon } from '../core/icons.js';
-import { spotText, costText, chargerLocation, CHARGER_TYPES } from '../core/fmt.js';
-import { pageHead, panel, metric, tag, csvButton, kv } from '../core/page.js';
+import { spotText, costText, chargerLocation, chargePlace, CHARGER_TYPES } from '../core/fmt.js';
+import { pageHead, panel, panelLink, metric, tag, csvButton, kv } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { field, form } from '../core/form.js';
 import { flash } from '../core/flash.js';
 import { setPrice } from '../shared/prices.js';
 import { wallChargePanel } from './wall-connector-live.js';
 import { effBasis, effWords } from './charge-efficiency.js';
+import { backToList } from './back-to-list.js';
 
 const PRICE_CLS = { btn: 'btn', primary: 'btn--primary', ghost: 'btn--ghost', input: 'input', select: 'select' };
 import { emptyState } from '../core/states.js';
@@ -150,10 +151,12 @@ export async function mount(ctx) {
   if (!ctx.alive()) return;
 
   const day = dayKey(t0, tz);
-  const when = `${formatDate(t0, tz, { year: false })}, ${formatTime(t0, tz)}`;
+  const when = `${formatDate(t0, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(t0, tz)}`;
   ctx.setTitle(`Charge ${when}`);
   ctx.setCrumbs([{ label: 'All cars', href: '/' }, { label: car.name, href: ctx.link('car') }, { label: 'Charges', href: ctx.link('charges') }, { label: when }]);
 
+  // opened from the list of charges, of this car or of all: "Charges" goes back to it as it was left
+  backToList(ctx, 'charges', '.charge-trail a, .crumbs a');
   const backHref = ctx.link('charges');
   const back = h('a', {
     class: 'back', href: backHref, cover: 'web.charge-cost.back',
@@ -188,6 +191,8 @@ export async function mount(ctx) {
     : dc && gridKwh != null ? metric('Energy used', gridKwh, 'energy', { cover: 'cd.stat.energy_used', explain: IMPORTED_USED })
     : dc ? metric('Delivered by the charger', c.dc_inlet_kwh, 'energy', { cover: 'cd.stat.energy_used', explain: c.fast_charger?.billed_kwh != null ? `at the inlet; the charger billed ${format(c.fast_charger.billed_kwh, 'energy')}` : "at the inlet (the charger's volts × amps); the grid side is not sent", why })
       : metric('Energy drawn', null, 'energy', { cover: 'cd.stat.energy_used', why: 'Unknown whether AC or DC' });
+  // (an AC charge of next to nothing that drew power all the same: why the figure is so low)
+  const tookNone = ac && !live && c.energy_added_kwh != null && c.energy_added_kwh < 0.05 && c.energy_grid_kwh >= 0.1;
   const lost = c.losses_kwh != null ? `${format(c.losses_kwh, 'energy')} lost` : '';
   const over = effBasis(c)?.explain || (lost ? 'on the way' : '');
   const eff = metric('Efficiency', c.efficiency_pct, 'percent', {
@@ -199,10 +204,12 @@ export async function mount(ctx) {
   const socFrom = clamp(c.start_soc_pct ?? 0, 0, 100), socTo = clamp(c.end_soc_pct ?? 0, 0, 100);
   const socAdded = c.end_soc_pct != null && c.start_soc_pct != null ? c.end_soc_pct - c.start_soc_pct : null;
   const rangeName = getUnits().range === 'ideal' ? 'Range as the car shows (charges keep no ideal range)' : 'Range as the car shows';
-  const stats = panel({ title: 'Figures', icon: 'stats', cls: 'charge-figures-panel', side: live ? h('span', { class: 'pill pill--warm' }, icon('bolt'), 'so far') : null },
+  const stats = panel({ title: 'Figures', icon: 'stats', cls: 'charge-figures-panel', side: live ? h('span', { class: 'row' }, h('span', { class: 'pill pill--warm' }, icon('bolt'), 'so far'),
+    // (the limit and when it is done are the car's now, on its Overview)
+    panelLink(`${state.buildUrl('car', { car: cid })}#charging`, 'Limit and finish time')) : null },
     h('div', { class: 'charge-figures' },
       metric('Charging time', c.charging_ms, 'duration', { cover: 'cd.stat.duration', explain: c.plugged_ms != null ? `plugged in for ${formatDuration(c.plugged_ms)}` : 'first to last charging second' }),
-      metric('Energy added', c.energy_added_kwh, 'energy', { cover: 'cd.stat.energy_added', explain: c.energy_added_kwh != null && c.energy_note ? 'worked out from the range added' : est ? estWord : "into the pack, the pack's volts × amps", why: c.energy_note || why }),
+      metric('Energy added', c.energy_added_kwh, 'energy', { cover: 'cd.stat.energy_added', explain: tookNone ? 'nothing measurable reached the battery; the car most likely used the power itself' : c.energy_added_kwh != null && c.energy_note ? 'worked out from the range added' : est ? estWord : "into the pack, the pack's volts × amps", why: c.energy_note || why }),
       drawn, eff,
       metric('Average power', c.power_avg_kw, 'power', { cover: 'cd.stat.avg_power', explain: c.power_max_kw != null ? `peak ${format(c.power_max_kw, 'power')}, into the pack` : 'into the pack', why: c.power_avg_note || why }),
       avgTemp,
@@ -228,7 +235,7 @@ export async function mount(ctx) {
   const pHref = placeHref(c);
   const placeCard = h('div', { class: 'glass-card place-card charge-place', cover: ['cd.stat.location', 'web.charge-cost.location'] },
     h('span', { class: 'eyebrow' }, c.place?.kind ? `${c.place.kind[0].toUpperCase()}${c.place.kind.slice(1)}` : 'Not a saved place'),
-    h('b', null, pHref ? h('a', { href: pHref }, placeLabel(c)) : placeLabel(c)),
+    h('b', null, pHref ? h('a', { href: pHref }, chargePlace(placeLabel(c), c)) : chargePlace(placeLabel(c), c)),
     c.address?.short && c.place && chargerLocation(c.address.short) !== placeLabel(c) ? h('span', null, chargerLocation(c.address.short)) : null,
     // (a spot with no name is already named by its coordinates: not twice)
     c.position?.accuracy_m != null || c.position?.lat == null || spotText(c) !== placeLabel(c)
@@ -359,7 +366,7 @@ export async function mount(ctx) {
     pageHead({
       back: null,
       eyebrow: trail,
-      title: [placeLabel(c)],
+      title: [chargePlace(placeLabel(c), c)],
       titleExtra: live ? h('span', { class: 'pill pill--lg pill--warm' }, icon('bolt'), 'Charging now') : h('span', { class: 'tag', title: c.kind_inferred ? c.kind_note : null }, KIND_WORDS[c.kind] ? `${KIND_WORDS[c.kind]}${c.kind_inferred ? ' (inferred)' : ''}` : 'Charge'),
       sub: [`${formatDate(t0, tz, { weekday: 'long', month: 'long' })}, ${formatTime(t0, tz)} – ${live ? 'now' : formatTime(t1, tz)} ${zone}`, format(c.energy_added_kwh, 'energy'), formatDuration(c.charging_ms), srcMark(c, { estimated: true })],
       actions: [
@@ -494,11 +501,11 @@ export async function mount(ctx) {
   const plots = [];
   const gaps = (c.gaps || []).map((g) => [g.start_ms / 1000, (g.end_ms ?? t1) / 1000]);
   const blocks = [...withLines(chargeDefs).map((df) => ({ df, host: chargeHost })), ...withLines(supplyDefs).map((df) => ({ df, host: supplyHost }))].map(({ df, host }) => {
-    const valEl = h('span', { class: 'val' });
+    const valEl = h('span', { class: 'val' }); // (not on a chart with no line: a phone keeps a line free for it)
     const target = h('div', { class: 'chart' });
     const block = h('div', { class: 'chart-block', dataset: { series: df.key }, cover: df.cover },
       h('div', { class: 'chart-label' }, h('span', { class: 'name' }, df.name, df.unit !== 'count' ? h('span', { class: 'chart-unit' }, ` · ${df.unit}`) : null),
-        df.series.map((s) => h('span', { class: ['key', s.dash && 'key--dash'] }, h('i', { vars: { '--c': `var(${s.color})` } }), s.label)), valEl),
+        df.series.map((s) => h('span', { class: ['key', s.dash && 'key--dash'] }, h('i', { vars: { '--c': `var(${s.color})` } }), s.label)), df.empty ? null : valEl),
       df.empty ? null : target, df.note ? h('p', { class: 'chart-note' }, df.note) : null);
     host.append(block);
     return { df, target, valEl };

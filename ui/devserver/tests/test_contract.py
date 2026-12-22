@@ -603,6 +603,11 @@ class Contract(ServerCase):
             ("PUT", "/api/v1/me/password",
              lambda: (None, {"password": "sentry-mate-dev", "new_password": "sentry-mate-dev"}, None)),
             ("DELETE", "/api/v1/me/sessions", lambda: (None, None, None)),
+            # the very last: a car (the sold one) removed for good, once nothing started above still runs
+            ("DELETE", "/api/v1/cars/{car}",
+             lambda: (self.advance(86_400_000) or "/api/v1/cars/c0",
+                      {"version": c.get("/api/v1/cars/c0")["version"], "name": c.get("/api/v1/cars/c0")["name"],
+                       "confirm_password": "sentry-mate-dev"}, None)),
         ], new
 
     def tesla_finish(self):
@@ -692,7 +697,7 @@ class Contract(ServerCase):
                      "connection-counters-cleared", "mqtt-broker-enabled", "mqtt-broker-changed",
                      "mqtt-broker-login-added", "mqtt-broker-login-reset", "mqtt-broker-login-removed",
                      "mqtt-broker-disabled", "car-link-pairing-started", "car-link-paired", "car-link-password-reset",
-                     "car-link-removed"):
+                     "car-link-removed", "car-remove-started"):
             self.assertIn(want, actions)
 
     # ------------------------------------------------------------ deliberately absent

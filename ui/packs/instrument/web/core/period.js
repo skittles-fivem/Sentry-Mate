@@ -1,5 +1,5 @@
-// The shared period picker in the top bar: presets (24 h, 7 days, 30 days, this year, all), a custom
-// span of whole days, and steps back and forward. Days are the car's own days (its time zone), or the
+// The shared period picker in the top bar: presets (24 h, 7 days, 30 days, this year, all), this and last month and last
+// year, a custom span of whole days, and steps back and forward. Days are the car's own days (its time zone), or the
 // account's when it chose a zone of its own. The
 // choice goes into the address (?preset= or ?from=&to=) and stays with the browser tab, so every page
 // that shows a period opens with it. The frame shows it only on pages with a period.
@@ -7,7 +7,7 @@
 import * as api from '../shared/api.js';
 import * as state from '../shared/state.js';
 import { h, replace } from '../shared/dom.js';
-import { PRESETS, presetLabel, shiftPeriod, isWholeYear, dayRange, periodDays, formatDateRange, zoneName, zoneOwner, dayKey } from '../shared/time.js';
+import { PRESETS, presetLabel, shiftPeriod, isWholeYear, dayRange, periodDays, formatDateRange, zoneName, zoneOwner, dayKey, startOf, addPeriod } from '../shared/time.js';
 import { icon } from './icons.js';
 import { placePopover } from './popover.js';
 
@@ -87,12 +87,24 @@ function fill() {
   if (!cur) return;
   const { period, tz } = cur;
   // the address state.setPeriod goes to: a press on the button warms the page with that period (shared/prefetch.js)
-  const { page, car, drive, charge, query } = state.current();
+  const { page, car, drive, charge, query, period: chosen } = state.current();
   const hrefOf = (p) => (page && page !== 'not-found' ? state.buildUrl(page, { car, drive, charge, period: { preset: p }, query }) : null);
   const presets = h('div', { class: 'period-presets' }, PRESETS.map((p) => h('button', {
     class: 'period-preset', type: 'button', 'aria-pressed': String(period.preset === p), dataset: { href: hrefOf(p) },
     onclick: () => { pop.hidePopover(); state.setPeriod({ preset: p }, { push: true, was: shown() }); },
   }, h('span', null, presetLabel(p)), h('span', { class: 'faint' }, SHORT[p]))));
+  // whole months and the year before, as plain first and last days
+  const month = startOf(api.now(), 'month', tz), year = startOf(api.now(), 'year', tz);
+  const spans = h('div', { class: 'period-presets' }, [
+    ['This month', { from: month, to: null }],
+    ['Last month', { from: addPeriod(month, 'month', -1, tz), to: month }],
+    ['Last year', { from: addPeriod(year, 'year', -1, tz), to: year }],
+  ].map(([label, p]) => h('button', {
+    class: 'period-preset', type: 'button', 'aria-pressed': String(chosen?.from === p.from && (chosen.to ?? null) === p.to),
+    onclick: () => { pop.hidePopover(); state.setPeriod(p, { push: true, was: shown() }); },
+  }, h('span', null, label))));
+  spans.style.setProperty('grid-template-columns', 'repeat(3, minmax(0, 1fr))');
+  spans.style.setProperty('margin-top', '0.375rem');
 
   const days = period.from_ms != null ? periodDays(period, tz) : { from: dayKey(api.now() - 29 * 86400000, tz), to: dayKey(api.now(), tz) };
   const today = dayKey(api.now(), tz);
@@ -102,6 +114,7 @@ function fill() {
   const err = h('p', { class: 'form-error', role: 'alert', hidden: true });
   const apply = (e) => {
     e.preventDefault();
+    if (e.type === 'click') toIn.value = fromIn.value; // (Only the first day)
     let a = fromIn.value, b = toIn.value;
     if (!a || !b) { err.hidden = false; replace(err, icon('warn'), 'Pick a first and a last day.'); return; }
     if (a > b) [a, b] = [b, a];
@@ -114,9 +127,10 @@ function fill() {
     h('label', { class: 'form-label', for: 'period-from' }, 'First day'),
     h('label', { class: 'form-label', for: 'period-to' }, 'Last day'),
     fromIn, toIn, err,
-    h('div', { class: 'form-actions' }, h('button', { class: 'btn btn--primary btn--sm', type: 'submit' }, 'Show these days')));
+    h('div', { class: 'form-actions' }, h('button', { class: 'btn btn--primary btn--sm', type: 'submit' }, 'Show these days'),
+      h('button', { class: 'btn btn--sm', type: 'button', onclick: apply }, 'Only the first day')));
   replace(pop,
     h('div', { class: 'account-menu-label' }, 'Period'),
-    presets, custom,
+    presets, spans, custom,
     h('p', { class: 'period-tz' }, `Days start at midnight in ${zoneOwner()}, ${tz.replace(/_/g, ' ')} (${zoneName(api.now(), tz)}).`));
 }

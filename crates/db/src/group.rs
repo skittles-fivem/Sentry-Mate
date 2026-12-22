@@ -376,6 +376,20 @@ where
     /// New changes are held off from the start (see [`Holding`]), so the queue empties within a write or two
     /// however busy the fleet is.
     pub(crate) fn quiet<R>(&self, ctx: &Ctx, f: impl FnOnce(&LoggedFile<S>) -> Result<R>) -> Result<R> {
+        self.held(ctx, |w| f(&w.lf))
+    }
+
+    /// Writes the state as a new snapshot and drops the journal, however short it is, with writes held off as for
+    /// [`GroupLog::quiet`].
+    pub(crate) fn fold(&self, ctx: &Ctx) -> Result<()> {
+        self.held(ctx, |w| {
+            let r = w.lf.fold(ctx, S::FOLD);
+            self.weight.store(w.lf.weight(), Ordering::Relaxed);
+            r
+        })
+    }
+
+    fn held<R>(&self, ctx: &Ctx, f: impl FnOnce(&mut Writer<S>) -> Result<R>) -> Result<R> {
         let mut w = self.lock();
         if w.broken {
             return Err(poisoned());
@@ -393,7 +407,7 @@ where
             } else if !w.queue.is_empty() {
                 w = self.lead(ctx, w, false).0;
             } else {
-                let r = f(&w.lf);
+                let r = f(&mut w);
                 hold.w = Some(w);
                 return r;
             }

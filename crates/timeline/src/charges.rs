@@ -188,12 +188,15 @@ pub(crate) fn make(
 /// One phase's power is not told from a whole number of phases below this (kW): the line's own power has 0.1 kW
 /// steps.
 const PHASES_FROM_KW: f64 = 0.5;
+/// No phase of an AC line has more (V): over it, the pack's voltage was read.
+const AC_VOLTS_MOST: f64 = 300.0;
 
 /// The power on the AC line, kW: the charger's volts times amps, which are one phase's, times the phases in use.
 /// How many: the line's own power where the car sends it (coarse, so it only says how many times one phase's power
-/// it is), else the phase count the input gives, else one.
+/// it is), else the phase count the input gives, else one. None over [`AC_VOLTS_MOST`]: those are not the line's volts.
 fn grid_kw(x: &Sample) -> Option<f64> {
-    let one = x.charger_voltage_v.zip(x.charger_current_a).map(|(v, a)| v * a / 1000.0)?;
+    let volts = x.charger_voltage_v.filter(|v| *v <= AC_VOLTS_MOST);
+    let one = volts.zip(x.charger_current_a).map(|(v, a)| v * a / 1000.0)?;
     let by_line = phases_by_line(one, x.extra.charger_line_kw);
     let phases = by_line.or(x.extra.charger_phases).filter(|n| (1.0..=3.0).contains(n)).unwrap_or(1.0);
     Some(one * phases.round())
@@ -243,4 +246,19 @@ pub(crate) fn points(s: &[&Sample]) -> Vec<ChargePoint> {
             range_km: x.range_km,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_packs_volts_are_no_ac_line() {
+        let at = |volts: f64| {
+            grid_kw(&Sample { charger_voltage_v: Some(volts), charger_current_a: Some(10.0), ..Sample::default() })
+        };
+        assert_eq!(at(240.0), Some(2.4));
+        assert_eq!(at(300.0), Some(3.0));
+        assert_eq!(at(350.0), None);
+    }
 }

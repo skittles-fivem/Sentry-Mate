@@ -81,7 +81,7 @@ pub const ADMIN_READS: &[&str] = &[
 ];
 
 /// Reads only an admin may make, of exactly these routes (not what is under them).
-pub const ADMIN_READS_EXACT: &[&str] = &["/settings/mqtt", "/settings/car-control"];
+pub const ADMIN_READS_EXACT: &[&str] = &["/settings/mqtt", "/settings/car-control", "/cars/{car}/removal-preview"];
 
 /// Changes a watch account may make (method, route pattern below `/api/v1`).
 pub const WATCH_WRITES: &[(&str, &str)] = &[
@@ -591,6 +591,11 @@ mod tests {
             assert_eq!(access(&g, &format!("/api/v1/cars/{{car}}{p}")), Admin, "{p}");
         }
         assert_eq!(access(&Method::DELETE, "/api/v1/cars/{car}/app-logs"), Admin);
+        // removing a car, what its dialog reads first, and how far it is
+        assert_eq!(access(&Method::DELETE, "/api/v1/cars/{car}"), Admin);
+        assert_eq!(access(&g, "/api/v1/cars/{car}/removal-preview"), Admin);
+        assert_eq!(access(&g, "/api/v1/system/car-removals"), Admin);
+        assert_eq!(access(&g, "/api/v1/cars/{car}"), Signed);
         assert_eq!(access(&g, "/api/v1/cars/{car}/link"), Signed, "signal and times: for whoever sees the car");
         assert_eq!(access(&Method::DELETE, "/api/v1/cars/{car}/pi-logs"), Admin);
         assert_eq!(access(&post, "/api/v1/cars/{car}/pi-logs/ask"), Admin);

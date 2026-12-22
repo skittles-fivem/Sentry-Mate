@@ -161,6 +161,7 @@ async fn list(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -
     let (query, first, csv) = (drives_query(&p)?, paging(&p)?, p.wants_csv()?);
     let short = p.one_of("summary", &["0", "1"])? == Some("0");
     if csv {
+        let name = p.zones().file_name("drives", Some(car), &query.period, app.now());
         // every matching row, from one pass over the period (not one per page)
         let rows = run(&app, move |e| {
             let mut rows = Vec::new();
@@ -174,7 +175,7 @@ async fn list(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -
             Ok(rows)
         })
         .await?;
-        return Ok(crate::csv::response("drives", crate::csv::rows(&rows)));
+        return Ok(crate::csv::response(&name, crate::csv::rows(&rows, p.zones())));
     }
     let out = if short {
         value(&app, move |e| q::drives::short_list(e, car, &query, &first)).await?
@@ -407,7 +408,7 @@ async fn logbook(
     };
     let filtered = query.purpose.is_some() || query.q.is_some() || query.gaps || query.sort.is_some() || query.desc;
     if format == "csv" {
-        let name = format!("logbook-{}", ids::car(car));
+        let name = p.zones().file_name("logbook", Some(car), &per, app.now());
         // (with no filter and no order: every row, as the drives came)
         let (rows, cut) = run(&app, move |e| {
             let e = &e.for_viewer(z.as_deref());
@@ -419,7 +420,7 @@ async fn logbook(
             let why = format!("The CSV would hold more than {max} drives: choose a shorter period.");
             return Err(ApiError::invalid("to_ms", &why));
         }
-        return Ok(crate::csv::stream(&name, rows));
+        return Ok(crate::csv::stream(&name, p.zones(), rows));
     }
     let paged = ["limit", "after", "offset", "at_ms"].iter().any(|k| p.has(k));
     if !paged && !filtered {

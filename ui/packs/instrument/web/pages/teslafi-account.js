@@ -489,7 +489,7 @@ export function teslafiSection(ctx, { cars = [], account: scope = null, add = fa
       a.paused ? 'Its matched car is read again from now on.' : 'Its car is not read until you resume it. Nothing is asked of TeslaFi meanwhile; the history already stored stays.',
       a.paused ? 'Resume' : 'Pause', () => ({ paused: !a.paused }), [], a.paused ? `${a.label} resumed.` : `${a.label} paused.`) }, icon(a.paused ? 'live' : 'moon', 'ico--sm'), a.paused ? 'Resume' : 'Pause');
     const tokenBtn = h('button', { class: ['btn btn--sm', a.status === 'token_refused' ? 'btn--primary' : 'btn--ghost'], type: 'button', onclick: () => {
-      const f = tokenField('New TeslaFi API token', 'Checked with TeslaFi first. When TeslaFi does not take it, nothing changes and the old token stays.');
+      const f = tokenField('New TeslaFi API token', 'On TeslaFi: Settings, TeslaFi API. Checked with TeslaFi first; if it is refused, nothing changes and the old token stays.');
       return patch(`New token for ${a.label}`, 'For a token TeslaFi stopped taking, or one you made again on TeslaFi. The old token is deleted once the new one is checked.', 'Check with TeslaFi and replace', (v) => ({ token: v.token.trim() }), [f], 'Token replaced and checked with TeslaFi.')();
     } }, icon('lock', 'ico--sm'), 'Replace token');
     // data stored while the zone was wrong: dated again, once (the moment and the old zone from the audit log)

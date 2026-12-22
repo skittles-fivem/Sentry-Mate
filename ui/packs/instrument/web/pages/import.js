@@ -282,7 +282,6 @@ export async function mount(ctx) {
   ctx.setCrumbs([{ label: 'Set-up' }, { label: 'Data health', href: ctx.link('health') }, { label: 'Import' }]);
 
   const trail = h('nav', { class: 'im-trail', 'aria-label': 'Where this page is', cover: 'web.import.breadcrumb' },
-    h('a', { href: '/' }, 'All cars'), icon('chev-r', 'ico--sm'),
     h('a', { href: ctx.link('health') }, 'Data health'), icon('chev-r', 'ico--sm'),
     h('span', { 'aria-current': 'page' }, 'Import'));
   const head = pageHead({
@@ -465,6 +464,12 @@ export async function mount(ctx) {
     await refreshJob();
   }
 
+  // the files go from this page: asked before it is left while they do, here or by the browser
+  let asking = null;
+  ctx.beforeLeave(() => !up.active || (asking ||= confirmDialog('The upload stops if you leave. Leave?', { title: 'Leave while uploading?', ok: 'Leave', danger: true })
+    .then((ok) => { asking = null; return ok; })));
+  ctx.on(window, 'beforeunload', (e) => { if (up.active) { e.preventDefault(); e.returnValue = ''; } });
+
   const upBox = h('div', { class: 'im-up' });
   const upBar = h('div', { class: 'bar im-bar' }, h('i'));
   const upText = h('p', { class: 'im-bar-text' });
@@ -626,9 +631,12 @@ export async function mount(ctx) {
       bar != null ? h('div', { class: ['bar', 'im-bar', st === 'done' && 'bar--muted'], vars: { '--w': `${bar.toFixed(1)}%` } }, h('i')) : null,
       detail ? h('p', { class: 'im-stage-detail' }, detail) : null);
   }
-  // what a restart or a closed page does to an import: shown before one starts too
+  // what a restart or a closed page does to an import: shown before one starts too. Its first words say whether the page
+  // is needed: while a file is sent, no more once the server has it; an import that ended has no such words
+  const leaveWords = (s) => (!s || s === 'uploading' ? 'Keep this page open until the upload is done. After that it is safe to leave. '
+    : s === 'done' || s === 'failed' ? '' : 'Safe to leave: you can close this page or the browser while it runs. ');
   const restartNote = () => h('p', { class: 'note im-restart', cover: 'web.import.restart-note' }, icon('info', 'ico--sm'),
-    ' Safe to leave: you can close this page or the browser while it runs. If the server restarts, an upload goes on from the last chunk it has once you choose the file again; a check starts over (nothing was stored); a CAN export\'s import goes on by itself and skips the logs it has (by name and SHA-256); a TeslaMate or TeslaFi import waits for you to start it again, and what it had stored is replaced. So nothing is stored twice.');
+    ` ${leaveWords(S.job?.status)}If the server restarts, an upload goes on from the last chunk it has once you choose the file again; a check starts over (nothing was stored); a CAN export's import goes on by itself and skips the logs it has (by name and SHA-256); a TeslaMate or TeslaFi import waits for you to start it again, and what it had stored is replaced. So nothing is stored twice.`);
   function paintProgress() {
     const j = S.job;
     if (!j) {

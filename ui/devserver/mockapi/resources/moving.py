@@ -521,6 +521,8 @@ def post_move(req):
     anywhere = _flag(body, "anywhere")
     replace = _flag(body, "replace")
     _reauth(req, body)
+    from .removal import refuse_while_removing
+    refuse_while_removing(req)
     state, c, _claim = _old_phase(st, req.now)
     if state in ("moved", "done"):
         raise conflict("moved", "This server's data moved already. To take uploads here again: Undo the move.")
@@ -781,6 +783,8 @@ def post_export(req):
     for e in st.exports.values():
         if export_view(e, req.now)["state"] == "preparing":
             raise conflict("export_preparing", "An export is being prepared. Wait a few seconds for it.")
+    from .removal import refuse_while_removing
+    refuse_while_removing(req)
     eid = st.new_id("ex")
     day = time.strftime("%Y-%m-%d", time.gmtime(req.now / 1000))
     plain = kind == "plain_no_secrets"

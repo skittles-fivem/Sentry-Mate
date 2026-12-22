@@ -291,7 +291,7 @@ export async function mount(ctx) {
   // how the car was told, beside it
   function how(s) {
     if (s.car_by === 'auto') return h('span', { class: 'tag tag--plain', title: 'Found from the cars\' charges (and, while it goes on, their live charging): no admin said it' }, 'auto');
-    if (!s.car && s.unknown_why) return h('span', { class: 'faint wcr-why', title: WHY[s.unknown_why] || '' }, s.unknown_why === 'several' ? 'several cars' : 'no charge');
+    if (!s.car && s.unknown_why) return h('span', { class: 'faint wcr-why', title: WHY[s.unknown_why] || '' }, s.unknown_why === 'several' ? (admin ? 'several cars fit, pick one' : 'several cars fit') : 'no matching charge found');
     return null;
   }
   function carCell(s) {

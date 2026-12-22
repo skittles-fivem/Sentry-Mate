@@ -11,7 +11,7 @@ export const KINDS = Object.freeze({
   driving: { state: 'driving', label: 'Driving' },
   charging: { state: 'charging', label: 'Charging' },
   online: { state: 'parked', label: 'Parked, awake' },
-  online_vehicle_bus_only: { state: 'vbus', label: 'Awake, vehicle bus only' },
+  online_vehicle_bus_only: { state: 'vbus', label: 'Partly awake' },
   asleep: { state: 'asleep', label: 'Asleep' },
   updating: { state: 'updating', label: 'Updating' },
   unknown: { state: 'unknown', label: 'Unknown (no data)' },

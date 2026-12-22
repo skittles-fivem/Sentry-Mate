@@ -103,6 +103,28 @@ fn local(ms: u64, tz: Tz) -> DateTime<Tz> {
     DateTime::<Utc>::from_timestamp_millis(ms).unwrap_or_default().with_timezone(&tz)
 }
 
+/// A moment as a file for people says it, to the second: `2026-11-01 01:30:00 -05:00` in `tz`, `... UTC` in UTC. The
+/// offset tells the two rounds of the hour the clocks go back over apart. Empty for one outside the years 1 to 9999.
+pub fn readable(ms: i64, tz: Tz) -> String {
+    said(ms, tz, "%Y-%m-%d %H:%M:%S")
+}
+
+/// [`readable`], to the millisecond.
+pub fn readable_to_ms(ms: i64, tz: Tz) -> String {
+    said(ms, tz, "%Y-%m-%d %H:%M:%S%.3f")
+}
+
+fn said(ms: i64, tz: Tz, clock: &str) -> String {
+    let Some(t) = DateTime::<Utc>::from_timestamp_millis(ms).filter(|t| (1..=9999).contains(&t.year())) else {
+        return String::new();
+    };
+    if plain_utc(tz.name()) == "UTC" {
+        return format!("{} UTC", t.format(clock));
+    }
+    let t = t.with_timezone(&tz);
+    format!("{} {}", t.format(clock), t.format("%:z"))
+}
+
 /// The local date of a moment.
 pub fn date(ms: u64, tz: Tz) -> NaiveDate {
     local(ms, tz).date_naive()
@@ -204,6 +226,23 @@ mod tests {
         assert_eq!(period_of(ms, Period::Year, tz).2, "2026");
         assert_eq!(zone("Not/AZone"), Tz::UTC);
         assert!(is_zone("Europe/Berlin") && !is_zone("Mars/Base"));
+    }
+
+    #[test]
+    fn a_readable_time_tells_the_repeated_hour_apart() {
+        let tz = zone("America/Chicago");
+        // 2026-11-01: the clocks go back at 2:00, so 1:30 comes twice
+        let first = 1_793_514_600_000; // 2026-11-01T06:30:00Z
+        assert_eq!(readable(first, tz), "2026-11-01 01:30:00 -05:00");
+        assert_eq!(readable(first + 3_600_000, tz), "2026-11-01 01:30:00 -06:00");
+        assert_eq!(readable_to_ms(first + 7, tz), "2026-11-01 01:30:00.007 -05:00");
+        assert_eq!(readable(first, zone("Asia/Kolkata")), "2026-11-01 12:00:00 +05:30");
+        // UTC is said as such, by any of its names; a zone that is only at no offset keeps its own
+        assert_eq!(readable(first, Tz::UTC), "2026-11-01 06:30:00 UTC");
+        assert_eq!(readable(first, zone("Etc/GMT")), "2026-11-01 06:30:00 UTC");
+        assert_eq!(readable(first, zone("Europe/London")), "2026-11-01 06:30:00 +00:00");
+        // no calendar has these
+        assert_eq!((readable(i64::MAX, tz), readable(i64::MIN, tz)), (String::new(), String::new()));
     }
 
     #[test]

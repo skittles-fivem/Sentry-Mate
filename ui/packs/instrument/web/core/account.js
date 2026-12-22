@@ -115,6 +115,7 @@ function fill() {
     h('div', { class: 'account-menu-sep' }),
     h('a', { class: 'account-menu-link', href: state.buildUrl('settings-display'), onclick: () => pop.hidePopover() }, icon('monitor'), 'Display and units'),
     h('a', { class: 'account-menu-link', href: state.buildUrl('settings-server'), onclick: () => pop.hidePopover() }, icon('user'), 'Accounts and sessions'),
+    h('a', { class: 'account-menu-link', href: `${state.buildUrl('settings-server')}#change-password`, onclick: () => pop.hidePopover() }, icon('lock'), 'Change your password'),
     h('button', { class: 'account-menu-link', type: 'button', onclick: doSignOut }, icon('signout'), 'Sign out'));
 }
 

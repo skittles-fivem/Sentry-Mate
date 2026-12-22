@@ -33,8 +33,26 @@ test('every state in a few words', async () => {
   assert.deepEqual(words(link('can_quiet', { since: 12 * MIN })), ['plain', 'Connected · no CAN data for 12 min']);
   assert.deepEqual(words(link('uploads_stuck', { last: { logs_waiting: 3, upload_error: 'timeout' } })), ['warm', 'Uploads stuck · 3 logs waiting, timed out']);
   assert.deepEqual(words(link('uploads_stuck', { last: { logs_waiting: 1, upload_error: 'http_503' } })), ['warm', 'Uploads stuck · 1 log waiting, server said 503']);
+  assert.deepEqual(words(link('uploads_stuck', { last: { logs_waiting: 4, upload_error: 'http_507' } })), ['warm', 'Uploads stuck · 4 logs waiting, the server has no room']);
   // never sent, not read, or a state from a newer server
   for (const none of [null, undefined, { state: 'none', last: null }, link('dancing')]) assert.equal(linkNote(none, T), null);
+});
+
+test('what helps, and how many logs wait', async () => {
+  const { linkHelp, queueWords } = await load();
+  assert.equal(linkHelp(link('lost', { ago: 4 * MIN, since: 4 * MIN }), T), 'Check that the unit in the car has power and a network. Logs it recorded come in when it is back.');
+  assert.match(linkHelp(link('ok', { ago: 4 * MIN }), T), /^Check that the unit/, 'one no longer heard is lost');
+  assert.equal(linkHelp(link('no_internet'), T), 'Check the hotspot or the Wi-Fi in the car.');
+  assert.equal(linkHelp(link('uploads_stuck'), T, { logs: true }), 'The logs are safe on the unit and are sent again by themselves. If this lasts, open Logs.');
+  assert.equal(linkHelp(link('uploads_stuck'), T), 'The logs are safe on the unit and are sent again by themselves.', 'an account without the Logs page');
+  for (const state of ['ok', 'weak', 'can_quiet', 'asleep', 'off', 'restarted']) assert.equal(linkHelp(link(state, { since: MIN }), T), null, state);
+  assert.equal(linkHelp(null, T), null);
+
+  const queue = (state, n) => queueWords(link(state, { last: { logs_waiting: n } }), T);
+  assert.equal(queue('ok', 12), '12 logs waiting');
+  assert.equal(queue('weak', 2), '2 logs waiting');
+  for (const [state, n] of [['ok', 1], ['ok', 0], ['ok', null], ['uploads_stuck', 5], ['asleep', 5]]) assert.equal(queue(state, n), null, `${state} ${n}`);
+  assert.equal(queueWords(null, T), null);
 });
 
 test('no signal is made up', async () => {

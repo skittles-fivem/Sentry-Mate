@@ -58,6 +58,7 @@ def _filtered(req, car_ids):
     q = (req.q("q") or "").strip().lower()
     min_cost = req.float_param("min_cost", None, 0, 1e9)
     incl_unpriced = req.bool_param("include_unpriced", False)
+    priced = req.enum("priced", ("yes", "no"))
     min_dur = req.float_param("min_duration_min", None, 0, 1e6)
     source = S.canon(req.enum("source", S.FILTER_WORDS, "all"))
     flags = req.list_param("flags", ("gap", "in_progress"))
@@ -87,6 +88,8 @@ def _filtered(req, car_ids):
                 if pk != pkind:
                     continue
             if min_dur is not None and x["charging_ms"] < min_dur * MIN:
+                continue
+            if priced and (x["cost"] is not None) != (priced == "yes"):
                 continue
             if min_cost is not None:
                 if x["cost"] is None:

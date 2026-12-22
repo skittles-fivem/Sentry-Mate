@@ -213,6 +213,13 @@ class EventHub:
                 s.closed = True
                 s.push("_close", None)
 
+    def cut(self):
+        """Every open stream ends, as at a restart; new ones are taken."""
+        with self.lock:
+            for s in self.streams:
+                s.closed = True
+                s.push("_close", None)
+
     def subscribe(self, session):
         s = Stream(session)
         with self.lock:

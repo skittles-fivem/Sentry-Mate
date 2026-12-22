@@ -613,6 +613,44 @@ pub(crate) fn log_view(log: &[moving::log::Line]) -> Value {
     Value::Array(log.iter().map(|l| json!({ "at_ms": l.at_ms, "text": l.text })).collect())
 }
 
+/// Whether an export file is being made.
+fn preparing(st: &SiteState) -> bool {
+    st.export.as_ref().is_some_and(|e| e.snapshot.is_none() && e.error.is_none())
+}
+
+/// What is under way here that carries the data away or brings other data in, as the code of its `409`: an export file
+/// being made, a move (one with a code waiting too: it may begin at any moment) or a restore. A car is not removed
+/// meanwhile, as a part of it would come along.
+pub(crate) fn leaving(app: &AppState) -> ApiResult<Vec<&'static str>> {
+    let Ok(s) = site(app) else { return Ok(Vec::new()) };
+    let st = s.lock();
+    leaving_now(app, &s, &st)
+}
+
+fn leaving_now(app: &AppState, s: &MoveSite, st: &SiteState) -> ApiResult<Vec<&'static str>> {
+    let mut out = Vec::new();
+    if preparing(st) {
+        out.push("export_preparing");
+    }
+    let offered = moving::old::status(&s.data, &app.vault).map_err(moving_error)?.code;
+    let offered = offered.is_some_and(|c| c.claimed.is_some() || c.expires_ms > app.now());
+    if offered || paused(app) || refuse_if_busy(s).is_err() {
+        out.push("move_under_way");
+    }
+    Ok(out)
+}
+
+/// `f` while no export file and no move code can be begun ([`make_export`] and [`make_code`] begin under the same lock);
+/// `409` when one is.
+pub(crate) fn while_none_leaves(app: &AppState, f: impl FnOnce() -> ApiResult<()>) -> ApiResult<()> {
+    let Ok(s) = site(app) else { return f() };
+    let st = s.lock();
+    if let Some(&code) = leaving_now(app, &s, &st)?.first() {
+        return Err(ApiError::conflict(code, "An export or a move began just now. Load this again."));
+    }
+    f()
+}
+
 /// The uploads are paused for the move's last round (the running server's [`moving::old::Offer`], when it has one).
 fn paused(app: &AppState) -> bool {
     app.service::<moving::old::Offer>().is_ok_and(|o| o.is_paused())
@@ -633,7 +671,12 @@ async fn make_code(State(app): State<AppState>, Admin(v): Admin, body: JsonBody)
     let s = site(&app)?;
     let (mut out, id) = app
         .blocking_writes(move |app| {
-            let made = moving::old::make_code(&s.data, &app.vault, anywhere, replace).map_err(moving_error)?;
+            let made = {
+                // (no car is asked to be removed between the look and the code: [`while_none_leaves`])
+                let _st = s.lock();
+                crate::removal::refuse_while_removing(app)?;
+                moving::old::make_code(&s.data, &app.vault, anywhere, replace).map_err(moving_error)?
+            };
             let mut out = old_view(&s, app)?;
             if let Value::Object(m) = &mut out {
                 m.insert("move_code".into(), json!(made.code.as_str()));
@@ -1251,9 +1294,10 @@ async fn make_export(State(app): State<AppState>, Admin(v): Admin, body: JsonBod
     let let_go;
     {
         let mut st = s.lock();
-        if st.export.as_ref().is_some_and(|e| e.snapshot.is_none() && e.error.is_none()) {
+        if preparing(&st) {
             return Err(ApiError::conflict("export_preparing", "An export file is being made; wait for it."));
         }
+        crate::removal::refuse_while_removing(&app)?;
         let new = ExportSlot {
             id: id.clone(),
             made_ms: now,

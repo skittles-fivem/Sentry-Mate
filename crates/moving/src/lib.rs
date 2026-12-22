@@ -52,3 +52,26 @@ pub use plain::PlainSnapshot;
 ///
 /// 1: as the number was first said. 2: an old CAN log may be a trimmed one (`ingest`'s `trimmed.rs`).
 pub const DATA_FORMAT: u32 = 2;
+
+/// Where the notes of the cars being removed are (`engine::removal`).
+const REMOVALS: &str = "removals";
+
+/// Whether a car is being removed here: the note asking for it is there until nothing of the car is left. A copy of the
+/// data made meanwhile would keep part of it for good, so no export and no move starts then. (A folder that can't be
+/// looked into counts as one. On a server whose data moved away nothing is removed any more.)
+pub fn removal_pending(data: &std::path::Path) -> bool {
+    if old::is_moved(data) {
+        return false;
+    }
+    match std::fs::read_dir(data.join(REMOVALS)) {
+        Ok(mut d) => d.any(|e| e.map_or(true, |e| e.path().extension().is_some_and(|x| x == "sealed"))),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// What an export or a move asked for meanwhile is told.
+const REMOVAL_WORDS: &str = "a car is being removed from this server: try again once it is gone (Settings, Cars)";
+
+fn no_removal(data: &std::path::Path) -> Result<(), Error> {
+    if removal_pending(data) { Err(Error::Move(REMOVAL_WORDS.into())) } else { Ok(()) }
+}

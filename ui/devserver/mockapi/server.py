@@ -20,7 +20,7 @@ from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
 from . import resources, uploads
 from .config import Clock
-from .conventions import Req, Response, json_bytes, to_csv
+from .conventions import Req, Response, csv_name, json_bytes, to_csv
 from .dataset import Dataset
 from .errors import ApiError, bad_input, csrf, no_such_car, not_allowed, not_found, not_signed_in
 from . import thermal_feed
@@ -376,6 +376,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if m not in route.handlers:
                 allow = ", ".join(sorted(route.handlers))
                 raise ApiError(405, "method_not_allowed", f"{path} answers {allow}.", headers={"Allow": allow})
+            resources.removal.advance(app)  # a car being removed
+            resources.removal.refuse_while_down(app)
             resources.moving.advance(app.store, app.clock.now())  # a move or restore here that finished
             uploads.advance(app, app.clock.now())  # the made-up upload cadence (mockapi/uploads.py)
             # the Stream Deck link's routes: their own token, never a session (nor its car checks), as the real guard
@@ -444,8 +446,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(304, b"", None, headers, api=True)
                 return self.send(res.status, res.body, res.content_type, headers, api=True)
             if req.csv:
-                name = path.rstrip("/").split("/")[-1] or "data"
-                csv_res = to_csv(res, name)
+                csv_res = to_csv(res, csv_name(req, path), req)
                 if csv_res is None:
                     raise bad_input({"format": "CSV is offered for lists and columns only."})
                 headers = dict(csv_res.headers)

@@ -60,6 +60,11 @@ class Charges(ServerCase):
         self.assertTrue(home and all(x["place"]["kind"] == "home" for x in home))
         priced = self.c.get("/api/v1/cars/c1/charges?min_cost=5&limit=500")["items"]
         self.assertTrue(all(x["cost"]["amount"] >= 5 for x in priced))
+        total = self.c.get("/api/v1/cars/c1/charges?limit=1")["totals"]
+        yes = self.c.get("/api/v1/cars/c1/charges?priced=yes&limit=1")["totals"]
+        no = self.c.get("/api/v1/cars/c1/charges?priced=no&limit=1")["totals"]
+        self.assertEqual((yes["unpriced"], no["unpriced"]), (0, total["unpriced"]))
+        self.assertEqual(yes["count"] + no["count"], total["count"])
 
     def test_phases(self):
         c1 = self.c.get("/api/v1/cars/c1/charges?place_kind=home&limit=1")["items"][0]

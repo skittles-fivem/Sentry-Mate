@@ -474,6 +474,7 @@ impl Snapshot {
         wait: Duration,
         watch: &Watch,
     ) -> Result<Snapshot, Error> {
+        crate::no_removal(data)?;
         watch.begin(Phase::Counting, 0, 0);
         let (files, bytes) = count(data, watch)?;
         remove_unused_snapshots(data);

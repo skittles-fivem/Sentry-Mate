@@ -283,6 +283,7 @@ pub fn make_code(data: &Path, vault: &Vault, anywhere: bool, replace: bool) -> R
     if let Some(m) = read::<MovedRecord>(data, vault, MOVED)? {
         return Err(Error::Move(format!("{}: to take uploads here again first: `move undo`", moved_words(&m))));
     }
+    crate::no_removal(data)?;
     if let Some(c) = read::<CodeRecord>(data, vault, CODE)?
         && let Some(cl) = &c.claimed
     {
@@ -336,6 +337,7 @@ pub fn offer_from_env(data: &Path, vault: &Vault, anywhere: bool) -> Result<EnvO
             });
         }
     }
+    crate::no_removal(data)?;
     new_code(data, vault, anywhere, true).map(EnvOffer::Made)
 }
 
@@ -624,6 +626,11 @@ fn proven(auth: &[u8; 32], exporter: &[u8; 32], r: &ClaimRequest) -> bool {
 
 fn cancelled_refusal(why: &str, at_ms: u64) -> Refusal {
     Refusal::new(410, "cancelled", format!("The move was cancelled on the old server ({why}).")).with("at_ms", at_ms)
+}
+
+/// A car is being removed: the new server asks again.
+fn removal_refusal() -> Refusal {
+    Refusal::new(503, "busy", "A car is being removed from the old server; try again in a few minutes.").retry(60)
 }
 
 fn finished_refusal() -> Refusal {
@@ -1229,6 +1236,9 @@ impl Offer {
                 "not_home_network",
                 "This move code works from the old server's home network only: make one with `move code --anywhere` for a new server elsewhere.",
             ));
+        }
+        if crate::removal_pending(&self.data) {
+            return Err(removal_refusal());
         }
         // proven. An older new server is refused before the code is used up
         match (crate::import::version(&r.app), crate::import::version(&self.app)) {
@@ -1844,6 +1854,9 @@ async fn pause(o: Arc<Offer>, req: Request) -> Result<Response, Refusal> {
         p.last = Instant::now();
         let until = now_ms() + PAUSE_MOST.saturating_sub(p.started.elapsed()).as_millis() as u64;
         return json(PauseAnswer { pause: p.id.clone(), until_ms: until });
+    }
+    if crate::removal_pending(&o.data) {
+        return Err(removal_refusal());
     }
     let g = o.gate.clone();
     let held = match tokio::task::spawn_blocking(move || g.pause(PAUSE_WAIT)).await.map_err(Refusal::server)? {

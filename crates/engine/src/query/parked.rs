@@ -41,6 +41,10 @@ pub struct Spell {
     /// Null while the spell goes on.
     pub end_ms: Option<u64>,
     pub duration_ms: u64,
+    /// How long the power and the range per hour were measured over, where that is not the whole length: a spell still
+    /// going, up to the car's newest data.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured_ms: Option<u64>,
     pub clipped: bool,
     pub asleep_ms: u64,
     pub awake_ms: u64,
@@ -665,6 +669,7 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
             start_ms: x,
             end_ms: (!going).then_some(y),
             duration_ms: dur,
+            measured_ms: (measured < dur).then_some(measured),
             clipped: x > s0 || y < s1,
             asleep_ms: sp.asleep,
             awake_ms: sp.awake,

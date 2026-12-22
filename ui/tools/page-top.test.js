@@ -80,7 +80,7 @@ for (const pack of BUILT_ON_INSTRUMENT) {
           await toEnd(page);
           const before = await scrollY(page);
           assert.ok(before > 200, `${name}: the ${from} page is long enough to scroll (${before})`);
-          await page.locator(`a[href^="/cars/c1/${to}"]`).filter({ visible: true }).first().click();
+          await page.locator(`a[href^="/cars/c1/${to}"]:not([href^="/cars/c1/${to}/"])`).filter({ visible: true }).first().click();
           await ready(page, id);
           await page.waitForTimeout(600);
           assert.equal(await scrollY(page), 0, `${name}: ${to} opens at the top`);

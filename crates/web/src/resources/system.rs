@@ -653,9 +653,53 @@ const NOTICE_LINK: &str = "/settings/server";
 
 /// For admins: a car's rebuild that failed (`rebuild_failed`, until a later rebuild of the car ends well or the
 /// server starts again), and files of a car's history that can't be read (`data_damaged`, while they are there),
-/// each with what can be done about it.
+/// each with what can be done about it. And the disk running full (`disk_low`, while it is).
 pub fn notices(app: &AppState) -> Vec<super::notices::Notice> {
-    notices_of(app, |_| true)
+    let mut out = notices_of(app, |_| true);
+    if let Ok(e) = app.service::<Engine>() {
+        out.extend(e.store().dir().parent().and_then(free_bytes).and_then(disk_notice));
+    }
+    out
+}
+
+/// Under this much free space the disk is said to fill up; under `ingest::store::MIN_FREE` new logs are refused.
+const DISK_LOW: u64 = 5 << 30;
+
+/// The notice of a disk with `free` bytes left (`disk_low`): a warning while logs still come in, an error once they are
+/// refused, none with enough free.
+fn disk_notice(free: u64) -> Option<super::notices::Notice> {
+    // (in the units of the pages' own figures: 1 GB is 1000 MB)
+    let left = match free {
+        0..1_000_000_000 => format!("{} MB", free / 1_000_000),
+        _ => format!("{:.1} GB", free as f64 / 1e9),
+    };
+    let (level, message) = if free < ingest::store::MIN_FREE {
+        (
+            "error",
+            format!(
+                "The server's disk is almost full: {left} free. New logs from the car are refused and wait in the car. \
+                 Free some space on the server's disk; they come in by themselves after that."
+            ),
+        )
+    } else if free < DISK_LOW {
+        (
+            "warning",
+            format!(
+                "The server's disk is filling up: {left} free. Under about 2 GB, new logs from the car are refused. \
+                 Free some space on it."
+            ),
+        )
+    } else {
+        return None;
+    };
+    Some(super::notices::Notice {
+        code: "disk_low",
+        level,
+        message,
+        since_ms: None,
+        fix_link: Some("/settings/server#storage".into()),
+        detail: Some(json!({ "free_bytes": free })),
+    })
 }
 
 /// The same of the cars `sees` says (an admin of some cars): the damaged files are their cars' alone.
@@ -1484,6 +1528,26 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// The disk: nothing said with 6 GiB free, a warning with 4, an error with 1 (new logs are refused then).
+    #[test]
+    fn a_disk_running_full_is_said() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(disk_notice(6 * GIB), None);
+        assert_eq!(disk_notice(DISK_LOW), None);
+        let low = disk_notice(4 * GIB).unwrap();
+        assert_eq!(
+            (low.code, low.level, low.fix_link.as_deref()),
+            ("disk_low", "warning", Some("/settings/server#storage"))
+        );
+        assert!(low.message.contains("filling up: 4.3 GB free. Under about 2 GB"), "{}", low.message);
+        assert_eq!(disk_notice(ingest::store::MIN_FREE).unwrap().level, "warning");
+        let full = disk_notice(GIB).unwrap();
+        assert_eq!((full.code, full.level), ("disk_low", "error"));
+        assert!(full.message.contains("almost full: 1.1 GB free. New logs"), "{}", full.message);
+        assert!(full.message.contains("are refused and wait in the car"), "{}", full.message);
+        assert!(disk_notice(90_500_000).unwrap().message.contains(": 90 MB free."));
+    }
 
     /// The look for missing logs (or the judging again of old ones) aborted by a stop while a key's judging runs:
     /// the writer it took is held until that judging ended, so the stop waits for it, not only for the look.

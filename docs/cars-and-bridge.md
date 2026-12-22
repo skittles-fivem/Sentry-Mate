@@ -12,6 +12,7 @@
 - [Data sources](#data-sources)
 - [Readings that can not be right](#readings-that-can-not-be-right)
 - [The updates a car was offered](#the-updates-a-car-was-offered)
+- [Removing a car](#removing-a-car)
 - [Bringing in the logs Sentry Six Manager already has](#bringing-in-the-logs-sentry-six-manager-already-has)
 
 ## Supported cars
@@ -555,6 +556,20 @@ The server notes the decoding each car's history was made with. When a newer ser
 differently (a decoder fix, a corrected DBC signal), it rebuilds those cars fully by itself after its start, with a
 notice; with Settings: Server and access "Rebuild automatically" off, the notice offers it instead. A history made
 before the server noted this is rebuilt once the same way.
+
+## Removing a car
+
+A car you no longer want here can be removed with everything recorded for it: Settings → Cars, the car, **Remove this
+car**. To keep its history and only stop showing it as yours, mark it sold instead. The page first says what is
+connected to the car, what will stay, and what has to end before (an import, an export being made, a move, a full
+rebuild). Then type the car's name and your password. It can't be undone, so make a
+[backup](install.md#backups) first if you may want it back.
+
+The server starts again and removes the car; other bridges get "try again" for a while and send their logs after.
+Take the car's upload token out of its CAN Bridge app too, or sell the bridge on without it: the server refuses it from
+then on. To record the same car here again later, add it like a new one: it begins with no history.
+
+What goes, what stays and what the server can't reach: [Removing a car](security.md#removing-a-car).
 
 ## Which history is shown
 

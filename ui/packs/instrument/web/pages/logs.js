@@ -109,8 +109,9 @@ export async function mount(ctx) {
       download.hidden = !s.lines;
       return {
         sum: !s.lines ? 'Nothing has come yet. SMO sends this log from a newer build on.'
-          : [h('span', null, `${n0(s.lines)} ${s.lines === 1 ? 'line' : 'lines'}, the last `, agoEl(s.last_received_ms, tz)), s.errors_24h ? tag(`${n0(s.errors_24h)} ${s.errors_24h === 1 ? 'error' : 'errors'} in 24 hours`, 'danger') : null],
-        lines: pg.items.map((r) => line(r.t, tag(...pick(LEVELS, r.level)), r.msg || '(no message)', r.tag)),
+          : [h('span', null, `${n0(s.lines)} ${s.lines === 1 ? 'line' : 'lines'}, the last `, agoEl(s.last_received_ms, tz)), s.errors_24h ? h('a', { href: state.buildUrl('settings-app-log', { car: cid, query: { level: 'error' } }), title: 'Show every error' }, tag(`${n0(s.errors_24h)} ${s.errors_24h === 1 ? 'error' : 'errors'} in 24 hours`, 'danger')) : null],
+        // (an error's tag opens the log with its errors alone)
+        lines: pg.items.map((r) => line(r.t, r.level === 'error' ? h('a', { href: state.buildUrl('settings-app-log', { car: cid, query: { level: 'error' } }), title: 'Show every error' }, tag(...LEVELS.error)) : tag(...pick(LEVELS, r.level)), r.msg || '(no message)', r.tag)),
       };
     },
   });
@@ -149,7 +150,7 @@ export async function mount(ctx) {
         sum: o.files.length ? [h('span', null, 'Last received ', agoEl(o.last_received_ms, tz)), o.more ? tag('Waiting to send more', 'warm') : null]
           : o.paired ? 'Nothing has come yet. The Sentry USB sends its logs from a newer build on.'
             : h('span', null, o.repair ? 'Nothing has come yet. The Sentry USB must be paired with this car again; its logs come in all the same. ' : 'No Sentry USB is paired with this car. ', h('a', { class: 'link', href: state.buildUrl('settings-car-control', { query: { car: cid } }) }, 'Controls: Car control')),
-        lines: o.files.slice(0, NEWEST).map((f) => line(f.last_ms, null, fileTitle(f.name), [hasWords(f.name) ? `${f.name}, ` : null, format(f.bytes, 'bytes')])),
+        lines: o.files.slice(0, NEWEST).map((f) => line(f.last_ms, null, h('a', { class: 'link', href: state.buildUrl('pi-logs', { car: cid, query: { file: f.name } }), title: 'Open this file' }, fileTitle(f.name)), [hasWords(f.name) ? `${f.name}, ` : null, format(f.bytes, 'bytes')])),
       };
     },
   });

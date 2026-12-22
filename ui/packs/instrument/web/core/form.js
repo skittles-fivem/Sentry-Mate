@@ -13,11 +13,35 @@ import { dialogBusy } from './dialog.js';
 let uid = 0;
 export function fieldIdsFromStart() { uid = 0; }
 
+// The keys a phone shows for a number that is never below 0: digits alone for a whole one, digits and a decimal point
+// for another. A number that may be negative keeps the usual keys: a phone's digits have no minus sign.
+function numberKeys({ min = null, step = null }) {
+  if (min == null || min === '' || !(Number(min) >= 0)) return null;
+  return { inputmode: step == null || Number.isInteger(Number(step)) ? 'numeric' : 'decimal' };
+}
+
+// A password with a button that shows what was typed; it is hidden at first, and again once the form is sent.
+function withShow(input) {
+  const word = h('span', null, 'Show');
+  const btn = h('button', { class: 'btn btn--sm', type: 'button', onclick: () => show(input.type === 'password') }, word, h('span', { class: 'sr-only' }, ' the password'));
+  const hide = () => show(false);
+  function show(on) {
+    input.type = on ? 'text' : 'password';
+    word.textContent = on ? 'Hide' : 'Show';
+    if (on) input.form?.addEventListener('submit', hide, { once: true });
+  }
+  // (shown, it is still no word to correct)
+  input.setAttribute('autocapitalize', 'none');
+  input.setAttribute('spellcheck', 'false');
+  return h('div', { class: 'form-secret' }, input, btn);
+}
+
 /**
  * field({ label, name, type, value, hint, required, options: [[value, label]], attrs, path })
  *   -> { el, input, name, path, setError(text | null), error(), reset(), value() }
  * type: text | password | number | email | date | time | select | checkbox | textarea. path: the API
- * field path for error messages (defaults to name).
+ * field path for error messages (defaults to name). A password has a Show button beside it. A number with a min of 0 or
+ * more says which keys a phone shows for it (inputmode, from its step), unless attrs says so itself.
  */
 export function field({ label, name, type = 'text', value = null, hint = null, required = false, options = null, attrs = {}, path = null }) {
   const id = `f-${name}-${++uid}`;
@@ -31,13 +55,13 @@ export function field({ label, name, type = 'text', value = null, hint = null, r
   } else if (type === 'checkbox') {
     input = h('input', { type: 'checkbox', id, name, checked: !!value, ...attrs });
   } else {
-    input = h('input', { class: 'input', type, id, name, required, value: value ?? '', ...attrs });
+    input = h('input', { class: 'input', type, id, name, required, value: value ?? '', ...(type === 'number' ? numberKeys(attrs) : null), ...attrs });
   }
   input.setAttribute('aria-describedby', [hintId, errId].filter(Boolean).join(' '));
   const err = h('p', { class: 'form-error', id: errId, hidden: true });
   const el = type === 'checkbox'
     ? h('div', { class: 'form-row form-row--check' }, h('label', { class: 'check' }, input, h('span', null, label)), hint ? h('p', { class: 'form-hint', id: hintId }, hint) : null, err)
-    : h('div', { class: 'form-row' }, h('label', { class: 'form-label', for: id }, label), input, hint ? h('p', { class: 'form-hint', id: hintId }, hint) : null, err);
+    : h('div', { class: 'form-row' }, h('label', { class: 'form-label', for: id }, label), type === 'password' ? withShow(input) : input, hint ? h('p', { class: 'form-hint', id: hintId }, hint) : null, err);
   const setError = (text) => {
     err.hidden = !text;
     if (text) { replace(err, icon('warn'), text); input.setAttribute('aria-invalid', 'true'); } else { err.replaceChildren(); input.removeAttribute('aria-invalid'); }

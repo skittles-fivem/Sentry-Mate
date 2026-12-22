@@ -532,7 +532,7 @@ Not on the CAN bus, and what Sentry Mate does instead:
 
 **Sections**
 
-- **Filters.** Shared period, cars (one, several or all), places, place kind, AC/DC/unknown, text search, minimum cost (with or without unpriced sessions), minimum duration and source.
+- **Filters.** Shared period, cars (one, several or all), places, place kind, AC/DC/unknown, text search, minimum cost, with or without a price, minimum duration and source.
   Covers: `charges.filter.car`, `charges.filter.time_range`, `charges.filter.geofence`, `charges.filter.location`, `charges.filter.charge_type`, `charges.filter.min_cost`, `charges.filter.min_duration`, `cs.filter.car`, `cs.filter.time_range`, `cs.filter.min_duration`, `cs.filter.geofence`
 - **Summary tiles.** Energy added, energy drawn from the grid (AC, measured), cost per currency, average duration; each tile says how many sessions it counts.
   Covers: `charges.stat.energy_added`, `charges.stat.energy_used`, `charges.stat.cost`, `charges.stat.avg_duration`
@@ -666,7 +666,7 @@ Not on the CAN bus, and what Sentry Mate does instead:
   Covers: `bh.setting.capacity_new_override`, `bh.setting.range_new_override`, `bh.setting.override_help`
 - **Projected range.** Range at a full charge over time, from energy and from battery %, next to odometer, battery temperature and outside temperature.
   Covers: `pr.section.per_car`, `pr.filter.time_range`, `pr.control.resolution`, `pr.control.shared_crosshair`, `pr.mileage.projected`, `pr.mileage.odometer`, `pr.battery.projected_usable`, `pr.battery.projected_total`, `pr.battery.levels`, `pr.temp.projected`, `pr.temp.outdoor`, `pr.axis.titles`
-- **Charge level history.** Battery % and usable % over the period with asleep and unknown spans drawn apart, moving average, median and percentile lines, the recommended band, and the share of time above 80 % and below 20 %. Controls: bucket size (hour or day), moving lines on or off, and a fixed moving window (7 or 30 days) that does not change when the period does.
+- **Charge level history.** Battery % and usable % over the period with asleep and unknown spans drawn apart, moving average, median, and usual low and usual high lines (the 7.5th and 92.5th percentiles), the recommended band, and the share of time above 80 % and below 20 %. Controls: bucket size (hour or day), moving lines on or off, and a fixed moving window (7 or 30 days) that does not change when the period does.
   Covers: `cl.filter.car`, `cl.filter.time_range`, `cl.control.bucket_width`, `cl.control.include_moving`, `cl.control.window_width`, `cl.chart.charge_level`, `cl.chart.battery_level`, `cl.chart.usable_level`, `cl.chart.band`, `cl.chart.moving_p075`, `cl.chart.moving_avg`, `cl.chart.moving_median`, `cl.chart.moving_p925`, `cl.chart.legend_stats`
 - **Parked drain.** Each parked spell: start and end, length, time asleep, awake and unknown, energy lost in kWh, average power, battery % and range lost, range lost per hour, the reasons it stayed awake, and a cold-battery mark.
   Covers: `vd.section.per_car`, `vd.filter.time_range`, `vd.filter.min_idle`, `vd.table`, `vd.col.start`, `vd.col.end`, `vd.col.period`, `vd.col.standby`, `vd.col.soc_diff`, `vd.flag.cold`, `vd.col.range_loss`, `vd.col.energy`, `vd.col.avg_power`, `vd.col.range_per_hour`, `vd.link.start_details`
@@ -764,7 +764,7 @@ New CAN signals to decode:
 
 **Sections**
 
-- **Filters.** Group by day, week (ISO), month or year in each car's time zone, or the whole period as one row; shared period; one car, several or all. There is no precision switch: one line says gross consumption is exact either way.
+- **Filters.** Group by day, week (ISO), month or year in each car's time zone, or the whole period as one row; shared period; one car, several or all. One line says net and gross consumption are exact for a day as well as a year.
   Covers: `statistics.filter.car`, `statistics.filter.period`, `statistics.filter.high_precision`, `statistics.control.time_range`
 - **Period table.** Per period: time driven, drives, distance (odometer and logged), average outside temperature, driving efficiency, energy added and drawn, charges, energy per charge, cost per currency, price per kWh, cost per 100 km, net and gross consumption, overhead, and how complete the data is (recorded share, unknown time, dropped stretches, open drive or charge, imported rows).
   Covers: `statistics.table`, `statistics.col.period`, `statistics.col.time_driven`, `statistics.col.distance`, `statistics.col.avg_temp`, `statistics.col.drives_count`, `statistics.col.driving_efficiency`, `statistics.col.energy_used`, `statistics.col.avg_energy_per_charge`, `statistics.col.costs`, `statistics.col.charges_count`, `statistics.col.cost_per_kwh`, `statistics.col.cost_per_distance`, `statistics.col.consumption_net`, `statistics.col.consumption_gross`, `statistics.col.consumption_overhead`, `statistics.col.data_complete`
@@ -1126,7 +1126,7 @@ Not on the CAN bus, and what Sentry Mate does instead:
 ### Import
 
 **Route:** `/settings/import`  
-**Purpose:** Bring in TeslaMate history. Replaces TeslaMate's TeslaFi import page.
+**Purpose:** Bring in TeslaMate, TeslaFi or CAN history. Replaces TeslaMate's TeslaFi import page.
 
 **Covers items from:** TeslaFi Import (`web.import`, 11), Frequently Asked Questions (`docs.faq`, 1).
 

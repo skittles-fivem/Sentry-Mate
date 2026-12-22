@@ -6,7 +6,8 @@
 .im-two { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: var(--gap); align-items: start; }
 .im-match[hidden] { display: none; }
 
-/* the trail above the title */
+/* the trail above the title: a phone's alone, as a computer has it in the top bar */
+:root:not([data-phone]) .eyebrow:has(> .im-trail) { display: none; }
 .im-trail { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); flex-wrap: wrap; }
 .im-trail a { color: var(--text-3); text-decoration: none; }
 .im-trail a:hover { color: var(--live-ink); }

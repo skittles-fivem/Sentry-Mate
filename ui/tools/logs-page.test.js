@@ -3,8 +3,8 @@
 // whole log, a new app line and a new file of the Sentry USB come in by themselves, "Get the logs now" asks a Sentry USB
 // that is connected, a car with none says so and leads to Car control, the way to the commands sent to the car is there
 // however late the answer that allows it comes, a log that can't be read says so while the others show, how good the
-// SMO app's connection is stands on top of its log, a watch account has neither the menu entry nor the page, and a
-// phone scrolls only up and down.
+// SMO app's connection is stands on top of its log, a watch account has neither the menu entry nor the page, a
+// phone scrolls only up and down, an error leads to the errors alone, and a file of the Sentry USB to itself.
 // Run: node --test ui/tools/logs-page.test.js. Skipped without Playwright.
 'use strict';
 
@@ -124,6 +124,34 @@ test('how good the connection of the SMO app is, and when it was offline', OPTS,
     await open(page, origin, 'c2');
     assert.equal(await app.locator('.lg-link').isVisible(), false);
     assert.equal(await app.locator('.lg-outages').isVisible(), false);
+  });
+});
+
+test('an error opens the log with its errors alone, and a file of the Sentry USB opens itself', OPTS, async () => {
+  await withPage([], DESKTOP, async ({ page, context, origin }) => {
+    assert.equal((await context.request.post(`${origin}/__dev/app-log`, { data: { car: 'c1', level: 'error', msg: 'A made-up error' } })).status(), 200);
+    await open(page, origin);
+    const asked = [];
+    page.on('request', (r) => { const u = new URL(r.url()); if (u.pathname === '/api/v1/cars/c1/app-logs') asked.push(u.searchParams.get('level')); });
+    await page.locator('.lg-log--app .lg-row', { hasText: 'A made-up error' }).locator('.lg-mark a').click();
+    await ready(page, 'settings-app-log');
+    assert.equal(new URL(page.url()).searchParams.get('level'), 'error');
+    assert.equal(await page.locator('.al-pick').first().inputValue(), 'error');
+    assert.equal(asked[0], 'error', 'the first read asks for the errors');
+    assert.deepEqual([...new Set(await page.locator('.al-row .al-level').allTextContents())], ['Error']);
+    // a word that is no level is no filter
+    await page.goto(`${origin}/settings/cars/c1/app-log?level=made-up`);
+    await ready(page, 'settings-app-log');
+    assert.equal(await page.locator('.al-pick').first().inputValue(), '');
+    await open(page, origin);
+    const file = page.locator('.lg-log--usb .lg-row .lg-main a').first();
+    const name = new URL(await file.getAttribute('href'), origin).searchParams.get('file');
+    assert.ok(name);
+    await file.click();
+    await ready(page, 'pi-logs');
+    const on = page.locator('.pl-file[aria-current="true"]');
+    await on.waitFor({ timeout: 20000 });
+    assert.equal(new URL(await on.getAttribute('href'), origin).searchParams.get('file'), name);
   });
 });
 

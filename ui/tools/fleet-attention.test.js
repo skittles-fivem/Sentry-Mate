@@ -79,6 +79,22 @@ for (const pack of BUILTIN_PACKS) {
       assert.match(rows[1], /Made-up car 1/);
       assert.match(rows[2], /Made-up car 2/);
       assert.deepEqual(read, [], 'no car read for its name');
+
+      // a low tyre and an open door lead to their panel of the Overview
+      items.splice(0, items.length,
+        { car: 'c1', code: 'tyre_low', since_ms: now - H, detail: { tyre: 'rr', pressure_kpa: 241, recommended_kpa: 290, source: 'can' } },
+        { car: 'c1', code: 'door_open_asleep', since_ms: now - H, detail: { door: 'rl' } });
+      for (const [i, go, id] of [[0, 'Show the tyres', 'tyres'], [1, 'Show the doors', 'doors']]) {
+        await page.goto(`${server.origin}/`);
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'fleet' && document.querySelectorAll('.attn-row .attn-text').length >= 2, null, { timeout: 30000 });
+        const link = page.locator('.attn-row').nth(i).locator('a', { hasText: go });
+        assert.match(await link.getAttribute('href'), new RegExp(`^/cars/c1.*#${id}$`));
+        await link.click();
+        await page.waitForFunction((x) => {
+          const r = document.documentElement.dataset.ready === 'car' && document.getElementById(x)?.getBoundingClientRect();
+          return r && r.top >= 0 && r.top < innerHeight - 40;
+        }, id, { timeout: 30000 });
+      }
       assert.deepEqual(errors, []);
     } finally {
       await browser.close();

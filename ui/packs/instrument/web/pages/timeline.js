@@ -21,7 +21,7 @@ import { activityStrip, KINDS as STRIP_KINDS } from '../core/strip.js';
 import { openCarSwitcher } from '../core/carswitch.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
-import { when, ago, statePill, spotText, dateTime, joinParts, lastKnown } from '../core/fmt.js';
+import { when, ago, statePill, spotText, dateTime, date, joinParts, lastKnown } from '../core/fmt.js';
 import { srcText, srcTitle, isImported, hasKind } from '../core/source.js';
 import { firstReads, takeLeftList, timelineFilters, timelineStatesRead, timelineActivityRead, timelineOverlapsRead, timelineQuery, timelineList, TIMELINE_PAGE as PAGE } from '../core/first-reads.js';
 
@@ -107,8 +107,9 @@ export function timelineRow(r, { car, tz, compact = false }) {
   } else if (r.kind === 'parked') {
     title = [placeLink(r.start) || h('span', null, 'Parked')];
     const pm = r.parked_ms || {};
+    const partly = pm.awake_vehicle_bus_only >= 60000 ? pm.awake_vehicle_bus_only : 0; // (under a minute says nothing)
     bits.push(pm.asleep ? `asleep ${formatDuration(pm.asleep)}` : null, pm.awake ? `awake ${formatDuration(pm.awake)}` : null,
-      pm.awake_vehicle_bus_only ? `vehicle bus only ${formatDuration(pm.awake_vehicle_bus_only)}` : null, pm.unknown ? `unknown ${formatDuration(pm.unknown)}` : null,
+      partly ? `partly awake ${formatDuration(partly)}` : null, pm.unknown ? `unknown ${formatDuration(pm.unknown)}` : null,
       r.energy_delta_kwh != null ? `${format(Math.abs(r.energy_delta_kwh), 'energy')} ${r.energy_delta_kwh > 0 ? 'more in the pack' : 'used'}${est ? ' (estimated)' : ''}` : null);
   } else if (r.kind === 'gap') {
     // where the gap began and, when the car moved, where it ended: both open the place editor
@@ -142,11 +143,13 @@ export function timelineRow(r, { car, tz, compact = false }) {
   }
   detail = joinParts(bits);
   const awake = r.kind === 'parked' && r.awake_reasons?.length ? r.awake_reasons.map((x) => AWAKE_WORD[x] || x.replace(/_/g, ' ')) : null;
-  const t0 = formatTime(r.start_ms, tz), t1 = end ? formatTime(end, tz) : 'now';
+  // an update offered or gone is seen at a moment, or between two: a moment has one time and no length
+  const moment = (r.kind === 'update_offered' || r.kind === 'update_gone') && end === r.start_ms;
+  const t0 = formatTime(r.start_ms, tz), t1 = moment ? null : end ? formatTime(end, tz) : 'now';
   // where the entry's data came from is its hover title, not a line of its own
   return h('div', { class: ['tl-item', isImported(r) && !hasKind(r, 'smo') && !hasKind(r, 'tesla_api') && 'is-imported'], dataset: { state: k.state, kind: r.kind }, title: srcTitle(r) || null },
     h('a', { class: 'tl-time', href: tripHref, title: 'Open this span as a trip' },
-      compact ? [h('span', null, t0), h('span', { class: 'faint' }, ` – ${t1}`)] : [h('span', { class: 'tl-day' }, formatDate(r.start_ms, tz, { weekday: true, year: false })), h('span', null, `${t0} – ${t1}`)]),
+      compact ? [h('span', null, t0), t1 ? h('span', { class: 'faint' }, ` – ${t1}`) : null] : [h('span', { class: 'tl-day' }, date(r.start_ms, tz)), h('span', null, t1 ? `${t0} – ${t1}` : t0)]),
     h('span', { class: 'tl-rail', 'aria-hidden': 'true' }, h('i')),
     h('div', { class: 'tl-body' },
       h('span', { class: 'title' },
@@ -154,7 +157,7 @@ export function timelineRow(r, { car, tz, compact = false }) {
         h('span', { class: 'tl-what' }, title)),
       detail.length ? h('span', { class: 'detail' }, detail) : null,
       awake ? h('span', { class: 'detail tl-awake' }, `Kept awake by ${awake.join(', ')}`) : null),
-    h('span', { class: 'tl-dur' }, r.detected_by === 'fingerprint' ? '' : r.duration_ms != null ? formatDuration(r.duration_ms) : end ? formatDuration(end - r.start_ms) : ''),
+    h('span', { class: 'tl-dur' }, moment || r.detected_by === 'fingerprint' ? '' : r.duration_ms != null ? formatDuration(r.duration_ms) : end ? formatDuration(end - r.start_ms) : ''),
     detailHref ? h('a', { class: 'row-chev', href: detailHref, 'aria-label': `Open the ${k.word.toLowerCase()}` }, icon('chev-r')) : h('span', { class: 'row-chev' }));
 }
 
@@ -196,11 +199,29 @@ export async function mount(ctx) {
   const waitPanel = (title, ic, cls) => panel({ title, icon: ic, cls }, h('div', { class: 'skel skel--block', 'aria-hidden': 'true' }));
 
   // filters
+  // every kind shows at first ("All"): a press on one then shows it alone, and later presses add one or take it away
+  const allKinds = () => kinds.size === KIND_COUNT;
+  const everyKind = () => { for (const k of Object.keys(KIND)) kinds.add(k); };
   const kindBtns = h('div', { class: 'seg', role: 'group', 'aria-label': 'Kinds of entry', cover: ['timeline.filter.action', 'timeline.table.column_filter'] },
+    h('button', { class: 'seg-btn', type: 'button', title: 'Show every kind of entry', onclick: () => { if (allKinds()) return; everyKind(); reload(); } }, 'All'),
     Object.entries(KIND).map(([k, v]) => h('button', {
-      class: 'seg-btn', type: 'button', 'aria-pressed': String(kinds.has(k)), dataset: { state: v.state },
-      onclick: (e) => { if (kinds.has(k) && kinds.size === 1) return; if (kinds.has(k)) kinds.delete(k); else kinds.add(k); e.currentTarget.setAttribute('aria-pressed', String(kinds.has(k))); reload(); },
+      class: 'seg-btn', type: 'button', dataset: { state: v.state, kind: k },
+      onclick: () => {
+        if (allKinds()) { kinds.clear(); kinds.add(k); } else if (!kinds.has(k)) kinds.add(k); else if (kinds.size > 1) kinds.delete(k); else everyKind();
+        reload();
+      },
     }, h('span', { class: 'dot' }), v.plural)));
+  const paintFilters = () => {
+    for (const b of kindBtns.children) b.setAttribute('aria-pressed', String(b.dataset.kind ? !allKinds() && kinds.has(b.dataset.kind) : allKinds()));
+    clearBtn.hidden = allKinds() && !placeId && !text;
+  };
+  const clearBtn = h('button', { class: 'btn btn--sm', type: 'button', onclick: () => {
+    clearTimeout(tt);
+    everyKind(); placeId = ''; text = '';
+    placeSel.querySelector('[data-from-link]')?.remove();
+    placeSel.value = ''; textIn.value = '';
+    reload();
+  } }, icon('reset', 'ico--sm'), 'Clear filters');
   const placeSel = h('select', { class: 'select', 'aria-label': 'Place' }, h('option', { value: '' }, 'Every place'));
   // this car's own places (counted by this car, as Drives does): the ones it drove to or from or charged at; two that
   // share a name are told apart by their position
@@ -282,7 +303,7 @@ export async function mount(ctx) {
         h('div', { class: 'metric', cover: 'states.stat.current' }, h('span', { class: 'metric-label' }, 'Now'), nowSlot, nowExplain),
         h('div', { class: 'metric', cover: 'states.stat.last_change' }, h('span', { class: 'metric-label' }, 'Last change'), h('span', { class: 'metric-value metric-value--sm' }, states.last_change_ms ? when(states.last_change_ms, tz) : '—'), h('span', { class: 'explain' }, states.last_change_ms ? ago(states.last_change_ms) : '')),
         h('div', { class: 'metric', cover: 'states.stat.parked_pct' }, h('span', { class: 'metric-label' }, 'Parked'), h('span', { class: 'metric-value' }, format(share.parked, 'percent')), h('span', { class: 'explain' }, 'of the known time, not driving')),
-        h('div', { class: 'metric' }, h('span', { class: 'metric-label' }, 'Asleep'), h('span', { class: 'metric-value' }, format(share.asleep, 'percent')), h('span', { class: 'explain' }, 'both buses quiet')),
+        h('div', { class: 'metric' }, h('span', { class: 'metric-label' }, 'Asleep'), h('span', { class: 'metric-value' }, format(share.asleep, 'percent')), h('span', { class: 'explain' }, 'the car has gone quiet')),
         h('div', { class: 'metric' }, h('span', { class: 'metric-label' }, 'Awake'), h('span', { class: 'metric-value' }, format(share.awake, 'percent')), h('span', { class: 'explain' }, 'driving included')),
         h('div', { class: 'metric' }, h('span', { class: 'metric-label' }, 'Unknown'), h('span', { class: 'metric-value' }, format(share.unknown, 'percent')), h('span', { class: 'explain' }, 'no log, paused or failed check'))),
       h('p', { class: 'note' }, 'The shares overlap on purpose (parked time includes asleep time), so they need not add up to 100%.'));
@@ -375,6 +396,7 @@ export async function mount(ctx) {
   async function reload(left = null) {
     const my = ++gen;
     shown = 0; lastDay = null; goal = left ? left.count() : 0;
+    paintFilters();
     ctx.setQuery({ kinds: kinds.size === KIND_COUNT ? null : [...kinds].join(','), place: placeId || null, q: text || null });
     pager = timelineList(ctx, filters(), left?.first);
     replace(csvSlot, csvButton({ href: ctx.api.csvUrl(`cars/${encodeURIComponent(cid)}/timeline`, timelineQuery(ctx, filters())), filename: csvFilename(car.name, 'timeline', period.label) }));
@@ -388,7 +410,7 @@ export async function mount(ctx) {
     h('summary', null, icon('question', 'ico--sm'), 'Why does a car stay awake?', icon('chev-d', 'ico--sm tl-help-chev')),
     h('ul', { class: 'help-list' },
       h('li', { cover: 'faq.no-sleep.log-timeline' }, h('b', null, 'What normal looks like. '), 'After a drive the car stays awake for a while, then the vehicle bus and the chassis bus go quiet and the row turns to asleep. Short awake spells while parked are normal (the car checks its 12 V battery).'),
-      h('li', { cover: 'faq.no-sleep.state-image' }, h('b', null, 'Reading the strip. '), 'Hatched blue is asleep, solid blue is parked and awake, striped blue is awake with only the vehicle bus, grey is unknown. A long solid stretch while parked means something kept the car awake; the parked row says what.'),
+      h('li', { cover: 'faq.no-sleep.state-image' }, h('b', null, 'Reading the strip. '), 'Hatched blue is asleep, solid blue is parked and awake, striped blue is partly awake (some of the car’s computers are still on), grey is unknown. A long solid stretch while parked means something kept the car awake; the parked row says what.'),
       h('li', { cover: 'faq.no-sleep.accessory' }, h('b', null, 'Accessory power. '), 'With accessory power kept on, the car stays awake even with nothing plugged in. Turn it off on the car if you do not need it.'),
       h('li', { cover: 'faq.no-sleep.mcu1' }, h('b', null, 'Older Model S and X. '), 'Cars with the older media computer sleep less deeply and wake more often; expect more awake time than on newer cars.'),
       h('li', { cover: 'faq.no-sleep.other-loggers' }, h('b', null, 'Other apps. '), 'Reading the car’s messages never keeps it awake. An app that asks Tesla’s servers for the car’s data can wake it; check the parked rows for awake spells when such an app runs.')));
@@ -415,7 +437,7 @@ export async function mount(ctx) {
     h('div', { class: 'toolbar tl-filters' },
       kindBtns,
       h('span', { cover: ['timeline.filter.address'] }, placeSel),
-      h('label', { class: 'field field--search' }, icon('search'), textIn)),
+      h('label', { class: 'field field--search' }, icon('search'), textIn), clearBtn),
     summaryWait, stripWait,
     h('section', { class: 'panel tl-rows', 'aria-label': 'Entries', cover: ['timeline.table', 'projects.dash', 'timeline.row.drive', 'timeline.row.charging', 'timeline.row.parking', 'timeline.row.missing', 'timeline.row.parking_gap_overlap', 'timeline.row.updating',
       'timeline.col.start', 'timeline.col.end', 'timeline.col.action', 'timeline.col.start_address', 'timeline.col.end_address', 'timeline.col.odometer', 'timeline.col.duration', 'timeline.col.distance', 'timeline.col.range', 'timeline.col.range_diff', 'timeline.col.energy_diff', 'timeline.col.soc', 'timeline.col.soc_diff', 'timeline.col.temp',

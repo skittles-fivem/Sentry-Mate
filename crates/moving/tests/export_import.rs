@@ -674,3 +674,29 @@ fn the_recovery_key_file_reads_back_its_key() {
     std::fs::remove_file(&file).unwrap();
     assert!(moving::import::recovery_from_file(&file).is_none());
 }
+
+/// A copy taken while a car is being removed would keep part of it for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_export_and_no_move_starts_while_a_car_is_being_removed() {
+    let old = server();
+    fill(&old).await;
+    let gate = gate::Gate::open(&old.data).unwrap();
+    let make = || moving::Snapshot::make(&old.data, &old.vault, &gate, APP, Duration::from_secs(5));
+    let notes = old.data.join("removals");
+    // (an empty folder, or half a note a crash left, asks for nothing)
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(notes.join("c1.sealed.1-ab.tmp"), b"half").unwrap();
+    assert!(!moving::removal_pending(&old.data));
+    drop(make().unwrap());
+    std::fs::write(notes.join("c1.sealed"), b"a note").unwrap();
+    assert!(moving::removal_pending(&old.data));
+    let told = |e: moving::Error| assert!(matches!(&e, moving::Error::Move(m) if m.contains("being removed")), "{e}");
+    told(make().err().unwrap());
+    told(moving::old::make_code(&old.data, &old.vault, false, false).err().unwrap());
+    told(moving::old::offer_from_env(&old.data, &old.vault, false).err().unwrap());
+    let left = std::fs::read_dir(old.data.join(moving::export::SNAPSHOTS)).into_iter().flatten().count();
+    assert_eq!(left, 0, "nothing was begun");
+    std::fs::remove_file(notes.join("c1.sealed")).unwrap();
+    drop(make().unwrap());
+    moving::old::make_code(&old.data, &old.vault, false, false).unwrap();
+}

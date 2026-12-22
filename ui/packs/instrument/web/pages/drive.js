@@ -18,6 +18,7 @@ import { rpx } from '../core/display.js';
 import { TYRES, val, spotText, placeDetail } from '../core/fmt.js';
 import { srcMark, isImported, apiOnly } from '../core/source.js';
 import { tooShort } from './consumption.js';
+import { backToList } from './back-to-list.js';
 import { firstReads, driveRead, trackRead, seriesFields, seriesRead } from '../core/first-reads.js';
 
 export const id = 'drive';
@@ -123,8 +124,11 @@ export async function mount(ctx) {
   series.values.est_range_km = (series.values.energy_remaining_kwh || []).map((e) => (e == null || !estWh ? null : (e * 1000) / estWh));
   let repaintSel = null;
 
-  ctx.setTitle(`Drive ${formatDate(t0, tz, { weekday: false, year: false })}, ${formatTime(t0, tz)}`);
-  ctx.setCrumbs([{ label: 'All cars', href: '/' }, { label: car.name, href: ctx.link('car') }, { label: 'Drives', href: ctx.link('drives') }, { label: `${formatDate(t0, tz, { year: false })}, ${formatTime(t0, tz)}` }]);
+  ctx.setTitle(`Drive ${formatDate(t0, tz, { weekday: false, year: 'auto', now: ctx.api.now() })}, ${formatTime(t0, tz)}`);
+  ctx.setCrumbs([{ label: 'All cars', href: '/' }, { label: car.name, href: ctx.link('car') }, { label: 'Drives', href: ctx.link('drives') }, { label: `${formatDate(t0, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(t0, tz)}` }]);
+
+  // opened from the list of this car's drives: "Drives" (over the title and in the trail) goes back to it as it was left
+  backToList(ctx, 'drives', '.page-head .back, .crumbs a');
 
   const day = dayKey(t0, tz);
   const dayPeriod = dayRange(day, day, tz);

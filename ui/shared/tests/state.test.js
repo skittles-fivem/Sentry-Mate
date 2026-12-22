@@ -311,6 +311,21 @@ test('forgetCar forgets the pack numbering kept under that car id and no other c
   assert.ok(localStorage.getItem('sentrymate.pack-orient.c2'), 'no car named: no car\'s numbering goes');
 });
 
+test('forgetCar: a car that is gone is not saved as the last one, nor called the only one', async () => {
+  const sent = [];
+  S.configureCarMemory({ delayMs: 10, save: async (id) => { sent.push(id); return { last_car: id, main_car: null, pinned_cars: [], car_order: [] }; } });
+  S.setCarPrefs({ main_car: null, last_car: 'c1', pinned_cars: [], car_order: [] });
+  S.rememberCar('c2');
+  S.forgetCar('c2');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(sent, []);
+  assert.notEqual(S.lastCar(), 'c2');
+  S.rememberCar('c3');
+  S.forgetCar('c2'); // another car's going holds back no save
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(sent, ['c3']);
+});
+
 const answered = () => new Promise((r) => { setTimeout(r, 0); });
 
 test('a page with something unsaved is asked before a move to another page, and holds it until the answer is yes', async () => {

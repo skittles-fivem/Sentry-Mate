@@ -59,6 +59,8 @@ export async function mount(ctx) {
 
   /* ---- the filters. A picker's value is the place in its list: no tag or run becomes an attribute */
   const levelPick = h('select', { class: 'select al-pick', 'aria-label': 'Level' }, LEVEL_PICKS.map(([v, w]) => h('option', { value: v }, w)));
+  // (a link names the level: ?level=error, as the picker has it; any other word is no filter)
+  if (LEVEL_PICKS.some(([v]) => v === ctx.query.level)) levelPick.value = ctx.query.level;
   const tagPick = h('select', { class: 'select al-pick', 'aria-label': 'Tag' });
   const runPick = h('select', { class: 'select al-pick al-pick--run', 'aria-label': 'App run' });
   const search = h('input', { class: 'input al-search', type: 'search', placeholder: 'Search the lines', 'aria-label': 'Search the lines', maxlength: '200' });
@@ -310,6 +312,7 @@ export async function mount(ctx) {
 
   function clearFilters() {
     for (const p of [levelPick, tagPick, runPick, search]) p.value = '';
+    ctx.setQuery({ level: null });
     search.focus();
     load();
   }
@@ -332,7 +335,7 @@ export async function mount(ctx) {
   /* ---- the first read, then the page */
   let first;
   try {
-    const [s, pg] = await Promise.all([ctx.api.get(`${path}/summary`), ctx.api.get(path, { limit: PAGE })]);
+    const [s, pg] = await Promise.all([ctx.api.get(`${path}/summary`), ctx.api.get(path, { ...filters(), limit: PAGE })]);
     first = pg;
     S = s;
   } catch (e) {
@@ -347,7 +350,7 @@ export async function mount(ctx) {
     pageHead({ eyebrow: ctx.car.name, title: ctx.info.title, purpose: ctx.info.purpose, back, sub: [`Times in ${tzName(tz)}, by the app’s clock`], actions: [download, remove] }),
     h('div', { class: 'al' }, figPanel, listPanel, nothing));
 
-  for (const p of [levelPick, tagPick, runPick]) ctx.on(p, 'change', () => load());
+  for (const p of [levelPick, tagPick, runPick]) ctx.on(p, 'change', () => { ctx.setQuery({ level: levelPick.value || null }); load(); });
   let typing = null;
   ctx.on(search, 'input', () => { clearTimeout(typing); typing = setTimeout(() => { if (ctx.alive()) load(); }, 300); });
   // back at the top: what waited comes in

@@ -249,8 +249,9 @@ const PANEL_FIELDS = {
   banner: ['state', 'stale'],
   healthTest: ['flags'],
   gauge: ['state', 'stale', 'since_ms', 'soc_pct', 'usable_soc_pct', 'range_km', 'ideal_range_km', 'charge', 'speed_kph', 'gear', 'flags',
-    'energy_remaining_kwh', 'pack_v', 'pack_a', 'est_range_km', 'est_basis', 'battery_c'],
-  place: ['state', 'since_ms', 'here_since_ms', 'location', 'drive', 'charge'],
+    'energy_remaining_kwh', 'pack_v', 'pack_a', 'est_range_km', 'est_basis', 'battery_c',
+    'off_can', 'tyres_kpa', 'tyres_slots_mapped', 'tyre_low', 'tyre_recommended_kpa', 'tyre_recommended_rear_kpa'],
+  place: ['state', 'since_ms', 'here_since_ms', 'location', 'drive', 'charge', 'off_can'],
   marker: ['state', 'location'],
   cold: ['battery_c', 'flags'],
 };

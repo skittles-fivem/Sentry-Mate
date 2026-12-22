@@ -32,6 +32,18 @@ pub enum StoreError {
     Damaged,
 }
 
+impl StoreError {
+    /// Whether the disk had no room for it.
+    pub fn is_full(&self) -> bool {
+        matches!(self, StoreError::Vault(vault::Error::Io(e)) if vault::disk::is_full(e))
+    }
+
+    /// Whether a file is there that can't be read, now or later (not a passing error of the disk).
+    pub fn is_damage(&self) -> bool {
+        matches!(self, StoreError::Damaged | StoreError::Vault(vault::Error::Damaged | vault::Error::NotSealed))
+    }
+}
+
 /// How an account is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -522,6 +534,45 @@ impl Store {
             invoices: crate::invoices::Progress::default(),
         })?;
         Ok(account)
+    }
+
+    /// Leaves out ("not a car here") every car of an account that is matched to the removed `car`, or waits for
+    /// its match to it (the car was made for one of `asks`: [`new_car_ask`]), so nothing of it is stored
+    /// anywhere and no new car is made for it. An account's file that can't be read is an error: it could still name
+    /// the car. Whether anything was written.
+    pub fn forget_car(&self, car: CarId, asks: &[String]) -> Result<bool, StoreError> {
+        match std::fs::read_dir(&self.inner.dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            // (else [`Store::ids`] would say there is none)
+            Err(e) => return Err(StoreError::Vault(e.into())),
+            Ok(_) => {}
+        }
+        let its = |id: &str, added_ms: u64, c: &AccountCar| match c.matched {
+            Some(Match::Car { car: x }) => x == car,
+            Some(Match::New) => asks.contains(&new_car_ask(id, added_ms, &c.vehicle)),
+            _ => false,
+        };
+        let (mut wrote, mut damaged) = (false, None);
+        for id in self.ids() {
+            match self.get(&id) {
+                Ok(a) if a.cars.iter().any(|c| its(&id, a.added_ms, c)) => {}
+                Ok(_) => continue,
+                // (the other accounts first)
+                Err(e) if e.is_damage() => {
+                    damaged = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            self.update(&id, None, |a, _| {
+                let added_ms = a.added_ms;
+                for c in a.cars.iter_mut().filter(|c| its(&id, added_ms, c)) {
+                    c.matched = Some(Match::LeaveOut);
+                }
+            })?;
+            wrote = true;
+        }
+        damaged.map_or(Ok(wrote), Err)
     }
 
     /// Changes an account in place. `version`: the version the caller read (`None`: whatever is stored, for the

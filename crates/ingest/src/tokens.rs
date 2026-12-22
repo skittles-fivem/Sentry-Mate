@@ -580,6 +580,38 @@ impl Tokens {
         Ok(true)
     }
 
+    /// Deletes a token's files (its car was removed), revoked or not: whether there was one with this id. Its own file
+    /// goes first, so it stops working before its tie is gone; a tie left without its token (a delete cut off between
+    /// the two) goes too, whoever's it was: it would keep its car key from every new token for good.
+    pub async fn delete(&self, id: &str) -> std::io::Result<bool> {
+        let found = self.list().await.into_iter().find(|t| t.id == id);
+        // (no first upload is claiming a key meanwhile)
+        let mut ties = self.claims.lock().await;
+        if let Some(t) = &found {
+            let lock = self.locks.get(&t.hash);
+            let _one = lock.lock().await;
+            vault::disk::remove_file(&self.file_of(&t.hash, "json").0)?;
+            vault::disk::sync_dir(&self.dir)?;
+            vault::disk::remove_file(&self.file_of(&t.hash, "key").0)?;
+            self.cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&t.hash);
+            self.index().remove(&t.hash);
+            ties.remove(&t.hash);
+        }
+        for e in std::fs::read_dir(&self.dir)? {
+            let e = e?;
+            let name = e.file_name();
+            let Some(h) = name.to_str().and_then(|n| n.strip_suffix(".key")).filter(|h| valid_hash(h)) else {
+                continue;
+            };
+            if !self.file_of(h, "json").0.try_exists()? {
+                vault::disk::remove_file(&e.path())?;
+                ties.remove(h);
+            }
+        }
+        vault::disk::sync_dir(&self.dir)?;
+        Ok(found.is_some())
+    }
+
     /// Every token, oldest first. Opens each token's file and reads its first bytes; decrypts only those written
     /// since the last list (by this process or another), and each tie once ([`Tokens::indexed`]).
     pub async fn list(&self) -> Vec<Token> {
@@ -629,6 +661,7 @@ impl Tokens {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+    use crate::contacts::Call;
 
     async fn setup() -> (tempfile::TempDir, Arc<Vault>, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -832,5 +865,56 @@ mod tests {
         for e in std::fs::read_dir(data.join("tokens")).unwrap() {
             assert!(vault::is_sealed(&std::fs::read(e.unwrap().path()).unwrap()));
         }
+    }
+
+    #[tokio::test]
+    async fn a_deleted_token_is_gone_and_its_car_key_is_free_again() {
+        let (_d, v, data) = setup().await;
+        let t = Tokens::open(data.join("tokens.json"), v.clone()).await.unwrap();
+        let (tok, one) = t.create("car a").await.unwrap();
+        assert_eq!(t.claim(&one, "key-a", false).await.unwrap().as_deref(), Some("key-a"));
+        let (other_tok, other) = t.create("car b").await.unwrap();
+        assert_eq!(t.claim(&other, "key-b", false).await.unwrap().as_deref(), Some("key-b"));
+        assert!(t.find(&tok).await.is_some());
+        t.contacts().seen("none", Some("key-a"), Call::Ping);
+        t.contacts().seen(&one.id, Some("key-a"), Call::Ping);
+        t.contacts().seen(&other.id, Some("key-b"), Call::Ping);
+        t.contacts().log_arrived("key-a");
+        assert!(t.contacts().save().unwrap());
+
+        assert!(t.delete(&one.id).await.unwrap());
+        assert!(!t.delete(&one.id).await.unwrap(), "done before");
+        t.contacts().forget(std::slice::from_ref(&one.id), &["key-a".to_string()]).unwrap();
+        assert!(t.find(&tok).await.is_none());
+        for ext in ["json", "key"] {
+            assert!(!data.join("tokens").join(format!("{}.{ext}", one.hash)).exists());
+        }
+        // the other car's token and contacts are untouched, also for the next start
+        let again = Tokens::open(data.join("tokens.json"), v.clone()).await.unwrap();
+        assert_eq!(again.list().await.iter().map(|t| t.id.clone()).collect::<Vec<_>>(), vec![other.id.clone()]);
+        assert_eq!(again.find(&other_tok).await.unwrap().vehicle_key.as_deref(), Some("key-b"));
+        assert!(again.contacts().token(&other.id).is_some() && again.contacts().key("key-b").is_some());
+        assert!(again.contacts().token(&one.id).is_none() && again.contacts().key("key-a").is_none());
+        assert_eq!(again.contacts().newest_log("key-a"), None);
+        // a new token takes the key as if it had never been used
+        let (_, new) = t.create("car c").await.unwrap();
+        assert_eq!(t.claim(&new, "key-a", false).await.unwrap().as_deref(), Some("key-a"));
+    }
+
+    #[tokio::test]
+    async fn a_tie_left_by_a_delete_cut_off_goes_with_the_next() {
+        let (_d, v, data) = setup().await;
+        let t = Tokens::open(data.join("tokens.json"), v.clone()).await.unwrap();
+        let (_, one) = t.create("car a").await.unwrap();
+        t.claim(&one, "key-a", false).await.unwrap();
+        // (stopped after its own file went)
+        std::fs::remove_file(data.join("tokens").join(format!("{}.json", one.hash))).unwrap();
+        let t = Tokens::open(data.join("tokens.json"), v).await.unwrap();
+        let (_, new) = t.create("car b").await.unwrap();
+        assert_eq!(t.claim(&new, "key-a", false).await.unwrap(), None, "the tie left keeps the key");
+        assert!(!t.delete(&one.id).await.unwrap());
+        assert_eq!(t.claim(&new, "key-a", false).await.unwrap().as_deref(), Some("key-a"));
+        assert!(t.delete(&new.id).await.unwrap());
+        assert_eq!(std::fs::read_dir(data.join("tokens")).unwrap().count(), 0);
     }
 }

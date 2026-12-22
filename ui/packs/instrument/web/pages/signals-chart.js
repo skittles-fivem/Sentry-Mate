@@ -2,7 +2,8 @@
 // A picker over the car's signals (search, add, remove); a number becomes a line, a signal with named values bands.
 // With none chosen it shows the usual four stored series (battery %, pack power, battery temperature, charging
 // power). The chosen signals and the view are in the address (?series=a,b&start=<ms>&end=<ms>), so a link opens
-// the same view.
+// the same view. The signals a person chose are kept for the car on this device too (not the view), for an address that
+// names none.
 // API: GET cars/{car}/signals/latest (the picker), cars/{car}/signals (decoded; takes turns on the server),
 // cars/{car}/series (stored, fast; also the car's first data, for how far back the timeline goes).
 
@@ -26,12 +27,19 @@ const onPhone = () => !!document.documentElement.dataset.phone;
 const int = (v) => (v != null && /^-?\d{1,16}$/.test(String(v)) ? Number(v) : null);
 const parseNames = (q) => [...new Set(String(q?.series || '').split(',').map((s) => s.trim()).filter(Boolean))].slice(0, MAX_LANES);
 
+const KEPT = (cid) => `sentry-mate:signals:${cid}`;
+const keptNames = (cid) => { try { return parseNames({ series: localStorage.getItem(KEPT(cid)) }); } catch { return []; } };
+const keepNames = (cid, names) => {
+  try { if (names.length) localStorage.setItem(KEPT(cid), names.join(',')); else localStorage.removeItem(KEPT(cid)); } catch { /* storage blocked: the address has them */ }
+};
+
 export async function mount(ctx) {
   const car = ctx.car, cid = ctx.carId, tz = ctx.tz;
   const base = `cars/${enc(cid)}`;
   const now = ctx.api.now();
 
   let names = parseNames(ctx.query);
+  if (!names.length && (names = keptNames(cid)).length) ctx.setQuery({ series: names.join(',') });
   let rows = [], rowsError = null;
   const loadRows = async () => {
     try {
@@ -88,7 +96,7 @@ export async function mount(ctx) {
       ? [`${names.length} of ${MAX_LANES} signals. `, h('button', { class: 'link sig-reset', type: 'button', onclick: () => setNames([]) }, 'Show the usual four again'), '.']
       : 'The usual four, from the stored series. Add signals from the list under the chart to choose your own.');
   }
-  let shown = SHOWN_PHONE; // (a phone's rows so far)
+  let pressed = 0; // (how often "Show more" was pressed for these rows)
   function paintList() {
     if (rowsError) {
       const w = errorWords(rowsError);
@@ -107,7 +115,7 @@ export async function mount(ctx) {
       return;
     }
     const full = names.length >= MAX_LANES;
-    const phone = onPhone(), most = phone ? shown : SHOWN;
+    const phone = onPhone(), most = phone ? SHOWN_PHONE * (1 + 2 * pressed) : SHOWN * (1 + pressed);
     replace(list, ...found.slice(0, most).map((s) => {
       const on = names.includes(s.series);
       return h('li', { class: ['sig-row', on && 'is-on'], dataset: { signal: s.series } },
@@ -120,8 +128,8 @@ export async function mount(ctx) {
           onclick: () => setNames(on ? names.filter((n) => n !== s.series) : [...names, s.series]),
         }, on ? icon('check', 'ico--sm') : icon('plus', 'ico--sm'), on ? 'Added' : 'Add'));
     }), found.length <= most ? null
-      : phone ? h('li', { class: 'sig-empty' }, h('button', { class: 'btn btn--sm', type: 'button', onclick: () => { shown += 2 * SHOWN_PHONE; paintList(); } }, icon('chev-d', 'ico--sm'), `Show more (${found.length - most} left)`))
-        : h('li', { class: 'sig-empty' }, `${found.length - most} more: narrow the search to find them.`));
+      // (the list is a box that scrolls on a desktop: it stays where it was; the focus goes on to the first row that came)
+      : h('li', { class: 'sig-empty' }, h('button', { class: 'btn btn--sm', type: 'button', onclick: () => { const y = list.scrollTop; pressed += 1; paintList(); list.scrollTop = y; list.querySelectorAll('.sig-row button')[most]?.focus({ preventScroll: true }); } }, icon('chev-d', 'ico--sm'), `Show more (${found.length - most} left)`)));
   }
 
   function setNames(next, { address = true } = {}) {
@@ -129,11 +137,11 @@ export async function mount(ctx) {
     lanes = lanesFor(names);
     scrub.setLanes(lanes);
     paintChips(); paintList();
-    if (address) ctx.setQuery({ series: names.length ? names.join(',') : null });
+    if (address) { ctx.setQuery({ series: names.length ? names.join(',') : null }); keepNames(cid, names); }
   }
 
   let timer = null;
-  ctx.on(search, 'input', () => { clearTimeout(timer); timer = setTimeout(() => { if (!ctx.alive()) return; shown = SHOWN_PHONE; paintList(); }, 150); });
+  ctx.on(search, 'input', () => { clearTimeout(timer); timer = setTimeout(() => { if (!ctx.alive()) return; pressed = 0; paintList(); }, 150); });
   ctx.onCleanup(() => clearTimeout(timer));
 
   const head = pageHead({ eyebrow: car.name, title: 'Signals over time', sub: [`Times in ${zoneOwner()}`], purpose: ctx.info.purpose });
@@ -145,9 +153,11 @@ export async function mount(ctx) {
   ctx.ready();
   return {
     unmount() {},
-    // back, forward or a link to the same page with other signals or another view: taken in place
+    // back, forward or a link to the same page with other signals or another view: taken in place. One that names no
+    // signals shows the kept ones, as opening the page does
     onQuery(query) {
-      const next = parseNames(query);
+      let next = parseNames(query);
+      if (!next.length && (next = keptNames(cid)).length) ctx.setQuery({ series: next.join(',') });
       if (next.join(',') !== names.join(',')) setNames(next, { address: false });
       const a = int(query.start), b = int(query.end);
       if (a != null && b != null && b > a) scrub.setView(a, b);

@@ -815,34 +815,69 @@ impl Db {
         Ok(self.inner.fleet.read()?.query(q))
     }
 
-    /// Removes a car and everything kept for it.
+    /// Removes a car and everything kept for it. Its files go first and its place in the fleet last, so a removal cut
+    /// off anywhere is done again whole by the next call: a note of its switch to a shadow (dropped on the disk, or
+    /// nothing else is done: it would put a folder back), its folder and what switches and earlier tries left of it
+    /// in the trash, then the car itself. What is left of a car the fleet no longer has is removed too (`false` then).
     pub fn remove_car(&self, id: CarId) -> Result<bool> {
         let slot = self.inner.cars.get(id);
         let mut data = slot.lock();
+        shadow::forget_switch(&self.inner.ctx, &self.inner.dir, id)?;
+        data.unload();
+        slot.set_weight(0);
+        let dir = self.car_dir(id);
+        let trash = self.inner.dir.join("trash");
+        if dir.exists() {
+            let mut rnd = [0u8; 8];
+            getrandom::fill(&mut rnd).map_err(|e| Error::invalid(e.to_string()))?;
+            vault::disk::make_dirs(&trash)?;
+            vault::disk::rename(&dir, &trash.join(format!("{id}-{}", hex::encode(rnd))))?;
+            vault::disk::sync_dir(&trash)?;
+            vault::disk::sync_dir(&self.inner.dir.join("cars"))?;
+        }
+        self.inner.ctx.plain.forget_under(&dir);
+        self.forget_car_damage(id);
         let there = self.inner.fleet.write(&self.inner.ctx, u64::from(id), |f| match f.contains(id) {
             true => Ok((Some(FleetOp::Remove(id)), true)),
             false => Ok((None, false)),
         })?;
-        if !there {
-            return Ok(false);
-        }
-        data.unload();
         data.removed = true;
-        shadow::forget_switch(&self.inner.ctx, &self.inner.dir, id);
-        let dir = self.car_dir(id);
-        if dir.exists() {
-            let mut rnd = [0u8; 8];
-            getrandom::fill(&mut rnd).map_err(|e| Error::invalid(e.to_string()))?;
-            let trash = self.inner.dir.join("trash");
-            std::fs::create_dir_all(&trash)?;
-            let to = trash.join(format!("{id}-{}", hex::encode(rnd)));
-            std::fs::rename(&dir, &to)?;
-            std::fs::remove_dir_all(&to)?;
+        // (the dash ends the id: car 1's never takes car 10's)
+        let of_it = format!("{id}-");
+        match std::fs::read_dir(&trash) {
+            Ok(rd) => {
+                for e in rd {
+                    let e = e?;
+                    if e.file_name().to_str().is_some_and(|n| n.starts_with(&of_it)) {
+                        vault::disk::remove_tree(&e.path())?;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         drop(data);
         self.inner.cars.forget(id);
-        self.inner.versions.bump(id, true, true);
-        Ok(true)
+        if there {
+            self.inner.versions.bump(id, true, true);
+        }
+        Ok(there)
+    }
+
+    /// Drops the note of a car's switch to a shadow that was cut off, if it is this car's: nothing puts either folder
+    /// in the car's place any more. For a car about to be removed, before the shadow goes ([`Db::remove_car`] does it
+    /// too). An error: the note may still be there.
+    pub fn forget_switch_of(&self, car: CarId) -> Result<()> {
+        let slot = self.inner.cars.get(car);
+        let _data = slot.lock();
+        shadow::forget_switch(&self.inner.ctx, &self.inner.dir, car)
+    }
+
+    /// Writes the fleet and the settings as new snapshots and drops their journals, however short these are: what was
+    /// removed from either (a car's name and keys) is then in no file of theirs.
+    pub fn fold_shared(&self) -> Result<()> {
+        self.inner.fleet.fold(&self.inner.ctx)?;
+        self.settings_mut(|ctx, s| s.fold(ctx, <Settings as crate::logged::Logged>::FOLD))
     }
 
     /// Keeps a car's newest values (older ones than those kept are ignored, but for one kept ahead of the server's

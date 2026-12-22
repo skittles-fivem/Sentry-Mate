@@ -17,6 +17,7 @@ import math
 import re
 
 from .errors import ApiError, bad_input, invalid, no_such_car
+from .util import local_date
 
 MAX_LIMIT = 500
 DEFAULT_LIMIT = 50
@@ -357,7 +358,53 @@ def _cell(v):
     return json.dumps(v, separators=(",", ":"), ensure_ascii=False)
 
 
-def rows_csv(rows) -> str:
+# the last words of *_ms fields that hold a length of time, not a moment (as LENGTHS of crates/web/src/csv.rs)
+LENGTHS = frozenset((
+    "active age asleep awake bucket charging driven driving duration dwell every gap idle lag latency logs missing "
+    "offset only over overlap parked plugged previous quiet retry rtt skew span step timings took total unknown uptime "
+    "wait waited window").split())
+
+
+def is_time(column):
+    """Whether a column holds moments, by its name."""
+    leaf = column.rsplit(".", 1)[-1]
+    return leaf.endswith("_ms") and leaf[:-3].rsplit("_", 1)[-1] not in LENGTHS
+
+
+def readable(ms, zone, millis=False):
+    """A moment for people: 2026-11-01 01:30:00 -05:00, or ... UTC; "" for none (as engine::tz::readable)."""
+    import datetime
+    from zoneinfo import ZoneInfo
+    # (before 2000: an unset time, or a length of time LENGTHS does not know)
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)) or ms < 946_684_800_000:
+        return ""
+    # (whole seconds first: a float of ms would round)
+    d = datetime.datetime.fromtimestamp(ms // 1000, ZoneInfo(zone))
+    said = d.strftime("%Y-%m-%d %H:%M:%S") + (f".{int(ms % 1000):03d}" if millis else "")
+    off = d.strftime("%z")
+    return f"{said} UTC" if zone == "UTC" else f"{said} {off[:3]}:{off[3:5]}"
+
+
+def _row_zone(req, row):
+    """The zone of a row's readable times: the viewer's own, else the row's, else its car's, else the server's."""
+    own = req.viewer_zone()
+    if own:
+        return own
+    row = row if isinstance(row, dict) else {}
+    if isinstance(row.get("time_zone"), str) and row["time_zone"]:
+        return row["time_zone"]
+    car = row["car"] if isinstance(row.get("car"), str) else req.car
+    if car:
+        try:
+            return req.tz(car)
+        except (ApiError, LookupError, ValueError, AttributeError, TypeError):  # (a car no longer here)
+            pass
+    return req.store.server_settings.get("default_time_zone") or "UTC"
+
+
+def rows_csv(rows, req=None, only_t=False, more_times=()) -> str:
+    """Rows as CSV. With `req`, one readable column for each column of times after all the others (docs/ui-api.md,
+    "CSV"); `only_t`: rows made of columns, whose `t_ms` alone is a time."""
     flat = [_flatten(r) for r in rows]
     cols = []
     seen = set()
@@ -368,9 +415,11 @@ def rows_csv(rows) -> str:
                 cols.append(k)
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\r\n")
-    w.writerow(cols)
-    for f in flat:
-        w.writerow([f.get(c, "") for c in cols])
+    times = [c for c in cols if (c == "t_ms" if only_t else is_time(c) or c in more_times)] if req else []
+    w.writerow(cols + [(c[:-3] if c.endswith("_ms") else c) + "_time" for c in times])
+    for r, f in zip(rows, flat):
+        zone = _row_zone(req, r) if times else None
+        w.writerow([f.get(c, "") for c in cols] + [readable(f.get(c), zone) for c in times])
     return buf.getvalue()
 
 
@@ -390,24 +439,45 @@ def columns_rows(obj):
     return out
 
 
-def to_csv(obj, name):
+def to_csv(obj, name, req=None):
     """A JSON answer as CSV: its items, its rows, or its columns. None when it is not a list."""
+    only_t = False
     if isinstance(obj, dict):
         if isinstance(obj.get("items"), list):
             rows = obj["items"]
         elif isinstance(obj.get("rows"), list):
             rows = obj["rows"]
         elif isinstance(obj.get("t_ms"), list):
-            rows = columns_rows(obj)
+            rows, only_t = columns_rows(obj), True
         else:
             return None
     elif isinstance(obj, list):
         rows = obj
     else:
         return None
-    body = rows_csv(rows)
+    # (the SMO app log's times have no _ms in their names)
+    body = rows_csv(rows, req, only_t, ("received", "t") if name == "app-logs" else ())
     return Response(200, "﻿" + body, "text/csv; charset=utf-8",
                     {"Content-Disposition": f'attachment; filename="{name}.csv"'})
+
+
+def csv_name(req, path):
+    """A CSV answer's file name: for drives, charges and the logbook with the car and the period, as the real server
+    (`logbook-c1-20250101-20251231`; no car when it holds several, `-all` without a start); else what it lists."""
+    parts = path.rstrip("/").split("/")
+    name = parts[-1] or "data"
+    if name not in ("drives", "charges", "logbook") or parts[1:-1] not in (["api", "v1"], ["api", "v1", "cars", req.car]):
+        return name
+    cars = [req.car] if req.car else req.cars()
+    if len(cars) == 1:
+        name += f"-{cars[0]}"
+    a, b = req.period()
+    if a <= 0:
+        return f"{name}-all"
+    zone = req.viewer_zone() or (req.tz(cars[0]) if len(cars) == 1 else None) \
+        or req.store.server_settings.get("default_time_zone") or "UTC"
+    last = max(a, min(b, req.now) - 1)  # (the end is the first moment no longer in it)
+    return f"{name}-{local_date(a, zone):%Y%m%d}-{local_date(last, zone):%Y%m%d}"
 
 
 def require_fields(body, spec):

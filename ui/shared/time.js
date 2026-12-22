@@ -604,6 +604,12 @@ const isDayStart = (ms, tz) => isMs(ms) && startOf(ms, 'day', tz) === ms;
 /** Whether a period is one whole calendar year in the zone: 1 January 00:00 to the next (exclusive). */
 export const isWholeYear = (from, to, tz) => isMs(from) && startOf(from, 'year', tz) === from && to === addPeriod(from, 'year', 1, tz);
 
+/** Whether a period is one whole calendar month in the zone: the 1st 00:00 to the next 1st (exclusive). */
+export const isWholeMonth = (from, to, tz) => isMs(from) && startOf(from, 'month', tz) === from && to === addPeriod(from, 'month', 1, tz);
+// from the 1st of the month now is in up to now (a preset such as the last 7 days may start on a 1st too: it is none)
+const isMonthSoFar = (r, to, tz, now) => (!r.preset || r.preset === 'custom') && isMs(now) && startOf(now, 'month', tz) === r.from_ms
+  && !isDayStart(to, tz) && dayKey(to, tz) === dayKey(now, tz);
+
 /** 'Last 7 days', 'This year', or for a custom period its dates ('Nov 1 – 16, 2026') or date-times. */
 export function periodLabel(r, tz, now = null) {
   if (!r) return '';
@@ -617,8 +623,9 @@ export function periodLabel(r, tz, now = null) {
 /**
  * The period n lengths later (n = 1) or earlier (n = -1), as a custom period. Periods that start at the
  * start of a day move by whole calendar days, so they stay aligned across clock changes; 'year', and a custom period
- * that is one whole calendar year, move to the whole year before or after (a leap year is a day longer). 'all' and
- * periods with no lower limit do not move (null).
+ * that is one whole calendar year, move to the whole year before or after (a leap year is a day longer). A custom
+ * period of one whole calendar month moves by whole months, and one from the 1st of this month up to now steps back
+ * to the month before. 'all' and periods with no lower limit do not move (null).
  */
 export function shiftPeriod(r, n, { tz, now = null } = {}) {
   if (!r || !isMs(r.from_ms) || !n) return null;
@@ -628,6 +635,9 @@ export function shiftPeriod(r, n, { tz, now = null } = {}) {
   if (r.preset === 'year' || isWholeYear(r.from_ms, to, tz)) {
     from2 = addPeriod(r.from_ms, 'year', n, tz);
     to2 = addPeriod(from2, 'year', 1, tz);
+  } else if (isWholeMonth(r.from_ms, to, tz) || (n < 0 && isMonthSoFar(r, to, tz, now))) {
+    from2 = addPeriod(r.from_ms, 'month', n, tz);
+    to2 = addPeriod(from2, 'month', 1, tz);
   } else if (isDayStart(r.from_ms, tz)) {
     const k0 = dayKey(r.from_ms, tz);
     const endKey = isDayStart(to, tz) ? dayKey(to, tz) : addDays(dayKey(to, tz), 1);

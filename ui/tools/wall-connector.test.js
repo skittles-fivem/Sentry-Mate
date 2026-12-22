@@ -257,6 +257,7 @@ for (const pack of PACKS) {
             d('wall_connector_handle_hot', 'The Wall Connector Garage\'s handle reached 61 °C (over 55 °C).', { connector: 'wc1', kind: 'handle_hot', value: '61' }));
         };
         r = await open(context, server.origin, '/cars/c1/health', 'health', { '/api/v1/notices': notices });
+        if (name === 'phone') await r.page.locator('.notice-fold-btn').click(); // (folded into one line there)
         await r.page.locator('.notice[data-code="wall_connector_handle_hot"]').waitFor();
         assert.equal(await r.page.locator('.notice[data-code="wall_connector_thermal_foldback"]').count(), 1);
         const fix = await r.page.locator('.notice[data-code="wall_connector_handle_hot"] a').getAttribute('href');

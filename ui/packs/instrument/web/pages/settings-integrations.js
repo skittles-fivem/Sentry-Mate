@@ -67,6 +67,7 @@ import { connectionsOverview, STATUS as CONN_STATUS, reasonText } from './conn-o
 import { connectionView } from './conn-detail.js';
 import { WC_BASE } from '../shared/wallconnector.js';
 import { firstReads, integrationsReads, preferredRead } from '../core/first-reads.js';
+import { setText } from '../shared/live.js';
 
 export const id = 'settings-integrations';
 export const css = true;
@@ -556,9 +557,11 @@ export async function mount(ctx) {
         await save({ password: null }, 'Password removal');
       },
     }, icon('x', 'ico--sm'), 'Remove the saved password') : null;
+    const unsaved = h('p', { class: 'note si-unsaved', role: 'status' });
+    const sayUnsaved = () => setText(unsaved, connectionEdited() ? 'Not saved yet. The test uses the saved settings.' : '');
     const f = form({
       fields: [hostF, portF, userF, passF, tlsF, pinF, nsF], submit: 'Save connection', cls: 'si-form',
-      secondary: testBtn,
+      extra: unsaved, secondary: testBtn,
       async onSubmit(v) {
         const patch = { host: v.host.trim(), port: v.port == null ? null : Math.round(v.port), username: v.username.trim() || null, tls: !!v.tls, pin_sha256: v.pin.trim() || null, namespace: v.namespace.trim() };
         if (v.password) patch.password = v.password;
@@ -586,6 +589,7 @@ export async function mount(ctx) {
       },
     });
     connection = f; enabledIn = onSw.input;
+    for (const t of ['input', 'change']) f.el.addEventListener(t, sayUnsaved);
     replace(brokerSlot,
       setting('Publishing', 'Off until you turn it on: nothing connects anywhere before that. Off stops every message; the broker keeps what it last got.', onSw.el, 'docs.env.mqtt.disable-mqtt'),
       h('div', { class: 'si-form-wrap' }, f.el, removePw, testOut));

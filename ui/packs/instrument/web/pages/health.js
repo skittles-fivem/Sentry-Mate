@@ -483,11 +483,14 @@ async function mountCar(ctx) {
     const fixes = reasons.length ? h('ul', { class: 'hl-fixes' }, reasons.map((code) => {
       const silence = code === 'upload_silence' ? (lately(hl.newest_log_ms) ? BACKLOG : lately(hl.last_upload_ms) ? IN_TOUCH : null) : null;
       const r = silence || REASONS[code] || { title: code, text: '', fix: null };
+      // what puts it right is further down this page
+      const below = code === 'logs_missing' || code === 'logs_unreadable' ? 'missing' : code === 'gps_inputs_disagree' && hasCanData(car, hl) ? 'gps' : null;
       return h('li', { class: 'hl-fix' },
         h('span', { class: 'hl-fix-ic' }, icon('warn', 'ico--sm')),
         h('div', null, h('div', { class: 'hl-fix-head' }, r.title), h('p', { class: 'hl-fix-text' }, r.text),
           r.fix ? h('a', { class: 'btn btn--sm', href: state.buildUrl(r.page, { car: cid }) }, r.fix, icon('chev-r', 'ico--sm')) : null,
-          code === 'gps_inputs_disagree' ? h('p', { class: 'hl-fix-text hl-fix-more' }, 'See GPS layout below: Find GPS layout works out how this car’s Screenmate GPS frames should be read.') : null));
+          code === 'gps_inputs_disagree' ? h('p', { class: 'hl-fix-text hl-fix-more' }, 'See GPS layout below: Find GPS layout works out how this car’s Screenmate GPS frames should be read.') : null,
+          below ? h('button', { class: 'btn btn--sm', type: 'button', dataset: { below }, onclick: (e) => showBelow(e.currentTarget.dataset.below) }, 'Show it') : null));
     })) : null;
 
     const figs = figures([
@@ -565,6 +568,11 @@ async function mountCar(ctx) {
     }));
   }
 
+  // "Show it" at a problem: its part further down (looked up when pressed: a repaint may have put another in its place)
+  function showBelow(which) {
+    (which === 'gps' ? gpsLayout.el : healthSlot.querySelector('.hl-missing'))?.scrollIntoView({ block: 'start' });
+  }
+
   // logs the server recorded but no longer has: how many, since when, whether the car was asked again, and the
   // ones the car no longer has either (lost for good: unknown time on the timeline), and the days whose stored logs
   // could not be read (not counted: whether one is missing can't be told). Always shown.
@@ -581,13 +589,13 @@ async function mountCar(ctx) {
     if (!n) {
       // (before the server's first look nothing is known of them)
       const looked = m.scanned_ms != null;
-      return h('div', { class: 'hl-missing' },
+      return h('div', { class: 'hl-missing', id: 'missing-logs' },
         head, kv([kvRow('Missing logs', gone ? 'None still asked for' : looked ? 'None' : h('span', { class: 'faint' }, 'Not known yet'), 'logs')]),
         lost,
         unreadable || lost || !looked ? unreadable : h('p', { class: 'note hl-missing-line' }, icon('check', 'ico--sm'), h('span', null, 'Every log the server recorded is here.')),
         h('p', { class: 'note' }, checked));
     }
-    return h('div', { class: 'hl-missing' },
+    return h('div', { class: 'hl-missing', id: 'missing-logs' },
       head,
       kv([
         kvRow('Missing logs', h('span', { class: 'warn' }, `${formatNumber(n)} ${n === 1 ? 'log' : 'logs'}`), 'logs', { title: 'CAN logs (and the files that go with them) the server recorded but no longer has.' }),
@@ -1031,7 +1039,8 @@ async function mountSystem(ctx) {
     figsEl = figs;
     const kt = storeKinds = kindsTable(ctx, st.kinds, st.total_bytes, { title: 'By kind', csvName: 'server storage by kind', coverIds: ['dbinfo.table.sizes'] });
     const chartBox = h('div', { class: 'chart hl-growth' });
-    const readout = h('span', { class: 'val' }, 'Point at a day.');
+    const dayHint = document.documentElement.dataset.phone ? 'Slide a finger along the chart for a day.' : 'Point at a day.';
+    const readout = h('span', { class: 'val' }, dayHint);
     const growthCsv = csvButton({ onClick: () => downloadCsv(csvFilename('sentry-mate', 'storage growth'), growth, [column('Day', 'date'), column('Added (bytes)', 'bytes')]) });
     replace(storeSlot,
       figs,
@@ -1046,7 +1055,7 @@ async function mountSystem(ctx) {
       const t = growth.map((g) => Date.parse(`${g.date}T12:00:00Z`));
       const mb = growth.map((g) => g.bytes / 1e6);
       await barChart(chartBox, ctx, { t_ms: t, values: mb, color: '--live', tz: 'UTC', scale: true, label: 'Data added per day in megabytes, for all cars together, as bars',
-        onCursor: (i) => replace(readout, i == null ? 'Point at a day.' : h('b', null, `${formatDayKey(growth[i].date)}: ${bytes(growth[i].bytes)}`)) });
+        onCursor: (i) => replace(readout, i == null ? dayHint : h('b', null, `${formatDayKey(growth[i].date)}: ${bytes(growth[i].bytes)}`)) });
     }
   }
 

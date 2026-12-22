@@ -263,6 +263,16 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
     assert!(priced["items"].as_array().unwrap().iter().all(|c| c["cost"].is_object()));
     let with_unpriced = ok(&mut admin, &format!("/api/v1/cars/{a}/charges?min_cost=0&include_unpriced=true")).await;
     assert_eq!(with_unpriced["totals"]["count"].as_u64(), Some(items.len() as u64));
+    // with a price, or without one: together they are the whole list, and each has its own totals
+    let yes = ok(&mut admin, &format!("/api/v1/cars/{a}/charges?priced=yes&limit=500")).await;
+    let no = ok(&mut admin, &format!("/api/v1/cars/{a}/charges?priced=no&limit=500")).await;
+    let (with, without) = (yes["items"].as_array().unwrap(), no["items"].as_array().unwrap());
+    assert!(with.iter().all(|c| c["cost"].is_object()), "{yes}");
+    assert!(without.iter().all(|c| c["cost"].is_null()), "{no}");
+    assert_eq!(with.len() + without.len(), items.len());
+    assert_eq!(with.len(), items.iter().filter(|c| c["cost"].is_object()).count());
+    assert_eq!(no["totals"]["unpriced"].as_u64(), Some(without.len() as u64));
+    assert_eq!(yes["totals"]["unpriced"], 0);
     let gaps = ok(&mut admin, &format!("/api/v1/cars/{a}/charges?flags=gap,in_progress&limit=500")).await;
     for c in gaps["items"].as_array().unwrap() {
         assert!(c["has_gaps"] == true || c["flags"]["in_progress"] == true, "{c}");
@@ -284,6 +294,7 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
         "flags=odd",
         "limit=501",
         "min_cost=x",
+        "priced=maybe",
     ] {
         let (st, c) = code(&mut admin, &format!("/api/v1/cars/{a}/charges?{bad}")).await;
         assert_eq!((st, c.as_deref()), (400, Some("bad_input")), "{bad}");
@@ -294,10 +305,27 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
     let r = admin.get(&format!("/api/v1/cars/{a}/charges?format=csv&limit=1")).await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert!(r.header("content-type").is_some_and(|t| t.starts_with("text/csv")));
+    // named after the car, when it is one, and the period (noon on 2 January to noon on 4 January 2025)
+    let days = "from_ms=1735819200000&to_ms=1735992000000";
+    for (path, name) in [
+        (format!("/api/v1/cars/{a}/charges?format=csv"), format!("charges-{a}-all")),
+        (format!("/api/v1/cars/{a}/charges?format=csv&{days}"), format!("charges-{a}-20250102-20250104")),
+        (format!("/api/v1/charges?format=csv&cars={a}&{days}"), format!("charges-{a}-20250102-20250104")),
+        (format!("/api/v1/charges?format=csv&{days}"), "charges-20250102-20250104".to_string()),
+        ("/api/v1/charges?format=csv".to_string(), "charges-all".to_string()),
+    ] {
+        let named = admin.get(&path).await.header("content-disposition").map(str::to_string);
+        assert_eq!(named, Some(format!("attachment; filename=\"{name}.csv\"")), "{path}");
+    }
     let lines: Vec<String> =
         r.text().trim_start_matches('\u{feff}').split("\r\n").filter(|l| !l.is_empty()).map(str::to_string).collect();
     assert_eq!(lines.len(), items.len() + 1, "{lines:?}");
     assert!(lines[0].split(',').any(|h| h == "energy_grid_source"), "where the grid energy came from: {}", lines[0]);
+    // the readable times come after every other column, and a length of time has none
+    let heads: Vec<&str> = lines[0].split(',').collect();
+    let said: Vec<&str> = heads.iter().copied().filter(|h| h.ends_with("_time")).collect();
+    assert!(said.contains(&"start_time") && said.contains(&"end_time") && heads.ends_with(&said), "{}", lines[0]);
+    assert!(!said.contains(&"charging_time") && !said.contains(&"plugged_time"), "{}", lines[0]);
     // and what each efficiency is over (car, imported or billed): the Charges and Trip tables download this CSV
     assert!(lines[0].split(',').any(|h| h == "efficiency_basis"), "what the efficiency is over: {}", lines[0]);
 

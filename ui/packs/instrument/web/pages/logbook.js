@@ -391,12 +391,32 @@ export async function mount(ctx) {
         } catch (err) { showApiError(f, err); }
       }),
     }, 'Remove the purpose') : null;
+    // a trip made again and again: the rule's form with this drive's places and the purpose chosen here
+    const known = (pid) => pid != null && places.some((p) => p.id === pid);
+    // (what was typed under Relation or Note is saved first, as Save does it: one press for both)
+    let rule = null, saveAndRule = false;
+    const typed = () => [[relation, r.relation], [noteF, r.note]].some(([x, was]) => (x.value() || '').trim() !== (was || '').trim());
+    const ruleOf = (p) => ({ from: r.start_place_id, to: r.end_place_id, purpose: p, days: 'all' });
+    const ruleWord = h('span', null, 'Make a rule for this route');
+    const ruleBtn = known(r.start_place_id) && known(r.end_place_id) ? h('button', {
+      class: 'btn btn--sm btn--ghost', type: 'button', title: 'Give every drive between these two places this purpose. The form opens filled in; nothing is saved before you add the rule.',
+      onclick: () => {
+        if (f.running) return;
+        if (!typed()) { rule = ruleOf(purpose.value()); f.el.closest('dialog')?.close(); return; }
+        saveAndRule = true;
+        f.el.requestSubmit(); // (onSubmit has begun once this returns, or a field was refused)
+        saveAndRule = false;
+      },
+    }, icon('plus', 'ico--sm'), ruleWord) : null;
+    for (const x of [relation, noteF]) x.input.addEventListener('input', () => { ruleWord.textContent = typed() ? 'Save and make a rule for this route' : 'Make a rule for this route'; });
     const f = form({
-      fields: [purpose, relation, noteF], submit: 'Save', secondary: removeBtn,
+      fields: [purpose, relation, noteF], submit: 'Save', secondary: removeBtn, extra: ruleBtn,
       async onSubmit(v) {
+        const withRule = saveAndRule;
         await ctx.api.put(`cars/${enc(cid)}/drives/${enc(r.drive)}/purpose`, {
           purpose: v.purpose, relation: v.relation.trim() || null, note: v.note.trim() || null,
         });
+        if (withRule) rule = ruleOf(v.purpose);
         flash(`Drive ${formatNumber(r.seq)} is ${PURPOSES[v.purpose].label.toLowerCase()} now.`);
         f.el.closest('dialog')?.close();
         refresh();
@@ -408,14 +428,16 @@ export async function mount(ctx) {
         r.purpose_source === 'rule' ? ' A rule gives it its purpose now; saving here sets it by hand, which wins over the rule.' : ''), f.el],
       actions: [],
     });
+    if (rule && ctx.alive()) await addRule(rule);
   }
 
-  async function addRule() {
+  // start: what the form starts with ({ from, to, purpose, days }), else Home to Work on weekdays, a commute
+  async function addRule(start = null) {
     const opts = [['', 'Anywhere that is not a saved place'], ...places.map((p) => [p.id, p.name])];
-    const from = field({ label: 'From', name: 'from_place', type: 'select', path: 'from_place', options: opts, value: places.find((p) => p.kind === 'home')?.id || '' });
-    const to = field({ label: 'To', name: 'to_place', type: 'select', path: 'to_place', options: opts, value: places.find((p) => p.kind === 'work')?.id || '' });
-    const days = field({ label: 'Days', name: 'days', type: 'select', path: 'days', options: DAYS, value: 'mon-fri', hint: 'Days in the car’s time zone, by the start of the drive.' });
-    const purpose = field({ label: 'Purpose', name: 'purpose', type: 'select', path: 'purpose', options: ['commute', 'business', 'private'].map((k) => [k, PURPOSES[k].label]), value: 'commute' });
+    const from = field({ label: 'From', name: 'from_place', type: 'select', path: 'from_place', options: opts, value: start?.from ?? places.find((p) => p.kind === 'home')?.id ?? '' });
+    const to = field({ label: 'To', name: 'to_place', type: 'select', path: 'to_place', options: opts, value: start?.to ?? places.find((p) => p.kind === 'work')?.id ?? '' });
+    const days = field({ label: 'Days', name: 'days', type: 'select', path: 'days', options: DAYS, value: start?.days ?? 'mon-fri', hint: 'Days in the car’s time zone, by the start of the drive.' });
+    const purpose = field({ label: 'Purpose', name: 'purpose', type: 'select', path: 'purpose', options: ['commute', 'business', 'private'].map((k) => [k, PURPOSES[k].label]), value: start?.purpose ?? 'commute' });
     const f = form({
       fields: [from, to, days, purpose], submit: 'Add the rule',
       async onSubmit(v) {

@@ -64,6 +64,21 @@ fn kept(mut v: Vec<Run>) -> Vec<Run> {
     v
 }
 
+/// Takes the removed `car` out of the rebuilds' history: a rebuild of it alone goes. No engine runs.
+pub(crate) fn forget_car(db: &db::Db, car: CarId) -> Result<()> {
+    let Some(mut v) = records::get::<Vec<Run>>(db, records::NS, KEY)? else { return Ok(()) };
+    if !v.iter().any(|r| r.cars.contains(&car) || r.parts.iter().any(|p| p.car == car)) {
+        return Ok(());
+    }
+    v.retain_mut(|r| {
+        let had = r.cars.contains(&car);
+        r.cars.retain(|c| *c != car);
+        r.parts.retain(|p| p.car != car);
+        !(had && r.cars.is_empty())
+    });
+    records::put(db, records::NS, KEY, &v)
+}
+
 impl Engine {
     /// The last rebuilds, newest first.
     pub fn rebuild_history(&self) -> Result<Vec<Run>> {

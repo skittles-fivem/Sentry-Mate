@@ -33,6 +33,8 @@ async fn the_lists_of_accounts_sessions_packs_notices_and_the_audit_log_answer_c
         csv.trim_start_matches('\u{feff}').starts_with("account,action,address,at_ms,car,group,summary,target"),
         "{csv}"
     );
+    assert!(csv.lines().next().unwrap().ends_with(",at_time"), "the readable time comes last: {csv}");
+    assert!(csv.trim_end().lines().skip(1).all(|l| l.ends_with(" UTC")), "{csv}");
     let signed_in = admin.get("/api/v1/audit?format=csv&group=sign-ins").await.text();
     assert!(signed_in.lines().count() > 1 && signed_in.lines().count() < all + 1, "{signed_in}");
     let r = admin.get("/api/v1/accounts?format=csv&limit=1").await;

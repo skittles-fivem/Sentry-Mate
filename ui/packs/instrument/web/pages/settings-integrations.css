@@ -23,6 +23,8 @@
 .si-form-wrap { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); margin-top: round(1.25rem, var(--e)); padding-top: round(1.25rem, var(--e)); border-top: 1px solid var(--line); }
 .si-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: round(0.875rem, var(--e)) round(1.25rem, var(--e)); }
 .si-form .form-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: round(0.5rem, var(--e)); }
+.si-unsaved { grid-column: 1 / -1; margin: 0; }
+.si-unsaved:empty { display: none; }
 .si-form-wrap > .btn { align-self: flex-start; }
 .si-test-line { display: flex; align-items: center; gap: round(0.375rem, var(--e)); flex-wrap: wrap; margin: 0; }
 .si-list { margin: round(0.75rem, var(--e)) 0 0; padding-left: round(1.25rem, var(--e)); display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); color: var(--text-2); }

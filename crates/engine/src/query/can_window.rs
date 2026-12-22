@@ -12,7 +12,8 @@
 //!
 //! What is not whole says so: a log that could not be read to its end (or is not here) has a `# log ... could not be
 //! read` line, and a window cut at the limit ends with a `# truncated: ...` line that names the time it stops at. The
-//! CSV has these lines at its end.
+//! CSV has these lines at its end. Its last column, `t_time`, is `t_ms` for people: in the viewer's own time zone, else
+//! the car's ([`crate::tz::readable_to_ms`]).
 
 use super::{QResult, QueryError, car_of, decoding};
 use crate::{Engine, records};
@@ -29,7 +30,7 @@ pub enum As {
     /// Candump text, every CAN id the logs still hold (a trimmed one has only those Sentry Mate can identify); ids
     /// the DBC does not know marked `UNKNOWN`.
     Raw,
-    /// Decoded signals, CSV: `timestamp_utc,t_ms,signal,message,value,unit,value_name`.
+    /// Decoded signals, CSV: `timestamp_utc,t_ms,signal,message,value,unit,value_name,t_time`.
     Signals,
 }
 
@@ -54,6 +55,8 @@ struct Window<'a> {
     how: As,
     /// Bytes of the window's lines read at most, and of the lines around it.
     budget: u64,
+    /// The zone `t_time` is in.
+    tz: crate::tz::Tz,
 }
 
 /// The names of a key's logs that may hold frames of `[a, b)`, oldest first, with their check result.
@@ -128,7 +131,8 @@ pub fn write(
         })
         .collect();
     let read = |n: &str| e.store().read_here(n).map_err(|x| QueryError::Engine(crate::Error::Store(x.to_string())));
-    write_logs(&Window { key, a, b, how, budget: decoding::MAX_DECODED_BYTES }, profile, names, read, sink)
+    let win = Window { key, a, b, how, budget: decoding::MAX_DECODED_BYTES, tz: e.day_zone(&c) };
+    write_logs(&win, profile, names, read, sink)
 }
 
 /// [`write`], over the logs `names` (with their check results) as `read` gives them.
@@ -139,7 +143,7 @@ fn write_logs<B: std::ops::Deref<Target = Vec<u8>>>(
     read: impl Fn(&str) -> QResult<Option<B>>,
     sink: &mut dyn FnMut(&[u8]) -> bool,
 ) -> QResult<Written> {
-    let Window { key, a, b, how, budget } = *win;
+    let Window { key, a, b, how, budget, tz } = *win;
     let mut w = Written::default();
     let mut line = String::new();
     let emit = |s: &str, sink: &mut dyn FnMut(&[u8]) -> bool| sink(s.as_bytes());
@@ -149,7 +153,7 @@ fn write_logs<B: std::ops::Deref<Target = Vec<u8>>>(
             utc(a),
             utc(b)
         ),
-        As::Signals => "timestamp_utc,t_ms,signal,message,value,unit,value_name\n".to_string(),
+        As::Signals => "timestamp_utc,t_ms,signal,message,value,unit,value_name,t_time\n".to_string(),
     };
     if !emit(&head, sink) {
         return Ok(w);
@@ -255,12 +259,13 @@ fn write_logs<B: std::ops::Deref<Target = Vec<u8>>>(
                         line.clear();
                         let _ = writeln!(
                             line,
-                            "{},{t},{},{},{v},{},{}",
+                            "{},{t},{},{},{v},{},{},{}",
                             utc(t),
                             csv_cell(&sig.name),
                             csv_cell(&sig.message),
                             csv_cell(&sig.unit),
-                            csv_cell(named.as_deref().unwrap_or(""))
+                            csv_cell(named.as_deref().unwrap_or("")),
+                            crate::tz::readable_to_ms(i64::try_from(t).unwrap_or(i64::MAX), tz)
                         );
                         w.rows += 1;
                         if !sink(line.as_bytes()) {
@@ -335,7 +340,7 @@ mod tests {
             _ => Ok(held.get(n).and_then(|x| (*x).clone()).map(Box::new)),
         };
         let mut out = Vec::new();
-        let win = Window { key: "key-1", a, b, how, budget };
+        let win = Window { key: "key-1", a, b, how, budget, tz: crate::tz::zone("America/Chicago") };
         let w = write_logs(&win, dbc::Profile::Tesla3Y, names, read, &mut |l| {
             out.extend_from_slice(l);
             true
@@ -405,6 +410,30 @@ mod tests {
         // one with nothing missing has none
         let (_, text) = written(&logs[..1], T, b, As::Signals, u64::MAX);
         assert!(!text.contains('#'), "{text}");
+    }
+
+    /// `t_time` comes after the columns there were, says each row's `t_ms` with the zone's offset, and so tells the
+    /// hour the clocks go back over apart.
+    #[test]
+    fn the_signals_end_with_a_readable_time() {
+        // 2026-11-01T06:59:58Z, in Chicago two seconds before the clocks go back from 2:00 to 1:00
+        let t = 1_793_516_398_000;
+        let (w, text) = written(&[("one", Some(log(t, 4)))], t, t + 4_000, As::Signals, u64::MAX);
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("timestamp_utc,t_ms,signal,message,value,unit,value_name,t_time"));
+        let mut said = Vec::new();
+        for l in lines {
+            let cells: Vec<&str> = l.split(',').collect();
+            assert_eq!(cells.len(), 8, "{l}");
+            let ms: u64 = cells[1].parse().unwrap();
+            assert_eq!(cells[0], utc(ms), "{l}");
+            let back = chrono::DateTime::parse_from_str(cells[7], "%Y-%m-%d %H:%M:%S%.3f %:z").unwrap();
+            assert_eq!(back.timestamp_millis(), ms as i64, "{l}");
+            said.push(cells[7].to_string());
+        }
+        assert_eq!(said.len() as u64, w.rows);
+        assert!(said.iter().any(|x| x == "2026-11-01 01:59:58.500 -05:00"), "{said:?}");
+        assert!(said.iter().any(|x| x == "2026-11-01 01:00:00.500 -06:00"), "{said:?}");
     }
 
     #[test]

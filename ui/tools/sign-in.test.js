@@ -3,6 +3,7 @@
 // after signing in at the section its address names (`/help#licences`), also when a session ends on such a page. With
 // online tiles on the page is loaded in full (only a page loaded signed in names the tile server in its policy).
 // A tab that slept while another account signed in to the same browser starts over as that account.
+// The password can be shown while it is typed; the code step says how long to wait, and Start again keeps the name.
 // Each test names the packs it runs on; `PACKS=a,b` runs only those.
 // Run: node --test ui/tools/sign-in.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -213,6 +214,51 @@ for (const pack of packs('instrument')) {
       await page.waitForFunction(() => document.querySelector('.account-name')?.textContent === 'watch', null, { timeout: 30000 });
       assert.deepEqual(loads.slice(before), ['/'], 'one full load, at the start page');
       await context.close();
+    });
+  });
+}
+
+for (const pack of packs('instrument')) {
+  test(`${pack}: Show and Hide beside the password, which is hidden again once it is sent`, { skip: SKIP, timeout: 120000 }, async () => {
+    await withPack(pack, async ({ origin, context }) => {
+      const page = await context.newPage();
+      await page.goto(`${origin}/sign-in`);
+      await ready(page, 'sign-in');
+      const pass = page.locator('input[name="password"]');
+      const type = () => pass.getAttribute('type');
+      assert.equal(await type(), 'password', 'hidden at first');
+      await page.fill('input[name="name"]', 'admin');
+      await pass.fill('not the password');
+      await page.getByRole('button', { name: 'Show the password' }).click();
+      assert.equal(await type(), 'text');
+      assert.equal(await pass.inputValue(), 'not the password');
+      await page.getByRole('button', { name: 'Hide the password' }).click();
+      assert.equal(await type(), 'password');
+      await page.getByRole('button', { name: 'Show the password' }).click();
+      await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+      await page.getByText('That name and password do not match an account.').waitFor({ timeout: 10000 });
+      assert.equal(await type(), 'password', 'hidden again');
+      await page.close();
+    });
+  });
+
+  test(`${pack}: the code step says how long to wait, and Start again keeps the name`, { skip: SKIP, timeout: 120000 }, async () => {
+    await withPack(pack, async ({ origin, context }) => {
+      const page = await context.newPage();
+      await page.route((u) => u.pathname === '/api/v1/session/two-step', (route) => route.fulfill({ status: 429, headers: { 'Retry-After': '42' },
+        json: { error: { code: 'too_many_attempts', message: 'Made up.' } } }));
+      await page.goto(`${origin}/sign-in`);
+      await ready(page, 'sign-in');
+      await page.fill('input[name="name"]', 'alex');
+      await page.fill('input[name="password"]', 'sentry-mate-dev');
+      await page.keyboard.press('Enter');
+      await page.locator('input[name="code"]').fill('000000');
+      await page.getByRole('button', { name: 'Confirm' }).click();
+      await page.getByText('Too many tries. Wait 42 s, then try again.').waitFor({ timeout: 10000 });
+      await page.getByRole('button', { name: 'Start again' }).click();
+      assert.equal(await page.locator('input[name="name"]').inputValue(), 'alex');
+      assert.equal(await page.locator('input[name="password"]').evaluate((e) => document.activeElement === e && e.value === ''), true, 'the password alone is asked for');
+      await page.close();
     });
   });
 }

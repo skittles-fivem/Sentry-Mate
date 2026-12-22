@@ -53,7 +53,7 @@ async function withPage(body, extra = []) {
     await body({ page, context, origin: server.origin });
     assert.deepEqual(errors, []);
   } finally {
-    await context.close();
+    for (const p of context.pages()) await p.unrouteAll({ behavior: 'ignoreErrors' }); await context.close();
     await server.stop();
   }
 }

@@ -55,8 +55,8 @@ function attention(a, car) {
     case 'gps_inputs_disagree': return { text: 'One input’s GPS positions are out of step with the others’; its positions are not used there.', href: state.linkTo('health', c), go: 'Data health' };
     case 'logs_missing': return { text: 'Some logs are missing on the server; the car was asked to send them again.', href: state.linkTo('health', c), go: 'Data health' };
     case 'low_battery': return { text: `Battery low: ${format(batteryNow(d), 'percent')}.`, href: state.linkTo('car', c), go: 'Overview' };
-    case 'tyre_low': return { text: `${TYRE[d.tyre] || 'A'} tyre at ${format(d.pressure_kpa, 'pressure')}, ${format(d.recommended_kpa, 'pressure')} recommended.`, href: state.linkTo('car', c), go: 'Overview' };
-    case 'door_open_asleep': return { text: `${DOOR[d.door] || 'A door'} open while the car sleeps.`, href: state.linkTo('car', c), go: 'Overview' };
+    case 'tyre_low': return { text: `${TYRE[d.tyre] || 'A'} tyre at ${format(d.pressure_kpa, 'pressure')}, ${format(d.recommended_kpa, 'pressure')} recommended.`, href: `${state.linkTo('car', c)}#tyres`, go: 'Show the tyres' };
+    case 'door_open_asleep': return { text: `${DOOR[d.door] || 'A door'} open while the car sleeps.`, href: `${state.linkTo('car', c)}#doors`, go: 'Show the doors' };
     default: return { text: a.code.replace(/_/g, ' '), href: state.linkTo('car', c), go: 'Overview' };
   }
 }

@@ -10,7 +10,13 @@ const RESTARTED_MS = 2 * 60_000;
 const HEARD = new Set(['ok', 'weak', 'no_internet', 'uploads_stuck', 'can_quiet', 'restarted']);
 const NETS = { wifi: 'Wi-Fi', cellular: 'mobile', ethernet: 'wired', other: 'other network', none: 'no network' };
 const ERRORS = { timeout: 'timed out', dns: 'server name not found', unreachable: 'server not reached', refused: 'connection refused',
-  tls: 'secure connection failed', cut: 'connection cut off' };
+  tls: 'secure connection failed', cut: 'connection cut off', http_507: 'the server has no room' };
+// what helps while it goes on, for the states a person can do something about
+const HELP = {
+  lost: 'Check that the unit in the car has power and a network. Logs it recorded come in when it is back.',
+  no_internet: 'Check the hotspot or the Wi-Fi in the car.',
+  uploads_stuck: 'The logs are safe on the unit and are sent again by themselves.',
+};
 const WHY = {
   signal: 'No network. The app kept running.',
   no_internet: 'On a network without internet. The app kept running.',
@@ -67,6 +73,18 @@ export function linkNote(link, now) {
     case 'off': return { tone: 'plain', text: `Unit switched off${ago}`, title: 'The SMO app said that its unit shuts down.' };
     default: return null;
   }
+}
+
+/** What to do about it, in a line; null: nothing. `logs`: the person can open the Logs page. */
+export function linkHelp(link, now, { logs = false } = {}) {
+  const { state } = linkState(link, now), text = of(HELP, state);
+  return text && state === 'uploads_stuck' && logs ? `${text} If this lasts, open Logs.` : text;
+}
+
+/** "12 logs waiting" for a connected app with a queue: null for one or none, and where the note says it (stuck) or it is old. */
+export function queueWords(link, now) {
+  const n = link?.last?.logs_waiting;
+  return n >= 2 && ['ok', 'weak', 'no_internet', 'can_quiet'].includes(linkState(link, now).state) ? `${n} logs waiting` : null;
 }
 
 /** The newest reading: "Last reading 2 min ago: -71 dBm Wi-Fi, internet, answer in 84 ms, 3 logs waiting"; null: none. */

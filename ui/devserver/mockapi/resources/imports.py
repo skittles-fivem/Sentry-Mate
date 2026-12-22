@@ -101,7 +101,8 @@ def import_seen(req, j):
     placed = all(c["match"] not in (None, "new") and (
         c["match"] != "leave_out" or _suggest(req, c) or not (c["drives"] or c["charges"])) for c in j["cars"])
     keys = j.get("kind") != KIND_CAN or all(_car(c.get("car")) for c in _report_cars(j))
-    return bool(cars) and placed and keys and not any(_hidden(req, c) for c in cars)
+    off_removed = any(x.get("off_removed") for x in moved)
+    return bool(cars) and placed and keys and not off_removed and not any(_hidden(req, c) for c in cars)
 
 
 def shown(req, j):
@@ -110,7 +111,8 @@ def shown(req, j):
     if req.account["cars"] == "all":
         return out
     for k in ("moves", "needs_car"):
-        out[k] = [x for x in out[k] if not _hidden(req, x.get("from_car")) and not _hidden(req, x.get("to_car"))]
+        out[k] = [x for x in out[k] if not x.get("off_removed")
+                  and not _hidden(req, x.get("from_car")) and not _hidden(req, x.get("to_car"))]
     for c in _report_cars(out):
         if _hidden(req, c.get("match")):
             c["match"] = None
@@ -889,6 +891,8 @@ def none_hidden(req, lots):
 def lot_seen(req, h):
     """Whether the account may know of a lot: it came off and went to no car the account does not see. The list shows
     only these; the POSTs answer any other lot as one that does not exist (as the real server)."""
+    if h.get("off_removed") and req.account["cars"] != "all":  # (off a car that was removed since)
+        return False
     return all(req.store.sees(req.account, c) for c in (h.get("from_car"), h.get("to_car")) if c)
 
 

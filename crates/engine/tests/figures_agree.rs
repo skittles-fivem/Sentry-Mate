@@ -1577,6 +1577,23 @@ fn parked_time_an_import_knows_is_not_unknown_and_counts_in_the_hours() {
 }
 
 #[test]
+fn a_stay_still_going_says_how_long_its_figures_were_measured_over() {
+    let k = kit();
+    put_drives(&k, &a_stay_that_lost_range(&k));
+    let last = D + 21 * H;
+    // the car sent data for 11 minutes after its last drive, then nothing
+    k.db.upsert(k.car, &[state(&k, Source::Live, State::Online, last, last + 11 * MIN)]).unwrap();
+    let p = parked_in(&k, D, u64::MAX);
+    let (going, before) = (&p.items[0], &p.items[1]);
+    assert_eq!((going.start_ms, going.end_ms), (last, None), "{going:?}");
+    assert_eq!(going.measured_ms, Some(11 * MIN), "{going:?}");
+    assert!(going.duration_ms > 11 * MIN);
+    // one that ended was measured over its whole length, and says nothing of it
+    assert_eq!((before.duration_ms, before.measured_ms), (19 * H, None), "{before:?}");
+    assert!(serde_json::to_value(before).unwrap().get("measured_ms").is_none());
+}
+
+#[test]
 fn what_parked_drain_costs_is_the_home_price_or_says_why_there_is_none() {
     let k = kit();
     let mut drives = a_stay_that_lost_range(&k);

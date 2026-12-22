@@ -165,7 +165,7 @@ class CanLogs(ServerCase):
         self.assertTrue(lines[0].startswith("# Sentry Mate"))
         self.assertTrue(any(l.endswith(" UNKNOWN") for l in lines))
         st, hd, raw = self.c.request("GET", w + "&as=signals")
-        self.assertTrue(raw.decode().startswith("timestamp_utc,t_ms,signal,message,value,unit,value_name\n"))
+        self.assertTrue(raw.decode().startswith("timestamp_utc,t_ms,signal,message,value,unit,value_name,t_time\n"))
         self.c.error("GET", f"/api/v1/cars/c1/logs/window?key={r['key']}&from_ms={a}&to_ms={a + 7 * 3_600_000}",
                      422, "invalid")
         self.c.error("GET", f"/api/v1/cars/c1/logs/window?key=cbk_nope&from_ms={a}&to_ms={b}", 400, "bad_input")

@@ -14,7 +14,7 @@ import { formatNumber } from '../shared/i18n.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { trackBounds } from '../shared/tracks.js';
 import { icon } from '../core/icons.js';
-import { spotText, costText, chargerLocation } from '../core/fmt.js';
+import { spotText, costText, chargerLocation, chargePlace } from '../core/fmt.js';
 import { pageHead, panel, metric, csvButton } from '../core/page.js';
 import { dataTable, warmTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
@@ -154,21 +154,52 @@ export async function mount(ctx) {
     const t = savedItems.find((x) => x.id === savedSel.value);
     if (t) ctx.navigate(periodLink({ from: t.from_ms, to: t.to_ms }));
   });
-  const nameDialog = async (titleText, initial, onSave) => {
+  // (better: a name found meanwhile, put in while nobody has typed one)
+  const nameDialog = async (titleText, initial, onSave, better = null) => {
     const input = h('input', { class: 'input', id: 'trip-name', value: initial, maxlength: '80', required: true, autocomplete: 'off' });
     const err = h('p', { class: 'form-error', role: 'alert', hidden: true });
     const body = h('div', { class: 'field' }, h('label', { class: 'form-label', for: 'trip-name' }, 'Name'), input,
       h('p', { class: 'form-hint' }, `${rangeText} (${zoneName(from, tz)}). Only you see your saved trips.`), err);
-    return openDialog({ title: titleText, body, actions: [{ label: 'Cancel', value: false }, { label: 'Save', value: true, kind: 'primary', onClick: async () => {
+    const closed = openDialog({ title: titleText, body, actions: [{ label: 'Cancel', value: false }, { label: 'Save', value: true, kind: 'primary', onClick: async () => {
       const name = input.value.trim();
       if (!name) { err.hidden = false; err.textContent = 'Give the trip a name.'; return false; }
       try { await onSave(name); return true; } catch (e) {
         err.hidden = false; err.textContent = e?.fields?.name || e?.fields?.to_ms || e?.message || 'Could not save the trip.'; return false;
       }
     } }] });
+    // the name is ready to be kept or typed over
+    let typed = false;
+    input.addEventListener('input', () => { typed = true; });
+    input.focus();
+    input.select();
+    better?.then((name) => {
+      if (!name || typed || !input.isConnected) return;
+      input.value = name;
+      if (document.activeElement === input) input.select();
+    });
+    return closed;
   };
+  // a name for this window: "Home to Daly City, Nov 14", from its first drive's start and its last one's end. The dates
+  // alone for a window without a drive, or of more than the trip lists
+  const daysOf = (a, b) => formatDateRange(a, Math.max(a, b), tz, { year: false });
+  const windowName = daysOf(from, to - 1);
+  async function driveName() {
+    const ids = trip.drives || [];
+    if (!ids.length || trip.truncated) return null;
+    const read = (x) => ctx.api.get(`cars/${enc(cid)}/drives/${enc(x)}`);
+    try {
+      const first = await read(ids[0]), last = ids.length > 1 ? await read(ids[ids.length - 1]) : first;
+      // (a drive with no address for its end is labelled by how it stands: no name of a place)
+      const name = (p) => p?.place?.name || (['Driving now', 'Data stopped here'].includes(p?.label) ? null : p?.label) || p?.address?.short || null;
+      const a = name(first.start), b = name(last.end);
+      if (!a || !b) return null;
+      const days = `, ${daysOf(first.start_ms, last.end_ms ?? last.start_ms)}`, way = `${a} to ${b}`;
+      // (a name has 80 characters: what is too long is cut from the places, the days stay)
+      return `${way.length + days.length > 80 ? `${way.slice(0, 79 - days.length).trimEnd()}…` : way}${days}`;
+    } catch { return null; }
+  }
   const saveBtn = h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: async () => {
-    const ok = await nameDialog('Save this trip', '', (name) => ctx.api.post('trips', { car: cid, from_ms: from, to_ms: to, name }));
+    const ok = await nameDialog('Save this trip', windowName, (name) => ctx.api.post('trips', { car: cid, from_ms: from, to_ms: to, name }), driveName());
     if (ok && ctx.alive()) { flash('Trip saved. Open it again from Saved trips.', { next: true }); ctx.navigate(periodLink({ from, to })); }
   } }, icon('plus', 'ico--sm'), 'Save as a trip');
   const renameBtn = match ? h('button', { class: 'btn btn--sm', type: 'button', onclick: async () => {
@@ -236,7 +267,9 @@ export async function mount(ctx) {
       metric('Average speed, with fast charging', trip.speed_kph?.incl_dc, 'speed', { cover: 'trip.stat.speed_incl_dc', why: whyDrive, explain: tm.charging_dc ? `the ${formatDuration(tm.charging_dc)} at DC chargers counted as travel time` : 'no DC charging in this window, so the same as moving' }),
       metric('Net consumption', trip.wh_per_km?.net, 'efficiency', { cover: 'trip.stat.consumption_net', why: whyEnergy, explain: noDrive || noEnergy ? 'energy at the pack per distance, regen taken off' : `${format(en.drive_net, 'energy')} the pack gave while driving, regen taken off` }),
       metric('Gross consumption', trip.wh_per_km?.gross, 'efficiency', { cover: 'trip.stat.consumption_gross', why: whyEnergy, explain: en.gross == null ? 'all the energy used per distance, parked time included' : `${format(en.gross, 'energy')} used in all, parked time included, from the pack’s own counters; the same method for any window length` }),
-      metric('Charging cost', moneyEl(costList), null, { cover: 'trip.stat.charging_cost', why: costWhy, explain: nCharges ? `${formatNumber(cost.priced ?? 0)} of ${formatNumber(nCharges)} ${nCharges === 1 ? 'charge' : 'charges'} priced${cost.unpriced ? `; ${formatNumber(cost.unpriced)} without a price ${cost.unpriced === 1 ? 'is' : 'are'} not counted` : ''}; per currency, never added across` : 'charges that started in the window' }),
+      metric('Charging cost', moneyEl(costList), null, { cover: 'trip.stat.charging_cost', why: costWhy, explain: nCharges ? [`${formatNumber(cost.priced ?? 0)} of ${formatNumber(nCharges)} ${nCharges === 1 ? 'charge' : 'charges'} priced`,
+        cost.unpriced ? ['; ', h('a', { class: 'link', title: 'List the charges without a price', href: state.buildUrl('charges', { car: cid, period: { from, to }, query: { priced: 'no' } }) }, `${formatNumber(cost.unpriced)} without a price`), ` ${cost.unpriced === 1 ? 'is' : 'are'} not counted`] : null,
+        costList.length > 1 ? '; per currency, never added across' : null] : 'charges that started in the window' }),
       metric('Cost per distance', moneyEl(per100, 'money_per_distance'), null, { cover: 'trip.stat.cost_per_100', why: noDrive ? whyDrive : costList.length ? 'Too little distance' : costWhy, explain: 'the charging cost over the distance driven' })),
     noDrive ? h('p', { class: 'note' }, 'Nothing was driven in this window. Pick a wider window or a shortcut above; a blank figure says why it is blank.') : null);
 
@@ -323,7 +356,7 @@ export async function mount(ctx) {
     rowHref: (d) => (d.flags?.provisional ? null : state.buildUrl('drive', { car: cid, drive: d.id })),
     columns: [
       { key: 'start', label: 'Start', sort: 'start', firstDir: 'asc', cover: ['trip.drives.date', 'trip.drives.link.details'], csv: (d) => iso(d.start_ms),
-        render: (d) => h('span', { class: 'cell-text' }, h(d.flags?.provisional ? 'span' : 'a', d.flags?.provisional ? { class: 'main' } : { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }), title: 'Open this drive' }, `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`),
+        render: (d) => h('span', { class: 'cell-text' }, h(d.flags?.provisional ? 'span' : 'a', d.flags?.provisional ? { class: 'main' } : { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }), title: 'Open this drive' }, `${formatDate(d.start_ms, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(d.start_ms, tz)}`),
           h('span', { class: 'sub' }, d.flags?.in_progress ? 'driving now' : `to ${formatTime(d.end_ms, tz)}`)) },
       { key: 'from', label: 'From', cls: 'col-place col-grow', cover: ['trip.drives.start', 'trip.drives.link.geofence_start'], csv: (d) => placeLabel(d.start), render: (d) => placeCell(d.start, d.start?.lat, d.start?.lon) },
       { key: 'to', label: 'To', cls: 'col-place col-grow', cover: ['trip.drives.destination', 'trip.drives.link.geofence_end'], csv: (d) => placeLabel(d.end), render: (d) => (d.flags?.in_progress ? h('span', { class: 'cell-text' }, h('span', { class: 'main faint' }, 'driving now')) : placeCell(d.end, d.end?.lat, d.end?.lon)) },
@@ -347,7 +380,7 @@ export async function mount(ctx) {
     rowHref: (c) => (c.flags?.provisional ? null : state.buildUrl('charge', { car: cid, charge: c.id })),
     columns: [
       { key: 'start', label: 'Start', sort: 'start', firstDir: 'asc', cover: ['trip.charges.date', 'trip.charges.link.details'], csv: (c) => iso(c.start_ms),
-        render: (c) => h('span', { class: 'cell-text' }, h(c.flags?.provisional ? 'span' : 'a', c.flags?.provisional ? { class: 'main' } : { class: 'main', href: state.buildUrl('charge', { car: cid, charge: c.id }), title: 'Open this charge' },`${formatDate(c.start_ms, tz, { year: false })}, ${formatTime(c.start_ms, tz)}`),
+        render: (c) => h('span', { class: 'cell-text' }, h(c.flags?.provisional ? 'span' : 'a', c.flags?.provisional ? { class: 'main' } : { class: 'main', href: state.buildUrl('charge', { car: cid, charge: c.id }), title: 'Open this charge' },`${formatDate(c.start_ms, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(c.start_ms, tz)}`),
           h('span', { class: 'sub' }, c.end_ms ? `${c.kind === 'dc' ? 'DC' : c.kind === 'ac' ? 'AC' : 'AC or DC unknown'}, to ${formatTime(c.end_ms, tz)}` : 'charging now')) },
       { key: 'place', label: 'Place', cls: 'col-place col-grow', cover: ['trip.charges.location', 'trip.charges.link.geofence'], csv: (c) => placeLabel(chargePoint(c)), render: (c) => placeCell(chargePoint(c), c.position?.lat, c.position?.lon) },
       { key: 'duration', label: 'Charging', num: true, sort: 'duration', cover: 'trip.charges.duration', csv: (c) => (c.charging_ms == null ? null : Math.round(c.charging_ms / 60000)),
@@ -570,15 +603,15 @@ function tripTitle(trip, tz) {
   return days ? `Trip ${days}` : 'Trip';
 }
 
-// a charge's place by its location alone, without the words for its charger
-const chargePoint = (c) => ({ ...c, address: c.address && { ...c.address, short: chargerLocation(c.address.short) }, place: c.place && { ...c.place, name: chargerLocation(c.place.name) } });
+// a charge's place by its location alone, without the words for its charger (full: its name as it was written)
+const chargePoint = (c) => ({ ...c, address: c.address && { ...c.address, short: chargerLocation(c.address.short) }, place: c.place && { ...c.place, name: chargerLocation(c.place.name), full: c.place.name } });
 
 function placeCell(p, lat, lon) {
   const href = pointHref(p, lat, lon);
   const name = placeLabel(p);
   const saved = !!p?.place?.id;
   return h('span', { class: 'cell-text' },
-    href ? h('a', { class: 'main place-link', href, title: saved ? `Edit the place ${name}` : `${name}: save this spot as a place` }, name) : h('span', { class: 'main' }, name),
+    href ? h('a', { class: 'main place-link', href, title: saved ? `Edit the place ${name}` : `${name}: save this spot as a place` }, chargePlace(name, p)) : h('span', { class: 'main' }, chargePlace(name, p)),
     saved && p.address?.short && p.address.short !== name ? h('span', { class: 'sub' }, p.address.short) : null);
 }
 

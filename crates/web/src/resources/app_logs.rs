@@ -99,7 +99,8 @@ async fn lines(
         // (every matching line, whatever the page, read as it is sent)
         let turn = app.heavy.download_turn(v.id()).await?;
         audit_download(&app, &v, car, &p).await?;
-        return Ok(crate::csv::stream_from("app-log", move |send| {
+        // (`t` and `received` are times too, whatever their names)
+        return Ok(crate::csv::stream_from("app-log", p.zones(), &["received", "t"], move |send| {
             let _turn = turn;
             logs.walk(&keys, &f, None, usize::MAX, |s| send(row(&s))).map(drop)
         }));

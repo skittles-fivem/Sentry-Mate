@@ -1228,6 +1228,88 @@ const LAST_KEY: &str = "full-last";
 /// The runs that ended and were followed by another before the audit log had their ends.
 const ENDED_KEY: &str = "full-ended";
 
+impl FullRecord {
+    /// Takes the removed `car` out at `now`: its places among the run's cars, its asks kept for later, and what went
+    /// wrong with it. A run under way on it goes on with the car after it. The other cars keep theirs.
+    fn forget_car(&mut self, car: CarId, now: u64) {
+        self.mend_parts();
+        while self.running() && self.car() == Some(car) {
+            self.next_car_at(now);
+        }
+        if !self.running() && self.car() == Some(car) {
+            // (it told of this car's switch)
+            self.switch_unfinished = false;
+        }
+        let before = self.cars.iter().take(self.index).filter(|c| **c == car).count();
+        self.index -= before;
+        self.cars.retain(|c| *c != car);
+        self.parts.retain(|p| p.car != car);
+        self.queued.retain(|p| p.car != car);
+        self.errors.retain(|e| e.car != Some(car));
+    }
+
+    /// Whether it says nothing of any car any more.
+    fn of_no_car(&self) -> bool {
+        self.cars.is_empty() && self.queued.is_empty()
+    }
+}
+
+/// Takes the removed `car` out of the full rebuilds' records, with the copy a rebuild made of it. No engine runs, and
+/// no switch of the car is under way ([`Db::forget_switch_of`]). Safe to do again.
+pub(crate) fn forget_car(db: &Db, car: CarId, now: u64) -> Result<()> {
+    if let Some((version, mut cars)) = records::get::<(String, Vec<CarId>)>(db, NS, AUTO_CARS_KEY)?
+        && cars.contains(&car)
+    {
+        cars.retain(|c| *c != car);
+        records::put(db, NS, AUTO_CARS_KEY, &(version, cars))?;
+    }
+    let names = |r: &FullRecord| {
+        r.cars.contains(&car)
+            || r.queued.iter().any(|p| p.car == car)
+            || r.errors.iter().any(|e| e.car == Some(car))
+            || r.parts.iter().any(|p| p.car == car)
+    };
+    let run = records::get::<FullRecord>(db, NS, KEY)?;
+    // (the copy first: once the record no longer says it is this car's, nothing would take it away. The copy of
+    // another car's run under way stays, and so does one a switch of another car still needs)
+    let another = run.as_ref().is_some_and(|r| r.running() && r.car().is_some_and(|c| c != car));
+    if !another && !db.adopt_pending()? {
+        db.remove_shadow(SHADOW)?;
+    }
+    for key in [LAST_KEY, ENDED_KEY] {
+        let Some(mut v) = records::get::<Vec<FullRecord>>(db, NS, key)? else { continue };
+        if !v.iter().any(names) {
+            continue;
+        }
+        for r in &mut v {
+            r.forget_car(car, now);
+        }
+        v.retain(|r| !r.of_no_car());
+        records::put(db, NS, key, &v)?;
+    }
+    let Some(mut r) = run.filter(names) else { return Ok(()) };
+    r.forget_car(car, now);
+    if !r.of_no_car() {
+        return records::put(db, NS, KEY, &r);
+    }
+    // it was of this car alone: the newest run of the others is the last one now, under this one's number, so that
+    // the next run's number is still higher than any kept
+    let mut last = records::get::<Vec<FullRecord>>(db, NS, LAST_KEY)?.unwrap_or_default();
+    let Some(newest) = last.iter_mut().max_by_key(|x| x.id) else {
+        db.kv().delete(NS, KEY)?;
+        return Ok(());
+    };
+    newest.id = newest.id.max(r.id);
+    let mut shown = newest.clone();
+    // (its ends are in the audit log, or still among the runs that wait for it)
+    shown.audited_end = true;
+    for p in &mut shown.parts {
+        p.audited_end = true;
+    }
+    records::put(db, NS, LAST_KEY, &last)?;
+    records::put(db, NS, KEY, &shown)
+}
+
 /// Where a car's run goes on from ([`Engine::full_car_at`]).
 enum CarAt {
     /// Its copy, made now (a new car, or a shadow not to be trusted).
