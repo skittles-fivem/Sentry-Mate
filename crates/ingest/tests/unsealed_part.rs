@@ -134,6 +134,13 @@ fn uploading(t: &T) -> Vec<String> {
     std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()
 }
 
+/// Ties the token to its car, as the first upload does: a test that makes the car's folder itself comes before one, and a
+/// folder nobody's token is tied to is another car's.
+async fn tie(t: &T) {
+    let token = t.up.tokens.find(&t.token).await.unwrap();
+    assert_eq!(t.up.tokens.tie(&token, "abcdef123456").await.unwrap(), "abcdef123456");
+}
+
 fn log_bytes(i: u32) -> Vec<u8> {
     format!("made-up CAN log {i}\n").repeat(5000).into_bytes()
 }
@@ -198,6 +205,7 @@ async fn a_whole_file_that_is_refused_is_never_written() {
 #[tokio::test]
 async fn a_whole_file_whose_sealing_failed_is_sent_again() {
     let t = setup().await;
+    tie(&t).await;
     let bytes = log_bytes(1);
     let sealing = t.data.join(format!("can/abcdef123456/uploading/{LOG}.sealing"));
     std::fs::create_dir_all(&sealing).unwrap();
@@ -239,6 +247,7 @@ async fn a_whole_file_is_on_its_way_while_it_is_sealed_and_a_left_over_is_not() 
     use vault::disk::{Op, watch};
     const KEY: &str = "abcdef123456";
     let t = setup().await;
+    tie(&t).await;
     let can = t.data.join("can");
     let left = "abcdef123456_20261108T150000Z_2.log.xz";
     std::fs::create_dir_all(can.join(KEY).join("uploading")).unwrap();

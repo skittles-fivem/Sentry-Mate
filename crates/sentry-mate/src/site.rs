@@ -363,7 +363,8 @@ pub fn web_state(
     audit.on_damage(|d| {
         tracing::error!("the audit log's file {} is damaged: {}; it is kept as it is", d.file, d.why);
     });
-    let options = accounts::Options { hashing, ..accounts::Options::default() };
+    let moved_away = offer.as_ref().is_some_and(|o| o.is_moved());
+    let options = accounts::Options { hashing, moved_away, ..accounts::Options::default() };
     let acc = Arc::new(accounts::Accounts::open(data.join("accounts"), v.clone(), audit.clone(), options)?);
     for said in acc.mended() {
         tracing::warn!("{said}");

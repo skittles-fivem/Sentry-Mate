@@ -2,7 +2,10 @@
 
 mod common;
 
-use accounts::{Confirm, Error, Hashing, IDLE_MS, NewAccount, Permission, Role, SESSION_MS, SignIn, TwoStepPolicy};
+use accounts::{
+    Accounts, Confirm, Error, Hashing, IDLE_MS, NewAccount, Options, Permission, Role, SESSION_MS, SignIn,
+    TwoStepPolicy,
+};
 use common::*;
 use std::time::{Duration, Instant};
 
@@ -509,6 +512,26 @@ fn a_two_step_rule_whose_file_is_missing_is_put_back() {
         std::fs::remove_file(&file).unwrap();
         env.reopen();
         assert_eq!(env.acc.two_step_policy(), back);
+    }
+}
+
+/// A server whose data moved away writes nothing there: a missing rule holds as the audit log has it, and stays missing.
+#[test]
+fn a_missing_two_step_rule_is_not_written_where_the_data_moved_away() {
+    for outside in [false, true] {
+        let env = Env::new();
+        env.owner();
+        let rule = TwoStepPolicy { everyone: false, outside };
+        if outside {
+            env.audit.record(Some("owner"), None, "two-step-policy", "for everyone: off, from outside: on").unwrap();
+        }
+        let entries = env.audit.list(100, None).unwrap().entries.len();
+        let options = Options { hashing: Hashing::FAST_FOR_TESTS, moved_away: true, ..Options::default() };
+        let dir = env.data.join("accounts");
+        let acc = Accounts::open(dir.clone(), env.vault.clone(), env.audit.clone(), options).unwrap();
+        assert_eq!(acc.two_step_policy(), rule);
+        assert!(!dir.join("policy.sealed").exists());
+        assert_eq!(env.audit.list(100, None).unwrap().entries.len(), entries);
     }
 }
 

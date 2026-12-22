@@ -114,6 +114,9 @@ pub struct Options {
     pub cached_accounts: usize,
     /// Addresses and accounts the throttle remembers at most.
     pub throttle_entries: usize,
+    /// The data folder moved to another server: a missing two-step rule is not written back there (it holds
+    /// all the same).
+    pub moved_away: bool,
 }
 
 impl Default for Options {
@@ -125,6 +128,7 @@ impl Default for Options {
             max_parallel_hashes: 2,
             cached_accounts: 1024,
             throttle_entries: throttle::MAX_TRACKED,
+            moved_away: false,
         }
     }
 }
@@ -689,12 +693,14 @@ fn write_policy(dir: &Path, vault: &Vault, p: TwoStepPolicy) -> Result<()> {
 /// the audit log says was set last: one that was on is put back, said in the audit log and in `mended`; one that was
 /// off, or never set, is written as it is, so the log is searched once. Where the log does not read whole and shows no
 /// rule that was on, or its words are not known, nothing is required, nothing is written, and `mended` says so.
-/// `nobody`: there is no account yet, and nothing is looked at or written.
+/// `nobody`: there is no account yet, and nothing is looked at or written. `moved_away`: the same rule holds, and
+/// nothing is written.
 fn saved_policy(
     dir: &Path,
     vault: &Vault,
     audit: &Audit,
     nobody: bool,
+    moved_away: bool,
     mended: &mut Vec<String>,
 ) -> Result<TwoStepPolicy> {
     if let Some(raw) = vault.read_file(&dir.join(POLICY), "accounts/policy")? {
@@ -717,6 +723,9 @@ fn saved_policy(
                  {words}",
                 dir.join(POLICY).display()
             ));
+            if moved_away {
+                return Ok(rule);
+            }
             let details =
                 format!("[settings:server] The saved rule was missing and is back as this log had it last. {words}");
             // (the rule holds from now on all the same; the next start tries again if these can't be written)
@@ -725,7 +734,9 @@ fn saved_policy(
         }
         Some(_) if whole => {
             // (the next start looks again if this can't be written)
-            let _ = write_policy(dir, vault, off);
+            if !moved_away {
+                let _ = write_policy(dir, vault, off);
+            }
             Ok(off)
         }
         _ => {
@@ -819,7 +830,7 @@ impl Accounts {
                 dir.join(format!("cars-{}.sealed", a.id)).display()
             ));
         }
-        let policy = saved_policy(&dir, &vault, &audit, index.by_id.is_empty(), &mut mended)?;
+        let policy = saved_policy(&dir, &vault, &audit, index.by_id.is_empty(), options.moved_away, &mut mended)?;
         Ok(Accounts {
             hasher: Hasher::new(options.hashing, options.max_parallel_hashes)?,
             files,
