@@ -108,11 +108,28 @@ class Statistics(ServerCase):
         compl = self.c.get("/api/v1/cars/c3/statistics?period=month&limit=1")["items"][0]["completeness"]
         self.assertLess(compl["recorded_pct"], 100)  # the car went quiet
 
+    def test_completeness_of_past_months(self):
+        rows = list(self.walk("/api/v1/cars/c1/statistics?period=month", limit=100))
+        self.assertGreater(len(rows), 3)
+        for x in rows:
+            c = x["completeness"]
+            self.assertEqual(c["recorded_pct"] == 100, c["unknown_ms"] == 0, x["label"])  # never 100 with unknown time
+        for x in rows[1:]:  # newest first: only the newest month can have a drive or charge that goes on
+            self.assertFalse(x["completeness"]["open_drive"] or x["completeness"]["open_charge"], x["label"])
+
     def test_mileage_totals_gaps(self):
         m = self.c.get("/api/v1/cars/c1/mileage?group=month&limit=100")
         for x in m["items"]:
             self.assertAlmostEqual(x["distance_km"], x["odometer_end_km"] - x["odometer_start_km"], delta=0.2)
-            self.assertAlmostEqual(x["logged_km"] + x["not_logged_km"], x["distance_km"], delta=0.05)
+        # what the odometer moved between drives, a gap in the month of the drive after it: one figure on every page
+        logged, gaps = (sum(x[k] for x in m["items"]) for k in ("logged_km", "not_logged_km"))
+        self.assertAlmostEqual(logged + gaps, sum(x["distance_km"] for x in m["items"]), delta=1)
+        book = self.c.get("/api/v1/cars/c1/logbook?limit=1")["continuity"]
+        self.assertAlmostEqual(gaps, book["missing_km"], delta=0.05)
+        self.assertAlmostEqual(self.c.get("/api/v1/cars/c1/totals")["not_logged_km"], book["missing_km"], delta=0.05)
+        for x in self.walk("/api/v1/cars/c1/statistics?period=month", limit=100):
+            self.assertLessEqual(x["drives_with_energy"], x["drives"])
+            self.assertLessEqual(x["charges_with_grid"], x["charges"])
         self.assertGreater(m["projection"]["km_per_year"], 5000)
         t = self.c.get("/api/v1/cars/c1/totals")
         all_drives = self.c.get("/api/v1/cars/c1/drives?limit=1")["summary"]

@@ -31,6 +31,15 @@ class Drives(ServerCase):
         self.assertEqual(set(s), {"count", "distance_km", "duration_ms", "energy_kwh", "energy_measured_kwh",
                                   "energy_estimated_kwh", "wh_per_km", "without_energy", "efficiency"})
 
+    def test_a_list_without_its_summary(self):
+        base = f"/api/v1/cars/c1/drives?from_ms={NOW - 30 * 86_400_000}&limit=3"
+        for more in ("", "&sort=start&dir=asc"):
+            whole, short = self.c.get(base + more), self.c.get(base + more + "&summary=0")
+            self.assertEqual(short, {k: v for k, v in whole.items() if k != "summary"})
+        self.assertIn("summary", self.c.get(base + "&summary=1"))
+        for bad in ("&summary=0&sort=distance", "&summary=2"):
+            self.c.get(base + bad, expect=400)
+
     def test_filters_and_sorts(self):
         base = f"/api/v1/cars/c1/drives?from_ms={NOW - 120 * 86_400_000}&limit=500"
         long = self.c.get(base + "&min_distance_km=40")["items"]

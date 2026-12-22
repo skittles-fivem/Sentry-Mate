@@ -17,7 +17,7 @@ test('the panel always has the same eight lines', () => {
   const run = F.lines(running, NOW, (id) => (id === 'c2' ? 'Comet' : id));
   assert.deepEqual(idle.map((l) => l.key), run.map((l) => l.key));
   assert.equal(idle.length, 8);
-  assert.equal(idle[0].text, 'Never run');
+  assert.equal(idle[0].text, 'Not running');
   assert.ok(idle.slice(1).every((l) => l.text === ''), 'an idle panel keeps the lines, empty');
   const by = Object.fromEntries(run.map((l) => [l.key, l.text]));
   assert.equal(by.state, 'Running');
@@ -28,6 +28,21 @@ test('the panel always has the same eight lines', () => {
   assert.equal(by.when, 'just now');
   assert.equal(F.percent(running), 25);
   assert.equal(F.tone(running, NOW), 'wait');
+});
+
+test('with no run under way nothing says none ever ran, and only a run has lines to show', () => {
+  // (the last one is in the recent rebuilds beside it)
+  const history = [{ kind: 'full', scope: 'all', cars: ['c1'], causes: [], state: 'done', started_ms: NOW - 7200000, finished_ms: NOW - 3600000, took_ms: 3600000, logs: 900 }];
+  const idle = { state: 'idle', history };
+  assert.doesNotMatch(F.lines(idle, NOW)[0].text, /never/i);
+  assert.match(F.historyLines(idle, NOW)[0].text, /^60 min ago · Full rebuild of every car/);
+  assert.equal(F.hasRun(idle), false);
+  assert.equal(F.hasRun(null), false);
+  assert.ok(F.hasRun(running) && F.hasRun({ ...running, state: 'done' }) && F.hasRun({ ...running, state: 'failed' }));
+  // not read yet (or it could not be read): not known, the same eight lines
+  const none = F.lines(null, NOW);
+  assert.equal(none.length, 8);
+  assert.equal(none[0].text, 'Not known yet');
 });
 
 test('a car after another never reads all done before its logs are counted', () => {
@@ -124,9 +139,9 @@ test('the recent rebuilds keep their rows, newest first, with cause and time tak
 
 test('the rebuild speed line: logs a second now and the stage that takes most of the time', () => {
   assert.equal(F.speedText({ logs_per_s: 1.1, stage: 'windows', stage_share_pct: 72, over_ms: 30000 }),
-    '1.1 logs/s · most of the time: rebuilding the timeline around them (72 %)');
-  assert.equal(F.speedText({ logs_per_s: 0.5, stage: 'now', stage_share_pct: 40.4 }), '30 logs/min · most of the time: the newest values (40 %)');
-  assert.equal(F.speedText({ logs_per_s: 147, stage: 'samples', stage_share_pct: 72 }), '147 logs/s · most of the time: working out their samples (72 %)');
+    '1.1 logs/s · most of the time: rebuilding the timeline around them (72%)');
+  assert.equal(F.speedText({ logs_per_s: 0.5, stage: 'now', stage_share_pct: 40.4 }), '30 logs/min · most of the time: the newest values (40%)');
+  assert.equal(F.speedText({ logs_per_s: 147, stage: 'samples', stage_share_pct: 72 }), '147 logs/s · most of the time: working out their samples (72%)');
   assert.equal(F.speedText({ logs_per_s: 156, stage: 'nope', stage_share_pct: 50 }), '156 logs/s');
   assert.equal(F.speedText(null), '');
   assert.equal(F.speedText({ logs_per_s: null }), '');
@@ -189,7 +204,7 @@ test('a car waiting for its turn is not stalled, however long the other car\'s t
 
 test('the Rebuild speed line is measuring for an account that sees every car, and none for another (never sent it)', () => {
   const speed = { logs_per_s: 147, stage: 'samples', stage_share_pct: 72 };
-  assert.equal(F.speedLine(speed, true), '147 logs/s · most of the time: working out their samples (72 %)');
+  assert.equal(F.speedLine(speed, true), '147 logs/s · most of the time: working out their samples (72%)');
   assert.equal(F.speedLine(null, true), 'Measuring…');
   assert.equal(F.speedLine(null, false), null);
 });

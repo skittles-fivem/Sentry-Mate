@@ -27,7 +27,7 @@
 .charges-page .cell-text > * { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .charges-page .cell-text .sub { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); }
 .charges-page .cell-num { align-items: flex-end; }
-.charges-table .col-place .cell-text { max-width: round(12rem, var(--e)); }
+.charges-table .col-place { --min: round(10rem, var(--e)); } /* (it takes the room the other columns leave: app.css, col-grow) */
 .place-link:hover, .cost-link:hover { color: var(--live-ink); }
 .cost-link { display: inline-flex; align-items: center; gap: round(0.25rem, var(--e)); }
 .cost-link .ico { color: var(--text-3); }
@@ -39,6 +39,7 @@
 .charges-table :is(.added-soc, .dur-kind) { display: none; }
 @container charges-list (max-width: 80rem) {
   :root:not([data-phone]) .charges-table :is(.col-power, .col-soc, .added-range) { display: none; }
+  :root:not([data-phone]) .charges-table .tbl .col-cost { padding-right: round(1.25rem, var(--e)); } /* (the last one now) */
   :root:not([data-phone]) .charges-table .added-soc { display: block; }
   :root:not([data-phone]) .charges-table .eff { grid-template-columns: auto; }
   :root:not([data-phone]) .charges-table .eff-bar { display: none; }
@@ -46,7 +47,6 @@
 @container charges-list (max-width: 66rem) {
   :root:not([data-phone]) .charges-table .col-kind { display: none; }
   :root:not([data-phone]) .charges-table .dur-kind { display: flex; justify-content: flex-end; }
-  :root:not([data-phone]) .charges-table .col-place .cell-text { max-width: round(10rem, var(--e)); }
 }
 /* the kind of charger: its own column, under the place where the table is narrow */
 .charger-tag { display: inline-flex; width: fit-content; align-items: center; height: round(1.375rem, var(--e)); padding: 0 round(0.5rem, var(--e)); border-radius: round(0.375rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; white-space: nowrap; color: var(--text-2); background: var(--glass); box-shadow: inset 0 0 0 1px var(--line-2); }
@@ -60,9 +60,12 @@ a.charger-tag:hover { color: var(--live-ink); }
 }
 /* the pen only on the row's hover or keyboard focus (always on a phone, where there is no hover) */
 .charges-table .cost-pen { opacity: 0; }
+:root:not([data-phone]) .charges-table .cost-pen { order: -1; } /* (unseen, it would hold the price off the column's edge) */
 .charges-table tr:hover .cost-pen, .charges-table .cost-link:focus-visible .cost-pen { opacity: 1; }
 :root[data-phone] .charges-table .cost-pen { opacity: 1; }
 @media (hover: none) { .charges-table .cost-pen { opacity: 1; } }
+/* (the pen before the price: a price and its rate under it end at one right edge) */
+:root:not([data-phone]) .charges-table .cost-pen { order: -1; }
 .kind-pill { display: inline-flex; width: fit-content; align-items: center; height: round(1.375rem, var(--e)); padding: 0 round(0.5rem, var(--e)); border-radius: round(0.375rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; letter-spacing: 0.04em; }
 .kind-pill--ac { color: var(--warm-ink); background: var(--warm-soft); }
 .kind-pill--dc { color: var(--power-ink); background: var(--glass-3); }
@@ -78,6 +81,9 @@ a.charger-tag:hover { color: var(--live-ink); }
 .charges-table .start-sub { display: flex; align-items: center; gap: round(0.375rem, var(--e)); }
 .charges-table .start-sub .flag-ico { display: inline-flex; color: var(--warm-ink); }
 .missing-table { margin-bottom: round(1.75rem, var(--e)); }
+
+/* the number boxes of the filters stand beside the lists at one height */
+:root:not([data-phone]) .charges-page .filter-bar .input--sm { height: round(2.25rem, var(--e)); }
 
 /* statistics */
 .stats-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: round(0.25rem, var(--e)) round(1rem, var(--e)); margin: 0 0 round(0.875rem, var(--e)); }
@@ -108,7 +114,7 @@ a.charger-tag:hover { color: var(--live-ink); }
 
 .habits, .places-panel { margin-bottom: var(--gap); }
 .habit-figures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: round(1rem, var(--e)) round(1.5rem, var(--e)); margin-bottom: round(1.25rem, var(--e)); }
-.band-metric .metric-value { font-size: 1.25rem; }
+
 .habit-block { margin-top: round(1.25rem, var(--e)); padding-top: round(1.125rem, var(--e)); border-top: 1px solid var(--line); }
 .chart-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: round(0.5rem, var(--e)) round(1rem, var(--e)); margin-bottom: round(0.625rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); color: var(--text-3); }
 .chart-title { color: var(--text-2); font-weight: 600; }
@@ -137,14 +143,15 @@ a.charger-tag:hover { color: var(--live-ink); }
 .socmap-hl { position: absolute; inset: 0; grid-column: var(--col); grid-row: 1 / span 10; border-radius: 3px; box-shadow: 0 0 0 1px var(--text-2); pointer-events: none; }
 .socmap-hl[hidden] { display: none; }
 .socmap-axis { display: grid; grid-template-columns: round(4.25rem, var(--e)) repeat(var(--n), minmax(0, 1fr)); gap: 2px; margin-top: round(0.375rem, var(--e)); }
+.socmap-x:last-child { overflow: visible; }
 .socmap-x { grid-column: var(--col) / span var(--span); font-size: max(0.6875rem, var(--fs-floor)); color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .delta-chart { position: relative; height: round(13rem, var(--e)); }
 
 .habit-lists { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: round(1.5rem, var(--e)) round(2rem, var(--e)); margin-top: round(1.25rem, var(--e)); padding-top: round(1.125rem, var(--e)); border-top: 1px solid var(--line); }
 .habit-lists > div { min-width: 0; }
-.habit-lists .list-head { display: flex; align-items: flex-start; justify-content: space-between; gap: round(1rem, var(--e)); }
-.habit-lists .note { margin-top: round(0.625rem, var(--e)); }
-.band-list li { grid-template-columns: round(4.75rem, var(--e)) minmax(0, 1fr) auto; }
+.habit-lists .list-head { min-height: round(2.25rem, var(--e)); } /* (two lines of a title: the lists beside it start at one height) */
+.habit-lists .note { margin-top: round(0.75rem, var(--e)); }
+.band-list { grid-template-columns: round(4.75rem, var(--e)) minmax(0, 1fr) auto; }
 .band-list li.is-high .hbar > i { background: var(--warm); }
 .band-list li.is-high .hbar-label { color: var(--warm-ink); }
 .band-list li.is-danger .hbar > i { background: var(--danger); }
@@ -162,11 +169,14 @@ a.charger-tag:hover { color: var(--live-ink); }
 .places-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: var(--gap); align-items: start; }
 .places-map-wrap { min-width: 0; }
 .places-map { position: relative; height: round(26rem, var(--e)); border-radius: var(--radius-sm); overflow: hidden; }
-.places-map-wrap .note { margin-top: round(0.625rem, var(--e)); }
+.places-map-wrap .note { margin-top: round(0.75rem, var(--e)); }
 .places-tables { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
 .places-table .tbl td { height: calc(round(2.875rem, var(--e)) - 2 * round(0.375rem, var(--e))); }
 .places-table .cell-text { max-width: round(18rem, var(--e)); }
 .places-table { container: charging-places / inline-size; }
+/* (By energy over By cost: the place takes the spare room, so the other columns of both stand under each other) */
+:root:not([data-phone]) .places-table .tbl :is(th, td):first-child { width: 100%; }
+:root:not([data-phone]) .places-table .tbl :is(th, td):nth-child(3) { min-width: round(4.5rem, var(--e)); }
 @container charging-places (max-width: 30rem) { .places-table .cell-text { max-width: round(12rem, var(--e)); } }
 
 /* fast-charging curve */
@@ -178,7 +188,7 @@ a.charger-tag:hover { color: var(--live-ink); }
 .curve-dot--faint { width: round(0.4rem, var(--e)); height: round(0.4rem, var(--e)); opacity: 0.25; margin-left: round(0.375rem, var(--e)); }
 .curve-wrap { position: relative; }
 .curve-chart { position: relative; height: round(20rem, var(--e)); }
-.select--sm { height: round(1.875rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); background-position: calc(100% - round(1.0625rem, var(--e))) round(0.75rem, var(--e)), calc(100% - round(0.75rem, var(--e))) round(0.75rem, var(--e)); }
+.select--sm { height: round(1.875rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); }
 
 @container page (min-width: 140rem) {
   .delta-chart { height: round(15rem, var(--e)); }
@@ -196,7 +206,7 @@ a.charger-tag:hover { color: var(--live-ink); }
   .totals-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @container page (max-width: 50rem) {
-  .charges-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .charges-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: round(1rem, var(--e)); }
   .charges-metrics .metric { padding: 0; border-left: 0; }
   .habit-lists, .habit-figures { grid-template-columns: minmax(0, 1fr); }
   .socmap, .socmap-axis { grid-template-columns: round(3.75rem, var(--e)) repeat(var(--n), minmax(0, 1fr)); }
@@ -230,20 +240,24 @@ a.charger-tag:hover { color: var(--live-ink); }
 :root[data-phone] .charges-page .tbl:not(.tbl--keep) .cell-num { align-items: flex-start; }
 :root[data-phone] .charges-page .tbl:not(.tbl--keep) .cell-text > * { white-space: normal; overflow: visible; }
 :root[data-phone] .charges-page .tbl:not(.tbl--keep) td:has(> .flag-icons:empty) { display: none; }
-:root[data-phone] .charges-table .col-place .cell-text, :root[data-phone] .places-table .cell-text { max-width: none; }
+:root[data-phone] .places-table .cell-text { max-width: none; }
+:root[data-phone] .places-table .set-price { height: auto; min-height: var(--tap); padding-block: round(0.25rem, var(--e)); white-space: normal; text-align: left; }
 :root[data-phone] .charges-page .cost-link { min-height: var(--tap); }
-:root[data-phone] .charges-page .stats-scope { min-width: 0; }
+:root[data-phone] .charges-page .stats-scope { min-width: 0; flex: 1 0 100%; }
+:root[data-phone] .charges-page .chart-side { flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-start; }
+:root[data-phone] .charges-page .chart-read { flex: 1 1 100%; text-align: left; }
+:root[data-phone="tall"] .charges-page .filter-bar > .pick-btn { grid-column: 1 / -1; }
 :root[data-phone] .charges-page .panel-side { justify-content: flex-start; max-width: 100%; }
 /* ("Follows the period: ..." takes a second line where it is wider than the panel, at a large Interface size) */
-:root[data-phone] .charges-page .panel-side > .btn { max-width: 100%; height: auto; min-height: round(2rem, var(--e)); padding-block: round(0.25rem, var(--e)); white-space: normal; justify-content: flex-start; text-align: left; }
+:root[data-phone] .charges-page .panel-side > .btn { max-width: 100%; height: auto; min-height: var(--tap); padding-block: round(0.25rem, var(--e)); white-space: normal; justify-content: flex-start; text-align: left; }
 :root[data-phone] .charges-page .chart-read { white-space: normal; overflow-wrap: anywhere; }
 :root[data-phone="tall"] .weekmap-x { grid-column: span 6; }
 :root[data-phone="tall"] .weekmap-x:nth-child(odd) { display: none; }
-/* one line, whatever cell is pointed at: the note never changes height */
-.week-read { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* room for two lines, whatever cell is pointed at: the note is never cut and never changes height */
+.week-read { min-height: calc(2 * var(--LH)); }
 .week-read b { color: var(--text); font-weight: 600; }
-:root[data-phone] .charges-page .places-map { height: min(round(22rem, var(--e)), 60svh); }
-:root[data-phone] .charges-page .curve-chart { height: min(round(17rem, var(--e)), 60svh); }
+:root[data-phone] .charges-page .places-map { height: min(round(22rem, var(--e)), round(down, 60svh, var(--e))); }
+:root[data-phone] .charges-page .curve-chart { height: min(round(17rem, var(--e)), round(down, 60svh, var(--e))); }
 :root[data-phone="short"] .charges-page .delta-chart { height: min(round(13rem, var(--e)), 55svh); }
 /* (the labels are never under the phone's smallest text size: their column keeps room for "90–100 %" at a small Interface size) */
 :root[data-phone] .socmap, :root[data-phone] .socmap-axis { grid-template-columns: max(round(4.75rem, var(--e)), round(calc(5.4 * var(--fs-floor)), var(--e))) repeat(var(--n), minmax(0, 1fr)); }

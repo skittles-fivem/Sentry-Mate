@@ -1,8 +1,9 @@
 // The move's log (the `log` of GET /system/move and of the move-here SetupJob): what the move did, step by step,
 // newest last, each line with its time. Shown on the old server's move panel (pages/settings-server-move.js) and on
 // the new server's "Moving here" page (pages/setup.js). The server keeps the last 500 lines with the move's state, so
-// a reload shows them again; the pages' own polling brings the new ones. Lines are only added, never changed: a
-// new line is appended in place, and the list keeps to its bottom unless the person scrolled up to read.
+// a reload shows them again; the pages' own polling brings the new ones. Lines are only added, never changed (past
+// 500 the oldest go): a new line is appended in place, and the list keeps to its bottom unless the person scrolled
+// up to read; the line being read then stays where it is.
 // "Download log" saves the lines as plain text. Nothing secret is in them (the server leaves codes, keys, tokens
 // and paths out).
 
@@ -61,15 +62,32 @@ export function moveLog({ tz = null, file = 'sentry-mate-move-log', label = 'Mov
     h('time', { class: 'mlog-time', datetime: new Date(l.at_ms).toISOString(), title: day(l.at_ms, tz) }, clock(l.at_ms, tz)),
     h('span', { class: 'mlog-text' }, l.text));
 
+  // how many of the oldest lines drawn are gone from `next`, which goes on from the rest; null: another log
+  function dropped(next) {
+    const goesOn = (k) => {
+      if (next.length < lines.length - k) return false;
+      for (let i = k; i < lines.length; i++) if (next[i - k].at_ms !== lines[i].at_ms || next[i - k].text !== lines[i].text) return false;
+      return true;
+    };
+    for (let k = 0; k < lines.length; k++) if (goesOn(k)) return k;
+    return null;
+  }
+
   function update(next) {
     next = Array.isArray(next) ? next : [];
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 8;
-    // the same log with lines added keeps what is drawn; another (a new code, the oldest dropped) is drawn anew
-    const same = lines.length && next.length >= lines.length
-      && next[0].at_ms === lines[0].at_ms && next[0].text === lines[0].text
-      && next[lines.length - 1].at_ms === lines[lines.length - 1].at_ms;
-    if (same) { if (next.length > lines.length) list.append(...next.slice(lines.length).map(row)); }
-    else replace(list, next.map(row));
+    // the same log with lines added (and its oldest gone) keeps what is drawn; another (a new code) is drawn anew
+    const gone = dropped(next);
+    const same = gone !== null;
+    if (same) {
+      const kept = lines.length - gone;
+      const first = list.children[gone];
+      const top = first.getBoundingClientRect().top;
+      for (let i = 0; i < gone; i++) list.firstElementChild.remove();
+      if (next.length > kept) list.append(...next.slice(kept).map(row));
+      // (a line being read stays where it is on screen as the ones above it go)
+      if (gone && !atBottom) list.scrollTop += first.getBoundingClientRect().top - top;
+    } else replace(list, next.map(row));
     lines = next.slice();
     empty.hidden = lines.length > 0;
     list.hidden = lines.length === 0;

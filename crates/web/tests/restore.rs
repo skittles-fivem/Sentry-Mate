@@ -330,6 +330,15 @@ async fn an_upload_in_chunks_then_checking_switching_and_done() {
     let r = patch(&mut c, n, b"more", &[]).await;
     assert_eq!((r.status, r.code()), (409, Some("not_uploading".into())), "{}", r.text());
 
+    // a switch the server refused (data of its own came meanwhile): the page says why, and it is tried again later
+    std::fs::create_dir_all(k.data.join("can/abc123")).unwrap();
+    std::fs::write(k.data.join("can/abc123/x.log.xz"), b"x").unwrap();
+    assert!(moving::import::switch(&k.data, &k.keys).is_err());
+    let j = c.get("/api/v1/setup/job").await.json();
+    assert_eq!((j["state"].as_str(), j["problem"]["code"].as_str()), (Some("stopped"), Some("switch_refused")), "{j}");
+    assert!(j["problem"]["message"].as_str().is_some_and(|m| m.contains("already has data")), "{j}");
+    std::fs::remove_dir_all(k.data.join("can")).unwrap();
+
     // the program's switch (stopped after its first step: switching)
     assert!(moving::import::switch_steps(&k.data, &k.keys, 1).is_err());
     let j = c.get("/api/v1/setup/job").await.json();

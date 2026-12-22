@@ -2461,7 +2461,12 @@ fn a_gps_layout_change_writes_the_days_now_under_the_now_lock() {
         assert_eq!(done.status, engine::JobStatus::Done, "{done:?}");
         assert!(writes.load(std::sync::atomic::Ordering::SeqCst) > 0, "the day's held Now was not written");
         assert_eq!(unlocked.load(std::sync::atomic::Ordering::SeqCst), 0, "written without the Now lock");
-        assert!(!k.engine.now_lock_held_for_tests(car), "the Now lock is let go after the write");
+        // (a page or a send reading the Now holds it for a moment)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while k.engine.now_lock_held_for_tests(car) {
+            assert!(std::time::Instant::now() < until, "the Now lock is let go after the write");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
     });
 }
 
@@ -2839,16 +2844,19 @@ fn streamed(x: u64, y: u64, trip: Trip) -> Vec<Sample> {
         if s % 5 == 2 {
             Sample { charging: Some(false), ..r }
         } else {
-            Sample { inside_temp_c: None, outside_temp_c: None, ..r }
+            // (whole kW, as Tesla sends them: a part of one in a record, with no place known, may be a coordinate)
+            let kw = r.battery_power_kw.map(f64::round);
+            Sample { inside_temp_c: None, outside_temp_c: None, battery_power_kw: kw, ..r }
         }
     };
     (x..y).zip(api_readings(x, y, 1, trip)).map(of).collect()
 }
 
-/// Records of Tesla's stream an older server stored as values of other things (each possible by itself): after the
-/// update they are left out, the drive they were in and the car's Now are made again, and the stored samples stay.
+/// Records of Tesla's stream that come as values of other things (each possible by itself): the car's Now never has
+/// one, nor the drive they were in, they are counted, and the stored samples stay as they came. The same of those an
+/// older server stored, after the update.
 #[test]
-fn stored_records_laid_out_otherwise_are_left_out_after_an_update() {
+fn records_laid_out_otherwise_are_left_out_as_they_come_and_after_an_update() {
     rt().block_on(async {
         let k = kit();
         let trip = Trip { a: 600, b: 1800 };
@@ -2883,13 +2891,19 @@ fn stored_records_laid_out_otherwise_are_left_out_after_an_update() {
             (s.soc, s.lat, s.range_km)
         };
         let raw = |k: &Kit| k.db.read_points::<Sample>(b, model::Stream::TeslaApi, 0, u64::MAX).unwrap();
-        assert_ne!(rows(&k, b), rows(&k, a), "the drive ends at 7 %");
-        assert_eq!(now(&k, b), (Some(7.0), Some(71.0), Some(20.0)));
+        assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+        assert_eq!(rows(&k, b), rows(&k, a), "as if the bad records had never come");
+        assert_eq!(now(&k, b), (Some(70.0), Some(LAT), Some(200.0)));
+        // (each of them once, those long before the newest too)
+        let left_out: Vec<_> = k.engine.left_out(b).iter().map(|l| (l.input, l.readings)).collect();
+        assert_eq!(left_out, [(Input::TeslaApi, (0..2400).filter(|&s| moved(s)).count() as u64)]);
+        assert!(k.engine.left_out(a).is_empty(), "none of a real drive: {:?}", k.engine.left_out(a));
         let stored = raw(&k);
+        assert_eq!(stored.len(), 2400);
 
-        // the update: the cars not looked at yet
-        for car in [a, b] {
-            k.db.kv().delete("engine", &format!("car/{car}/stream_checked")).unwrap();
+        // the update of an older server: the cars not looked at yet
+        for (car, key) in [(a, "stream_checked"), (b, "stream_checked"), (b, "stream_out")] {
+            k.db.kv().delete("engine", &format!("car/{car}/{key}")).unwrap();
         }
         let k = restarted(k);
         k.engine.idle().await;
@@ -2898,6 +2912,7 @@ fn stored_records_laid_out_otherwise_are_left_out_after_an_update() {
         assert_eq!(now(&k, b), (Some(70.0), Some(LAT), Some(200.0)));
         assert_eq!(raw(&k), stored, "the stored samples stay as they came");
         assert!(k.db.kv().get("engine", &format!("car/{a}/stream_out")).unwrap().is_none(), "none of a real drive");
+        assert!(k.db.kv().get("engine", &format!("car/{b}/stream_out")).unwrap().is_some());
 
         // a whole rebuild of the car leaves them out too
         k.engine.rebuild(engine::Scope::car(b)).unwrap();

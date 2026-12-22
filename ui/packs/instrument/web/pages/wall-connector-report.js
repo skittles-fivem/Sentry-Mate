@@ -21,11 +21,11 @@ import { wcPercent, WC_SOURCE, WC_STATE } from '../shared/wallconnector.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, csvButton, pill } from '../core/page.js';
 import { dataTable } from '../core/table.js';
-import { emptyState, errorWords } from '../core/states.js';
+import { emptyState, errorState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { loadUPlot, mountPlot, valueAxis, colors, hexA, chartFont, toUnits } from '../core/chart.js';
 import { rpx } from '../core/display.js';
-import { dateTime, ago, dur } from '../core/fmt.js';
+import { dateTime, ago, dur, carColors } from '../core/fmt.js';
 
 export const id = 'wall-connector-report';
 export const css = true;
@@ -40,31 +40,41 @@ const FRESH_MS = 120_000;
 const TEMPS = [['handle_temp_max_c', 'Handle', '--warm'], ['pcba_temp_max_c', 'Electronics', '--c-power']];
 const DAY = 86_400_000;
 const GROUPS = [['day', 'Day', 'One bar per day'], ['week', 'Week', 'One bar per week, Monday to Sunday']];
-// one colour per car, in order; the unknown car has its own
-const CAR_COLORS = ['--live', '--c-charge', '--c-power', '--c-soc', '--c-regen', '--warm', '--c-elev'];
+// each car has its colour of every page (carColors); the unknown car has its own
 const UNKNOWN_COLOR = '--text-3';
 const SETTINGS = () => `${state.buildUrl('settings-integrations')}#wall-connector`;
 
 const pct = (frac, d = 1) => (frac == null ? null : format(wcPercent(frac), 'percent', { digits: d }));
 const money = (v, cur) => (v == null ? null : formatMoney(v, cur));
-const defaultGroup = (period) => (period?.from_ms != null && (period.to_ms - period.from_ms) / DAY > 75 ? 'week' : 'day');
+// what a sum or a session cost: a line per currency where there are several (they are never added)
+const costOf = (x) => {
+  const by = (x.cost_by_currency || []).filter((c) => c.amount != null);
+  return by.length > 1 ? h('span', null, by.map((c, i) => [i ? h('br') : null, formatMoney(c.amount, c.currency), h('small', { class: 'faint' }, ` ${c.currency}`)])) : money(x.cost, x.currency);
+};
+// how many days the period has: null for all time, whose start the server finds
+const daysOf = (period) => (period?.from_ms == null ? null : (period.to_ms - period.from_ms) / DAY);
+// (a report has at most 1000 bars, a day at either end may be a part of one)
+const fitsDays = (period) => (daysOf(period) ?? 0) <= 998;
+const defaultGroup = (period) => ((daysOf(period) ?? Infinity) > 75 ? 'week' : 'day');
+// why there is no efficiency: no session has a car's pack energy, or it cannot be that of the wall's energy
+const noEfficiency = (packKwh) => (packKwh > 0 ? 'The pack energy does not fit the wall energy' : 'Needs sessions matched to a car');
 
 export async function mount(ctx) {
   const { tz, period } = ctx;
   const admin = !!ctx.admin;
   const q = ctx.query;
-  let group = GROUPS.some(([g]) => g === q.group) ? q.group : defaultGroup(period);
+  let group = GROUPS.some(([g]) => g === q.group) && (q.group === 'week' || fitsDays(period)) ? q.group : defaultGroup(period);
   let connector = q.connector || '';
   const params = () => ({ ...ctx.params, group, ...(connector ? { connector } : {}) });
 
   // the cars an admin may pick for a session
-  let fleet = [];
-  if (admin) { try { fleet = (await ctx.api.page('cars', { sort: 'name' }, { limit: 200 })).items || []; } catch { fleet = []; } }
+  const fleetRead = admin ? ctx.api.page('cars', { sort: 'name' }, { limit: 200 }).then((x) => x.items || []).catch(() => []) : [];
   let rep;
   try { rep = await ctx.api.get(PATH, params()); } catch (e) {
     if (e?.name === 'AbortError') return;
     if (e.status === 404 && connector) { connector = ''; ctx.setQuery({ connector: null }); try { rep = await ctx.api.get(PATH, params()); } catch (e2) { ctx.fail(e2); return; } } else { ctx.fail(e); return; }
   }
+  const fleet = await fleetRead;
   if (!ctx.alive()) return;
 
   const root = h('div', { class: 'wcr-page' });
@@ -74,7 +84,8 @@ export async function mount(ctx) {
      panel's head, the CSV in the sessions panel's head (the period is the top bar's) */
   const connSel = h('select', { class: 'select', 'aria-label': 'Which Wall Connector', title: 'Show one Wall Connector or all of them' });
   const groupSeg = h('span', { class: 'seg', role: 'group', 'aria-label': 'One bar per' },
-    GROUPS.map(([g, label, help]) => h('button', { class: 'seg-btn', type: 'button', title: help, dataset: { group: g }, 'aria-pressed': String(group === g),
+    GROUPS.map(([g, label, help]) => h('button', { class: 'seg-btn', type: 'button', dataset: { group: g }, 'aria-pressed': String(group === g),
+      disabled: g === 'day' && !fitsDays(period), title: g === 'day' && !fitsDays(period) ? 'Too many days for a bar each: pick a shorter period' : help,
       onclick: async () => {
         if (group === g) return;
         group = g; for (const b of groupSeg.children) b.setAttribute('aria-pressed', String(b.dataset.group === g)); ctx.setQuery({ group: g });
@@ -103,7 +114,9 @@ export async function mount(ctx) {
   /* ---------- paint */
   const carColor = new Map();
   function paint() {
-    rep.cars.forEach((c, i) => carColor.set(c.car, CAR_COLORS[i % CAR_COLORS.length]));
+    // (all time with more days than a chart has bars comes by week, whatever was asked)
+    if (rep.group !== group) { group = rep.group; for (const b of groupSeg.children) b.setAttribute('aria-pressed', String(b.dataset.group === group)); }
+    for (const [id, color] of carColors(rep.cars.map((c) => c.car))) carColor.set(id, color);
     // the picker lists every connector this account sees, even while one is chosen (`all_connectors`; `connectors`
     // holds the chosen one alone)
     const all = (rep.all_connectors || rep.connectors).map((c) => [c.id, c.name]);
@@ -129,8 +142,8 @@ export async function mount(ctx) {
       h('div', { class: 'wcr-figs' },
         metric('Energy from the wall', t.energy_kwh, 'energy', { why: 'No session in this period', explain: 'what the supply gave the cars' }),
         metric('Sessions', t.sessions, 'count', { why: 'No session in this period' }),
-        metric('Cost of that energy', t.sessions ? money(t.cost, t.currency) : null, null, { why: 'No session in this period', explain: t.sessions ? 'at the place\'s price per kWh' : null }),
-        metric('Charging efficiency', t.efficiency == null ? null : pct(t.efficiency), null, { why: 'Needs sessions matched to a car', explain: 'pack energy in ÷ wall energy' }))));
+        metric('Cost of that energy', t.sessions ? costOf(t) : null, null, { why: t.sessions ? 'No price is known for these sessions' : 'No session in this period', explain: t.sessions ? 'at the place\'s price per kWh' : null }),
+        metric('Charging efficiency', t.efficiency == null ? null : pct(t.efficiency), null, { why: noEfficiency(rep.cars.reduce((n, c) => n + (c.pack_kwh || 0), 0)), explain: 'pack energy in ÷ wall energy' }))));
   }
 
   function paintCars() {
@@ -148,8 +161,8 @@ export async function mount(ctx) {
         { key: 'energy_kwh', label: 'From the wall', num: true, sort: true, value: (r) => r.energy_kwh, render: (r) => format(r.energy_kwh, 'energy') },
         { key: 'sessions', label: 'Sessions', num: true, sort: true, value: (r) => r.sessions, render: (r) => formatNumber(r.sessions) },
         { key: 'share_pct', label: 'Share', num: true, sort: true, value: (r) => r.share_pct, render: (r) => format(r.share_pct, 'percent', { digits: 1 }) },
-        { key: 'cost', label: 'Cost', num: true, sort: true, value: (r) => r.cost, render: (r) => money(r.cost, r.currency) || '—' },
-        { key: 'efficiency', label: 'Efficiency', num: true, sort: true, value: (r) => r.efficiency ?? -1, render: (r) => (r.efficiency == null ? h('span', { class: 'faint' }, '—') : pct(r.efficiency)) },
+        { key: 'cost', label: 'Cost', num: true, sort: true, value: (r) => r.cost, render: (r) => costOf(r) || '—' },
+        { key: 'efficiency', label: 'Efficiency', num: true, sort: true, value: (r) => r.efficiency ?? -1, render: (r) => (r.efficiency == null ? h('span', { class: 'faint', title: r.kind === 'car' ? noEfficiency(r.pack_kwh) : null }, '—') : pct(r.efficiency)) },
       ],
       sort: { key: 'energy_kwh', dir: 'desc' },
       empty: () => emptyState({ icon: 'car', title: 'No session in this period', text: 'Pick a longer period.' }),
@@ -163,7 +176,7 @@ export async function mount(ctx) {
     const keys = [...rep.cars.map((c) => c.car), ...(rep.unknown?.sessions ? ['unknown'] : []), ...(rep.guest?.sessions ? ['guest'] : [])]
       .filter((k) => bs.some((b) => (b.by_car[k] || 0) > 0));
     const nameOf = (k) => (k === 'unknown' ? 'Unknown car' : k === 'guest' ? 'Not one of our cars' : rep.cars.find((c) => c.car === k)?.name || k);
-    const colorOf = (k) => (k === 'unknown' || k === 'guest' ? UNKNOWN_COLOR : carColor.get(k) || CAR_COLORS[0]);
+    const colorOf = (k) => (k === 'unknown' || k === 'guest' ? UNKNOWN_COLOR : carColor.get(k) || '--live');
     const xs = bs.map((_, i) => i);
     // (a bucket starts at midnight in the report's zone, which need not be the page's)
     const repTz = rep.time_zone || 'UTC';
@@ -187,11 +200,17 @@ export async function mount(ctx) {
         : [h('p', { class: 'note' }, 'No temperature was read in this period.')])];
     const legend = h('div', { class: 'legend', role: 'group', 'aria-label': 'Cars in the chart' },
       keys.map((k) => h('span', { class: 'legend-chip wcr-chip' }, h('i', { class: 'legend-swatch', vars: { '--c': `var(${colorOf(k)})` } }), h('span', { class: 'name-cut' }, nameOf(k)))));
-    replace(chartSlot, panel({ title: `Energy per ${rep.group}`, icon: 'stats', cls: 'wcr-chart-panel',
-      side: h('span', { class: 'wcr-filter' }, h('span', { class: 'faint' }, 'kWh from the wall, by car. One bar per'), groupSeg) },
-      bs.length && keys.length ? [legend, box, read, h('h3', { class: 'wcr-sub' }, 'Peak power'), peakBox, readPeak, ...temps]
-        : emptyState({ icon: 'stats', title: 'Nothing to draw', text: 'No session in this period.' })));
+    const draw = (...inside) => replace(chartSlot, panel({ title: `Energy per ${rep.group}`, icon: 'stats', cls: 'wcr-chart-panel',
+      side: h('span', { class: 'wcr-filter' }, h('span', { class: 'faint' }, 'kWh from the wall, by car. One bar per'), groupSeg) }, ...inside));
+    draw(bs.length && keys.length ? [legend, box, read, h('h3', { class: 'wcr-sub' }, `Peak power (${unitLabel('power')})`), peakBox, readPeak, ...temps]
+      : emptyState({ icon: 'stats', title: 'Nothing to draw', text: 'No session in this period.' }));
     if (!bs.length || !keys.length) { ctx.ready(); return; }
+    // (the chart's own files did not come: the figures and the sessions are there all the same)
+    const noCharts = (e) => {
+      if (!ctx.alive()) return;
+      draw(errorState(e, { retry: paintChart, home: false, compact: true }));
+      ctx.ready();
+    };
     loadUPlot().then(() => {
       if (!ctx.alive()) return;
       const uPlot = window.uPlot;
@@ -207,7 +226,7 @@ export async function mount(ctx) {
         // the tallest stack first: the lower ones are drawn over it
         const order = keys.map((_, k) => k).reverse();
         return {
-          width, height, padding: [rpx(10), rpx(14), 0, 0], legend: { show: false },
+          width, height, padding: [rpx(10), rpx(26), 0, 0], legend: { show: false },
           cursor: { y: false, points: { show: false }, drag: { x: false, y: false } },
           scales: { x: xScale, y: { range: (_, a, b) => [0, Math.max(1, (b || 0) * 1.12)] } },
           axes: [axis(), valueAxis({ digits: 0, size: 52 })],
@@ -225,7 +244,7 @@ export async function mount(ctx) {
         const col = cssVar('--c-power');
         const bars = uPlot.paths.bars({ size: [0.5, rpx(24), rpx(2)], radius: [0.15, 0], gap: 0 });
         return {
-          width, height, padding: [rpx(10), rpx(14), 0, 0], legend: { show: false },
+          width, height, padding: [rpx(10), rpx(26), 0, 0], legend: { show: false },
           cursor: { y: false, points: { show: false }, drag: { x: false, y: false } },
           scales: { x: xScale, y: { range: (_, a, b) => [0, Math.max(1, (b || 0) * 1.12)] } },
           axes: [axis(), valueAxis({ digits: 0, size: 52 })],
@@ -241,7 +260,7 @@ export async function mount(ctx) {
         mountPlot(tempBox, (width, height) => {
           const dot = rpx(xs.length > 120 ? 3 : 6);
           return {
-            width, height, padding: [rpx(10), rpx(14), 0, 0], legend: { show: false },
+            width, height, padding: [rpx(10), rpx(26), 0, 0], legend: { show: false },
             cursor: { y: false, points: { size: rpx(9), width: rpx(2), stroke: colors().cursor }, drag: { x: false, y: false } },
             // (a temperature has no zero to start from: the axis is fitted to what was read)
             scales: { x: xScale, y: { range: (_, a, b) => { const pad = Math.max(3, ((b ?? 0) - (a ?? 0)) * 0.15); return [(a ?? 0) - pad, (b ?? 0) + pad]; } } },
@@ -260,7 +279,7 @@ export async function mount(ctx) {
         }, [xs, ...TEMPS.map(([k]) => toUnits(bs.map((b) => b[k] ?? null), 'temperature'))], ctx);
       }
       ctx.ready();
-    });
+    }, noCharts);
   }
 
   /* ---------- the sessions */
@@ -306,9 +325,9 @@ export async function mount(ctx) {
       note: `Each line is one plug-in at a Wall Connector, with what the wall gave and what went into the pack. The car is found from the cars' charges at that time (and, while a session goes on, from the car charging now); "auto" marks it. ${admin ? 'A session no car could be told for is "Unknown car", with why: pick the car it was. ' : ''}`,
       columns: [
         { key: 'start', label: 'Start', sort: true, value: (s) => s.start_ms, render: (s) => (s.car && s.charge && !s.in_progress
-          ? h('a', { class: 'link', href: state.buildUrl('charge', { car: s.car, charge: s.charge }), title: 'Open the charge' }, dateTime(s.start_ms, tz))
-          : h('span', null, dateTime(s.start_ms, tz))) },
-        { key: 'end', label: 'End', sort: true, value: (s) => s.end_ms ?? Infinity, render: (s) => (s.end_ms ? dateTime(s.end_ms, tz) : h('span', { class: 'tag tag--warm' }, 'Under way')) },
+          ? h('a', { class: 'link nowrap', href: state.buildUrl('charge', { car: s.car, charge: s.charge }), title: 'Open the charge' }, dateTime(s.start_ms, tz))
+          : h('span', { class: 'nowrap' }, dateTime(s.start_ms, tz))) },
+        { key: 'end', label: 'End', sort: true, value: (s) => s.end_ms ?? Infinity, render: (s) => (s.end_ms ? h('span', { class: 'nowrap' }, dateTime(s.end_ms, tz)) : h('span', { class: 'tag tag--warm' }, 'Under way')) },
         many ? { key: 'connector', label: 'Connector', sort: true, value: (s) => s.connector_name, render: (s) => s.connector_name } : null,
         { key: 'car', label: 'Car', sort: true, value: (s) => s.car_name || '~', render: carCell },
         { key: 'energy_kwh', label: 'From the wall', num: true, sort: true, value: (s) => s.energy_kwh, render: (s) => format(s.energy_kwh, 'energy') },
@@ -318,7 +337,7 @@ export async function mount(ctx) {
         { key: 'phases', label: 'Phases', num: true, sort: true, value: (s) => s.phases ?? 0, render: (s) => (s.phases == null ? '—' : formatNumber(s.phases)) },
         { key: 'handle_temp_max_c', label: 'Hottest handle', num: true, sort: true, value: (s) => s.handle_temp_max_c ?? -Infinity, render: (s) => (s.handle_temp_max_c == null ? '—' : format(s.handle_temp_max_c, 'temperature')) },
         { key: 'pcba_temp_max_c', label: 'Hottest electronics', num: true, sort: true, value: (s) => s.pcba_temp_max_c ?? -Infinity, render: (s) => (s.pcba_temp_max_c == null ? '—' : format(s.pcba_temp_max_c, 'temperature')) },
-        { key: 'cost', label: 'Cost', num: true, sort: true, value: (s) => s.cost ?? -1, render: (s) => money(s.cost, s.currency) || '—' },
+        { key: 'cost', label: 'Cost', num: true, sort: true, value: (s) => s.cost ?? -1, render: (s) => costOf(s) || '—' },
       ].filter(Boolean),
       sort: { key: 'start', dir: 'desc' },
       empty: () => emptyState({ icon: 'bolt', title: 'No session in this period', text: 'Pick a longer period, or another Wall Connector.' }),
@@ -332,7 +351,7 @@ export async function mount(ctx) {
   const liveParts = new Map();
   function partsOf(c) {
     const p = { state: h('span', { class: 'wcr-live' }), last: h('span', { class: 'faint' }), age: h('span', { class: 'faint' }), figs: h('div', { class: 'wcr-temps-figs' }), was: {} };
-    p.temps = c.temps ? h('div', { class: 'wcr-temps', role: 'group', 'aria-label': `Temperatures of ${c.name}` },
+    p.temps = c.temps && c.state !== 'no_api' ? h('div', { class: 'wcr-temps', role: 'group', 'aria-label': `Temperatures of ${c.name}` },
       h('p', { class: 'wcr-temps-head' }, h('b', null, 'Temperatures'), p.age), p.figs) : null;
     liveParts.set(c.id, p);
     return p;
@@ -364,10 +383,14 @@ export async function mount(ctx) {
     try {
       const got = await ctx.api.get(LIVE_PATH, connector ? { connector } : {});
       if (!ctx.alive()) return;
+      let api = false; // one that had no API answers now (another one at its address), or the other way round
       for (const x of got.connectors || []) {
         const c = rep.connectors.find((y) => y.id === x.id);
-        if (c) Object.assign(c, { state: x.state, last_contact_ms: x.last_contact_ms, temps: x.temps });
+        if (!c) continue;
+        if ((c.state === 'no_api') !== (x.state === 'no_api')) api = true;
+        Object.assign(c, { state: x.state, last_contact_ms: x.last_contact_ms, temps: x.temps });
       }
+      if (api) paintConnectors();
     } catch { /* (the ages below go on counting from the last answer) */ } finally { reading = false; }
     if (ctx.alive()) for (const c of rep.connectors) paintLive(c);
   }
@@ -395,7 +418,7 @@ export async function mount(ctx) {
           metric('Thermal foldbacks', l.thermal_foldbacks, 'count', { size: 'sm', cls: l.thermal_foldbacks > 0 ? 'wc-warn' : null }),
           metric('Alerts', l.alert_count, 'count', { size: 'sm' }),
           metric('Charging time', l.charging_time_s != null ? dur(l.charging_time_s * 1000) : null, null, { size: 'sm', why: '—' }))
-          : h('p', { class: 'note' }, 'No lifetime counters read yet.'));
+          : h('p', { class: 'note' }, c.state === 'no_api' ? 'A Gen 2 Wall Connector has no API, so its temperatures and counters cannot be read.' : 'No lifetime counters read yet.'));
     })),
     h('p', { class: 'note' }, `The connector's own counters, ${WC_SOURCE.replace('Data from', 'from')}. Read over plain HTTP on the local network; nothing here changes the Wall Connector.`)));
   }

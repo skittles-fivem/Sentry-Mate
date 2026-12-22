@@ -562,7 +562,7 @@ impl Purposes {
 
 /// The drive, or `no_such_drive`.
 fn drive_of(e: &Engine, car: CarId, id: u64) -> QResult<Drive> {
-    e.db().get::<Drive>(car, id)?.ok_or(QueryError::NotFound("no_such_drive"))
+    Ok(e.row_read(e.db().get::<Drive>(car, id)?.ok_or(QueryError::NotFound("no_such_drive"))?))
 }
 
 /// `PUT /cars/{car}/drives/{drive}/purpose`: the owner's purpose (`business`, `private` or `commute`), with a
@@ -630,6 +630,17 @@ pub fn rules(e: &Engine, car: CarId, paging: &Paging) -> QResult<Scoped<List<Rul
     let sig = format!("purpose-rules|{car}");
     let key = |x: &Rule| (x.id.trim_start_matches('r').parse::<f64>().unwrap_or(0.0), x.id.clone());
     Ok(scoped(&c, paginate(items, key, false, &sig, paging, false)?))
+}
+
+/// How many of the cars' purpose rules name the place: with it deleted they match no drive any more (a rule for a place
+/// that is not saved may match those drives instead).
+pub(crate) fn rules_naming(e: &Engine, cars: &[CarId], place: model::PlaceId) -> QResult<u64> {
+    let place = Some(super::place_ref(place));
+    let mut n = 0;
+    for &car in cars {
+        n += rules_of(e, car)?.items.iter().filter(|x| x.from_place == place || x.to_place == place).count() as u64;
+    }
+    Ok(n)
 }
 
 /// `GET /cars/{car}/purpose-rules/{rule}`.
@@ -726,9 +737,11 @@ pub struct LogRow {
     pub purpose_source: Option<String>,
     pub purpose_rule: Option<String>,
     pub in_progress: bool,
-    /// The odometer distance between the end of the row before and the start of this one; null on the first row.
+    /// The odometer distance between the end of the drive before and the start of this one (the first row's too, where
+    /// the car drove before the period); null for the car's first drive, or where an odometer reading is missing.
     pub continuity_gap_km: Option<f64>,
-    /// When the row before ended (null on the first row, or while it goes on): where a missing stretch starts.
+    /// When the drive before ended (null for the car's first drive, or while it goes on): where a missing stretch
+    /// starts.
     pub prev_end_ms: Option<u64>,
 }
 
@@ -750,7 +763,7 @@ pub struct Logbook {
 }
 
 /// Missing distance below this is rounding (the odometer and the logged start agree within 50 m).
-pub const GAP_KM: f64 = 0.05;
+pub const GAP_KM: f64 = super::odometer::GAP_KM;
 
 /// The continuity check of the whole period (every row, whatever the filter).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -805,11 +818,14 @@ fn book(e: &Engine, c: &Car, a: u64, b: u64) -> QResult<std::sync::Arc<Book>> {
     let b = if b >= crate::now_ms().saturating_sub(NOW_SLACK_MS) { u64::MAX } else { b };
     let x = super::drives::ctx(e, c)?;
     let shown = super::system::Shown::new(e, c.id, None)?;
+    // (what the chosen import fills in the rows: the switch and the choice are not in the car's version)
+    let fills = super::gapfill::Gaps::new(e, c.id, None)?;
     let changes = CHANGES.load(std::sync::atomic::Ordering::Relaxed);
     // (the rows name their ends by the town list too: another list is another book)
     let towns = super::towns::list_key(e);
     let max = MAX_ROWS.load(std::sync::atomic::Ordering::Relaxed);
-    let extra = crate::memo::key(&(a, b, x.live, x.stopped, shown.key(), changes, &c.time_zone, towns, max));
+    let keys = (shown.key(), fills.key(), changes, towns);
+    let extra = crate::memo::key(&(a, b, x.live, x.stopped, keys, &c.time_zone, max));
     e.memo(c.id, "logbook", crate::memo::On::All, extra, || make_book(e, c, (a, b), max, &x, &shown))
 }
 
@@ -827,8 +843,15 @@ fn make_book(
     let mut rows = Vec::new();
     // the rows as the drives list shows them: with what the chosen import fills ([`super::gapfill`])
     let gaps = super::gapfill::Gaps::new(e, c.id, None)?;
-    // the odometer the last row with one ended at, and the km of the rows since that have none
-    let (mut seq, mut prev_end, mut prev_end_ms, mut truncated) = (0u64, None::<(f64, f64)>, None, false);
+    // what the odometer moved between the drives, as Statistics and the totals count it
+    let odo = super::odometer::of(e, c.id, None)?;
+    // (the first row follows the drive before the period, if there is one)
+    let mut prev_end_ms = None;
+    super::drives::each::<Drive>(e, c.id, 0, a, None, shown, true, |d| {
+        prev_end_ms = (x.live != Some(d.id)).then_some(d.end_ms);
+        Ok(false)
+    })?;
+    let (mut seq, mut truncated) = (0u64, false);
     super::drives::each::<Drive>(e, c.id, a, b, None, shown, false, |d| {
         let (v, filled) = super::drives::view_filled(c, &d, x, &gaps)?;
         let p = purposes.of(e, &filled, &v)?.unwrap_or(serde_json::Value::Null);
@@ -841,16 +864,7 @@ fn make_book(
             return Ok(true);
         }
         seq += 1;
-        // (the km driven in rows without an odometer since are not missing)
-        let gap = prev_end.zip(v.start_odometer_km).map(|((end, between), s)| (s - end - between).max(0.0));
-        prev_end = match (v.end_odometer_km, prev_end) {
-            (Some(end), _) => Some((end, 0.0)),
-            // a row with no odometer and no distance: nothing says what lies between
-            (None, Some((end, between))) => v.distance_km.map(|km| (end, between + km)),
-            (None, None) => None,
-        };
-        let before = prev_end_ms;
-        prev_end_ms = v.end_ms;
+        let before = std::mem::replace(&mut prev_end_ms, v.end_ms);
         rows.push(LogRow {
             seq,
             drive: v.id.clone(),
@@ -872,8 +886,8 @@ fn make_book(
             purpose_source: text_of(&p, "source"),
             purpose_rule: text_of(&p, "rule"),
             in_progress: v.flags.in_progress,
-            continuity_gap_km: r(gap, 3),
-            prev_end_ms: if seq == 1 { None } else { before },
+            continuity_gap_km: r(odo.gap_before(d.start_ms, d.id), 3),
+            prev_end_ms: before,
         });
         Ok(true)
     })?;
@@ -1105,52 +1119,95 @@ pub fn logbook_rows(e: &Engine, car: CarId, period: &Period, query: &LogQuery) -
     Ok((shown_rows(&bk.rows, query).into_iter().cloned().collect(), bk.truncated))
 }
 
+/// A moment in a zone, in words.
+fn local(ms: u64, tz: chrono_tz::Tz, f: &str) -> String {
+    let t = chrono::Utc.timestamp_millis_opt(i64::try_from(ms).unwrap_or(0)).single().unwrap_or_default();
+    t.with_timezone(&tz).format(f).to_string()
+}
+
+/// A text in lines of at most `width` characters, cut between words (inside one only when it is longer than a line).
+fn wrapped(text: &str, width: usize) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut len = 0;
+    for word in text.split_whitespace() {
+        for (i, part) in word.chars().collect::<Vec<char>>().chunks(width.max(1)).enumerate() {
+            let space = usize::from(len > 0 && i == 0);
+            if i > 0 || len + space + part.len() > width {
+                if len > 0 {
+                    out.push(String::new());
+                }
+                len = 0;
+            } else if space > 0
+                && let Some(line) = out.last_mut()
+            {
+                line.push(' ');
+                len += 1;
+            }
+            if let Some(line) = out.last_mut() {
+                line.extend(part);
+            }
+            len += part.len();
+        }
+    }
+    out.retain(|l| !l.is_empty());
+    out
+}
+
+/// The columns of [`logbook_pdf`]: what a landscape page is wide enough for.
+fn pdf_head() -> String {
+    format!(
+        "{:>5} {:16} {:11} {:>12} {:>12} {:>8}  {:40} {:40} Purpose",
+        "#", "Start", "End", "Odo start km", "Odo end km", "km", "From", "To"
+    )
+}
+
+/// A row of [`logbook_pdf`]: its columns (the end with its date when that is not the start's), then the relation and
+/// the note whole, on lines of their own.
+fn pdf_row(x: &LogRow, tz: chrono_tz::Tz) -> Vec<String> {
+    let km = |v: Option<f64>, w: usize| v.map_or_else(|| format!("{:>w$}", "-"), |x| format!("{x:>w$.1}"));
+    let cut = |s: &str, n: usize| -> String {
+        let t: String = s.chars().take(n).collect();
+        format!("{t:<n$}")
+    };
+    let from = x.start_place.as_deref().or(x.start_address.as_deref()).unwrap_or("-");
+    let to = x.end_place.as_deref().or(x.end_address.as_deref()).unwrap_or("-");
+    let day = |ms: u64| local(ms, tz, "%Y-%m-%d");
+    let end = match x.end_ms {
+        Some(t) if day(t) == day(x.start_ms) => local(t, tz, "%H:%M"),
+        Some(t) => local(t, tz, "%m-%d %H:%M"),
+        None => "--:--".to_string(),
+    };
+    let mut lines = vec![format!(
+        "{:>5} {:16} {end:11} {} {} {}  {} {} {}",
+        x.seq,
+        local(x.start_ms, tz, "%Y-%m-%d %H:%M"),
+        km(x.start_odometer_km, 12),
+        km(x.end_odometer_km, 12),
+        km(x.distance_km, 8),
+        cut(from, 40),
+        cut(to, 40),
+        x.purpose.as_deref().unwrap_or("-"),
+    )];
+    for (word, text) in [("Relation", &x.relation), ("Note", &x.note)] {
+        for (i, line) in wrapped(text.as_deref().unwrap_or(""), 140).into_iter().enumerate() {
+            lines.push(if i == 0 { format!("      {word}: {line}") } else { format!("        {line}") });
+        }
+    }
+    lines
+}
+
 /// The logbook as a PDF (a plain table, landscape, times in the car's zone, the continuity warnings and the totals per
 /// purpose), and its file name (`logbook-<car>-<from>-<to>.pdf`).
 pub fn logbook_pdf(e: &Engine, car: CarId, period: &Period) -> QResult<(Vec<u8>, String)> {
     let c = car_of(e, car)?;
     let book = logbook(e, car, period)?;
     let tz = e.day_zone(&c);
-    let local = |ms: u64, f: &str| {
-        chrono::Utc
-            .timestamp_millis_opt(i64::try_from(ms).unwrap_or(0))
-            .single()
-            .unwrap_or_default()
-            .with_timezone(&tz)
-            .format(f)
-            .to_string()
-    };
-    let km = |v: Option<f64>, w: usize| v.map_or_else(|| format!("{:>w$}", "-"), |x| format!("{x:>w$.1}"));
-    let cut = |s: &str, n: usize| -> String {
-        let t: String = s.chars().take(n).collect();
-        format!("{t:<n$}")
-    };
-    let mut lines = vec![
-        format!(
-            "{:>5} {:16} {:5} {:>12} {:>12} {:>8}  {:30} {:30} {:9} Note",
-            "#", "Start", "End", "Odo start km", "Odo end km", "km", "From", "To", "Purpose"
-        ),
-        String::new(),
-    ];
+    let mut lines = vec![pdf_head(), String::new()];
     for x in &book.body.rows {
         if let Some(g) = x.continuity_gap_km.filter(|g| *g > GAP_KM) {
             lines.push(format!("      ! {g:.1} km not logged before this drive"));
         }
-        let from = x.start_place.as_deref().or(x.start_address.as_deref()).unwrap_or("-");
-        let to = x.end_place.as_deref().or(x.end_address.as_deref()).unwrap_or("-");
-        lines.push(format!(
-            "{:>5} {:16} {:5} {} {} {}  {} {} {:9} {}",
-            x.seq,
-            local(x.start_ms, "%Y-%m-%d %H:%M"),
-            x.end_ms.map_or_else(|| "--:--".to_string(), |t| local(t, "%H:%M")),
-            km(x.start_odometer_km, 12),
-            km(x.end_odometer_km, 12),
-            km(x.distance_km, 8),
-            cut(from, 30),
-            cut(to, 30),
-            x.purpose.as_deref().unwrap_or("-"),
-            cut(x.note.as_deref().unwrap_or(""), 40).trim_end(),
-        ));
+        lines.extend(pdf_row(x, tz));
     }
     lines.push(String::new());
     for (k, t) in &book.body.totals_by_purpose {
@@ -1166,11 +1223,11 @@ pub fn logbook_pdf(e: &Engine, car: CarId, period: &Period) -> QResult<(Vec<u8>,
     let title = format!(
         "Logbook: {} ({} to {}), times in {}",
         c.name,
-        local(start, "%Y-%m-%d"),
-        local(until, "%Y-%m-%d"),
+        local(start, tz, "%Y-%m-%d"),
+        local(until, tz, "%Y-%m-%d"),
         e.day_zone_name(&c)
     );
-    let name = format!("logbook-c{car}-{}-{}.pdf", local(start, "%Y%m%d"), local(until, "%Y%m%d"));
+    let name = format!("logbook-c{car}-{}-{}.pdf", local(start, tz, "%Y%m%d"), local(until, tz, "%Y%m%d"));
     Ok((text_pdf(&title, &lines), name))
 }
 
@@ -1471,6 +1528,29 @@ mod tests {
         assert_eq!(c.last_end_odometer_km, Some(1051.0));
         assert_eq!(c.worst.iter().map(|x| x.seq).collect::<Vec<_>>(), vec![5, 3]);
         assert_eq!(continuity_of(&[]), Continuity::default());
+    }
+
+    #[test]
+    fn a_pdf_row_has_the_relation_and_the_whole_note_and_the_date_of_an_end_after_midnight() {
+        let tz = crate::tz::zone("UTC");
+        // 2026-01-01T23:50:00Z, ten minutes: it ends at midnight
+        let mut x = row(3, 1_767_311_400_000, 5.0, None, Some("business"), "Elm");
+        x.relation = Some("Made-up client".into());
+        let words: Vec<String> = (0..60).map(|i| format!("word{i}")).collect();
+        x.note = Some(words.join(" "));
+        let lines = pdf_row(&x, tz);
+        assert!(lines[0].contains("2026-01-01 23:50") && lines[0].contains(" 01-02 00:00 "), "{lines:#?}");
+        assert_eq!(lines[1], "      Relation: Made-up client");
+        assert!(lines[2].starts_with("      Note: word0 word1 "), "{lines:#?}");
+        assert!(words.iter().all(|w| lines[2..].iter().any(|l| l.split_whitespace().any(|x| x == w))), "{lines:#?}");
+        // (163 characters of 4.8 pt fit between the margins)
+        assert!(lines.iter().chain([&pdf_head()]).all(|l| l.chars().count() <= 163), "{lines:#?}");
+        // the same day: the time alone, and no lines for what is not there
+        let y = row(4, 1_767_268_800_000, 5.0, None, None, "Oak");
+        assert_eq!((pdf_row(&y, tz).len(), pdf_row(&y, tz)[0].contains(" 12:10 ")), (1, true));
+        assert_eq!(wrapped(&"x".repeat(25), 10), ["x".repeat(10), "x".repeat(10), "x".repeat(5)]);
+        assert_eq!(wrapped("aa bb cc", 5), ["aa bb", "cc"]);
+        assert!(wrapped("  ", 5).is_empty());
     }
 
     #[test]

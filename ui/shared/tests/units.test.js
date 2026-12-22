@@ -95,6 +95,23 @@ test('null and other non-numbers are an em dash, with the reason when one is kno
   assert.equal(U.parts(null, 'energy').why, null);
 });
 
+test('a reading no car can have is not known', () => {
+  assert.equal(U.format(-5, 'odometer'), '—');
+  assert.equal(U.possible(-91, 0), null);
+  assert.equal(U.possible({ value: -91, at_ms: 5 }, 0), null);
+  assert.equal(U.possible(104, 0, 100), null);
+  // what can be stays as it is, a true 0 too
+  const pair = { value: 0, at_ms: 5 };
+  assert.equal(U.possible(pair, 0), pair);
+  assert.equal(U.possible(100, 0, 100), 100);
+  assert.equal(U.possible(null, 0), null);
+  assert.equal(U.possible(undefined, 0), null);
+  const none = { value: null, at_ms: null };
+  assert.equal(U.possible(none, 0), none);
+  // a change may be negative
+  assert.equal(U.parts(-5, 'range').missing, false);
+});
+
 test('signs, digits, compact numbers and no minus zero', () => {
   assert.equal(f(-0.01, 'distance'), '0.0 km');
   assert.equal(f(5, 'percent', { sign: true }), '+5%');

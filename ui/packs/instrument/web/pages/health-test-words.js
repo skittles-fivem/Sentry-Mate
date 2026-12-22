@@ -9,7 +9,7 @@ export function bannerWords(flag, tz) {
   const v = val(flag);
   if (!v) return null;
   const silent = v.can_silent_since_ms;
-  const lead = v.phase === 'charge' ? 'Battery health test: charging to 100 %.' : 'Battery health test: discharging.';
+  const lead = v.phase === 'charge' ? 'Battery health test: charging to 100%.' : 'Battery health test: discharging.';
   if (silent != null) {
     return { lead, text: `The CAN Bridge has had no power since ${formatTime(silent, tz)} (likely the car cut accessory power at low charge), so only the Tesla API reports now${v.phase === 'discharge' ? '; the car is still using its heaters on purpose' : ''}.` };
   }

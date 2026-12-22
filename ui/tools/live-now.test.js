@@ -116,7 +116,7 @@ test('the car page: a hidden stream links an admin to its switch, and its Now is
 });
 
 test('the status beside the name says whether the values are live in every case, stream or not', async () => {
-  const { liveStatus, livePill, behindWords, logLagS, NEAR_LIVE_MS, NEAR_HOLD_MS } = await import(MODULE);
+  const { liveStatus, livePill, behindWords, lagSentence, logLagS, NEAR_LIVE_MS, NEAR_HOLD_MS } = await import(MODULE);
   const live = (age, state = 'live') => ({ state, last_frame_ms: T - age, arrived_ms: T - age, age_s: Math.floor(age / 1000), every_ms: 250, every_s: 1 });
   // a parked, plugged-in car with SMO logs 11 s behind and the Tesla API and TeslaFi just now (the owner's case): SMO's
   // newest value recorded 12 s ago, its log in 1 s ago (the server's clock)
@@ -203,6 +203,11 @@ test('the status beside the name says whether the values are live in every case,
   }
   // the logs' delay in words
   assert.deepEqual([behindWords(11.4), behindWords(119), behindWords(150), behindWords(null), behindWords(-1)], ['11 s', '119 s', '3 min', null, null]);
+  // from two hours on in hours and days, and a log that came that late is not how long logs take
+  assert.deepEqual([behindWords(12000), behindWords(3 * 86400 + 7200)].map((s) => s.replace(/\u00a0/g, ' ')), ['3 h 20 min', '3 d 2 h']);
+  assert.match(lagSentence(150), /^Logs arrive about 3 min after/);
+  assert.match(lagSentence(null), /^Logs arrive about 75 s after/);
+  assert.match(lagSentence(3 * 86400), /^The newest log came 3\sd after the car recorded it$/);
   // an older page's call without a Now
   assert.equal(liveStatus(null, T).state, 'none');
 });

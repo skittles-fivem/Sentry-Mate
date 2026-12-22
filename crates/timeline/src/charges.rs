@@ -55,10 +55,23 @@ fn carried_ms(carried: &[(u64, u64)], from: u64, to: u64) -> u64 {
 /// A charge from its samples (`s[0]` the first charging second, the last the last one), or `None` when it is too short
 /// and added too little to be one ([`Params::min_charge_ms`]); `before` are the samples
 /// before it since the last drive, for where the car is when the charge itself has no GPS fix. `holds`: how long each
-/// of `s` counts across a gap in the energy sums (ms; empty: [`Params::max_hold_ms`] for all).
-pub(crate) fn make(car: CarId, s: &[&Sample], before: &[&Sample], params: &Params, holds: &[u64]) -> Option<Charge> {
+/// of `s` counts across a gap in the energy sums (ms; empty: [`Params::max_hold_ms`] for all). `next`: the sample after
+/// the last one where an API read either, its readings far apart: the charge runs up to it when it sees the car not
+/// charging within the hold time of the last reading, as a drive does to the reading that sees the car parked.
+pub(crate) fn make(
+    car: CarId,
+    s: &[&Sample],
+    before: &[&Sample],
+    next: Option<&Sample>,
+    params: &Params,
+    holds: &[u64],
+) -> Option<Charge> {
     let (first, last) = (s.first()?, s.last()?);
-    let (start_ms, end_ms) = (first.t_ms, last.t_ms + 1000);
+    let next = next.filter(|n| n.charging == Some(false) && n.t_ms > last.t_ms);
+    let next = next.filter(|n| n.t_ms - last.t_ms <= params.max_hold_ms);
+    // (`read_to`: the end of its last second read)
+    let (start_ms, read_to) = (first.t_ms, last.t_ms + 1000);
+    let end_ms = next.map_or(read_to, |n| n.t_ms.max(read_to));
     let charging: Vec<&Sample> = s.iter().copied().filter(|x| x.charging == Some(true)).collect();
 
     // which charger: most of the charging seconds say (a tie goes to DC)
@@ -86,7 +99,7 @@ pub(crate) fn make(car: CarId, s: &[&Sample], before: &[&Sample], params: &Param
     let counted = just_before.filter(has).or_else(|| s.iter().find(has)).zip(s.iter().rev().find(has));
     let by_counter = counted
         .filter(|(a, b)| {
-            a.t_ms.saturating_sub(start_ms) <= COUNTER_EDGE_MS && end_ms.saturating_sub(b.t_ms) <= COUNTER_EDGE_MS
+            a.t_ms.saturating_sub(start_ms) <= COUNTER_EDGE_MS && read_to.saturating_sub(b.t_ms) <= COUNTER_EDGE_MS
         })
         .and_then(|(a, b)| Some((counters_in(a, b)?, a.t_ms, b.t_ms)));
     let (energy_added_kwh, added_spans) = match (by_counter, &pack) {
@@ -132,7 +145,7 @@ pub(crate) fn make(car: CarId, s: &[&Sample], before: &[&Sample], params: &Param
         _ => None,
     };
     // a few seconds of charging that added next to nothing are no charge
-    if end_ms - start_ms < params.min_charge_ms && energy_added_kwh.is_none_or(|k| k < params.min_charge_kwh) {
+    if read_to - start_ms < params.min_charge_ms && energy_added_kwh.is_none_or(|k| k < params.min_charge_kwh) {
         return None;
     }
     let position = s.iter().find_map(|x| position(x)).or_else(|| before.iter().rev().find_map(|x| position(x)));
@@ -181,18 +194,28 @@ const PHASES_FROM_KW: f64 = 0.5;
 /// it is), else the phase count the input gives, else one.
 fn grid_kw(x: &Sample) -> Option<f64> {
     let one = x.charger_voltage_v.zip(x.charger_current_a).map(|(v, a)| v * a / 1000.0)?;
-    let by_line = x.extra.charger_line_kw.filter(|_| one >= PHASES_FROM_KW).map(|kw| (kw / one).round());
+    let by_line = phases_by_line(one, x.extra.charger_line_kw);
     let phases = by_line.or(x.extra.charger_phases).filter(|n| (1.0..=3.0).contains(n)).unwrap_or(1.0);
     Some(one * phases.round())
+}
+
+/// How many times one phase's power (`one_kw`, its volts times amps) the line's own power is, a whole number: the
+/// phases in use, where the power is enough to tell ([`PHASES_FROM_KW`]) and the car sends the line's.
+pub(crate) fn phases_by_line(one_kw: f64, line_kw: Option<f64>) -> Option<f64> {
+    line_kw.filter(|_| one_kw >= PHASES_FROM_KW).map(|kw| (kw / one_kw).round())
 }
 
 /// The part of a piece of the pack's power outside the lifetime counter's readings `[a, b]` (the second of `b`
 /// counted by it), if any.
 fn edge(p: &Piece, a: u64, b: u64) -> Option<Piece> {
+    let counted_to = b.saturating_add(1000);
     if p.from < a {
         Some(Piece { to: p.to.min(a), ..*p })
     } else if p.from > b {
         Some(*p)
+    } else if p.to > counted_to {
+        // (the reading held on past the counter's last second: an API's, up to the next)
+        Some(Piece { from: counted_to, ..*p })
     } else {
         None
     }

@@ -25,12 +25,20 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/compare", get(compare))
 }
 
-/// The cars a request covers: those `cars=` names (checked by the guard), else every car the account sees.
+/// The cars a request covers: those `cars=` names (checked by the guard), else every car the account sees, or with
+/// `cars=current` those of them not marked sold (all of them when every one is: never a report of no car).
 pub(crate) fn cars_of(e: &Engine, access: &accounts::CarAccess, named: &CarsParam) -> q::QResult<Vec<CarId>> {
-    match &named.0 {
-        Some(list) => Ok(list.clone()),
-        None => Ok(q::all_cars(e)?.into_iter().filter(|c| access.allows(*c)).collect()),
+    if let CarsParam::Named(list) = named {
+        return Ok(list.clone());
     }
+    let seen: Vec<CarId> = q::all_cars(e)?.into_iter().filter(|c| access.allows(*c)).collect();
+    if *named == CarsParam::Current {
+        let kept: Vec<CarId> = seen.iter().copied().filter(|c| !q::fleet::is_sold(e, *c)).collect();
+        if !kept.is_empty() {
+            return Ok(kept);
+        }
+    }
+    Ok(seen)
 }
 
 fn kind(p: &Params) -> ApiResult<&'static str> {

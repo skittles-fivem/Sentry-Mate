@@ -208,6 +208,8 @@ export const PAGES = Object.freeze([
 const BY_ID = new Map(PAGES.map((p) => [p.id, p]));
 /** The registry entry of a page id (or undefined). */
 export const pageInfo = (id) => BY_ID.get(id);
+/** Whether the page shows the period picker: Data health does for one car, not for the whole server (/system), where nothing follows it. */
+export const showsPeriod = (info, car) => !!info?.period && (info.id !== 'health' || !!car);
 /** The pages that are tabs of a menu group's pages. */
 export const tabsIn = (group, { admin = true } = {}) => PAGES.filter((p) => p.tab && pageInfo(p.parent)?.group === group && (admin || !p.admin));
 /** The pages of a menu group, in order; with admin false, without the admins' own. */

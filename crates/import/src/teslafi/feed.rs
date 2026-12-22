@@ -7,7 +7,7 @@
 //! `Date` is TeslaFi's wall time in the account's time zone, turned into UTC as the import does.
 
 use super::poll::{self, Col, Row, Utc};
-use super::{CarState, Detect, Options, Units};
+use super::{CarState, Detect, Distance, Options, Units};
 use crate::vin_info;
 use std::collections::BTreeMap;
 
@@ -170,6 +170,19 @@ pub fn read_at(
     prev_ms: Option<u64>,
     read_ms: Option<u64>,
 ) -> Result<FeedPoll, FeedError> {
+    read_known(fields, tz, prev_ms, read_ms, None)
+}
+
+/// [`read_at`] of an account whose distances are known to be in `known` (its polls before showed it): one that shows
+/// nothing of its own is read in them, not in miles, which would put a km account's range and odometer off by more
+/// than half for a moment.
+pub fn read_known(
+    fields: &BTreeMap<String, String>,
+    tz: chrono_tz::Tz,
+    prev_ms: Option<u64>,
+    read_ms: Option<u64>,
+    known: Option<Distance>,
+) -> Result<FeedPoll, FeedError> {
     let row = Row::Map(fields);
     let local = row.text(Col::Date).as_deref().and_then(poll::parse_local).ok_or(FeedError::NoTime)?;
     let t_ms = match poll::to_utc_read(tz, local, prev_ms, read_ms) {
@@ -179,7 +192,10 @@ pub fn read_at(
     };
     let mut d = Detect::default();
     d.see(&row);
-    let units = d.units(&Options::default());
+    let mut units = d.units(&Options::default());
+    if let Some(distance) = known.filter(|_| units.distance_from == "default") {
+        (units.distance, units.distance_from) = (distance, "known".into());
+    }
     let mut bad = BTreeMap::new();
     let mut p = poll::read(&row, units.distance, units.temperature, &mut bad);
     p.t_ms = t_ms;
@@ -231,6 +247,16 @@ mod tests {
     }
 
     #[test]
+    fn a_percent_outside_0_to_100_is_no_reading() {
+        for (word, soc) in [("255", None), ("-1", None), ("0", Some(0.0)), ("100", Some(100.0))] {
+            let m = map(&[("Date", "2027-01-15 08:00:00"), ("battery_level", word), ("odometer", "100")]);
+            let p = read(&m, chrono_tz::Tz::UTC, None).unwrap();
+            assert_eq!(p.sample.soc, soc, "{word}");
+            assert_eq!(p.bad.is_empty(), soc.is_some(), "{word}: {:?}", p.bad);
+        }
+    }
+
+    #[test]
     fn a_drive_answer_in_teslas_units_and_the_accounts_zone() {
         let m = map(&[
             ("data_id", "123456"),
@@ -276,6 +302,31 @@ mod tests {
         assert!(p.has_values());
         let u = p.units.unwrap();
         assert_eq!((u.distance, u.temperature), (super::super::Distance::Mi, super::super::Temperature::C));
+    }
+
+    #[test]
+    fn a_poll_that_shows_no_units_is_read_in_those_of_the_polls_before() {
+        let utc = chrono_tz::Tz::UTC;
+        let whole = map(&[
+            ("Date", "2026-07-04 03:00:00"),
+            ("odometer", "16093.4"),
+            ("odometerF", "10000.0"),
+            ("battery_range", "300.0"),
+        ]);
+        let p = read(&whole, utc, None).unwrap();
+        let u = p.units.unwrap();
+        assert_eq!((u.distance, u.distance_from.as_str()), (Distance::Km, "detected"));
+        assert_eq!(p.sample.range_km, Some(300.0));
+        // the next one without an odometer: its range is no 300 miles
+        let bare = map(&[("Date", "2026-07-04 03:01:00"), ("battery_range", "299.0")]);
+        let p = read_known(&bare, utc, None, None, Some(Distance::Km)).unwrap();
+        assert_eq!(p.sample.range_km, Some(299.0));
+        assert_eq!(p.units.unwrap().distance_from, "known");
+        // what a poll shows itself goes before what is known
+        let p = read_known(&whole, utc, None, None, Some(Distance::Mi)).unwrap();
+        assert_eq!(p.sample.range_km, Some(300.0));
+        // nothing known: miles, as Tesla gives them
+        assert_eq!(read(&bare, utc, None).unwrap().units.unwrap().distance, Distance::Mi);
     }
 
     #[test]

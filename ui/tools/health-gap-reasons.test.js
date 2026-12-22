@@ -172,12 +172,14 @@ for (const pack of BUILTIN_PACKS) {
       await page.route('**/api/v1/events**', (r) => r.abort());
       let days = [];
       let gone = 0;
+      let looked = true;
       await page.route((u) => u.pathname === '/api/v1/cars/c1/health', async (route) => {
         // (a read cut off by the next page: nothing to answer)
         const res = await route.fetch().catch(() => null);
         const hl = await res?.json().catch(() => null);
         if (!hl) { await route.abort().catch(() => {}); return; }
         hl.missing_logs.unreadable_days = days;
+        if (!looked) hl.missing_logs.scanned_ms = null;
         if (gone) Object.assign(hl.missing_logs, { gone, gone_oldest_ms: Date.UTC(2026, 9, 1, 12) });
         if (days.length) { hl.reasons = [...hl.reasons, 'logs_unreadable']; hl.healthy = false; }
         await route.fulfill({ response: res, json: hl }).catch(() => {});
@@ -197,6 +199,13 @@ for (const pack of BUILTIN_PACKS) {
       assert.match(s.missing, /Every log the server recorded is here/);
       assert.doesNotMatch(s.missing, /could not be read/);
       assert.ok(!s.fixes.includes(TITLE), s.fixes.join(', '));
+
+      // before the server's first look nothing is known of them
+      looked = false;
+      s = await shown('c1');
+      assert.match(s.missing, /Not known yet/);
+      assert.doesNotMatch(s.missing, /Every log the server recorded is here/);
+      looked = true;
 
       days = ['2026-10-03'];
       s = await shown('c1');

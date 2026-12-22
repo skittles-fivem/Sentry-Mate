@@ -8,7 +8,7 @@ from .helpers import ServerCase
 
 ITEM = {"id", "name", "model", "year", "vin_prefix", "trim", "profile", "time_zone", "time_zone_source",
         "last_activity_ms", "now", "attention", "sources", "source_label", "sold", "sold_date"}
-NOW_KEYS = {"state", "since_ms", "at_ms", "received_ms", "stale", "soc_pct", "usable_soc_pct", "range_km",
+NOW_KEYS = {"state", "since_ms", "at_ms", "received_ms", "smo_received_ms", "stale", "soc_pct", "usable_soc_pct", "range_km",
             "ideal_range_km", "place", "plugged", "charge_power_kw"}
 
 
@@ -237,7 +237,7 @@ class DefaultPrice(ServerCase):
         self.assertEqual(up["version"], s["version"] + 1)
         v = up["version"]
         for body, status, code, field in (
-                ({"value": 11, "currency": "USD"}, 422, "invalid", "default_price_per_kwh.value"),
+                ({"value": 100001, "currency": "USD"}, 422, "invalid", "default_price_per_kwh.value"),
                 ({"value": -0.1, "currency": "USD"}, 422, "invalid", "default_price_per_kwh.value"),
                 ({"value": "0.2", "currency": "USD"}, 400, "bad_input", "default_price_per_kwh.value"),
                 ({"value": 0.2, "currency": "US"}, 422, "invalid", "default_price_per_kwh.currency"),

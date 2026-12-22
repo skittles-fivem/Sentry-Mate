@@ -4,19 +4,20 @@
 // Where maps and addresses come from is in Settings: Maps and addresses; the release check in Settings: Server
 // and access; the time zone for new cars in Settings: Cars. Old links to those sections lead there (MOVED).
 
-import { h, replace } from '../shared/dom.js';
+import { h, replace, builtWith, settled } from '../shared/dom.js';
 import { getUnits, format, rangeHint } from '../shared/units.js';
 import { isSupportedLocale, onLocaleChange } from '../shared/i18n.js';
 import { formatDate } from '../shared/time.js';
 import { buildUrl, movedUrl, navigate } from '../shared/state.js';
 import { soldParts, soldOptions } from '../core/carswitch.js';
-import { packChoices, packLabel } from '../shared/packs.js';
+import { packChoices } from '../shared/packs.js';
 import { icon } from '../core/icons.js';
 import { pageHead, pageTabs, panel } from '../core/page.js';
 import { getPrefs, savePrefs, isAdmin, onPrefs } from '../core/prefs.js';
 import { getInterface, onInterface } from '../core/display.js';
 import { sizePicker, followSwitch, sizeNote, devicePicker, deviceNote, themeButtons } from '../core/account.js';
 import { flash } from '../core/flash.js';
+import { saveQueue } from '../core/saves.js';
 import { firstReads, displayReads } from '../core/first-reads.js';
 import { MAP_COLORS_CHOICES, MAP_COLORS_TEXT, mapStyles, pickStyle } from '../shared/maptiles.js';
 
@@ -115,25 +116,36 @@ export async function mount(ctx) {
   const sizeErr = h('p', { class: 'form-error', hidden: true });
   pctIn.addEventListener('change', async () => {
     const v = Math.round(Number(pctIn.value));
-    if (!(v >= 75 && v <= 200)) { sizeErr.hidden = false; replace(sizeErr, icon('warn'), 'A size from 75 to 200 %.'); return; }
+    if (!(v >= 75 && v <= 200)) { sizeErr.hidden = false; replace(sizeErr, icon('warn'), 'A size from 75 to 200%.'); return; }
     sizeErr.hidden = true;
     await savePref({ interface_size: v }, 'Interface size');
   });
+  // the size saved, unless another one is being typed, or was refused
+  const showPct = (saved) => {
+    const typed = pctIn.value !== builtWith(pctIn, 'value') && Number(pctIn.value) !== saved;
+    if (!typed || (document.activeElement !== pctIn && sizeErr.hidden)) settled(pctIn, String(saved));
+  };
   const noteEl = h('p', { class: 'setting-note' }, sizeNote());
-  ctx.onCleanup(onInterface((i) => { dev.sync(i); devNoteEl.textContent = deviceNote(); size.sync(i); follow.sync(i); pctIn.value = String(i.size); noteEl.textContent = sizeNote(); }));
+  ctx.onCleanup(onInterface((i) => { dev.sync(i); devNoteEl.textContent = deviceNote(); size.sync(i); follow.sync(i); showPct(i.size); noteEl.textContent = sizeNote(); }));
   const theme = themeButtons();
   const segMapColors = choice('Map colours', MAP_COLORS_CHOICES, p.map_colors || 'dimmed', (v) => savePref({ map_colors: v }, 'Map colours'));
   // the person's map style: Map, Satellite, ... among the maps an admin lets people switch to
   const styles = mapStyles(maps);
   const segMapStyle = styles.length > 1 ? choice('Map style', styles.map((x) => [x.id, x.short || x.name]), pickStyle(maps, p)?.id, (v) => savePref({ map_style: v }, 'Map style')) : null;
   const mapStyleNote = h('p', { class: 'setting-note' }, styles.length > 1 ? 'The switch on a map page changes it too.'
-    : maps?.tiles?.mode === 'online' ? 'This server offers one map, so there is nothing to pick.' : 'Maps come from this server’s offline map, so there is one map to show.');
+    : !maps ? 'The map settings could not be read.'
+      : maps.tiles?.mode === 'online' ? 'This server offers one map, so there is nothing to pick.'
+        // (offline without a map file: no map to speak of)
+        : maps.tiles?.offline_present === false
+          ? ['This server has no map yet: routes and places are drawn on a plain background. ', h('a', { class: 'link', href: '/settings/maps' }, 'Settings: Maps and addresses')]
+          : 'Maps come from this server’s offline map, so there is one map to show.');
   ctx.onCleanup(onPrefs((pp) => {
     theme.sync(pp);
     segMapColors.set(pp?.map_colors || 'dimmed');
     segMapStyle?.set(pickStyle(maps, pp)?.id);
-    lang.value = pp?.language === 'en' ? 'en-US' : (pp?.language || 'auto');
-    packSel.value = pp?.ui_pack || 'instrument';
+    settled(lang, pp?.language === 'en' ? 'en-US' : (pp?.language || 'auto'));
+    settled(packSel, pp?.ui_pack || 'instrument');
+    paintPackNote();
     paintMainCar(pp?.main_car ?? null);
     paintSwitch();
     paintLangExample();
@@ -150,10 +162,10 @@ export async function mount(ctx) {
   const paintZone = (pp) => {
     const cur = pp?.time_zone || '';
     const list = [...new Set([...(cur ? [cur] : []), ...(browserZone ? [browserZone] : []), 'UTC', ...allZones])];
-    replace(zoneSel, h('option', { value: '', selected: !cur }, 'Automatic: each car\'s own time zone'),
+    replace(zoneSel, h('option', { value: '', selected: !cur }, 'Automatic: each car\'s own zone'),
       list.map((z) => h('option', { value: z, selected: z === cur }, z === browserZone ? `${z.replace(/_/g, ' ')} (this browser)` : z.replace(/_/g, ' '))));
     replace(zoneExample, icon('info', 'ico--sm'), ' ', cur
-      ? ['Every time and date is shown in ', h('b', null, cur.replace(/_/g, ' ')), ': the clock at the top, drives, charges, build dates, and the days, weeks and hours of day the statistics, charging, battery and trip pages count by. Prices stay the charging place\'s own days.']
+      ? ['Every time and date is shown in ', h('b', null, cur.replace(/_/g, ' ')), ': drives, charges, build dates, and the days, weeks and hours of day the statistics, charging, battery and trip pages count by. Prices stay the charging place\'s own days.']
       : 'Times are shown in the zone of the car they belong to, and pages without a car in the main car\'s.');
   };
   paintZone(p);
@@ -161,8 +173,12 @@ export async function mount(ctx) {
     LOCALES.map(([v, l]) => h('option', { value: v, selected: (p.language || 'auto') === v || (v === 'en-US' && p.language === 'en') }, v === 'auto' ? `${l} (${browserLang})` : l)));
   // every pack the server offers (GET /ui-packs); the one running now is the served pack
   const packHere = about?.ui_pack?.id || 'instrument';
-  const packSel = h('select', { class: 'select', id: 'set-pack', 'aria-label': 'UI pack', onchange: async (e) => { if (await savePref({ ui_pack: e.target.value }, 'UI pack')) paintSwitch(); } },
-    packList.items.map((k) => h('option', { value: k.id, selected: (p.ui_pack || 'instrument') === k.id }, packLabel(k))));
+  const packSel = h('select', { class: 'select', id: 'set-pack', 'aria-label': 'UI pack', onchange: async (e) => { const ok = await savePref({ ui_pack: e.target.value }, 'UI pack'); paintPackNote(); if (ok) paintSwitch(); } },
+    packList.items.map((k) => h('option', { value: k.id, selected: (p.ui_pack || 'instrument') === k.id }, k.name)));
+  // what the chosen pack is, in full under the picker (in the picker a phone cut it off)
+  const packNote = h('p', { class: 'setting-note', id: 'set-pack-note' });
+  function paintPackNote() { const t = packList.items.find((k) => k.id === packSel.value)?.blurb || ''; packNote.textContent = t ? `${t}.`.replace(/…\.$/, '…') : ''; packNote.hidden = !t; }
+  paintPackNote();
   const switchBtn = h('button', { class: 'btn btn--sm', type: 'button', hidden: true, onclick: () => location.reload() }, 'Switch now');
   const switchNote = h('p', { class: 'setting-note', hidden: true }, 'The new pack is used the next time the app loads.');
   function paintSwitch() { const other = packSel.value !== packHere; switchBtn.hidden = !other; switchNote.hidden = !other; }
@@ -201,18 +217,22 @@ export async function mount(ctx) {
     setting('Time zone', 'The zone you see every time and date in, on every device you sign in on. Automatic shows each car\'s times in its own zone.',
       [zoneSel, zoneExample]),
     setting('UI pack', `The design of the whole app. ${about?.ui_pack?.name ? `This page is the ${about.ui_pack.name} pack ${about.ui_pack.version || ''}.` : ''} Your choice is used the next time the app loads where the server offers that pack.`,
-      [h('div', { class: 'row pack-row' }, packSel, switchBtn), switchNote]),
+      [h('div', { class: 'row pack-row' }, packSel, switchBtn), packNote, switchNote]),
     setting('Main car', 'The car shown on pages without one in their address: the sidebar on All cars, the days on Travel, and links to car pages. With none, the car you looked at last is shown.',
       [mainCarSel, cars ? null : h('p', { class: 'setting-note' }, 'The cars could not be read.')]));
 
   /* ---------- the server's defaults, which a person's own choice above wins over */
   const serverPanel = h('div', { class: 'settings-server' });
-  // saved one at a time, so each save sends the version the one before it got back (two quick changes never clash), and
-  // drawn again once the last one waiting is answered, so a change still on its way stays on screen
-  let last = Promise.resolve(), waiting = 0, owed = false;
+  // saved one at a time, also once the page is left (core/saves.js), and drawn again once the last one waiting is
+  // answered, so a change still on its way stays on screen
+  let owed = false;
+  const saves = saveQueue(ctx, () => {
+    if (!owed || saves.waiting || !ctx.alive()) return;
+    owed = false;
+    paintServer(); paintDefaults();
+  });
   function patch(body, what) {
-    waiting++;
-    const run = last.then(async () => {
+    return saves.run(async () => {
       try {
         server = await ctx.api.patch('settings', { version: server.version, ...body });
         owed = true;
@@ -224,14 +244,7 @@ export async function mount(ctx) {
         flash(`Could not save: ${e.message}`, { kind: 'error' });
         return false;
       }
-    }).finally(() => {
-      waiting--;
-      if (!owed || waiting || !ctx.alive()) return;
-      owed = false;
-      paintServer(); paintDefaults();
     });
-    last = run.catch(() => {});
-    return run;
   }
   function paintServer() {
     if (!server) { replace(serverPanel, panel({ title: 'Server defaults', icon: 'server' }, h('p', { class: 'note' }, 'The server settings could not be loaded. Your own choices above still work.'))); return; }
@@ -241,13 +254,12 @@ export async function mount(ctx) {
     replace(serverPanel,
       h('div', { class: 'settings-divider', role: 'separator', cover: 'web.settings.general.divider' }, h('span', null, 'Server defaults'), h('span', { class: 'faint' }, admin ? 'For everyone; you change them as an admin. A person’s own choice above wins over these.' : 'Set by an admin; shown here to read. Your own choices above win over these.')),
       panel({ title: 'Defaults for everyone', icon: 'server', side: ro ? h('span', { class: 'faint' }, 'Read only') : null },
-        setting('Units', 'What an account sees until it picks its own units. Changing these updates everyone who has not chosen.',
+        setting('Units', 'What an account sees until it picks its own units. Changing these updates everyone who has not chosen. A fresh server starts from the distance unit set on the car’s own screen, once its CAN Bridge has sent it.',
           h('div', { class: 'row' },
             sChoice('Default distance', [['km', 'km'], ['mi', 'mi']], server.units?.distance, (v) => patch({ units: { distance: v } }, 'Default distance unit')),
             sChoice('Default temperature', [['c', '°C'], ['f', '°F']], server.units?.temperature, (v) => patch({ units: { temperature: v } }, 'Default temperature unit')),
             sChoice('Default pressure', [['bar', 'bar'], ['psi', 'psi']], server.units?.pressure, (v) => patch({ units: { pressure: v } }, 'Default pressure unit')))),
-        setting('Range', `As the car shows, or ideal, for accounts that have not chosen. ${rangeHint()}`, sChoice('Default range', [['car', 'As the car shows'], ['ideal', 'Ideal']], server.range, (v) => patch({ range: v }, 'Default range'))),
-        h('p', { class: 'setting-note' }, 'A fresh server starts from the distance unit set on the car’s own screen, once its CAN Bridge has sent it.')));
+        setting('Range', `As the car shows, or ideal, for accounts that have not chosen. ${rangeHint()}`, sChoice('Default range', [['car', 'As the car shows'], ['ideal', 'Ideal']], server.range, (v) => patch({ range: v }, 'Default range')))));
   }
   paintServer();
 

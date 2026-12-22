@@ -100,8 +100,6 @@ export function openDialog({ title, body = null, actions = [{ label: 'Close', va
               try { keep = await a.onClick(); } finally {
                 dialogBusy(dlg.firstChild, false);
                 for (const x of dlg.querySelectorAll('.dialog-actions button')) x.removeAttribute('aria-disabled');
-                // (its page was left meanwhile: there is nothing to put right in it any more)
-                if (keep === false && dlg.hasAttribute('data-page-left')) closeLeft(dlg);
               }
               if (keep === false) return;
             }
@@ -116,14 +114,16 @@ export function openDialog({ title, body = null, actions = [{ label: 'Close', va
     let cancelled = false;
     dlg.addEventListener('cancel', (e) => { cancelled = true; if (dlg.hasAttribute('data-busy')) e.preventDefault(); });
     // a browser lets a cancel be held back only once between two gestures: Escape itself is held back while busy,
-    // and a dialog closed while its request runs opens again, so its answer (a key shown once) is not lost
+    // and a dialog closed while its request runs opens again, so its answer (a key shown once) is not lost (not one
+    // whose page was left: closeDialogs())
     dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape' && dlg.hasAttribute('data-busy')) e.preventDefault(); });
     dlg.addEventListener('keyup', () => { cancelled = false; });
     dlg.addEventListener('close', () => {
-      if (cancelled && dlg.hasAttribute('data-busy') && dlg.isConnected) { cancelled = false; dlg.showModal(); return; }
+      const left = dlg.hasAttribute('data-left');
+      if (cancelled && !left && dlg.hasAttribute('data-busy') && dlg.isConnected) { cancelled = false; dlg.showModal(); return; }
       dlg.remove();
       resolve(result);
-      if (!dlg.hasAttribute('data-left') && !dlg.hasAttribute('data-page-left')) giveBack(back);   // (the next page has the focus already)
+      if (!left) giveBack(back);   // (the next page has the focus already)
     });
     document.body.append(dlg);
     dlg.showModal();
@@ -132,17 +132,21 @@ export function openDialog({ title, body = null, actions = [{ label: 'Close', va
 }
 
 /**
- * The page is left: the questions it had open go with it, answered with nothing (Back with a dialog open would leave
- * them over the next page). One whose request is running stays until it ends: its answer is shown only there.
- * A request that ended with the page has no answer: its dialog goes then (closeLeft(), in core/form.js too), and so
- * does one whose action (onClick) ends without being done: the page that has it says so in a note.
- * The place price editor (shared/prices.js) keeps the same marks (data-busy, data-left, data-page-left).
+ * The page is left: every dialog it had open goes with it, answered with nothing (Back with a dialog open would leave it
+ * over the next page), also one whose request is running. What that one saves goes on, and a note says when it was
+ * refused (core/router.js, counted()). Who shows its answer (a key shown once) waits for form().running, not for the
+ * dialog alone. The place price editor (shared/prices.js) keeps the same marks (data-busy, data-left).
  */
 export function closeDialogs() {
-  for (const dlg of [...document.querySelectorAll('dialog.dialog[open], dialog.pp-dialog[open]')].reverse()) {
-    if (dlg.hasAttribute('data-busy')) dlg.setAttribute('data-page-left', ''); else closeLeft(dlg);
-  }
+  for (const dlg of document.querySelectorAll(FRAME_DIALOGS)) dlg.close();
+  for (const dlg of pageDialogs().reverse()) closeLeft(dlg);
 }
+
+/** The dialogs a page has open now, the one on top last. */
+export const pageDialogs = () => [...document.querySelectorAll('dialog.dialog[open], dialog.pp-dialog[open]')];
+
+/** The frame's own dialogs (the page finder, the car switcher) are kept and opened again: they only close. */
+const FRAME_DIALOGS = 'dialog.menu-panel[open], dialog.switcher[open]';
 
 /** Closes the dialog around an element, whose page was left: the focus stays with the next page. */
 export function closeLeft(inside) {

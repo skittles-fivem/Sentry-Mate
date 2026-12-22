@@ -297,14 +297,11 @@ fn drives_with_next(
     Ok(())
 }
 
-/// When the car was last heard of: its newest values, else the newest end of any of its rows (an imported car's
-/// history stops there), else 0. A stop with no drive after it lasts until then, and never past now: the server does
-/// not know where a car is after its history ends.
-fn last_seen(e: &Engine, car: CarId) -> QResult<u64> {
+/// Until when a stop with no drive after it lasts: now, as on Travel, but where the history of a car that an import
+/// alone knows ends (the server does not know where that car is after it).
+fn stays_until(e: &Engine, car: CarId) -> QResult<u64> {
     let now = now_ms();
-    let s = e.db().entry(car)?.map(|x| x.summary);
-    let at = s.and_then(|s| s.now.map(|n| n.at_ms).or(s.last_activity_ms)).unwrap_or(0);
-    Ok(at.min(now))
+    Ok(super::timeline::imported_history_end(e, car)?.map_or(now, |t| t.min(now)))
 }
 
 /// The id of the drive going on now.
@@ -316,7 +313,7 @@ fn live_drive(e: &Engine, car: CarId) -> QResult<Option<u64>> {
 type ByPlace = BTreeMap<PlaceId, (Counts, Option<u64>)>;
 
 /// One car's counts against one set of places: `open` is the place of the car's last stop (and when it got there),
-/// whose last visit is "until the car's newest values", read when asked.
+/// whose last visit goes on ([`stays_until`]), read when asked.
 struct CarCounts {
     places: Arc<Places>,
     live: Option<u64>,
@@ -438,9 +435,9 @@ pub fn counts(e: &Engine, cars: &[CarId]) -> QResult<ByPlace> {
             x.1 = x.1.max(*last);
         }
         if let Some((id, arrived)) = c.open {
-            let seen = last_seen(e, car)?;
+            let until = stays_until(e, car)?;
             let x = by.entry(id).or_default();
-            x.1 = x.1.max(Some(seen.max(arrived)));
+            x.1 = x.1.max(Some(until.max(arrived)));
         }
     }
     Ok(by)
@@ -536,7 +533,7 @@ pub fn price_for_charge(
     let Some(p) = super::parse_place(place).and_then(|n| pl.get(n)) else { return Ok(None) };
     // a shown charge that stands at the place is itself what makes it theirs: no count over their cars' history then
     let here = || -> QResult<bool> {
-        let Some(ch) = e.db().get::<Charge>(car, id)? else { return Ok(false) };
+        let Some(ch) = e.db().get::<Charge>(car, id)?.map(|ch| e.row_read(ch)) else { return Ok(false) };
         let at = ch.position.as_ref().and_then(|x| pl.place_at(x.lat, x.lon)).map(|x| x.id);
         Ok(who.cars.contains(&car)
             && at == Some(p.id)
@@ -734,13 +731,13 @@ pub fn suggestions(e: &Engine, cars: &[CarId], limit: Option<usize>) -> QResult<
     for &car in cars {
         let shown = Shown::new(e, car, None)?;
         let live = live_drive(e, car)?;
-        let seen = last_seen(e, car)?;
+        let until = stays_until(e, car)?;
         drives_with_next(e, car, &shown, |d, next| {
             if live == Some(d.id) {
                 return Ok(());
             }
             if let Some(end) = &d.end {
-                let left = next.map_or(seen, |n| n.start_ms).max(d.end_ms);
+                let left = next.map_or(until, |n| n.start_ms).max(d.end_ms);
                 let spot = places::Spot { lat: end.lat, lon: end.lon, t_ms: left, car };
                 sug.add_stay(&spot, left - d.end_ms, d.end_address.as_deref());
             }
@@ -826,6 +823,8 @@ pub struct Preview {
     pub effect: Effect,
     pub place: Option<String>,
     pub delete: bool,
+    /// The purpose rules that name a place to delete: they match no drive once it is gone.
+    pub purpose_rules: u64,
 }
 
 /// Whether a charge has ended long enough ago that its cost is kept.
@@ -944,7 +943,11 @@ fn effect(
                 return Ok(true);
             }
             if in_focus(a) {
-                let (cur, new) = cost_pair(e, car, &tz, &ch, (before, &mut cycles), (after, &mut cycles_after))?;
+                // (a charge whose curve is damaged has no cost to tell until the file reads again)
+                let (cur, new) = match cost_pair(e, car, &tz, &ch, (before, &mut cycles), (after, &mut cycles_after)) {
+                    Err(err) if err.is_damage() => (None, None),
+                    pair => pair?,
+                };
                 if cur.is_none() && new.is_some() {
                     if costs::free_now(e, &ch, &tz).is_none() {
                         out.charges_priced += 1;
@@ -961,9 +964,13 @@ fn effect(
                 }
             }
             if freeze && ch.source == Source::Live && kept.is_none() && (moved || price_changed(b, a)) {
-                let curve = costs::curve_of(e, car, &ch)?;
-                // the cost it shows now, kept; one with none shows none until the run after saving prices it
-                if costs::settle(e, car, &ch, &curve, &tz, true)?.is_none() && !costs::kept_none(e, car, ch.id)? {
+                // the cost it shows now, kept; one with none (also one whose curve is damaged) shows none until the run
+                // after saving prices it
+                let none = match costs::curve_of(e, car, &ch).map_err(QueryError::from) {
+                    Err(err) if err.is_damage() => true,
+                    curve => costs::settle(e, car, &ch, &curve?, &tz, true)?.is_none(),
+                };
+                if none && !costs::kept_none(e, car, ch.id)? {
                     costs::put_kept_none(e, car, ch.id, true)?;
                 }
             }
@@ -1122,7 +1129,7 @@ fn price_rules(p: &Price, pre: &str, bad: &mut BTreeMap<String, String>) {
         |v: Option<f64>| v.is_none_or(|x| x.is_finite() && (0.0..=places::price::MAX_PER_KWH).contains(&x));
     let per_min_ok = |v: Option<f64>| v.is_none_or(|x| x.is_finite() && (0.0..=100.0).contains(&x));
     if !per_kwh_ok(p.per_kwh) {
-        add("price.per_kwh", "Must be between 0 and 10.");
+        add("price.per_kwh", "Must be between 0 and 100000.");
     }
     if !per_min_ok(p.per_minute) {
         add("price.per_minute", "Must be between 0 and 100.");
@@ -1144,7 +1151,7 @@ fn price_rules(p: &Price, pre: &str, bad: &mut BTreeMap<String, String>) {
             add(&k("name"), "1 to 24 characters, plain words.");
         }
         if !per_kwh_ok(rt.per_kwh) {
-            add(&k("per_kwh"), "Must be between 0 and 10.");
+            add(&k("per_kwh"), "Must be between 0 and 100000.");
         }
         if !per_min_ok(rt.per_minute) {
             add(&k("per_minute"), "Must be between 0 and 100.");
@@ -1198,7 +1205,7 @@ fn tier_rules(t: &places::Tiers, add: &mut impl FnMut(&str, &str)) {
         }
         last = s.from_kwh;
         if !(s.per_kwh.is_finite() && (0.0..=MAX_PER_KWH).contains(&s.per_kwh)) {
-            add(&k("per_kwh"), "Must be between 0 and 10.");
+            add(&k("per_kwh"), "Must be between 0 and 100000.");
         }
     }
     if !(1..=MAX_CYCLE_DAY).contains(&t.cycle_day) {
@@ -1374,7 +1381,8 @@ pub fn preview(e: &Engine, who: &Asker, what: PreviewOf) -> QResult<Preview> {
             }
             let after = with(&now, id, None);
             let effect = effect(e, &who.cars, &now, &after, &[id], false)?;
-            Ok(Preview { effect, place: Some(place_ref(id)), delete: true })
+            let purpose_rules = super::logbook::rules_naming(e, &who.cars, id)?;
+            Ok(Preview { effect, place: Some(place_ref(id)), delete: true, purpose_rules })
         }
         PreviewOf::Edit(id, patch) => {
             let Some(cur) = now.get(id) else { return Err(QueryError::invalid("id", "No such place.")) };
@@ -1387,7 +1395,7 @@ pub fn preview(e: &Engine, who: &Asker, what: PreviewOf) -> QResult<Preview> {
             let extra = now.extra(id).cloned().unwrap_or_default();
             let after = with(&now, id, Some(to_model(id, &d, extra)));
             let effect = effect(e, &who.cars, &now, &after, &[id], false)?;
-            Ok(Preview { effect, place: Some(place_ref(id)), delete: false })
+            Ok(Preview { effect, place: Some(place_ref(id)), delete: false, purpose_rules: 0 })
         }
         PreviewOf::New(d) => {
             let mut d = *d;
@@ -1398,7 +1406,7 @@ pub fn preview(e: &Engine, who: &Asker, what: PreviewOf) -> QResult<Preview> {
             let draft_id = PlaceId::MAX;
             let after = with(&now, draft_id, Some(to_model(draft_id, &d, PlaceExtra::default())));
             let effect = effect(e, &who.cars, &now, &after, &[draft_id], false)?;
-            Ok(Preview { effect, place: None, delete: false })
+            Ok(Preview { effect, place: None, delete: false, purpose_rules: 0 })
         }
     }
 }
@@ -1590,8 +1598,9 @@ pub struct Repriced {
 
 /// `POST /places/{place}/reprice`: the place's price as it is now applied to its past charges that started in
 /// `[from_ms, to_ms)` (those that ended, logged here or imported, of the cars given). A typed cost, an invoice's and
-/// an import's own are never changed and not counted; `only_without_cost` takes only charges without a cost. Streams
-/// the charges a page at a time.
+/// an import's own are never changed and not counted; a charge priced by its curve stays as it is while that is damaged
+/// (counted as unchanged, and told in the log). `only_without_cost` takes only charges without a cost. Streams the
+/// charges a page at a time.
 pub fn reprice(
     e: &Engine,
     cars: &[CarId],
@@ -1630,7 +1639,17 @@ pub fn reprice(
             {
                 return Ok(true);
             }
-            let curve = if costs::needs_curve(&places, &ch) { costs::curve_of(e, car, &ch)? } else { Vec::new() };
+            let curve = match priced_by(e, &places, &ch) {
+                Err(err) if err.is_damage() => {
+                    tracing::warn!("costs: car {car}: charge {} was not priced again, its curve: {err}", ch.id);
+                    if !only_without_cost || kept.is_none() {
+                        out.charges += 1;
+                        out.unchanged += 1;
+                    }
+                    return Ok(true);
+                }
+                curve => curve?,
+            };
             let old = match &kept {
                 Some(k) => Some(k.clone()),
                 None if ch.source != Source::Live || costs::kept_none(e, car, ch.id)? => None,
@@ -1679,6 +1698,11 @@ pub fn reprice(
     Ok(out)
 }
 
+/// The points of a charge its price is worked out from (none where the price needs none).
+fn priced_by(e: &Engine, places: &crate::placing::Places, ch: &Charge) -> QResult<Vec<model::ChargePoint>> {
+    Ok(if costs::needs_curve(places, ch) { costs::curve_of(e, ch.car, ch)? } else { Vec::new() })
+}
+
 /// The charges of a car that start in `[a, b)` a price may reach: every logged one, and the imported ones shown (one
 /// the overlap rules hide is the same charge again).
 fn each_priceable(e: &Engine, car: CarId, a: u64, b: u64, mut f: impl FnMut(Charge) -> QResult<bool>) -> QResult<()> {
@@ -1691,7 +1715,8 @@ fn each_priceable(e: &Engine, car: CarId, a: u64, b: u64, mut f: impl FnMut(Char
 /// priced there, on a day the place's price in force is an invoice's, [`PriceSource::Invoice`]) priced again at that
 /// price as it is now. For [`crate::invoice_prices`]: once after a server reads its kept invoice PDFs with a newer
 /// reader, so the costs kept at the invoice price before the tax was known get it, with nothing for anyone to do. A
-/// typed cost, an invoice's own cost and a cost priced at a typed price are left as they are. Answers how many changed.
+/// typed cost, an invoice's own cost and a cost priced at a typed price are left as they are. Answers how many changed;
+/// where the curve of one is damaged, that error once all the others are priced, so that it is tried again.
 pub(crate) fn reprice_invoice_priced(e: &Engine, cars: &[CarId], place: PlaceId) -> QResult<u64> {
     let _w = crate::lock(&WRITES);
     let places = e.places();
@@ -1701,6 +1726,7 @@ pub(crate) fn reprice_invoice_priced(e: &Engine, cars: &[CarId], place: PlaceId)
     let place_tz = places.extra(place).and_then(|x| x.time_zone.clone());
     let now = now_ms();
     let mut n = 0;
+    let mut damage: Option<QueryError> = None;
     for &car in cars {
         let car_tz = super::car_of(e, car)?.time_zone;
         let (mut from, mut to) = (u64::MAX, 0);
@@ -1717,7 +1743,13 @@ pub(crate) fn reprice_invoice_priced(e: &Engine, cars: &[CarId], place: PlaceId)
             if places.price_on(place, &day).is_none_or(|p| p.source != PriceSource::Invoice) {
                 return Ok(true);
             }
-            let curve = if costs::needs_curve(&places, &ch) { costs::curve_of(e, car, &ch)? } else { Vec::new() };
+            let curve = match priced_by(e, &places, &ch) {
+                Err(err) if err.is_damage() => {
+                    damage.get_or_insert(err);
+                    return Ok(true);
+                }
+                curve => curve?,
+            };
             // (a charge the price no longer prices keeps the cost it has)
             let Some(new) = costs::price_in(e, &places, &ch, &curve, &car_tz) else { return Ok(true) };
             if (new.amount, &new.currency) == (kept.amount, &kept.currency) {
@@ -1733,7 +1765,7 @@ pub(crate) fn reprice_invoice_priced(e: &Engine, cars: &[CarId], place: PlaceId)
             e.emit(crate::Event::Rows { car, kinds: vec!["charges"], from_ms: from, to_ms: to });
         }
     }
-    Ok(n)
+    damage.map_or(Ok(n), Err)
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@
 //! other day is built again. The car is marked done last (`car/<id>/stream_checked`): cut off, it is all done again to
 //! the same end.
 
+use crate::guarding::settled;
 use crate::records::{self, DAY_MS, NS};
 use crate::{Engine, Result, lock};
 use model::{CarId, Input, Sample, Stream};
@@ -101,7 +102,7 @@ impl Engine {
             if self.is_stopping() {
                 return Ok(());
             }
-            match self.bad_records_of(car, day) {
+            match self.bad_records(car, day, day.saturating_add(DAY_MS)) {
                 Ok(bad) if bad.is_empty() => {}
                 Ok(bad) => found += self.leave_out(car, &bad)?,
                 // (a day that does not read keeps no other from its check; the next start tries it again)
@@ -117,11 +118,32 @@ impl Engine {
         records::put(db, NS, &checked_key(car), &CHECK)
     }
 
-    /// The seconds of the UTC day `day` that hold a bad streaming record.
-    fn bad_records_of(&self, car: CarId, day: u64) -> Result<Vec<u64>> {
+    /// Looks for bad streaming records in the Tesla API's data that came since the car's last build of it: each was
+    /// judged as it came, by what was known before it; now by what came after it too. (Of data that takes more than a
+    /// day, a full rebuild's or an older server's, the check of the stored samples is.)
+    pub(crate) fn check_new_records(&self, car: CarId) -> Result<()> {
+        for (from, to) in crate::pipeline::join_spans(records::api_dirty(&self.inner.db, car)?) {
+            if to.saturating_sub(from) > DAY_MS {
+                continue;
+            }
+            // (and those just before: what came after them came now)
+            let bad = self.bad_records(car, from.saturating_sub(NEAR_MS), to)?;
+            if bad.is_empty() {
+                continue;
+            }
+            let known = self.stream_out(car, Stream::TeslaApi)?;
+            if !bad.iter().all(|&t| known.has(t)) {
+                self.leave_out(car, &bad)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The seconds of `[from, to)` that hold a bad streaming record.
+    fn bad_records(&self, car: CarId, from: u64, to: u64) -> Result<Vec<u64>> {
         let db = &self.inner.db;
-        // (what is around the day's first and last seconds counts for them)
-        let (lo, hi) = (day.saturating_sub(2 * NEAR_MS), day.saturating_add(DAY_MS + 2 * NEAR_MS));
+        // (what is around the first and last seconds counts for them)
+        let (lo, hi) = (from.saturating_sub(2 * NEAR_MS), to.saturating_add(2 * NEAR_MS));
         let tesla = db.read_points::<Sample>(car, Stream::TeslaApi, lo, hi)?;
         if !tesla.iter().any(is_record) {
             return Ok(Vec::new());
@@ -137,7 +159,7 @@ impl Engine {
             }
         }
         let mut bad = bad_seconds(&tesla, &[&teslafi, &smo]);
-        bad.retain(|t| (day..day.saturating_add(DAY_MS)).contains(t));
+        bad.retain(|t| (from..to).contains(t));
         Ok(bad)
     }
 
@@ -171,6 +193,7 @@ impl Engine {
         };
         self.inner.live.forget_api_fix(car);
         if self.now_without(car, &out)? {
+            self.guard_again(car);
             self.emit_now(car);
         }
         self.schedule_api(car);
@@ -178,18 +201,45 @@ impl Engine {
     }
 
     /// An API input's stored samples in `[lo, hi)`, as everything worked out from them reads them: the local
-    /// TeslaMate's without its carried battery % ([`Engine::teslamate_points`]), the Tesla API's without the seconds
-    /// left out.
+    /// TeslaMate's without its carried battery % ([`Engine::teslamate_judged`]), the Tesla API's without the seconds
+    /// left out, SMO's without a waking car's empty frames; of every one without the values that can't be right
+    /// ([`crate::guarding::settled`]).
     pub(crate) fn input_points(&self, car: CarId, input: Input, lo: u64, hi: u64) -> Result<Vec<Sample>> {
+        self.input_points_of(car, input, (lo, hi), false)
+    }
+
+    /// [`Engine::input_points`] for a page, which damage must cost no more than what is in it: without the days that
+    /// do not read ([`db::Db::read_points_past_damage`]). Never for what is built and stored.
+    pub(crate) fn input_points_past_damage(&self, car: CarId, input: Input, lo: u64, hi: u64) -> Result<Vec<Sample>> {
+        self.input_points_of(car, input, (lo, hi), true)
+    }
+
+    /// [`Engine::input_points`], or with `past` [`Engine::input_points_past_damage`].
+    pub(crate) fn input_points_of(
+        &self,
+        car: CarId,
+        input: Input,
+        (lo, hi): (u64, u64),
+        past: bool,
+    ) -> Result<Vec<Sample>> {
         let db = &self.inner.db;
-        if input == Input::TeslamateLocal {
-            return Ok(Engine::teslamate_points(db, car, lo, hi)?);
-        }
         let stream = Stream::from(input);
-        let mut points = db.read_points::<Sample>(car, stream, lo, hi)?;
         let out = self.stream_out(car, stream)?;
-        points.retain(|p| !out.has(p.t_ms));
-        Ok(points)
+        settled(lo, hi, |lo, hi| {
+            let read = |lo: u64, hi: u64| match past {
+                true => db.read_points_past_damage::<Sample>(car, stream, lo, hi),
+                false => db.read_points::<Sample>(car, stream, lo, hi),
+            };
+            if input == Input::TeslamateLocal {
+                return Ok(Engine::teslamate_judged(db, car, lo, read(lo, hi)?)?);
+            }
+            let mut points = read(lo, hi)?;
+            points.retain(|p| !out.has(p.t_ms));
+            if input == Input::Smo {
+                points.iter_mut().for_each(timeline::guard::drop_empty);
+            }
+            Ok(points)
+        })
     }
 }
 

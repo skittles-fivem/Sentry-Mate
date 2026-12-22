@@ -1,5 +1,4 @@
 /* Thermal (pages/thermal.js). The drawings take every colour from here: shapes and places are in thermal-*.js. */
-.th-page .page-head { margin-bottom: round(0.875rem, var(--e)); }
 .th-page .page-title { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.25rem, var(--e)) round(0.875rem, var(--e)); }
 .th-panel > .panel-head { margin-bottom: round(0.375rem, var(--e)); }
 .th-mode { color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); text-align: right; }
@@ -14,7 +13,7 @@
 .th-drawing { display: flex; justify-content: center; }
 .th-svg { display: block; width: 100%; height: auto; user-select: none; }
 /* (and its words stay near the size of the page's own) */
-.th-drawing[data-layout="wide"] .th-svg { max-width: round(76rem, var(--e)); max-height: max(436px, calc(100svh - round(17rem, var(--e)))); }
+.th-drawing[data-layout="wide"] .th-svg { max-width: round(76rem, var(--e)); max-height: max(436px, calc(100svh - round(17.5rem, var(--e)))); }
 .th-drawing[data-layout="tall"] .th-svg { max-width: round(26rem, var(--e)); }
 
 /* the fluids, cold to hot: each has its name in the drawing too */
@@ -125,4 +124,4 @@
 
 :root[data-phone] .th-more :is(thead th, .unit, .th-about, .note, .th-age) { font-size: 0.875rem; }
 :root[data-phone] .th-panel { padding: round(0.875rem, var(--e)) round(0.25rem, var(--e)); }
-:root[data-phone] .th-panel > :is(.panel-head, .th-list) { margin-inline: round(0.625rem, var(--e)); }
+:root[data-phone] .th-panel > :is(.panel-head, .th-list) { margin-inline: round(0.75rem, var(--e)); }

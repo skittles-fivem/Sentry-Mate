@@ -410,7 +410,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # every car the query names (`cars=` or `car=`, on any route) must be one the account sees
                 for key in ("cars", "car"):
                     text = query.get(key, [None])[-1]
-                    if text is None or (key == "cars" and text == "all"):
+                    if text is None or (key == "cars" and text in ("all", "current")):
                         continue
                     for c in (x.strip() for x in text.split(",")):
                         if c and (not app.ds.exists(c) or not app.store.sees(account, c)):

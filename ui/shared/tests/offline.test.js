@@ -520,6 +520,41 @@ test('API reads: the network first, the last answer in memory for a stale-ok rea
   assert.ok([...w.caches.store.values()].every((m) => [...m.keys()].every((k) => !k.includes('/api/'))));
 });
 
+test('an answer that is not kept is never cloned: a download goes to the page as it is', async () => {
+  const stale = { headers: { 'X-Sentry-Mate-Stale-Ok': '1' } };
+  // the worker's answer of a read, and how many times it was cloned on the way
+  const read = async (w, path, body, headers) => {
+    let clones = 0;
+    const sent = new Response(body, { headers });
+    const clone = sent.clone.bind(sent);
+    sent.clone = () => { clones += 1; return clone(); };
+    w.answer = () => sent;
+    return { text: await (await w.go(path)).text(), clones };
+  };
+  const type = (t, more = {}) => ({ 'Content-Type': t, 'Cache-Control': 'private, no-cache', ...more });
+  for (const [path, headers] of [
+    ['/api/v1/system/exports/e1/file', type('application/x-tar', { 'Content-Length': '18400000000' })],
+    ['/api/v1/cars/c1/logs/l1/raw', type('application/octet-stream')],
+    ['/api/v1/cars/c1/drives', type('text/csv; charset=utf-8')],
+    ['/api/v1/maps/tiles/1/2/3', type('image/png')],
+    ['/api/v1/nothing-said', {}],
+    ['/api/v1/me', type('application/json', { 'Cache-Control': 'no-store' })],
+    ['/api/v1/large', type('application/json', { 'Content-Length': String((4 << 20) + 1) })],
+  ]) {
+    const w = worker();
+    assert.deepEqual(await read(w, path, '{"n":1}', headers), { text: '{"n":1}', clones: 0 }, path);
+    w.answer = () => { throw new TypeError('offline'); };
+    await assert.rejects(w.go(path, stale), TypeError, `${path}: nothing kept`);
+  }
+  // what is kept still is, up to the limit, with a length or without one
+  for (const headers of [type('application/json'), type('application/geo+json; charset=utf-8'), type('application/json', { 'Content-Length': String(4 << 20) })]) {
+    const w = worker();
+    assert.deepEqual(await read(w, '/api/v1/cars', '{"n":1}', headers), { text: '{"n":1}', clones: 1 });
+    w.answer = () => { throw new TypeError('offline'); };
+    assert.deepEqual(await (await w.go('/api/v1/cars', stale)).json(), { n: 1 });
+  }
+});
+
 test('a stale-ok read of a period that ends now gets the last answer of the same read, with the address it was for', async () => {
   const w = worker();
   const stale = { headers: { 'X-Sentry-Mate-Stale-Ok': '1' } };

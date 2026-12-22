@@ -5,7 +5,7 @@
 
 import { h, replace } from '../shared/dom.js';
 import { icon } from './icons.js';
-import { closeLeft, dialogBusy } from './dialog.js';
+import { dialogBusy } from './dialog.js';
 
 // field ids: numbered from 0 again for each page build (the router calls fieldIdsFromStart), so a page built
 // again on a live refresh gives its fields the same ids, and the page swapped in looks the same as the one it
@@ -52,16 +52,20 @@ export function field({ label, name, type = 'text', value = null, hint = null, r
 
 /**
  * form({ fields: [field(...)], submit: 'Save', onSubmit: async (values, f) => {}, extra, cls })
- *   -> { el, values(), setErrors({ path: text }), setMessage(text | null), busy(on) }
+ *   -> { el, values(), setErrors({ path: text }), setMessage(text | null), busy(on), running }
  * onSubmit gets { name: value }. Throwing an ApiError from it shows the error (showApiError).
+ * running: a promise while a submit is under way, else null. A dialog goes with its page though its submit goes on: who
+ * needs what it gave waits for both (await openDialog(...); await f.running).
  */
 export function form({ fields, submit = 'Save', onSubmit, extra = null, cls = null, secondary = null }) {
   const message = h('p', { class: 'form-message', role: 'alert', hidden: true });
   const btn = h('button', { class: 'btn btn--primary', type: 'submit' }, submit);
   const values = () => Object.fromEntries(fields.map((f) => [f.name, f.value()]));
   let held = false;   // the submit button had the focus when it was disabled
+  let running = null;
   const f = {
     fields, values,
+    get running() { return running; },
     setErrors(map) { for (const x of fields) x.setError(map?.[x.path] || map?.[x.name] || null); },
     setMessage(text) { message.hidden = !text; message.textContent = text || ''; },
     // A button that is disabled while it has the focus loses it to <body>. When the request is over and nothing
@@ -79,19 +83,20 @@ export function form({ fields, submit = 'Save', onSubmit, extra = null, cls = nu
       (wrong ? wrong.input : btn).focus();
     },
   };
+  const submitted = async () => {
+    f.setErrors(null); f.setMessage(null);
+    // the browser's own checks (required, min, max) first, worded by the browser
+    const bad = fields.find((x) => x.input.checkValidity && !x.input.checkValidity());
+    if (bad) { bad.setError(bad.input.validationMessage); bad.input.focus(); return; }
+    f.busy(true);
+    try { await onSubmit(values(), f); } catch (err) { showApiError(f, err); } finally { f.busy(false); }
+  };
   const el = h('form', {
     class: ['form', cls], novalidate: true,
-    onsubmit: async (e) => {
+    onsubmit: (e) => {
       e.preventDefault();
-      f.setErrors(null); f.setMessage(null);
-      // the browser's own checks (required, min, max) first, worded by the browser
-      const bad = fields.find((x) => x.input.checkValidity && !x.input.checkValidity());
-      if (bad) { bad.setError(bad.input.validationMessage); bad.input.focus(); return; }
-      f.busy(true);
-      try { await onSubmit(values(), f); } catch (err) {
-        // (the page was left, and the request ended with it: nothing more comes into this dialog)
-        if (err?.name === 'AbortError' && el.closest('dialog[data-page-left]')) closeLeft(el); else showApiError(f, err);
-      } finally { f.busy(false); }
+      const p = submitted().finally(() => { if (running === p) running = null; });
+      running = p;
     },
   }, fields.map((x) => x.el), extra, message, h('div', { class: 'form-actions' }, btn, secondary));
   f.el = el;

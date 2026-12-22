@@ -53,15 +53,14 @@ async fn subscribes_with_the_tag_and_turns_records_into_seconds() {
     assert_eq!(sub["tag"], "501");
     assert_eq!(sub["token"], "made-up-access");
     assert_eq!(sub["value"], tesla::stream::FIELDS);
-    // Each record is sent on as it arrives: the second so far, then the same second again with the second record
-    // merged in, then the next second.
+    // Each record is sent on as it arrives, on its own: the poller judges it before it merges it into its second.
     assert_eq!(d.samples.len(), 3, "{:?}", d.samples);
     assert_eq!(d.samples[0].t_ms, 1_800_000_000_000);
     assert!((d.samples[0].speed_kmh.unwrap() - 20.0 * 1.609_344).abs() < 1e-9);
     assert_eq!(d.samples[1].t_ms, 1_800_000_000_000);
-    // The second record in the same second wins; a missing value keeps the first.
+    // Nothing of the first record in the second one.
     assert!((d.samples[1].speed_kmh.unwrap() - 22.0 * 1.609_344).abs() < 1e-9);
-    assert_eq!(d.samples[1].elevation_m, Some(100.0));
+    assert_eq!(d.samples[1].elevation_m, None);
     assert_eq!(d.samples[1].lat, Some(12.5001));
     assert_eq!(d.samples[2].t_ms, 1_800_000_001_000);
     assert!(!d.auth_failed);
@@ -165,7 +164,9 @@ async fn a_record_laid_out_otherwise_is_left_out_whole() {
     assert_eq!(d.samples.len(), 2, "{:?}", d.samples);
     let last = d.samples.last().unwrap();
     assert_eq!((last.soc, last.lat, last.lon), (Some(70.0), Some(12.5001), Some(-45.2501)));
-    assert_eq!(last.elevation_m, Some(100.0), "the good record's of the same second");
+    // Each good record is sent on its own, with nothing of the ones before it: the poller merges those of one second.
+    assert_eq!((d.samples[0].elevation_m, last.elevation_m), (Some(100.0), None));
+    assert_eq!((d.samples[0].t_ms, last.t_ms), (1_800_000_000_000, 1_800_000_000_000));
 }
 
 #[tokio::test]

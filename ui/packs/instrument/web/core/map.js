@@ -112,8 +112,8 @@ export function mapAhead() { mlSheet(); mapsConfig(); }
  * A map in container (sized by CSS):
  *   const m = await createMap(el, ctx, { center: [lon, lat], zoom: 15, bounds, interactive: true });
  *   await m.ready; m.addLayer({ id, type: 'line', source, paint }, { 'line-width': () => rpx(4) });
- *   m.frame(() => m.map.fitBounds(b, { padding: rpx(30), duration: 0 }));
- * Returns { map, ml, ready, addLayer, frame, tiles } or null when the page was left meanwhile.
+ *   m.frame(() => m.fit(b, { padding: rpx(30), duration: 0 }));
+ * Returns { map, ml, ready, addLayer, frame, fit, tiles } or null when the page was left meanwhile.
  * With lazy: true a map below the fold is made (and MapLibre loaded) only when it comes within a screen of view
  * (shared/lazy.js; with afterReady too, only after the page is ready and once it is in view): until then this
  * waits, so a page awaits it for ready only when nearNow(el) says it is near.
@@ -196,7 +196,17 @@ export async function createMap(container, ctx, { center = [0, 0], zoom = 14, bo
     ...(bounds ? { bounds } : {}),
   });
   if (src.template) map.addControl({ onAdd: () => credit, onRemove: () => credit.remove() }, 'bottom-right');
-  const errorNote = (text) => h('p', { class: 'map-note map-note--error', role: 'status' }, text);
+  // (the note lies over the map: the route goes clear of it as it comes, and again when the cause, known a moment later,
+  // makes it a line higher)
+  const noteSize = typeof ResizeObserver === 'function' ? new ResizeObserver((seen) => {
+    if (seen.some((x) => x.target.isConnected) && framing && !userMoved && ctx.alive()) framing();
+  }) : null;
+  ctx.onCleanup(() => noteSize?.disconnect());
+  const errorNote = (text) => {
+    const note = h('p', { class: 'map-note map-note--error', role: 'status' }, text);
+    noteSize?.observe(note);
+    return note;
+  };
   let offErrors = watchTileErrors(map, container, src, errorNote);
   if (interactive) map.addControl(new ml.NavigationControl({ showCompass: false }), 'top-right');
   map.touchZoomRotate?.disableRotation();
@@ -252,8 +262,10 @@ export async function createMap(container, ctx, { center = [0, 0], zoom = 14, bo
     const h2 = footRoom(foot);
     if (h2 === footNow) return;
     footNow = h2;
-    // with the page's bottom overlays now above the credit, keep their height clear too
-    const over = h2 ? Math.max(0, ...[...(container.parentElement?.querySelectorAll(':scope > .map-overlay--bl, :scope > .map-overlay--br') || [])].map((el) => el.offsetHeight)) : 0;
+    // with the page's bottom overlays now above the credit, keep their height clear too (not of one that stands under the
+    // map, as on a phone)
+    const over = h2 ? Math.max(0, ...[...(container.parentElement?.querySelectorAll(':scope > .map-overlay--bl, :scope > .map-overlay--br') || [])]
+      .filter((el) => getComputedStyle(el).position === 'absolute').map((el) => el.offsetHeight)) : 0;
     map.setPadding({ top: 0, left: 0, right: 0, bottom: over ? h2 + over : 0 });
     if (framing && !userMoved) framing();
   };
@@ -303,6 +315,51 @@ export async function createMap(container, ctx, { center = [0, 0], zoom = 14, bo
     },
     /** f() places the camera; it runs now and again after resizes until the person moves the map. */
     frame(f) { framing = f; f(); },
+    // the "No map tiles yet" note over the map's foot: its height, where it is too wide for the route to go beside it
+    noteRoom() {
+      const note = container.querySelector(':scope > .map-empty');
+      return note && note.offsetWidth > container.clientWidth * 0.5 ? note.offsetHeight + rpx(8) : 0;
+    },
+    /** Makes padding p (each side in px) clear the note that the tiles did not come, at the map's foot or its top. */
+    clearNote(p) {
+      const note = container.querySelector(':scope > .map-note--error');
+      if (!note) return;
+      const c = container.getBoundingClientRect(), n = note.getBoundingClientRect(), own = map.getPadding();
+      if (n.top - c.top < c.bottom - n.bottom) p.top = Math.max(p.top, n.bottom - c.top + rpx(16) - (own.top || 0));
+      else p.bottom = Math.max(p.bottom, c.bottom - n.top + rpx(16) - (own.bottom || 0));
+    },
+    /**
+     * map.fitBounds with room that always works: the map adds its own padding (setPadding above) to the one asked for,
+     * and draws nothing at all when the two leave no room, so what is asked for shrinks to fit. The credit and the switch
+     * over a phone's map foot are kept clear also when no card of the page stands above them. ends: points ([lon, lat])
+     * that must be seen, a route's two pins; one that would lie under the buttons or the note at the bottom right lifts
+     * the whole route above them.
+     */
+    fit(bounds, { padding = 0, ends = [], ...opts } = {}) {
+      const p = typeof padding === 'number' ? { top: padding, right: padding, bottom: padding, left: padding } : { top: 0, right: 0, bottom: 0, left: 0, ...padding };
+      const own = map.getPadding();
+      if (!own.bottom) p.bottom += footNow + handle.noteRoom();
+      handle.clearNote(p);
+      const squeeze = (a, b, size) => {
+        const room = Math.max(0, size * 0.8 - (own[a] || 0) - (own[b] || 0)), sum = p[a] + p[b];
+        if (sum > room) { p[a] *= room / sum; p[b] *= room / sum; }
+      };
+      squeeze('top', 'bottom', container.clientHeight);
+      squeeze('left', 'right', container.clientWidth);
+      map.fitBounds(bounds, { ...opts, padding: p });
+      if (!ends.length) return;
+      const c = container.getBoundingClientRect();
+      const over = [...(container.parentElement?.querySelectorAll(':scope > .map-overlay--br') || []), ...container.querySelectorAll(':scope > .map-empty, .maplibregl-ctrl-bottom-right > *')]
+        .map((el) => el.getBoundingClientRect()).filter((b) => b.width > 0 && b.height > 0 && b.top < c.bottom);
+      const hidden = ends.some((q) => {
+        const at = map.project(q), x = c.left + at.x, y = c.top + at.y;
+        return over.some((b) => x > b.left - rpx(28) && x < b.right + rpx(28) && y > b.top - rpx(14) && y < b.bottom + rpx(14));
+      });
+      if (!hidden) return;
+      p.bottom = Math.max(p.bottom, c.bottom - Math.min(...over.map((b) => b.top)) + rpx(16) - (own.bottom || 0));
+      squeeze('top', 'bottom', container.clientHeight);
+      map.fitBounds(bounds, { ...opts, padding: p });
+    },
   };
   return handle;
 }
@@ -351,9 +408,17 @@ export function carMarker(m, lngLat, { tone = 'live', heading = null } = {}) {
 }
 
 /** An A or B pin at a route's start or end. */
-export function routePin(m, lngLat, letter) {
+export function routePin(m, lngLat, letter, offset = [0, 0]) {
   const el = h('div', { class: ['route-pin', `route-pin--${letter.toLowerCase()}`], 'aria-hidden': 'true' }, letter);
-  return new m.ml.Marker({ element: el }).setLngLat(lngLat).addTo(m.map);
+  return new m.ml.Marker({ element: el, offset }).setLngLat(lngLat).addTo(m.map);
+}
+
+/** The pins of a route's start and end ([lon, lat] each, or null). Where they are about one place (a round trip) they
+ *  stand at either side of it, so one never covers the other, nor what is marked there. */
+export function routeEnds(m, a, b, [[w, s], [e, n]]) {
+  const near = a && b && Math.hypot(a[0] - b[0], a[1] - b[1]) <= 0.04 * Math.hypot(e - w, n - s);
+  if (a) routePin(m, a, 'A', near ? [-rpx(16), 0] : undefined);
+  if (b) routePin(m, b, 'B', near ? [rpx(16), 0] : undefined);
 }
 
 /** A route line (glow, casing, a gradient along it). coords: [[lon, lat], ...]. */

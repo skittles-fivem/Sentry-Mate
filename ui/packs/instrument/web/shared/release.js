@@ -45,12 +45,12 @@ export function buildTime(ms, tz = null) {
 
 const buildNumber = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : null);
 
-/** "0.1.0 · build 41 · Nov 22" (the date in `tz`); a build with no number (a local one): "0.1.0 · dev build". `about` is GET /about. */
+/** "0.1.0 · build 41 · Nov 22" (the date in `tz`); a build with no number (a local one): "0.1.0 · dev build"; '' when nothing is known of it. `about` is GET /about. */
 export function buildLabel(about, nowMs = Date.now(), tz = null) {
   const b = about?.build;
   const version = b?.version || about?.version || '';
   const n = b && !b.dev ? buildNumber(b.number) : null;
-  if (n == null) return `${version} · dev build`.replace(/^ · /, '');
+  if (n == null) return version ? `${version} · dev build` : b?.dev ? 'dev build' : '';
   const parts = [version, `build ${n}`];
   if (Number.isFinite(b.built_ms)) parts.push(buildDate(b.built_ms, nowMs, tz));
   return parts.filter(Boolean).join(' · ');
@@ -151,7 +151,8 @@ export function serverUpdates(about, release, nowMs = Date.now(), tz = null) {
   const on = !!release?.enabled;
   const st = release ? releaseStatus(release, nowMs, tz) : { tone: 'error', text: 'Could not read the release check' };
   const rows = [
-    { key: 'this', label: 'This server', text: [version, n == null ? 'dev build' : `build ${n}`].filter(Boolean).join(' · '), title: buildTitle(about) },
+    // (what the server is was never read: not known, which is not a build with no number)
+    { key: 'this', label: 'This server', text: !version && n == null ? 'Not known' : [version, n == null ? 'dev build' : `build ${n}`].filter(Boolean).join(' · '), title: buildTitle(about) },
     { key: 'built', label: 'Built', text: Number.isFinite(builtMs) ? buildDate(builtMs, nowMs, tz) : '—', title: Number.isFinite(builtMs) ? buildTime(builtMs, tz) : '' },
   ];
   const s = release?.status;

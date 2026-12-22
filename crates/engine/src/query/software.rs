@@ -30,7 +30,7 @@ use db::UpdateRow;
 use model::{Car, CarId, Charge, Drive};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Where typed versions are kept: `<car>/<update id>` → [`Typed`], and all of a car's together under
 /// `<car>/updates` ([`typed_all`]: one read names every update of the car), with `<car>/updates-checked` beside it.
@@ -199,7 +199,8 @@ pub struct UpdateView {
     pub charges: u64,
     /// The rated range at 100 % at the end of those charges (their median).
     pub full_range_km: Option<f64>,
-    /// The pack's own reading (CAN updates only).
+    /// The full pack as the pack's own readings of the car's logs said it from this update to the next one (their
+    /// median): null where no log of that time has one.
     pub full_pack_kwh: Option<f64>,
     #[serde(flatten)]
     pub from: super::Sources,
@@ -903,8 +904,9 @@ fn pick_named<'a>(
     }
 }
 
-/// The row of `all[i]`: its version, the stretch until the next update, the charges in that stretch.
-fn view(n: &Naming, c: &Car, all: &[UpdateRow], i: usize, shown: &Shown) -> QResult<UpdateView> {
+/// The row of `all[i]`: its version, the stretch until the next update, the charges in that stretch and the pack's
+/// readings (of `days`, the days the car has logs of).
+fn view(n: &Naming, c: &Car, all: &[UpdateRow], i: usize, shown: &Shown, days: &BTreeSet<u32>) -> QResult<UpdateView> {
     let e = n.e;
     let u = &all[i];
     let up = &u.update;
@@ -914,7 +916,8 @@ fn view(n: &Naming, c: &Car, all: &[UpdateRow], i: usize, shown: &Shown) -> QRes
     let Named { version, source: version_source, others: version_others } = n.named(u)?;
     let from = up.end_ms.unwrap_or(up.start_ms);
     let (mut charges, mut ranges) = (0u64, Vec::new());
-    each::<Charge>(e, c.id, from, until.unwrap_or(now.saturating_add(1)).max(from), None, shown, false, |ch| {
+    let to = until.unwrap_or(now.saturating_add(1)).max(from);
+    each::<Charge>(e, c.id, from, to, None, shown, false, |ch| {
         charges += 1;
         if ranges.len() < 10_000
             && let Some(v) = full_range_of(&ch)
@@ -966,7 +969,8 @@ fn view(n: &Naming, c: &Car, all: &[UpdateRow], i: usize, shown: &Shown) -> QRes
         readings_gap: fw.as_ref().is_some_and(|f| f.gap),
         charges,
         full_range_km: r(full_range, 1),
-        full_pack_kwh: None,
+        // (an install still going on has not begun its stretch yet)
+        full_pack_kwh: r(up.end_ms.and_then(|_| super::battery::kept_full_pack(e, c.id, days, from, to)), 2),
         from: super::Sources::of(up.source, up.inputs),
     })
 }
@@ -1090,8 +1094,9 @@ pub fn updates(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QRes
         .collect();
     let more = page.len() > limit;
     let mut items = Vec::with_capacity(page.len().min(limit));
+    let days = crate::records::meta(e.db(), car)?.days;
     for &i in page.iter().take(limit) {
-        items.push(view(&naming, &c, &all, i, &shown)?);
+        items.push(view(&naming, &c, &all, i, &shown, &days)?);
     }
     let next = match page.get(limit.saturating_sub(1)) {
         Some(&i) if more => Some(super::make_after(&key(i), &sig)?),
@@ -1187,7 +1192,8 @@ pub fn set_version(e: &Engine, car: CarId, id: u64, version: Option<&str>) -> QR
         Some(k) => (listed, k),
         None => (all, i),
     };
-    Ok(UpdateOne { update: view(&naming, &c, &all, i, &shown)?, time_zone: c.time_zone.clone() })
+    let days = crate::records::meta(e.db(), car)?.days;
+    Ok(UpdateOne { update: view(&naming, &c, &all, i, &shown, &days)?, time_zone: c.time_zone.clone() })
 }
 
 /// The update's start and end, for the change's live event.
@@ -1262,8 +1268,7 @@ pub fn versions(e: &Engine, cars: &[CarId], search: Option<&str>, paging: &Pagin
 // ---------------------------------------------------------------- /cars/{car}/events
 
 /// The event types a car's events list knows.
-pub const EVENT_TYPES: [&str; 6] =
-    ["drive_started", "drive_ended", "charge_started", "charge_ended", "software_changed", "user_present"];
+pub const EVENT_TYPES: [&str; 8] = mqtt::Event::TYPES;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EventRow {
@@ -1285,7 +1290,8 @@ pub fn parse_types(s: Option<&str>) -> QResult<Vec<&'static str>> {
         let t = EVENT_TYPES.iter().find(|t| **t == part).ok_or_else(|| {
             QueryError::bad(
                 "types",
-                "drive_started, drive_ended, charge_started, charge_ended, software_changed or user_present",
+                "drive_started, drive_ended, charge_started, charge_ended, software_changed, user_present, \
+                 update_offered or update_gone",
             )
         })?;
         if !out.contains(t) {
@@ -1309,7 +1315,7 @@ fn message(layout: &mqtt::Layout, ev: &mqtt::Event) -> (String, serde_json::Valu
 
 /// `/cars/{car}/events`: the car's events newest first, each as MQTT publishes it with `settings` (its prefix, units
 /// and whether positions go out). Drives and charges are read newest first, and reading stops once the page is full.
-/// `user_present` comes from no signal yet, so it gives no rows.
+/// `user_present` is sent by MQTT as it happens and kept nowhere, so it gives no rows.
 pub fn events(
     e: &Engine,
     car: CarId,
@@ -1427,6 +1433,16 @@ pub fn events(
                 "version_source": source,
             });
             best.offer(k, row("software_changed", &id, at, layout.topics.event(car), payload));
+        }
+    }
+    if has("update_offered") || has("update_gone") {
+        for (id, at, event) in super::offers::events(e, car, a, b)? {
+            let kind = event.event_type();
+            let k = (at as f64, format!("{kind}:{id}"));
+            if has(kind) && past(&k) {
+                let (t, p) = message(&layout, &event);
+                best.offer(k, row(kind, &id, at, t, p));
+            }
         }
     }
     let (items, next) = page_of(best, limit, &sig)?;

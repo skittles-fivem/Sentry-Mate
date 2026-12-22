@@ -1,6 +1,7 @@
-//! Brotli and gzip copies of pack files, made once: the built-in packs' at build time (`build.rs` includes this
-//! file), an uploaded pack's when it is loaded, and an `index.html` the server rewrites when its pack is loaded. A
-//! request that accepts one gets it with `Content-Encoding` ([`super::serve_file`]).
+//! Brotli and gzip copies of pack files, each made once: the brotli copies of what the built-in packs serve at build
+//! time (`build.rs` includes this file), every other copy (an uploaded pack's files, the sources under it, any gzip
+//! copy, the `index.html` the server rewrites) the first time a request asks for it. A request that accepts one gets
+//! it with `Content-Encoding` ([`super::serve_file`]).
 
 /// Files smaller than this are sent as they are (the headers would eat what is saved).
 pub const MIN_BYTES: usize = 512;
@@ -12,6 +13,12 @@ pub fn compressible(path: &str) -> bool {
         ext.as_str(),
         "html" | "css" | "js" | "mjs" | "json" | "webmanifest" | "svg" | "txt" | "md" | "wasm" | "ico"
     )
+}
+
+/// Whether a release build's bundle (`ui/tools/bundle`) answers in place of this source file: every script and style
+/// sheet of the pack's own. Its libraries (`vendor/`) stay as they are, and so does everything else.
+pub fn bundled(path: &str) -> bool {
+    !path.starts_with("vendor/") && path.rsplit_once('.').is_some_and(|(_, e)| e == "js" || e == "css")
 }
 
 /// `data` in brotli at `quality` (0 to 11; 11 is the smallest and slowest).

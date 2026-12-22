@@ -1837,7 +1837,7 @@ impl Engine {
     }
 
     /// What else the server is busy with that a person waiting may want to know of: a full rebuild and how far it
-    /// is (`rebuild 34 %`).
+    /// is (`rebuild 34%`).
     pub fn busy_words(&self) -> Option<String> {
         use crate::full;
         let r = self.full_rebuild_status().ok().flatten()?;
@@ -1854,7 +1854,7 @@ impl Engine {
             full::Phase::Queued | full::Phase::Copying | full::Phase::Decoding => None,
         };
         match p {
-            Some(p) => Some(format!("rebuild {p} %")),
+            Some(p) => Some(format!("rebuild {p}%")),
             None => Some("rebuild starting".into()),
         }
     }

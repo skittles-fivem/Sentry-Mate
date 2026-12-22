@@ -178,6 +178,56 @@ test('instrument: Settings: Server, the upload address from the host name the pa
   }
 });
 
+test('instrument: Settings: Server, an expired certificate is not in order, and what could not be read is not told as good', { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+  const server = await devServer('instrument');
+  const browser = await playwright.chromium.launch();
+  try {
+    const day = 86400000;
+    const notice = (code, detail) => ({ code, level: 'warning', message: 'About the certificate.', since_ms: null, fix_link: '/settings/server', detail });
+    const cases = [
+      [[notice('certificate_expired', { expires_ms: Date.UTC(2026, 9, 1), days: 0 })], /The certificate expired [A-Z]/, /Certificate in order|expires/],
+      [[notice('certificate_expiring', { expires_ms: Date.now() + 1.5 * day, days: 1 })], /The certificate expires .*\(in 1 day\)/, /Certificate in order|1 days/],
+      [[], /Certificate in order[\s\S]*Recovery key saved/, /could not be read/],
+      [null, /expiry could not be read[\s\S]*recovery key is saved could not be read/, /Certificate in order|Recovery key saved/],
+    ];
+    for (const [given, says, never] of cases) {
+      let items = given;
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.route((u) => u.pathname === '/api/v1/notices', (route) => (items ? route.fulfill({ json: { items, next: null } })
+        : route.fulfill({ status: 503, json: { error: { code: 'busy', message: 'The made-up server is busy.' } } })));
+      await page.goto(`${server.origin}/settings/server`);
+      await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server', null, { timeout: 30000 });
+      const text = await page.locator('.ss-safety .ss-status').innerText();
+      assert.match(text, says);
+      assert.doesNotMatch(text, never);
+      // the words of the page fit a phone: no clock at the top there, "How to update" once
+      const all = await page.locator('main').innerText();
+      assert.doesNotMatch(all, /clock at the top/);
+      assert.equal(all.match(/How to update/g).length, 1);
+      assert.doesNotMatch(all, /such as localhost/);
+      // an expired one made new: the new SHA-256 is shown without waiting for the notices, then its row is in order
+      if (given?.[0]?.code === 'certificate_expired') {
+        items = [];
+        const dlg = page.locator('dialog[open]');
+        await page.locator('.ss-safety .panel-head').getByRole('button', { name: 'Make a new certificate' }).click();
+        await dlg.getByLabel('Your password').fill('sentry-mate-dev');
+        await dlg.getByRole('button', { name: 'Make a new certificate' }).click();
+        await dlg.getByRole('button', { name: 'Done' }).click();
+        await page.locator('.ss-safety .ss-status', { hasText: 'Certificate in order' }).waitFor({ timeout: 10000 });
+        assert.doesNotMatch(await page.locator('.ss-safety .ss-status').innerText(), /expired/);
+      }
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
 /* ------------------------------------------------------------------ the names strangers can read */
 
 test('instrument: Settings: Server, the home network names in the certificate', { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
@@ -548,3 +598,46 @@ for (const pack of BUILTIN_PACKS) {
     }
   });
 }
+
+/* ------------------------------------------------------------------ the audit log follows, a lost save says so */
+
+test('instrument: Settings: Server, the audit log shows a change made on the page, and a save someone overtook says so', { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+  const server = await devServer('instrument');
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    let changed = false;
+    await page.route((u) => u.pathname === '/api/v1/audit', async (route) => {
+      const { 'if-none-match': _, ...headers } = route.request().headers();
+      const res = await route.fetch({ headers });
+      const body = await res.json();
+      if (changed) body.items.unshift({ ...body.items[0], id: 'made-up-entry', summary: 'A made-up change.' });
+      const { etag: __, ...out } = res.headers();
+      await route.fulfill({ status: 200, headers: out, json: body }).catch(() => {});
+    });
+    await page.goto(`${server.origin}/settings/server`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server', null, { timeout: 30000 });
+    assert.doesNotMatch(await page.locator('.ss-audit').innerText(), /A made-up change/);
+    changed = true;
+    await page.evaluate(() => document.querySelector('#ss-release').click());
+    await page.locator('.ss-audit:has-text("A made-up change.")').waitFor({ timeout: 10000 });
+
+    // the host names: changed elsewhere meanwhile, and the settings cannot be read again
+    await page.getByRole('button', { name: 'Change names' }).click();
+    const dlg = page.locator('dialog[open]');
+    await dlg.getByRole('button', { name: 'Remove sentry-mate.local' }).click();
+    await page.route((u) => u.pathname === '/api/v1/settings', (route) => (route.request().method() === 'PATCH'
+      ? route.fulfill({ status: 409, json: { error: { code: 'stale_version', message: 'Changed meanwhile.' } } })
+      : route.fulfill({ status: 403, json: { error: { code: 'made_up', message: 'Not now.' } } })));
+    await dlg.getByRole('button', { name: 'Save host names' }).click();
+    await page.locator('.form-error:has-text("could not be read")').waitFor({ timeout: 10000 });
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});

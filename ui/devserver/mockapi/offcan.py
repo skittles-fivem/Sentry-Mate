@@ -14,6 +14,7 @@ state comes only from what an input read, never from a lock request.
 
 from __future__ import annotations
 
+from . import offers
 from . import sources as S
 from .util import DAY, HOUR, MIN, h01, local_dt, local_ms
 
@@ -67,7 +68,7 @@ def _v(value, at, kind, t, age):
 def empty():
     return {
         "version": None, "update_available": None, "update_version": None, "update_download_pct": None,
-        "update_installing": None, "locked": None, "windows_open": None,
+        "update_installing": None, "update_gone": None, "locked": None, "windows_open": None,
         "windows": {k: None for k in WINDOWS},
         "sunroof_state": None, "sunroof_pct": None,
         "scheduled_charge_start_ms": None, "scheduled_departure_ms": None,
@@ -102,6 +103,7 @@ def off_can(app, car_id, t, n):
     if car_id == "c1":  # Comet's Tesla API reads say the version it runs; Maple's carry none (made up)
         ver = (n.get("software") or {}).get("version")
         out["version"] = _v(ver, at, kind, t, AGE["version"])
+    out["update_gone"] = offers.recent_gone(car_id, t)
     upd = UPDATES.get(car_id)
     out["update_available"] = _v(upd is not None, at, kind, t, AGE["update"])
     out["update_installing"] = _v(bool(upd and upd[1] == "installing"), at, kind, t, AGE["update"])

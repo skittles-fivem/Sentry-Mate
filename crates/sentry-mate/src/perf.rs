@@ -7,6 +7,9 @@
 //!   history, the time budget asserted.
 //! - `measure_pages` (ignored, by hand, `--release`): the owner's size (about 3 million positions over a year);
 //!   prints the table. `PERF_DATA=DIR` keeps the data folder there and uses it again on the next run.
+//!   `PERF_RESTART_WAIT_S=20` waits that many seconds after the restart before its calls: they then come once the
+//!   background pass went by, instead of beside it.
+//! - `measure_tracks_of_a_year` (the same folder): the map's tracks alone, their time and the most memory they take.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stdout)]
 
 use super::e2e::{Client, free_port, listening, setup_code};
@@ -146,9 +149,12 @@ async fn settled_car(c: &mut Client) -> String {
     panic!("the engine never settled");
 }
 
+/// A page's name and its calls.
+type Page = (&'static str, &'static [&'static str]);
+
 /// Every page's calls, as the packs make them (`{c}` the car, `{y}` a year before the end, `{m}` 30 days, `{d}` a
 /// day, `{to}` the end; `{w}` 7 days, and `{w6}` to `{to14}` a week from 6 h into a day to 14 h into another).
-const PAGES: &[(&str, &[&str])] = &[
+const PAGES: &[Page] = &[
     (
         "car",
         &[
@@ -174,7 +180,11 @@ const PAGES: &[(&str, &[&str])] = &[
         "drives",
         &[
             "/api/v1/cars/{c}/drives?limit=50",
+            "/api/v1/cars/{c}/drives?sort=start&dir=desc&limit=3&summary=0",
             "/api/v1/cars/{c}/drives?from_ms={y}&to_ms={to}&limit=50",
+            // (30 days, what the page opens on, before the year, which finds those days worked out: the two together
+            // are what the year alone takes)
+            "/api/v1/cars/{c}/drive-stats?from_ms={m}&to_ms={to}",
             "/api/v1/cars/{c}/drive-stats?from_ms={y}&to_ms={to}",
             "/api/v1/cars/{c}/gaps?limit=50",
         ],
@@ -222,7 +232,15 @@ const PAGES: &[(&str, &[&str])] = &[
             "/api/v1/tracks?cars={c}&from_ms={m}&to_ms={to}&max_points=2000",
         ],
     ),
-    ("software", &["/api/v1/cars/{c}/updates", "/api/v1/cars/{c}/firmware", "/api/v1/cars/{c}/firmware/history"]),
+    (
+        "software",
+        &[
+            "/api/v1/cars/{c}/updates",
+            "/api/v1/cars/{c}/update-offers",
+            "/api/v1/cars/{c}/firmware",
+            "/api/v1/cars/{c}/firmware/history",
+        ],
+    ),
     ("places", &["/api/v1/places", "/api/v1/places/suggestions"]),
     ("health", &["/api/v1/cars/{c}/health", "/api/v1/cars/{c}/storage", "/api/v1/cars/{c}/gaps"]),
     (
@@ -249,6 +267,39 @@ const PAGES: &[(&str, &[&str])] = &[
             "/api/v1/cars/{c}/series?fields=soc_pct,range_km,elevation_m,lat,lon&from_ms={w6}&to_ms={to14}&max_points=1500",
         ],
     ),
+];
+
+/// Calls [`measure_pages`] times after the pages', with no budget: the map over a year (the last 30 days' routes are
+/// there from the travel page's call).
+const LONG: &[Page] = &[("travel, a year", &["/api/v1/tracks?cars={c}&from_ms={y}&to_ms={to}&max_points=40000"])];
+
+/// More calls of the pages, timed by [`measure_pages`] alone: they have no budget yet.
+const MORE_PAGES: &[Page] = &[
+    ("all cars", &["/api/v1/cars?limit=50", "/api/v1/fleet/summary", "/api/v1/fleet/attention?limit=8"]),
+    (
+        "trip",
+        &[
+            "/api/v1/cars/{c}/trip?from_ms={w}&to_ms={to}",
+            "/api/v1/cars/{c}/drives?sort=start&dir=desc&limit=3",
+            "/api/v1/cars/{c}/drives?sort=start&dir=asc&limit=1",
+            "/api/v1/cars/{c}/drives?sort=start&dir=asc&limit=50&from_ms={w}&to_ms={to}",
+            "/api/v1/cars/{c}/charges?sort=start&dir=asc&limit=50&from_ms={w}&to_ms={to}",
+        ],
+    ),
+    // (one page of up to 5000, as the pages ask now, and the first of the pages of 500 they asked for before)
+    ("signals", &["/api/v1/cars/{c}/signals/latest?limit=5000", "/api/v1/cars/{c}/signals/latest?limit=500"]),
+    ("places, the drives and stops", &["/api/v1/places?sort=drives", "/api/v1/visits/places?cars=all"]),
+    (
+        "travel, the lists",
+        &[
+            "/api/v1/visits/summary?cars=all&from_ms={y}&to_ms={to}",
+            "/api/v1/visits/cities?cars=all&from_ms={y}&to_ms={to}",
+            "/api/v1/visits/places?cars=all&from_ms={y}&to_ms={to}",
+            "/api/v1/visits?cars=all&sort=arrived_desc&limit=15&from_ms={y}&to_ms={to}",
+        ],
+    ),
+    ("software, the versions", &["/api/v1/fleet/versions"]),
+    ("logs", &["/api/v1/cars/{c}/logs?limit=50", "/api/v1/cars/{c}/logs/totals"]),
 ];
 
 fn fill(path: &str, car: &str, end: u64) -> String {
@@ -279,12 +330,12 @@ struct Row {
     warm: f64,
 }
 
-/// Every page's calls once (cold), then three more times (warm: the median); and each page's calls at once, as a
-/// page makes them, warm (its slowest call is the page's time).
-async fn measure(c: &mut Client, car: &str, end: u64) -> (Vec<Row>, Vec<(&'static str, f64)>) {
+/// Every call of the pages of `list` once (cold), then three more times (warm: the median); and each page's calls at
+/// once, as a page makes them, warm (its slowest call is the page's time).
+async fn measure(c: &mut Client, car: &str, end: u64, list: &[Page]) -> (Vec<Row>, Vec<(&'static str, f64)>) {
     let mut rows = Vec::new();
-    for (page, paths) in PAGES {
-        for p in *paths {
+    for &(page, paths) in list {
+        for p in paths {
             let path = fill(p, car, end);
             let cold = time(c, &path).await;
             rows.push(Row { page, path, cold, warm: 0.0 });
@@ -296,7 +347,7 @@ async fn measure(c: &mut Client, car: &str, end: u64) -> (Vec<Row>, Vec<(&'stati
         r.warm = w[1];
     }
     let mut pages = Vec::new();
-    for (page, paths) in PAGES {
+    for &(page, paths) in list {
         let t = Instant::now();
         // as the packs' client sends them: at most two of the answers that decode stored logs at once
         let turns = Arc::new(tokio::sync::Semaphore::new(2));
@@ -314,7 +365,7 @@ async fn measure(c: &mut Client, car: &str, end: u64) -> (Vec<Row>, Vec<(&'stati
             }
         });
         futures_join(calls).await;
-        pages.push((*page, t.elapsed().as_secs_f64() * 1000.0));
+        pages.push((page, t.elapsed().as_secs_f64() * 1000.0));
     }
     (rows, pages)
 }
@@ -358,16 +409,27 @@ fn table(rows: &[Row], restart: &[f64], pages: &[(&str, f64)]) -> String {
     s
 }
 
-/// Times every page on the data folder: a first start (nothing kept from before), then a restart.
-async fn run(data: &Path, keys: &Path, fresh: bool) -> (Vec<Row>, Vec<f64>, Vec<(&'static str, f64)>) {
+/// How long to wait after the restart before its calls (`PERF_RESTART_WAIT_S`; none unless set).
+fn restart_wait() -> Duration {
+    let s = std::env::var("PERF_RESTART_WAIT_S").ok().filter(|s| !s.is_empty());
+    Duration::from_secs(s.map_or(0, |s| s.parse().expect("PERF_RESTART_WAIT_S: whole seconds")))
+}
+
+/// Times the pages of `list` on the data folder: a first start (nothing kept from before), then a restart.
+async fn run(data: &Path, keys: &Path, fresh: bool, list: &[Page]) -> (Vec<Row>, Vec<f64>, Vec<(&'static str, f64)>) {
     let end = end_ms();
     let mut s = start(data, keys, fresh).await;
     let car = settled_car(&mut s.c).await;
-    let (rows, pages) = measure(&mut s.c, &car, end).await;
+    let (rows, pages) = measure(&mut s.c, &car, end, list).await;
     s.task.abort();
     let _ = s.task.await;
     let mut s = start(data, keys, false).await;
     let _ = settled_car(&mut s.c).await;
+    let wait = restart_wait();
+    if !wait.is_zero() {
+        println!("perf: {} s waited after the restart", wait.as_secs());
+        tokio::time::sleep(wait).await;
+    }
     let mut restart = Vec::new();
     for r in &rows {
         restart.push(time(&mut s.c, &r.path).await);
@@ -441,7 +503,7 @@ async fn perf_pages_stay_within_their_budget() {
     if fresh {
         make(&data, &keys, &size).await;
     }
-    let (rows, restart, pages) = run(&data, &keys, fresh).await;
+    let (rows, restart, pages) = run(&data, &keys, fresh, PAGES).await;
     println!("{}", table(&rows, &restart, &pages));
     if cfg!(debug_assertions) {
         println!("perf: a debug build; the budget is for a release build and is not checked");
@@ -481,7 +543,7 @@ async fn measure_pages() {
         let size = Size { smo_days: 75, history: history::Options::big(end_ms()) };
         make(&data, &keys, &size).await;
     }
-    let (rows, restart, pages) = run(&data, &keys, fresh).await;
+    let (rows, restart, pages) = run(&data, &keys, fresh, &[PAGES, MORE_PAGES, LONG].concat()).await;
     println!("{}", table(&rows, &restart, &pages));
 }
 
@@ -552,6 +614,73 @@ async fn measure_week_chart() {
     }
     let ended = tokio::task::spawn_blocking(move || e.stop_writers(Duration::from_secs(60))).await.unwrap();
     assert!(ended, "the engine's writers still ran a minute after it was stopped");
+}
+
+/// The folder [`measure_tracks_of_a_year`]'s own processes read.
+const TRACKS_FOLDER: &str = "PERF_TRACKS_FOLDER";
+
+/// `/tracks` over the last year alone, as Travel opens: its time with nothing kept, and the most memory the process
+/// held (`VmHWM`). Each round is a process of its own that opens the folder, asks once and ends, with no server, no
+/// background work and no other page in it: a peak of `measure_pages` is the whole run's. The key printed is of the
+/// answer, to hold one build's against another's on the same folder (`PERF_DATA`, as [`measure_pages`] made it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement by hand: cargo test --release -p sentry-mate measure_tracks_of_a_year -- --ignored --nocapture"]
+async fn measure_tracks_of_a_year() {
+    const ROUNDS: usize = 3;
+    let open = |base: &Path| {
+        let (data, keys) = (base.join("data"), base.join("keys"));
+        let v = Arc::new(Vault::open(&data, &keys).unwrap());
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        engine::Engine::new(db, Store::new(can_dir(&data), v), engine::Options::default())
+    };
+    if let Some(base) = std::env::var_os(TRACKS_FOLDER).map(PathBuf::from) {
+        // (the engine is not started: nothing works beside the answer)
+        let e = open(&base);
+        let car = e.db().fleet(&db::FleetQuery { search: None, limit: 10, after: None }).unwrap().cars[0].car.id;
+        let end = end_ms();
+        let period = engine::query::Period::new(Some(end - 365 * DAY), Some(end));
+        let (_, before) = super::perf_engine::memory_mb();
+        let t = Instant::now();
+        let tracks = engine::query::travel::tracks(&e, &[car], &period, Some(30_000)).unwrap();
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let (_, most) = super::perf_engine::memory_mb();
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            serde_json::to_vec(&tracks).unwrap().hash(&mut h);
+            h.finish()
+        };
+        println!(
+            "perf: a year's tracks: {ms:.0} ms, {most:.0} MB at most ({before:.0} MB before them); {} drives, {} \
+             points, key {key:016x}",
+            tracks.drives.len(),
+            tracks.points
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::env::var_os("PERF_DATA").map_or_else(|| tmp.path().to_path_buf(), PathBuf::from);
+    if !base.join("data").exists() {
+        let size = Size { smo_days: 75, history: history::Options::big(end_ms()) };
+        make(&base.join("data"), &base.join("keys"), &size).await;
+    }
+    // everything the folder waits for done first
+    let e = open(&base);
+    e.start().unwrap();
+    e.idle().await;
+    let stopping = e.clone();
+    let ended = tokio::task::spawn_blocking(move || stopping.stop_writers(Duration::from_secs(60))).await.unwrap();
+    assert!(ended, "the engine's writers still ran a minute after it was stopped");
+    drop(e);
+    let name = format!("{}::measure_tracks_of_a_year", module_path!().split_once("::").unwrap().1);
+    for _ in 0..ROUNDS {
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--ignored", "--nocapture"])
+            .env(TRACKS_FOLDER, &base)
+            .status()
+            .unwrap();
+        assert!(ended.success(), "a round failed: {ended}");
+    }
 }
 
 /// A Timeline that comes back as long as it was left (Back, a live refresh): its entries in one read of 300, and in six

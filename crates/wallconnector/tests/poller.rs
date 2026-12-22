@@ -234,6 +234,24 @@ async fn notices_for_alerts_heat_and_new_foldbacks() {
     s.stop();
 }
 
+/// The open session is saved every few minutes; a stop in between writes its curve up to the last read, not the totals
+/// alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_a_charge_keeps_the_curve_read_since_the_last_save() {
+    let fake = start(Scene { plugged: true, charging: true, session_wh: 800.0, ..Scene::default() }).await;
+    let (_t, data, v) = vault();
+    let s = Service::new(&data, v, options(fake.port));
+    s.start();
+    let c = s.add(draft("Garage")).unwrap();
+    assert!(until(|| s.status(&c.id).session.is_some()).await);
+    fake.set(|s| s.session_wh = 1600.0);
+    assert!(until(|| s.status(&c.id).session.as_ref().and_then(|x| x.energy_wh) == Some(1600.0)).await);
+    s.stop();
+    let open = s.status(&c.id).session.unwrap();
+    let one = s.session(&c.id, open.id).unwrap();
+    assert_eq!(one.points.last().unwrap().energy_wh, Some(1600.0), "{} points", one.points.len());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pausing_stops_the_reads_and_ends_the_open_session() {
     let fake = start(Scene { plugged: true, charging: true, session_wh: 800.0, ..Scene::default() }).await;

@@ -217,7 +217,7 @@ async fn another_cars_odometer_is_left_out_and_the_total_cost_shows_its_estimate
     assert_eq!(r.status, 200, "{}", r.text());
     let s = ok(&mut admin, &format!("/api/v1/cars/{car}/settings")).await;
     for (bad, field, status) in [
-        (json!({ "value": 11, "currency": "USD" }), "default_price_per_kwh.value", 422),
+        (json!({ "value": 100100, "currency": "USD" }), "default_price_per_kwh.value", 422),
         (json!({ "value": 0.2, "currency": "US" }), "default_price_per_kwh.currency", 422),
         (json!(0.2), "default_price_per_kwh", 400),
     ] {

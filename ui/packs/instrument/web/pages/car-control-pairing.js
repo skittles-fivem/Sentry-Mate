@@ -153,7 +153,7 @@ export function pairingPart(ctx, { car, name, keep, network, tz, piOn, onChange,
       const text = keyText(), my = ++asked;
       if (!text) return;
       let now = null;
-      try { now = { text, fingerprint: (await ctx.api.post(`${path}/key`, { pi_key: text })).fingerprint }; } catch (e) { if (my === asked) key.setError(ccWords(e)); }
+      try { now = { text, fingerprint: (await ctx.api.untilLeft.post(`${path}/key`, { pi_key: text })).fingerprint }; } catch (e) { if (my === asked) key.setError(ccWords(e)); }
       if (my !== asked) return;
       seen = now;
       if (seen) key.setError(null);

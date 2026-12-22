@@ -42,6 +42,7 @@ pub mod teslamate_local;
 pub mod timeline;
 pub mod tokens;
 pub mod travel;
+pub mod update_offers;
 pub mod wall_connector;
 pub mod wall_connector_report;
 
@@ -59,6 +60,7 @@ pub fn routes() -> Router<AppState> {
         .merge(statistics::routes())
         .merge(travel::routes())
         .merge(software::routes())
+        .merge(update_offers::routes())
         .merge(places::routes())
         .merge(logs::routes())
         .merge(app_logs::routes())

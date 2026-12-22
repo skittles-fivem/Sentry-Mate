@@ -89,7 +89,7 @@ async fn list(State(app): State<AppState>, v: crate::Viewer, q: crate::Params) -
                 out.extend(super::teslafi::notices(app));
                 out.extend(super::teslamate_local::notices(app));
                 // (a connector's troubles say when it charged, whichever car)
-                out.extend(super::wall_connector::notices(app));
+                out.extend(super::wall_connector::notices(app, v.id()));
                 out.extend(super::mqtt_broker::notices(app));
                 out.extend(crate::packs::notices(app));
                 out.extend(kept_notices(app));

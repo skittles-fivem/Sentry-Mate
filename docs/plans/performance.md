@@ -41,6 +41,8 @@ Step 1, the server (`crates/web`):
   (`build.rs`, kept in `OUT_DIR` by content hash, one copy per distinct file). An uploaded pack's files are
   compressed the first time they are asked for. `Content-Encoding`, `Vary: Accept-Encoding`, and a tag per
   encoding.
+  Later: only the brotli copies of what the built-in packs serve are made at build time; every other copy (gzip, the
+  sources a bundle replaces) is made the first time it is asked for, at a quicker level.
   - MapLibre GL: 1.1 MB → 243 KB.
   - A pack's `app.css`: about 135 KB → 14 to 22 KB.
 - **Versioned addresses:**
@@ -737,6 +739,8 @@ kept in memory is gone) and **warm** (the faster of the next two). The tests:
   history (524,056 positions), the budget asserted in a release build; run weekly by the Full tests workflow.
 - `PERF_DATA=DIR cargo test --release -p sentry-mate measure_pages -- --ignored --nocapture`: the owner's size, prints
   the table (keeps the data folder in `DIR` for the next run).
+  `PERF_RESTART_WAIT_S=20` with it waits 20 s after the restart before the calls, so that they come after the background
+  pass and not beside it. The map over a year is timed here only.
 
 The numbers below were taken with a server process (`serve`) and `curl`, one call at a time, on this container's 4
 cores (other builds sometimes ran at the same time: take them as about, ±20 %). "now" is the server after every change
@@ -1386,7 +1390,7 @@ waited more than 2 s for the key answered `pending` for all its names.
   ends exactly as one arrival after the other would. A log or sidecar sent again or packed between its check and its
   writing is checked again: the verdict is of the files as they are.
 - **The records in memory, read without the key.** Each key's records are kept in memory once read (all keys
-  together at most 250,000 records, about 1 KB each; a key with more is read from its files as before), changed with
+  together at most 1,000,000 records, about 1 KB each; a key with more is read from its files as before), changed with
   the files when this process writes them, and read without holding the key while the files are the ones they were
   made from (checked on every read: the head file's first bytes and the journal's size and time). A status call,
   the engine's lookups, a whole book, Data health's counts and the missing-log scan no longer wait for an upload,
@@ -1635,11 +1639,12 @@ every full rebuild (and a restart carries the rebuild on into the same step). Tw
 - **The first start after the history was made** (662 MB for 5 s here, on the engine's threads): what the pages
   show worked out ahead once. A restart after it peaked at 228 MB.
 - **The judge's book of a car's records** is copied whole for a status call or a rebuild's reconcile (about 15 MB
-  for 22,000 logs) and its mirror keeps up to 250,000 records (about 170 MB) of the keys used last: bounded, and
-  small beside the above.
+  for 22,000 logs) and its mirror keeps up to 1,000,000 records of the keys used last (about 700 MB, worked out from
+  about 170 MB for 250,000): bounded, and only a server with that many logs comes near it.
 - **The bounded caches** checked: the trust journals as last read (4 keys), the day records as last parsed (24 days),
   the hot days of a car being worked on (3 days, 32 MB, though its read takes the 3 days before it checks the size),
-  the memo of query answers (512 entries, counted not weighed), the opened packs (2 of up to 32 MB). An upload's
+  the memo of query answers (512 entries, counted not weighed), the opened packs (4 of up to 32 MB, and the sidecars
+  alone of 4 more). An upload's
   chunk is buffered whole (16 MiB at most, 16 at once), but a log of 40 KB is one chunk of 40 KB.
 - **A decode worker's buffers** (for the logs read ahead on the other cores, "A full rebuild on every core" above,
   which came after these measurements: they are of one log at a time): a log's xz window grows
@@ -2363,3 +2368,243 @@ reload 183 to 152 and 619 to 606. A computer: no change beyond the runs' own. `a
 `first.css` holds: with both copies the view was ready 88 ms later.
 
 **Proven**: `ui/tools/first-paint.test.js`, `ui/tools/first-css.test.js`, `ui/tools/boot-files.test.js`.
+
+## The drives list, an import's span and the newest % stored
+
+**What was slow.** `drives?limit=50` marks the gaps of every drive of the period, for its summary. Since f93af30e it reads,
+for each drive the logs do not cover, the seconds of SMO and of each API of the drive, so that the list says what the
+drive's page says. Each of those reads decoded a whole day, for one drive at a time, and made a whole sample of every row
+for one speed nobody looked at. The settings and the firmware history made whole samples of an import's first and last day
+for two times. The local TeslaMate's newest % before a chart was looked for in steps of hours that decoded the same days
+again.
+
+**What changed.** A read that names no field gives the times alone (`decode_fields`). A read of some fields uses one sample
+for all its rows. The drives list reads a day of a stream once for all the drives of that day; nothing is held after the
+answer (`Seconds` in `query/drives.rs`). An import's span is read from the times. The newest % is read a day at a time, its
+column alone. `summary=0` on the drives list (`docs/ui-api.md`) stops after the page asked for: Trip's oldest and last three
+drives and Software's drives before and after an update ask that way.
+
+**How it is measured.** The timed reads of `crates/sentry-mate/src/perf.rs`, before and after in the same run. Measured
+on the long history, warm, on a GitHub machine with 4 cores: `drives?limit=50` 446 to 412 ms, three drives with
+`summary=0` 17, the settings 35 to 4, a one-day chart 153 to 114. The list came under its 250 ms only with "The map's
+tracks in less memory" below, which reads less of each day: 401 to 248 in a run of its own.
+
+**Proven**: `query/drives/list_tests.rs`, `query/provisional_tests.rs`, and the tests next to the code in `points.rs`,
+`fleet.rs` and `tesla_in.rs`.
+
+## The speed bands of finished days made a day at a time
+
+**What was slow.** `/cars/{car}/drive-stats` worked out each drive's time in each speed band by itself, one drive after
+the other on one thread, and each reading decoded the drive's whole day: a day of four drives was decoded four times.
+
+**What changed** (`crates/engine/src/query/drive_bands.rs`). The drives are listed first and their bands got afterwards. The
+drives of a finished UTC day (what they are read from ends before the newest day with samples) are one part of
+`query/dayparts.rs`: made in the process's few places, with one reading of the speeds per source for the drives of SMO or
+an import alone. The drives an API read too are read one by one as before, but in the places. A part has every shown drive
+that starts that day, so a period that cuts the day and the places left out use the same one. Its stamp is each drive's
+(its bounds and inputs, the files round it, the order of the inputs, the Tesla API's seconds left out) and what the bands
+are counted by. The newest days' drives are read and kept one by one, as before, in memory. The answer is the same to
+the byte.
+
+The parts are kept on disk too (`Keep::StoredWhile`: one small sealed record a day with drives, the times and no
+positions), so after a restart only the newest days are read. A car that is driving writes none: a day gets its record
+once it is finished. The background pass asks for the year after the statistics, so the first opening after an update
+finds the days made.
+
+**How it is measured.** `measure_pages` has the call over 30 days (the page's own period) and then over a year. The year
+finds the 30 days' parts made, so the two together are what a year alone takes. Measured on the long history, 4 cores,
+in ms:
+
+| | before | parts in memory | kept on disk too |
+|---|---|---|---|
+| The first start on the folder | 10,609 | 717 + 5,665 | 16 + 43 |
+| After a restart | 6,472 | 535 + 5,407 | 7 + 16 |
+| Warm | 15 | 7 + 17 | 7 + 17 |
+
+The background pass had made the days before the call came. It has a price once, on a folder never worked on before:
+there the first `drives?limit=50` of the same run took 5,285 ms, against 1,274 with the parts in memory alone (1,371
+before). After a restart it did not (882 and 880). Why was not looked into; the pass still at work beside it is likely.
+
+**Proven**: `the_days_give_what_each_drive_by_itself_gives`, `a_changed_day_is_made_again_and_changes_the_answer`,
+`an_overlap_choice_changes_its_day_alone`, `each_number_of_the_stamp_counts`,
+`an_engine_with_another_hold_time_makes_the_days_again`, `a_cancelled_answer_ends_before_its_next_day`,
+`a_damaged_day_fails_only_the_periods_that_need_it` (`crates/engine/src/query/drive_bands.rs`),
+`a_pass_keeps_the_speed_bands_of_finished_days` (`crates/engine/src/warm.rs`) and
+`a_finished_days_speed_bands_are_made_once_and_serve_every_period`
+(`crates/engine/tests/drives_kept.rs`).
+
+## The signals list in one page, and Places in fewer steps
+
+**What was slow.** Health and Signals over time read the whole list of signals in pages of 500, one after another, and the
+server decodes the newest log again for each. Places asked in four steps: the cars and suggestions, then the drives of all
+places and the stops, then the drives per car, then its table.
+
+**What changed.** `/signals/latest` alone takes a `limit` up to 5000, and the two pages ask for the list in one
+(`allSignals` in `core/signals.js`); its CSV is read in one page too. Places asks for all that needs no other answer at
+once, with its table's first page read ahead (`warmTable` in `core/table.js`); only the drives per car wait. All cars is the
+second page whose files load on idle.
+
+**How it is measured.** `measure_pages` has `/signals/latest` with a limit of 5000 and of 500, and the reads of Trip,
+Places, Travel, Software, All cars and Logs it lacked; `ui/tools/perf/measure.js --pages all` opens every page. Measured
+on the slow phone, `page_ms` of Places: a first visit 2764 to 2497, a reload 1040 to 785, a return visit 1129 to 865.
+The list in one page gains nothing where the newest log has 500 signals or fewer, as in the made-up cars: 2 ms either
+way on the server, Signals over time 2591 to 2586.
+
+**Proven**: `live_values_series_and_signals_of_a_decoded_day` in `crates/web/tests/now_timeline.rs`, `ui/tools/reads-ahead.test.js`,
+`ui/tools/page-faults.test.js`, `ui/tools/perf-pages.test.js`.
+
+## Trip and the Wall Connector report ask for all they know at the start
+
+**What was slow.** Trip's two tables were asked for once every other answer was in, and the Wall
+Connector report waited for the list of cars, which only fills a menu.
+
+**What changed.** The tables' first pages go out beside the page's first reads (`warmTable` in `core/table.js`), and the
+report beside the cars.
+
+**How it is measured.** `ui/tools/perf/measure.js --pages trip,wall-connector-report` with the build before and this
+one. On the slow phone Trip is ready 98 to 110 ms sooner and the report 98 (its first view 170). Travel was tried too: it
+gained nothing and was taken out again.
+
+**Proven**: `ui/tools/reads-ahead.test.js`.
+
+## The map's tracks in less memory
+
+**What was large.** A drive's track decoded every day it touches whole, a sample taking well over a kilobyte in memory, and
+each of the up to four places `/tracks` works in kept the last 12 days it decoded, and 6 of an import beside them, counted in
+days whatever they held. A year of drives, which Travel opens on, filled them.
+
+**What changed.** A read of points decodes only the rows it is asked for (`decode_windows` in
+`crates/db/src/segment/columns.rs`). Every row is still walked and checked, and the order is checked on the times, so a damaged
+day is the same error whatever part of it is read. `db::keeping_days` is told the times its work will read (each drive's, with
+the inputs' margins around it) and keeps those rows alone, 48 MB a place, the days used longest ago let go first and the
+newest always kept. The import's gap filling in `/tracks` reads through the same windows and keeps no days of its own
+(`Gaps::for_kept_windows`). The look back for the local TeslaMate's battery % stops once it has found it: it went on through
+two days before every drive for a usable %, which no stored sample keeps. The answers are the same.
+
+**The days kept opened** (`db/src/plain.rs`) now have memory of their exact size: unpacking reserves more than it fills, which
+was kept and not counted. Their limit is worked out again once a minute also when nobody reads. Nothing is let go for its age.
+
+**How it is measured.**
+`PERF_DATA=DIR cargo test --release -p sentry-mate measure_tracks_of_a_year -- --ignored --nocapture` asks for a year's
+tracks and nothing else, in a process of its own each round: the time, the most memory held (`VmHWM`) and a key of the
+answer. It uses nothing the build before lacks, so `perf.rs` and `perf_engine.rs` copied there give the figures before
+on the same folder. Measured, a year of 1,291 drives, six rounds of each build on 4 cores: the most memory 791 to 821 MB
+before and 367 to 374 now, in the same time (12.4 to 12.7 s, both), the same key. In the run over all the pages' calls
+the most memory went from 1,096 to 704 MB, and what reads parts of days got quicker, warm: a year's tracks 3,277 to
+2,656 ms, the drives list 401 to 248, Trip 110 to 68, a week's chart from inside a day 160 to 110.
+
+**Proven**: `a_part_decoded_is_the_whole_decoded_and_cut`, `points_out_of_order_are_refused_whatever_part_is_asked_for`,
+`days_kept_are_decoded_once_and_only_in_their_windows`, `days_kept_are_limited_by_bytes_and_the_newest_always_stays` and
+`opened_days_are_kept_at_their_exact_size` (`crates/db/src/segment/mod.rs`),
+`a_cache_nobody_reads_from_shrinks_with_the_memory_free` (`crates/db/src/plain.rs`),
+`filling_in_kept_windows_reads_the_same_and_keeps_no_day` (`crates/engine/src/query/gapfill.rs`),
+`the_maps_tracks_are_the_drives_own_whatever_part_of_their_days_is_read` (`crates/engine/tests/drives_kept.rs`).
+
+## The drives list makes only its page's rows
+
+**What was slow.** `drives?limit=50` made the row of every drive of the period on each opening, for its summary alone: its
+gaps from the records and the seconds of its inputs, what an import fills in, its places, its purpose. The same rows without
+the summary (`summary=0`) come from the few drives of the page.
+
+**What changed** (`crates/engine/src/query/drives.rs`). A summary adds up five figures of a drive (its distance, energy and
+what that rests on, time and consumption), and each is on the stored drive (`Figures`, which the row shows too): none
+rests on a log, a gap, a place, a setting or an import's filling, which gives no distance and no energy. So a list sorted by
+start takes its page as `summary=0` does (`page_by_start`) and its summary from the stored drives (`summed`), which the db
+holds in memory: in the order the rows were summed in, and rounded as they are, so the sums are the same to the last bit.
+Nothing is kept from one answer to the next, in memory or on disk, so no figure can be stale, and a new log or a drive going
+on costs nothing more. Lists by another sort, or with a filter that looks at the row (`places`, `q`, `min_distance_km`,
+`min_avg_kph`, `flags`), and the CSV make every row as before; the source, the period and the hill-corrected basis do not need
+to. The page reads the car's list of record days once, not once a drive.
+
+A day of samples that cannot be read costs the list its own readings alone, never a page of it.
+
+**How it is measured.** The timed reads of `crates/sentry-mate/src/perf.rs`: `drives?limit=50` beside
+`drives?sort=start&dir=desc&limit=3&summary=0`, before and after in the same run. Not measured yet: if the summary still
+takes most of the answer, sums kept for each finished day are the next step.
+
+**Proven**: `query/drives/list_tests.rs` (every page against the pass over every row, after each change of the drives, the
+settings, the places, an import and an overlap choice; `the_summary_makes_no_row` counts the rows made) and
+`query/provisional_tests.rs` (a drive under way).
+
+## Disk, memory and the download: four parts
+
+The speed rounds had looked at time. This went through what the server keeps on disk, what it holds in memory and what
+is sent, in four parts:
+
+1. **A long day's sidecars go into its pack** though its logs don't all fit
+   ([storage](storage.md#a-long-days-sidecars)). Measured (`day_pack_disk`, a made-up day of 700 logs of 233 KB): 1,403
+   files to 560, 167.07 to 164.32 MB on the disk (1.6 %). A sidecar read cold takes 1.32 ms, where its own file took
+   0.01, and a page of 50 logs 5.19 instead of 3.97. Packing the day takes 357 ms, once, and the next pass over it 2.4
+   ms. The gain is the files: a disk of small files is slow to copy, move and back up.
+2. **The map's tracks**: the section above, less than half the memory.
+3. **A download is no longer held in the browser's memory.** The service worker copied every answer to look whether to
+   keep it, so an export was held whole beside the one being saved. It now decides from the answer's headers, before the
+   copy. A test downloads 500 MiB in Chromium and looks at its memory (`ui/shared/tests/worker-browser.test.js`).
+4. **A smaller image.** The sources a bundle replaces have no packed copies in the program any more, and no file has a
+   gzip one: such a copy is made the first time a browser asks for it. Measured, amd64, with the other parts in the same
+   build: the program 87.9 to 84.1 MB, and compressed, as it is sent, 37.0 to 33.1 MB.
+
+**Tried and left out:**
+- **mimalloc's settings** (three rounds of each on the made-up cars, medians). As it is, the server rests at 417 MB and
+  reaches 1,082. Giving memory back at once rests at 330 and reaches 745, but the pages are 88 % slower cold and logs
+  take 30 % longer. Without huge pages it rests at 333, with the pages 24 % slower cold. The other settings, each by
+  itself, changed nothing beyond the runs' own.
+- **Packed relocations** in the program: 83.7 to 81.1 MB, but only 0.39 MB less to download.
+
+## The rounds of 2026-12-21 together
+
+| Round | What | Where |
+|---|---|---|
+| 1 | Return visits, page changes, the first load after an update | [Delivery](#return-visits-page-changes-and-the-first-load-after-an-update-2026-12-21) |
+| 2 | The first visit, and what the figures count | [Round 2](#round-2-the-first-visit-and-what-the-figures-count-2026-12-21) |
+| 3 | Fewer steps before a page is ready | [Round 3](#round-3-fewer-steps-before-a-page-is-ready-2026-12-21) |
+| 4 | The first page's reads leave without its module | [Round 4](#round-4-the-first-pages-reads-leave-without-its-module-2026-12-21) |
+| 5 | Fewer steps on All cars, a charge and the Overview; less work per frame of a log | [Round 5](#round-5-fewer-steps-on-all-cars-a-charge-and-the-overview-2026-12-21) |
+| 6 | The bars before the scripts, lists on Back, a week's chart, live readings; then the server's slowest answers | from [Live readings stored without the day read back](#live-readings-stored-without-the-day-read-back) to [The drives list makes only its page's rows](#the-drives-list-makes-only-its-pages-rows) |
+
+Each table compares a build with the one before it, on one machine in one run. The machines differ, so the gains of two
+rounds can not be added up.
+
+**The second half of round 6 on the pages** (the build with the bars and lists against the one with the server's
+answers, means in ms, a slow phone; the eleven pages of the rounds before | eleven others: All cars, a charge, Trip,
+Travel, Places, Data health, Signals over time, Software, Logs, Efficiency, the Wall Connector report):
+
+| | eleven pages | eleven others |
+|---|---|---|
+| First visit, view ready | 2517 to 2502 | 2591 to 2530 |
+| Reload, view ready | 778 to 727 | 967 to 918 |
+| Return visit, view ready | 825 to 795 | 1055 to 991 |
+
+Places, Trip and the Wall Connector report gain most of the second column. The other eleven pages were not timed again
+on a computer; these gain nothing there that shows (first visit 359 to 355, reload 208 to 212).
+
+**Tried in it, three or four times each on the slow phone:** the pixel snap leaves out the cells of the heat maps on a
+phone (185 to 150 ms on a first visit of Charges, 173 to 123 on a reload): kept. The map made a frame after its library
+ran (longest task 230 to 227) and the chart library fetched on idle (729 to 710 to a car's page) gained too little and
+are out again.
+
+### Measured against the version before
+
+This version against the one in use before it (made-up data, both on the same GitHub machine, one after the other).
+
+| Server, a long history | Before | This version |
+|---|---:|---:|
+| `drive-stats`, first call after a restart | 5,363 ms | 9 ms |
+| `drives?limit=50`, warm | 358 ms | 81 ms |
+| A week of series from inside a day, warm | 178 ms | 107 ms |
+| A year of series, the first time ever | 1,133 ms | 9,331 ms |
+| From the first call to the end of the series page, the first time ever | 25.4 s | 25.1 s |
+
+The year of series is work that moved: before, `drive-stats` held its page for 9 s, and the background made the year's
+hours meanwhile. The sum is the same.
+
+| Pages, 30 days of data, mean of 11 pages | Before | This version |
+|---|---:|---:|
+| Phone, first visit: first paint | 1,266 ms | 1,275 ms |
+| Phone, first visit: usable | 9,127 ms | 9,333 ms |
+| Phone, later visits: usable | 1,175 ms | 1,167 ms |
+| Phone, to another page | 451 ms | 455 ms |
+| Computer, to another page | 90 ms | 92 ms |
+
+The pages are no faster here, and a phone's first visit is about 2 % slower. Reading car logs, a full rebuild and the
+server's memory are the same within what two runs differ.

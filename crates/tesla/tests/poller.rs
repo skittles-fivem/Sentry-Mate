@@ -1004,6 +1004,17 @@ async fn records_that_cannot_be_the_cars_are_left_out_and_close_the_stream_for_a
     r.run(2 * MIN + 5_000).await;
     assert!(stored(&r, t + 2_000), "the car's own record is kept");
     assert!(!stored(&r, t + 1_000) && !stored(&r, t + 86_400_000));
+    // a refused record leaves nothing of itself in the good one of its second, a good one what the next lacks
+    let of = |r: &Rig, t: u64| {
+        let points = r.sink.points.lock().unwrap();
+        points.iter().filter(|p| p.2.is_empty()).flat_map(|p| p.1.clone()).rfind(|x| x.t_ms == t).unwrap()
+    };
+    send(&r, model::Sample { soc: Some(7.0), battery_power_kw: Some(-45.0), ..record(t + 3_000) });
+    send(&r, model::Sample { elevation_m: Some(100.0), ..record(t + 3_000) });
+    send(&r, record(t + 3_000));
+    r.run(2 * MIN + 8_000).await;
+    let s = of(&r, t + 3_000);
+    assert_eq!((s.soc, s.battery_power_kw, s.elevation_m), (Some(70.0), None, Some(100.0)));
     assert!(r.p.status().cars[0].streaming, "four in a row, then a good one: the stream goes on");
     // five in a row: polling alone, for ten minutes
     for _ in 0..5 {

@@ -959,6 +959,32 @@ async fn with_the_old_server_gone_the_copy_opens_with_the_recovery_key() {
     assert!(!moving::old::is_moved(&old.data), "the old server doesn't know");
 }
 
+/// A move that stopped because the new server did not count as a new one carries on at the start once it does (an
+/// update took away what an older version had left there), and only then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_stopped_for_a_server_that_was_not_new_carries_on_once_it_is() {
+    let old = server();
+    fill(&old).await;
+    let o = run_server(&old.data, old.vault.clone(), 0).await;
+    let (_d, data, keys) = empty();
+    let (d, k, a, c) = (data.clone(), keys.clone(), address(&o), code_of(&old));
+    blocking(move || pull::begin(&d, &k, &a, &c, &opts())).await.unwrap();
+    assert!(!pull::carry_on_when_new(&data, &keys), "nothing had stopped it");
+    std::fs::create_dir_all(data.join("can/abc123")).unwrap();
+    std::fs::write(data.join("can/abc123/x.log.xz"), b"x").unwrap();
+    let (d, k) = (data.clone(), keys.clone());
+    let p = blocking(move || pull::run(&d, &k, &opts())).await.unwrap_err();
+    assert_eq!((p.code.as_str(), p.retry), ("not_empty", false), "{p}");
+    assert!(!pull::carry_on_when_new(&data, &keys), "what was in its way is still there");
+    std::fs::remove_dir_all(data.join("can")).unwrap();
+    assert!(pull::carry_on_when_new(&data, &keys));
+    assert!(matches!(pull::pending(&data, &keys), pull::Pending::Moving { problem: None, .. }));
+    let (d, k) = (data.clone(), keys.clone());
+    blocking(move || pull::run(&d, &k, &opts())).await.unwrap();
+    assert_eq!(new_vault(&data, &keys).key_id(), old.vault.key_id());
+    o.stop();
+}
+
 /// A new server that stops reading a fetch answer under the pause (its disk hangs, its container is paused): the old
 /// server's fetch task waits forever on the full connection, the request counts as busy, so the pause's timers never
 /// run and the old server answers every upload `503 moving` for as long as that connection stays open, far past the

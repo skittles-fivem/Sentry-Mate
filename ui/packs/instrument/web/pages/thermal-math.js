@@ -198,7 +198,7 @@ export const bottleWords = (ok) => (ok == null ? DASH : ok ? 'OK' : 'Low');
 /** A valve in words. */
 export function valveWords(pct) {
   if (pct == null) return DASH;
-  return valveOpen(pct) ? `${whole(pct)} % open` : 'Closed';
+  return valveOpen(pct) ? `${whole(pct)}% open` : 'Closed';
 }
 /** The page's pressure unit from the person's preference: psi unless they chose bar. */
 export const pressureUnit = (prefs) => (prefs?.thermal_pressure === 'bar' ? 'bar' : 'psi');

@@ -44,6 +44,11 @@ pub(crate) struct Read {
 }
 
 impl Read {
+    /// What stands for the log `name` when reading it panicked.
+    fn panicked(name: &str) -> Read {
+        Read { stored: Err(panicked_on(name)), profile: String::new(), gps: None, decoded: None }
+    }
+
     /// The decoding, when it was made with this DBC set and GPS layout.
     pub(crate) fn decoded_with(
         &mut self,
@@ -52,6 +57,11 @@ impl Read {
     ) -> Option<std::result::Result<timeline::LogRead, logfmt::Error>> {
         if self.profile == profile && self.gps.as_ref() == gps { self.decoded.take() } else { None }
     }
+}
+
+/// What is said of a log whose reading panicked.
+pub(crate) fn panicked_on(name: &str) -> Error {
+    Error::Other(format!("the decoder panicked on the log {name}"))
 }
 
 struct State {
@@ -143,7 +153,10 @@ impl Ahead {
                 st.next += 1;
                 st.next - 1
             };
-            let r = e.read_ahead(car, &self.names[i]);
+            // (a log the decoder panics on: said so in its place, never left out, as the car's work waits for it here
+            // for ever; that work counts it as a log that could not be worked on and goes on with the next)
+            let read = std::panic::AssertUnwindSafe(|| e.read_ahead(car, &self.names[i]));
+            let r = std::panic::catch_unwind(read).unwrap_or_else(|_| Read::panicked(&self.names[i]));
             lock(&self.state).done.insert(i, r);
             self.moved.notify_all();
         }
@@ -175,6 +188,12 @@ impl Ahead {
 }
 
 impl Engine {
+    /// Tests: panics as the decoder would on the log [`Engine::decode_panic_on_for_tests`] names.
+    pub(crate) fn decode_panic_point(&self, name: &str) {
+        let it = lock(&self.inner.decode_panic_on).as_deref() == Some(name);
+        assert!(!it, "a made-up panic of the decoder");
+    }
+
     /// A stored log and its sidecar, as the store has them now (`None`: not stored).
     pub(crate) fn read_stored(&self, name: &str) -> Result<Stored> {
         let read = |n: &str| self.inner.store.read_here(n).map_err(|e| Error::Store(e.to_string()));
@@ -186,6 +205,7 @@ impl Engine {
 
     /// A log of `car` read and decoded with the car's DBC set and GPS layout as they are now.
     fn read_ahead(&self, car: CarId, name: &str) -> Read {
+        self.decode_panic_point(name);
         let stored = self.read_stored(name);
         let car_now = self.inner.db.car(car).ok().flatten();
         let gps = self.gps_layout(car).ok();

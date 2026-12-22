@@ -210,6 +210,13 @@ async fn a_drive_whose_data_stopped_csv_stats_logbook_and_trip() {
     assert_eq!((r.status, r.code()), (400, Some("bad_input".into())));
     let fields = &r.json()["error"]["fields"];
     assert!(fields["exclude_places"].is_string() && fields.get("places").is_none(), "{}", r.text());
+    // as many places as a car has, over 500 characters of them, in the filter and in what the stats leave out
+    let many = [k.home.as_str(); 200].join(",");
+    let some = ok(&mut admin, &format!("{base}?limit=500&places={}", k.home)).await;
+    assert_eq!(ok(&mut admin, &format!("{base}?limit=500&places={many}")).await["items"], some["items"]);
+    ok(&mut admin, &format!("/api/v1/cars/{car}/drive-stats?exclude_places={many}")).await;
+    let r = admin.get(&format!("{base}?places={}", ["p1"; 1001].join(","))).await;
+    assert_eq!((r.status, r.code()), (400, Some("bad_input".into())));
 
     // the logbook without edges: from its first drive to now, both safe as JavaScript numbers
     let book = ok(&mut admin, &format!("/api/v1/cars/{car}/logbook")).await;
@@ -265,11 +272,10 @@ async fn every_purpose_rule_in_a_csv() {
     assert_eq!(watch.get("/api/v1/cars/c999/purpose-rules?format=csv").await.code(), Some("no_such_car".into()));
 }
 
-/// A drive's consumption as the pages show it: none for a drive still under way, one under 1 km or one with a gap
-/// over 60 s in its data.
+/// A drive's consumption as the pages show it: none for a drive still under way, one under 0.5 km (its row has none)
+/// or one with a gap over 60 s in its data.
 fn has_figure(d: &Value) -> bool {
     !d["flags"]["in_progress"].as_bool().unwrap_or(false)
-        && d["distance_km"].as_f64().unwrap_or(0.0) >= 1.0
         && d["flags"]["gap_ms"].as_u64().unwrap_or(0) <= 60_000
         && d["wh_per_km"].is_number()
 }

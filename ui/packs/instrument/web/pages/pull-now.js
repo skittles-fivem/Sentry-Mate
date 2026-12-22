@@ -9,8 +9,12 @@
 //
 // API: POST integrations/tesla/accounts/{id}/pull, POST integrations/teslafi/accounts/{id}/pull,
 // POST integrations/teslamate/pull, POST integrations/wall-connectors/{id}/pull.
+//
+// Also what those sections use to stay up to date while their page is open: quietly() (one quiet read at a time),
+// inUse() (something is typed, picked or asked in a part, so it is not drawn again), redrawFacts() (only the facts that
+// changed are put in new) and redrawTable() (the same for a table of matches).
 
-import { h, replace } from '../shared/dom.js';
+import { h, replace, builtWith, keepFocus } from '../shared/dom.js';
 import { icon } from '../core/icons.js';
 import { errorWords } from '../core/states.js';
 import { ago, time } from '../core/fmt.js';
@@ -21,6 +25,58 @@ const MAX_JOINS = 4;
 const LOCAL = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 
 const NOT_READING = 'It is not read now: it is paused, or it is not set up to be read. Nothing was asked.';
+
+/** run() one at a time; wanted during one, it runs once more after it. A run that fails is dropped: what is shown stays. */
+export function quietly(run) {
+  let running = null, again = false;
+  return () => {
+    if (running) { again = true; return running; }
+    running = (async () => {
+      try { do { again = false; await run(); } while (again); } catch { /* the next one tries again */ } finally { running = null; }
+    })();
+    return running;
+  };
+}
+
+// what the reader left in a control is not what the page drew it with
+function touched(x) {
+  if (x.type === 'checkbox' || x.type === 'radio') return x.checked !== (builtWith(x, 'checked') ?? false);
+  if (x.localName !== 'select') return x.value !== (builtWith(x, 'value') ?? x.defaultValue);
+  const drawn = [...x.options].find((o) => builtWith(o, 'selected')) || x.options[0];
+  return !!drawn && x.value !== drawn.value;
+}
+/**
+ * Whether a part of the page is being used: a dialog is open, a field in it has the focus or holds something not saved,
+ * a button is held down, or a save, a test or a pull runs. (The month picked for the invoices and the address typed for
+ * other devices are kept by their own blocks.)
+ */
+export function inUse(...roots) {
+  if (document.querySelector('dialog[open]')) return true;
+  return roots.some((r) => !!r.querySelector('.pull-now button:disabled, [aria-busy="true"], button:active, a:active')
+    || [...r.querySelectorAll('input, select, textarea')].some((x) => x === document.activeElement || (!x.closest('.inv-block, .addr') && touched(x))));
+}
+
+/** The children of `box` (those before `end`, when given) made `nodes`; one drawn the same stays as it is. */
+export function redrawFacts(box, nodes, end = null) {
+  const want = [nodes].flat(Infinity).filter(Boolean);
+  const old = [];
+  for (let x = box.firstElementChild; x && x !== end; x = x.nextElementSibling) old.push(x);
+  if (old.length === want.length) { old.forEach((x, i) => { if (!x.isEqualNode(want[i])) x.replaceWith(want[i]); }); return; }
+  for (const x of old) x.remove();
+  if (end) end.before(...want); else box.append(...want);
+}
+
+/**
+ * A table of matches drawn again as `next` where it looks different, scrolled sideways as it was. `moved`: the settings it
+ * is saved with changed, so it is put in new though it looks the same.
+ */
+export function redrawTable(table, next, moved) {
+  if (!moved && table.isEqualNode(next)) return;
+  const x = table.querySelector('.tbl-scroll')?.scrollLeft || 0;
+  keepFocus(table.parentElement, () => table.replaceWith(next));
+  const now = next.querySelector('.tbl-scroll');
+  if (now && x) now.scrollLeft = x;
+}
 
 /** The outcome in words: [tone, text]. `what` names the thing read ("the car", "TeslaFi", ...). */
 export function pullWords(o, { what = 'it', fresh = null } = {}) {
@@ -47,9 +103,10 @@ export function pullWords(o, { what = 'it', fresh = null } = {}) {
 /**
  * A row of pull buttons and the line that says how it went. `buttons`: [{ label, icon, body, busy, title }] (body the
  * JSON sent); `path` the route (relative to the API, as ctx.api takes it); `what`, `fresh` for pullWords();
- * `note` a line under the buttons (what the pull does and does not do). Returns the element.
+ * `note` a line under the buttons (what the pull does and does not do); `onDone` is called once a pull was answered (the
+ * section reads its figures again). Returns the element.
  */
-export function pullBlock(ctx, { path, buttons, what, fresh = null, note = null }) {
+export function pullBlock(ctx, { path, buttons, what, fresh = null, note = null, onDone = null }) {
   const out = h('p', { class: 'setting-note pull-out', role: 'status', 'aria-live': 'polite', hidden: true });
   const btns = buttons.map((b) => h('button', { class: 'btn btn--sm', type: 'button', title: b.title || null }, icon(b.icon || 'pulse', 'ico--sm'), b.label));
   const say = (tone, text) => {
@@ -70,6 +127,7 @@ export function pullBlock(ctx, { path, buttons, what, fresh = null, note = null 
       if (!ctx.alive()) return;
       if (o?.pending) say('info', 'Still under way: the server goes on with it. Press again later to see how it went.');
       else say(...pullWords(o || {}, { what, fresh }));
+      onDone?.(o);
     } catch (e) {
       if (e?.name === 'AbortError' || !ctx.alive()) return;
       say('warn', e?.code === 'not_reading' ? NOT_READING : errorWords(e).text);

@@ -97,7 +97,8 @@ test('years, days and bars keep to the calendar', { skip: !playwright && 'Playwr
       }
     });
 
-    await t.test('a stored day\'s link to the timeline spans that day', async () => {
+    // (the files are kept per UTC day: the link was the car's local day before, and missed part of what it is of)
+    await t.test('a stored day\'s link to the timeline spans that UTC day', async () => {
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', (e) => errors.push(e.message));
@@ -116,10 +117,11 @@ test('years, days and bars keep to the calendar', { skip: !playwright && 'Playwr
         return [new Date(+q.get('from')).toISOString(), new Date(+q.get('to')).toISOString()];
       }));
       assert.deepEqual(spans, [
-        ['2026-11-16T06:00:00.000Z', '2026-11-17T06:00:00.000Z'],
-        ['2026-11-01T05:00:00.000Z', '2026-11-02T06:00:00.000Z'], // 25 hours
-        ['2026-03-08T06:00:00.000Z', '2026-03-09T05:00:00.000Z'], // 23 hours
+        ['2026-11-16T00:00:00.000Z', '2026-11-17T00:00:00.000Z'],
+        ['2026-11-01T00:00:00.000Z', '2026-11-02T00:00:00.000Z'],
+        ['2026-03-08T00:00:00.000Z', '2026-03-09T00:00:00.000Z'],
       ]);
+      assert.match(await page.locator('.hl-days').innerText(), /Days are UTC days, as the files are kept/);
       assert.deepEqual(errors, []);
       await page.close();
     });

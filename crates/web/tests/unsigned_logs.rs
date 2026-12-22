@@ -39,6 +39,12 @@ async fn drives(c: &mut Client, car: &str) -> Vec<u64> {
     v["items"].as_array().unwrap().iter().map(|d| d["start_ms"].as_u64().unwrap()).collect()
 }
 
+/// How many times the audit log says unsigned logs were used.
+async fn times_used(c: &mut Client) -> usize {
+    let a = ok(c, "/api/v1/audit?limit=50").await;
+    a["items"].as_array().unwrap().iter().filter(|e| e["action"] == "can-logs-unsigned-used").count()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unsigned_logs_of_a_paired_car_are_used_on_the_owners_word_and_bad_ones_never() {
     let sc = synth::Scenario::new(5).days(1).rates(synth::Rates::Light).with_trouble(false);
@@ -173,4 +179,38 @@ async fn unsigned_logs_of_a_paired_car_are_used_on_the_owners_word_and_bad_ones_
     assert!(a["items"].as_array().unwrap().iter().any(|e| e["action"] == "can-logs-unsigned-stopped"), "{a}");
     let u = ok(&mut admin, &format!("/api/v1/cars/{car}/logs/unsigned")).await;
     assert_eq!((u["can_use"].as_u64(), u["in_use"].as_u64()), (Some(n), Some(0)), "{u}");
+
+    // a second key of the car (days before), paired by its first log, the others ones the app could not sign. Its
+    // records can't be written: the last record of its journal is damaged, and a folder is in the way of the file
+    // they are folded into
+    let before = early[0].start_ms - 5 * 86_400_000;
+    let two = synth::Scenario::new(6).start(before).days(1).rates(synth::Rates::Light).with_trouble(false);
+    let key = two.vehicle_key();
+    let mut c = db.car(car_id).unwrap().unwrap();
+    assert!(!c.vehicle_keys.contains(&key));
+    c.vehicle_keys.push(key.clone());
+    db.update_car(c).unwrap();
+    let logs: Vec<synth::LogFile> = two.logs().take(3).collect();
+    let no = serde_json::to_vec(&json!({ "integrity": { "signed": false, "error": "keystore was busy" } })).unwrap();
+    for (i, log) in logs.iter().enumerate() {
+        put(&store, &judge, &log.name, &log.bytes).await;
+        let side = if i == 0 { log.sidecar_bytes() } else { no.clone() };
+        put(&store, &judge, &log.sidecar_name(), &side).await;
+    }
+    engine.idle().await;
+    let u = ok(&mut admin, &format!("/api/v1/cars/{car}/logs/unsigned")).await;
+    assert_eq!(u["can_use"].as_u64(), Some(n + 2), "{u}");
+    let journal = data.join("can").join(&key).join("trust-0.journal");
+    let mut bytes = std::fs::read(&journal).unwrap();
+    let at = bytes.len() - 3;
+    bytes[at] ^= 1;
+    std::fs::write(&journal, &bytes).unwrap();
+    std::fs::create_dir(data.join("can").join(&key).join("trust-1.records")).unwrap();
+    // the first key's logs are used, so that is taken in and recorded, and the failure told
+    assert_eq!(times_used(&mut admin).await, 1);
+    let r = admin.post(&path, json!({ "all": true, "confirm_password": pw })).await;
+    assert_eq!(r.status, 500, "{}", r.text());
+    assert_eq!(times_used(&mut admin).await, 2, "what was changed before the failure is in the audit log");
+    engine.idle().await;
+    assert!(near(&drives(&mut admin, &car).await), "the drive of the first key's logs is there");
 }

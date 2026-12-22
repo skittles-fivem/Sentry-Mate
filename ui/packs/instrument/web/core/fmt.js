@@ -3,7 +3,7 @@
 
 import * as api from '../shared/api.js';
 import { h, quantity } from '../shared/dom.js';
-import { format, parts, formatMoney, formatMoneyList, unitLabel } from '../shared/units.js';
+import { format, parts, formatMoney, formatMoneyList, unitLabel, possible } from '../shared/units.js';
 import { formatNumber } from '../shared/i18n.js';
 import {
   formatTime, formatDate, formatDateTime, formatWhen, formatRelative, formatDuration, zoneName, shownZone,
@@ -38,7 +38,7 @@ export const val = (x) => (x && typeof x === 'object' && 'value' in x ? x.value 
  * number, rounded once to the nearest, from this figure: 78.46 is 78, where a 78.5 made of it first would be 79. (How
  * the Tesla app rounds is not known.)
  */
-export const batteryNow = (n) => val(n?.usable_soc_pct) ?? val(n?.soc_pct);
+export const batteryNow = (n) => possible(val(n?.usable_soc_pct), 0, 100) ?? possible(val(n?.soc_pct), 0, 100);
 
 /** '5:30 PM' in the zone. */
 export const time = (ms, tz) => (ms == null ? DASH : formatTime(ms, tz));
@@ -56,8 +56,13 @@ export const ago = (ms) => (ms == null ? DASH : formatRelative(ms, api.now()));
 export const periodInWords = (p) => (p.preset && p.preset !== 'custom' ? p.label.toLowerCase() : p.label);
 /** The zone's short name now: 'PST'. */
 export const tzName = (tz) => zoneName(api.now(), tz);
+/** ' EST' after a clock time in the zone tz, where the page's own zone (base) is another; '' where it is the same. */
+export const zoneTail = (ms, tz, base) => {
+  const name = ms == null || !tz ? '' : zoneName(ms, tz);
+  return name && name !== zoneName(ms, base) ? ` ${name}` : '';
+};
 /** The zone of the clock at the top on a page without a car: the account's own, else the one of the car it shows
- * (`cars`: the car list), else `fallback` (ctx.tz, which is this browser's until a page of a car was open). */
+ * (`cars`: the car list), else `fallback` (ctx.tz). */
 export const clockZone = (cars, fallback) => {
   const id = preferredCar(cars);
   return shownZone((cars || []).find((c) => c.id === id)?.time_zone || fallback) || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -83,11 +88,17 @@ export function refreshAgo(root = document) {
   }
 }
 
-/** Parts joined with ' · ', each kept on one line when short: joinParts(['1.3 mi', '5 min']). */
+/**
+ * Whether a car's state is only the last one known: nothing arrived for over an hour (stale), or what arrives holds
+ * nothing newer than a day (the bridge still sends older logs, as Data health says of it).
+ */
+export const lastKnown = (n, now) => !!n?.stale || (n?.at_ms != null && now - n.at_ms > 24 * 3600000);
+
+/** Parts joined with ' · ', each kept on one line when short: joinParts(['1.3 mi', '5 min']). No line begins with the dot. */
 export function joinParts(list) {
   const out = [];
   for (const p of list.filter((x) => x != null && x !== '' && x !== false)) {
-    if (out.length) out.push(SEP);
+    if (out.length) out.push('\u00a0· ');
     out.push(typeof p === 'string' && p.length <= 28 ? h('span', { class: 'nowrap' }, p) : p);
   }
   return out;
@@ -152,6 +163,25 @@ export function placeDetail(p) {
 
 /** 'Model Y · 2025' */
 export const carMeta = (c) => [c.model, c.year].filter(Boolean).join(SEP);
+
+const CAR_COLORS = ['--live', '--c-power', '--c-soc', '--c-regen'];
+/**
+ * The line colour of each car (ids) on a page with several: Map(id -> CSS name). It goes by the car, not by its place
+ * in a list, so a car has the same one on every page, whatever the order there. Two cars that would share one (more
+ * cars than colours): the later car gets one not used yet, while there is one. warm: false leaves the warm one out.
+ */
+export function carColors(ids, { warm = true } = {}) {
+  const all = [...CAR_COLORS, ...(warm ? ['--c-charge'] : []), '--c-elev'];
+  const num = (id) => Number(String(id).slice(1)) || 1;
+  const out = new Map(), used = new Set();
+  for (const id of [...new Set(ids)].sort((a, b) => num(a) - num(b))) {
+    const own = CAR_COLORS[(num(id) - 1) % CAR_COLORS.length];
+    const color = used.has(own) ? all.find((c) => !used.has(c)) || own : own;
+    used.add(color);
+    out.set(id, color);
+  }
+  return out;
+}
 
 /** An icon and text in one inline element: withIcon('warn', 'Low'). */
 export const withIcon = (id, text, cls) => h('span', { class: ['with-icon', cls] }, icon(id, 'ico--sm'), text);

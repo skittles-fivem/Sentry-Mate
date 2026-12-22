@@ -14,8 +14,8 @@
 import { h, replace, keepFocus, builtWith, setTitle as docTitle } from '../shared/dom.js';
 import * as state from '../shared/state.js';
 import { invalidate } from '../shared/api.js';
-import { isValidZone, dayKey, zoneSourceText } from '../shared/time.js';
-import { convert, toMetric, unitLabel, format } from '../shared/units.js';
+import { isValidZone, dayKey, formatDayKey, zoneSourceText } from '../shared/time.js';
+import { convert, toMetric, unitLabel, format, getUnits } from '../shared/units.js';
 const num = (v) => String(Math.round(v * 10) / 10);
 import { icon } from '../core/icons.js';
 import { pageHead, panel, panelLink, kv, tag, pill, note } from '../core/page.js';
@@ -23,6 +23,7 @@ import { dataTable } from '../core/table.js';
 import { field as baseField, showApiError, once } from '../core/form.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
+import { saveQueue } from '../core/saves.js';
 import { openDialog, confirmDialog } from '../core/dialog.js';
 import { openCarSwitcher, SWITCH_KEYS } from '../core/carswitch.js';
 import { carChanged } from '../core/frame.js';
@@ -73,10 +74,12 @@ const setting = (titleText, text, control, cv = null) => h('div', { class: 'sett
 
 // the currency codes this browser knows (ISO 4217), or null where it cannot say: then any three letters go to the server
 const KNOWN_CURRENCIES = (() => { try { return new Set(Intl.supportedValuesOf('currency')); } catch { return null; } })();
-const soldText = (c) => (c.sold_date ? `Sold on ${c.sold_date}` : 'Sold (date not given)');
+const soldText = (c) => (c.sold_date ? `Sold on ${formatDayKey(c.sold_date)}` : 'Sold (date not given)');
 
 // the sentence for an error that did not land under a field
 const errText = (e) => (e?.fields ? Object.values(e.fields).join(' ') : errorWords(e).text);
+// (the page was left: the router's own note says what was refused, core/router.js counted())
+const left = (e) => e?.name === 'AbortError';
 
 /** How a car appears: the steps, shown as the empty state and as a note beside the car picker. */
 function howCarsAppear(admin) {
@@ -103,8 +106,8 @@ async function showSecret(ctx, t, titleText, after) {
       h('p', { class: 'sc-app-label' }, label, secret ? tag('shown once', 'warm') : null),
       value ? h('div', { class: 'row sc-secret-row' }, input,
         h('button', { class: 'btn btn--sm', type: 'button', onclick: async () => {
-          try { await navigator.clipboard.writeText(value); said.textContent = 'Copied.'; } catch { input.select(); said.textContent = 'Select and copy it by hand (Ctrl+C).'; }
-        } }, icon('check', 'ico--sm'), 'Copy'), said) : h('p', { class: 'faint' }, 'Not known to this server: an admin sees it under Settings: Server and access.'),
+          try { await navigator.clipboard.writeText(value); said.textContent = 'Copied.'; } catch { input.select(); said.textContent = 'It is selected: press Ctrl+C (on a phone, tap Copy) to copy it.'; }
+        } }, icon('copy', 'ico--sm'), 'Copy'), said) : h('p', { class: 'faint' }, 'Not known to this server: an admin sees it under Settings: Server and access.'),
       h('p', { class: 'form-hint' }, explain));
   };
   // (the token is shown at once: the address follows when the server has said how this page reached it)
@@ -127,6 +130,16 @@ async function showSecret(ctx, t, titleText, after) {
 
 const tokenState = (t) => (t.revoked ? pill('Revoked', { tone: 'plain' }) : t.last_upload_ms ? pill('In use', { tone: 'live' }) : pill('Not used yet', { tone: 'warm' }));
 const tokenStateText = (t) => (t.revoked ? 'revoked' : t.last_upload_ms ? 'in use' : 'not used yet');
+
+// when the car's newest CAN Bridge log arrived: null for none, undefined from a server that does not say it (its
+// received_ms is the newest data of any input, a Tesla API answer too: never called an upload)
+const smoReceived = (c) => (c.now ? c.now.smo_received_ms : null);
+function lastUpload(c) {
+  const at = smoReceived(c);
+  if (at === undefined && c.now.received_ms) return h('span', { class: 'faint', title: 'The newest data of any input, not only an upload.' }, 'Data ', agoEl(c.now.received_ms, c.time_zone));
+  return at ? agoEl(at, c.time_zone) : 'Never';
+}
+const QUIET_MS = 3_600_000;   // no log for this long: the car's logger is quiet
 
 /* ====================================================================== the page */
 
@@ -164,8 +177,10 @@ async function mountIndex(ctx) {
       { key: 'model', label: 'Model and year', render: (c) => carMeta(c) || '—', csv: (c) => carMeta(c) },
       { key: 'vin_prefix', label: 'VIN prefix', render: (c) => h('span', { class: 'mono' }, c.vin_prefix || '—') },
       { key: 'time_zone', label: 'Time zone', render: (c) => c.time_zone || '—' },
-      { key: 'state', label: 'Now', render: (c) => statePill(c.now?.state || 'unknown', { stale: c.now?.stale }), csv: (c) => c.now?.state || 'unknown' },
-      { key: 'last', label: 'Last upload', render: (c) => (c.now?.received_ms ? agoEl(c.now.received_ms, c.time_zone) : 'Never'), csv: (c) => c.now?.received_ms ?? '' },
+      // (a sold car's last state is not how it is now)
+      { key: 'state', label: 'Now', render: (c) => (state.isSold(c) ? h('span', { class: 'faint' }, 'Sold') : statePill(c.now?.state || 'unknown', { stale: c.now?.stale })),
+        csv: (c) => (state.isSold(c) ? 'sold' : c.now?.state || 'unknown') },
+      { key: 'last', label: 'Last upload', render: lastUpload, csv: (c) => smoReceived(c) ?? '' },
     ],
     rowHref: (c) => state.buildUrl('settings-cars', { car: c.id }),
     empty: () => emptyState({ icon: 'search', title: 'No car matches', text: 'Search looks at the name, the model and the VIN prefix. Clear the search to see every car.' }),
@@ -179,7 +194,7 @@ async function mountIndex(ctx) {
     pageHead({ title: ctx.info.title, purpose: ctx.info.purpose }),
     h('div', { class: 'settings-stack' },
       h('p', { class: 'note saving-note', cover: 'web.settings.car.autosave' }, icon('check', 'ico--sm'),
-        admin ? ' Every change on these pages is saved at once; there is no Save button. A short note confirms it.' : ' Car settings are changed by an admin; you can read them here.'),
+        admin ? ' Every change on these pages is saved at once, but for the default price of a car, which has a Save button. A short note confirms it.' : ' Car settings are changed by an admin; you can read them here.'),
       empty,
       noCars ? newTokens : null,
       table ? table.el : null,
@@ -200,34 +215,43 @@ async function mountIndex(ctx) {
  * An admin changes it; others read it. Each car keeps its own zone after that.
  */
 function defaultZonePanel(ctx, admin) {
-  const el = panel({ title: 'Time zone for new cars', icon: 'clock', id: 'default-tz', side: admin ? null : h('span', { class: 'faint' }, 'Read only') });
+  // (it is every car's: the server takes it from an admin who sees every car only)
+  const mayEdit = admin && ctx.me?.cars === 'all';
+  const el = panel({ title: 'Time zone for new cars', icon: 'clock', id: 'default-tz', side: mayEdit ? null : h('span', { class: 'faint' }, 'Read only') });
   let server = null;
   const browserZone = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return null; } })();
   const ZONES = (() => { try { return Intl.supportedValuesOf('timeZone'); } catch { return []; } })();
-  async function save(zone, f) {
+  const saves = saveQueue(ctx);
+  let shown = null; // the field drawn last: the page may have been drawn again since a save was sent
+  const save = (zone) => saves.run(async () => {
+    let bad = null;
     try {
       server = await ctx.api.patch('settings', { version: server.version, default_time_zone: zone });
       flash('Time zone for new cars saved.');
     } catch (e) {
-      if (e?.name === 'AbortError') return;
+      if (left(e)) return;
       if (e.status === 409) { server = await ctx.api.get('settings').catch(() => server); flash('Someone else changed the settings; this page shows theirs now.', { kind: 'info' }); }
-      else if (e.fields) { f.reset(); f.setError(Object.values(e.fields).join(' ')); return; }
+      else if (e.fields) bad = Object.values(e.fields).join(' ');
       else flash(`Could not save the time zone for new cars: ${errText(e)}`, { kind: 'error' });
     }
-    if (ctx.alive()) keepFocus(el, paint);
-  }
+    // (another one waits: it draws the panel once it is answered)
+    if (!ctx.alive() || saves.waiting > 1) return;
+    keepFocus(el, paint);
+    if (bad) shown?.setError(bad);
+  });
   function paint() {
     if (!server) { replace(el, el.firstChild, h('p', { class: 'note' }, 'The server settings could not be read.')); return; }
     const z = server.default_time_zone || 'UTC';
-    const f = field({ label: 'Time zone for new cars', name: 'sc-default-tz', path: 'default_time_zone', value: z, hint: 'A zone name such as America/Chicago. Type to search the list.', attrs: { list: 'sc-default-zones', disabled: !(admin && ctx.me?.cars === 'all'), autocomplete: 'off', spellcheck: 'false' } });
+    const f = field({ label: 'Time zone for new cars', name: 'sc-default-tz', path: 'default_time_zone', value: z, hint: 'A zone name such as America/Chicago. Type to search the list.', attrs: { list: 'sc-default-zones', disabled: !mayEdit, autocomplete: 'off', spellcheck: 'false' } });
+    shown = f;
     f.input.addEventListener('change', () => {
       const v = f.input.value.trim();
       if (!isValidZone(v)) { f.setError('Not a time zone this browser knows: pick one from the list, such as America/Chicago.'); return; }
-      save(v, f);
+      save(v);
     });
     const row = setting('The zone a new car starts in', 'Its days, weeks and prices by time of day, until the car\'s position or someone sets its own. Each car keeps its own zone after that: open a car above to change it.',
       [f.el, h('datalist', { id: 'sc-default-zones' }, ZONES.map((x) => h('option', { value: x }))),
-        browserZone && browserZone !== z && admin ? [h('button', { class: 'btn btn--sm', type: 'button', 'aria-label': `Use this browser's zone, ${browserZone}`, onclick: () => save(browserZone, f) }, icon('globe', 'ico--sm'), 'Use this browser’s zone'),
+        browserZone && browserZone !== z && mayEdit ? [h('button', { class: 'btn btn--sm', type: 'button', 'aria-label': `Use this browser's zone, ${browserZone}`, onclick: () => save(browserZone) }, icon('globe', 'ico--sm'), 'Use this browser’s zone'),
           h('p', { class: 'setting-note' }, `This browser is in ${browserZone}.`)] : null]);
     const head = el.firstChild;
     replace(el, head, row);
@@ -247,7 +271,7 @@ function newCarTokens(ctx, rows, noCars) {
   }
   async function make() {
     let tok;
-    try { tok = await ctx.api.post('upload-tokens', {}); } catch (e) { flash(`Could not make a token: ${errText(e)}`, { kind: 'error' }); return; }
+    try { tok = await ctx.api.post('upload-tokens', {}); } catch (e) { if (!left(e)) flash(`Could not make a token: ${errText(e)}`, { kind: 'error' }); return; }
     await showSecret(ctx, tok, 'Upload token for a new car', 'The first log sent with it makes the car here, named after its model and VIN prefix until you name it. The token then moves to that car\'s own page.');
     await reloadList([tok, ...list]);
   }
@@ -257,7 +281,7 @@ function newCarTokens(ctx, rows, noCars) {
       const r = await ctx.api.del(`upload-tokens/${enc(x.id)}`);
       flash(`Token ${x.id} revoked.`);
       await reloadList(list.map((y) => (y.id === x.id ? { ...y, ...r } : y)));
-    } catch (e) { flash(`Could not revoke the token: ${errText(e)}`, { kind: 'error' }); }
+    } catch (e) { if (!left(e)) flash(`Could not revoke the token: ${errText(e)}`, { kind: 'error' }); }
   }
   const t = dataTable(ctx, {
     title: 'Upload tokens for a new car', icon: 'lock', rows: list, label: 'Upload tokens for a car that has not uploaded yet', csvName: 'new-car-tokens', cover: 'web.settings.car.empty-state',
@@ -268,7 +292,7 @@ function newCarTokens(ctx, rows, noCars) {
     sort: { key: 'created', dir: 'desc' },
     columns: [
       { key: 'id', label: 'Token', render: (x) => h('span', { class: 'mono' }, x.id), sort: true },
-      { key: 'created', label: 'Made', value: (x) => x.created_ms, sort: true, render: (x) => dateTime(x.created_ms, tz), csv: (x) => x.created_ms },
+      { key: 'created', label: `Made (${tzName(tz)})`, value: (x) => x.created_ms, sort: true, render: (x) => dateTime(x.created_ms, tz), csv: (x) => x.created_ms },
       { key: 'state', label: 'State', value: (x) => (x.revoked ? 1 : 0), sort: true, render: tokenState, csv: tokenStateText },
       { key: 'act', label: '', csv: false, render: (x) => (x.revoked ? null : h('button', { class: 'btn btn--sm btn--danger', type: 'button', onclick: once(() => revoke(x)) }, icon('x', 'ico--sm'), 'Revoke')) },
     ],
@@ -285,8 +309,8 @@ function waitingTable(ctx, rows, car, after, noCars = false) {
     try {
       await ctx.api.patch(`can-keys/${enc(k.key)}`, preferred ? { car: car.id, preferred: true } : { car: car.id });
       flash(`Key ${k.key} is now tied to ${car.name}${preferred ? ' and preferred' : ''}. Its waiting logs are being read.`);
-      after();
-    } catch (e) { flash(`Could not assign the key: ${errText(e)}`, { kind: 'error' }); }
+      if (ctx.alive()) after();
+    } catch (e) { if (!left(e)) flash(`Could not assign the key: ${errText(e)}`, { kind: 'error' }); }
   };
   return dataTable(ctx, {
     title: 'Keys waiting for a car', icon: 'lock', rows, label: 'CAN Bridge keys waiting to be assigned', csvName: 'keys-waiting',
@@ -300,12 +324,12 @@ function waitingTable(ctx, rows, car, after, noCars = false) {
       { key: 'key', label: 'Key', render: (k) => h('span', { class: 'mono' }, k.key), sort: true },
       { key: 'device', label: 'Device', value: deviceWords, csv: deviceWords, sort: true,
         render: (k) => h('span', { class: 'row sc-dev' }, deviceText(k), renameKeyButton(ctx, k, ctx.admin, after)) },
-      { key: 'first', label: 'First upload', value: (k) => k.first_seen_ms, sort: true, render: (k) => dateTime(k.first_seen_ms, tz), csv: (k) => k.first_seen_ms },
+      { key: 'first', label: car ? 'First upload' : `First upload (${tzName(tz)})`, value: (k) => k.first_seen_ms, sort: true, render: (k) => dateTime(k.first_seen_ms, tz), csv: (k) => k.first_seen_ms },
       { key: 'last', label: 'Last upload', value: (k) => k.last_upload_ms, sort: true, render: (k) => (k.last_upload_ms ? agoEl(k.last_upload_ms, tz) : 'Never'), csv: (k) => k.last_upload_ms ?? '' },
       { key: 'logs_waiting', label: 'Logs waiting', num: true, sort: true, render: (k) => format(k.logs_waiting ?? 0, 'count') },
       { key: 'act', label: car ? 'Assign' : 'What to do', csv: false, render: (k) => (car
         ? h('div', { class: 'row sc-acts' },
-          h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: once(() => assign(k, false)) }, icon('plus', 'ico--sm'), `Assign to ${car.name}`),
+          h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: once(() => assign(k, false)) }, icon('plus', 'ico--sm'), h('span', { class: 'name-cut', title: `Assign to ${car.name}` }, `Assign to ${car.name}`)),
           h('button', { class: 'btn btn--sm', type: 'button', onclick: once(() => assign(k, true)) }, 'Assign and prefer'))
         : h('span', { class: 'faint' }, noCars ? 'No car to tie it to yet. Once a car appears, open it and Assign' : 'Open its car, then Assign')) },
     ],
@@ -346,18 +370,11 @@ async function mountCar(ctx) {
   const ro = !admin;
   const dis = (el) => { if (ro) el.setAttribute('disabled', ''); return el; };
 
-  /* ---- saving: the car (name, time zone) and its settings, each with its version. Saves of one object go
-     one at a time, so each sends the version the one before it got back (two quick changes never clash). */
-  const queue = { car: Promise.resolve(), settings: Promise.resolve() };
-  const inFlight = { car: 0, settings: 0 };
-  function serial(kind, fn) {
-    inFlight[kind]++;
-    const run = queue[kind].then(fn).finally(() => { inFlight[kind]--; });
-    queue[kind] = run.catch(() => {});
-    return run;
-  }
+  /* ---- saving: the car (name, time zone) and its settings, each with its version and its own queue: one save at a
+     time, and those that wait go on when the page is left (core/saves.js). */
+  const saves = { car: saveQueue(ctx), settings: saveQueue(ctx) };
   // repaint once the last waiting save of an object is answered, so a repaint never drops a change still on its way
-  const settle = (kind) => { if (inFlight[kind] <= 1) paintAll(); };
+  const settle = (kind) => { if (saves[kind].waiting <= 1) paintAll(); };
 
   /* Text typed and not saved (a price waiting for its Save button, a value that was refused) stays when the page is
      drawn again after another save. `answered`: the text of the fields a save was answered for since the last drawing;
@@ -396,7 +413,7 @@ async function mountCar(ctx) {
 
   function patchCar(body, what, f = null) {
     const sent = sending(body);
-    return serial('car', async () => {
+    return saves.car.run(async () => {
       try {
         S.car = await ctx.api.patch(`cars/${enc(cid)}`, { version: S.car.version, ...body }).finally(() => answer(sent));
         invalidate('cars');
@@ -404,8 +421,11 @@ async function mountCar(ctx) {
         carChanged(S.car);
         if (f) seen(f).setError(null);
         flash(`${what} saved.`);
+        // a sale turns the car's live stream on its Overview off on the server: the switches are read again with it
+        if ('sold' in body && admin) S.live = await ctx.api.get('integrations/live-links').catch(() => S.live);
         settle('car');
       } catch (e) {
+        if (left(e)) return;
         if (e.status === 409) { await refresh(); flash('Someone else changed this car; the page shows their change now. Try again.', { kind: 'info' }); return; }
         failed('car', () => {
           if (f && e.fields) showApiError({ fields: [seen(f)], setMessage: (t) => t && flash(t, { kind: 'error' }) }, e);
@@ -417,7 +437,7 @@ async function mountCar(ctx) {
   // onAnswer: runs once the server answered, before the page is drawn again
   function patchSettings(body, what, onFields = null, onAnswer = null) {
     const sent = sending(body);
-    return serial('settings', async () => {
+    return saves.settings.run(async () => {
       try {
         S.settings = await ctx.api.patch(`cars/${enc(cid)}/settings`, { version: S.settings.version, ...body }).finally(() => { answer(sent); onAnswer?.(); });
         // (the reason of an earlier try, refused while this one waited, goes with the save)
@@ -426,6 +446,7 @@ async function mountCar(ctx) {
         settle('settings');
         return true;
       } catch (e) {
+        if (left(e)) return false;
         if (e.status === 409) { await refresh(); flash('Someone else changed these settings; the page shows theirs now. Try again.', { kind: 'info' }); return false; }
         let keep = false;
         failed('settings', () => {
@@ -437,7 +458,7 @@ async function mountCar(ctx) {
     });
   }
   async function refresh() {
-    try { await load(); } catch (e) { flash(`Could not load the car again: ${errText(e)}`, { kind: 'error' }); return; }
+    try { await load(); } catch (e) { if (!left(e)) flash(`Could not load the car again: ${errText(e)}`, { kind: 'error' }); return; }
     if (ctx.alive()) paintAll();
   }
 
@@ -483,7 +504,7 @@ async function mountCar(ctx) {
     const said = () => new Map([...fieldsNow].map(([p, f]) => [p, f.error()]).filter(([, t]) => t));
     const before = said();
     show();
-    if (inFlight[kind] > 1 || keep()) return;
+    if (saves[kind].waiting > 1 || keep()) return;
     const carry = [...said()].filter(([p, t]) => before.get(p) !== t);
     paintAll();
     if (drawOwed) return; // (the words stay on the fields until then, and go with them: typedText)
@@ -505,7 +526,7 @@ async function mountCar(ctx) {
     next.querySelector('.back')?.setAttribute('aria-label', 'Back to Settings: Cars, every car');
     if (head?.isConnected) head.replaceWith(next);
     head = next;
-    ctx.setCrumbs([{ label: 'Set-up' }, { label: 'Settings: Cars', href: state.buildUrl('settings-cars') }, { label: S.car.name }]);
+    ctx.setCrumbs([{ label: 'Set-up' }, { label: 'Cars', href: state.buildUrl('settings-cars') }, { label: S.car.name }]);
     docTitle('Car settings', S.car.name);
   }
 
@@ -520,7 +541,7 @@ async function mountCar(ctx) {
         shown.map((x) => h('a', { class: 'seg-btn', href: state.buildUrl('settings-cars', { car: x.id }), 'aria-pressed': String(x.id === cid), 'aria-current': x.id === cid ? 'page' : null }, h('span', { class: 'name-cut' }, x.name)))),
       h('div', { class: 'row' },
         h('button', { class: 'btn btn--sm', type: 'button', onclick: () => openCarSwitcher() }, icon('search', 'ico--sm'), S.cars?.next || (S.cars?.total ?? 0) > shown.length ? `Find another car (${S.cars?.total ?? 'more'})` : 'Find a car'),
-        h('span', { class: 'faint' }, 'or press ', SWITCH_KEYS.map((k) => h('span', { class: 'kbd' }, k)), ' anywhere. The switcher keeps this page.')));
+        document.documentElement.dataset.phone ? null : h('span', { class: 'faint' }, 'or press ', SWITCH_KEYS.map((k) => h('span', { class: 'kbd' }, k)), ' anywhere. The switcher keeps this page.')));
 
     const name = field({ label: 'Name', name: 'sc-name', path: 'name', value: c.name, hint: 'Shown in every list, the sidebar and the tab title. 1 to 64 characters.', attrs: { maxlength: '64', disabled: ro, autocomplete: 'off' } });
     name.input.addEventListener('change', () => {
@@ -578,7 +599,7 @@ async function mountCar(ctx) {
      view that showed them was taken off, so they show here only). A change of the picture is a change of the car (its version),
      so it goes through the same queue. */
   function patchPicture(call, done) {
-    return serial('car', async () => {
+    return saves.car.run(async () => {
       try {
         S.car = await call(S.car.version);
         invalidate('cars');
@@ -588,6 +609,7 @@ async function mountCar(ctx) {
         settle('car');
         return { ok: true };
       } catch (e) {
+        if (left(e)) return { ok: false, left: true };
         if (e.status === 409) {
           await refresh();
           flash('Someone else changed this car; the page shows their change now. Try again.', { kind: 'info' });
@@ -622,7 +644,7 @@ async function mountCar(ctx) {
   async function removePicture() {
     if (!(await confirmDialog('The drawn car is shown here again. The picture is deleted from the server.', { title: 'Remove the picture?', ok: 'Remove', danger: true }))) return;
     const r = await patchPicture((version) => ctx.api.del(`cars/${enc(cid)}/picture`, { params: { version } }), 'Picture removed.');
-    if (!r.ok) flash(`Could not remove the picture: ${r.words}`, { kind: 'error' });
+    if (!r.ok && !r.left) flash(`Could not remove the picture: ${r.words}`, { kind: 'error' });
   }
 
   function pictureControl(c) {
@@ -663,17 +685,22 @@ async function mountCar(ctx) {
   /* ---- Uploads: outcome, tokens, keys, waiting keys */
   function outcome() {
     const hl = S.health, c = car();
-    const last = hl?.newest_log_ms ?? hl?.last_upload_ms ?? c.now?.received_ms ?? null;
+    // when the newest log arrived, and only that: an answer of the Tesla API or a ping of the CAN Bridge is no log
+    const last = hl?.newest_log_ms ?? smoReceived(c) ?? null;
     const trust = hl?.last_log_trust?.result || null;
     const used = S.tokens.some((t) => t.last_upload_ms);
     const active = S.tokens.filter((t) => !t.revoked);
     const pref = S.keys.find((k) => k.preferred) || null;
     let tone = 'ok', ic = 'check', head, detail;
-    if (!last) {
+    if (!last && !hl && smoReceived(c) === undefined) {
+      tone = 'warn'; ic = 'warn';
+      head = 'When the last log arrived could not be read.';
+      detail = 'Reload the page to try again. ';
+    } else if (!last) {
       tone = 'warn'; ic = 'warn';
       head = 'No log has arrived for this car yet.';
       detail = active.length ? `${active.length === 1 ? 'An upload token exists' : `${active.length} upload tokens exist`} but ${used ? 'none uploaded lately' : 'none has been used'}. Check that the CAN Bridge app has the token and can reach this server.` : 'Make an upload token below and enter it in the CAN Bridge app.';
-    } else if (c.now?.stale) {
+    } else if (ctx.api.now() - last > QUIET_MS) {
       tone = 'warn'; ic = 'warn';
       head = `Quiet: the last log arrived ${ago(last)} (${dateTime(last, tz())}).`;
       detail = trust === 'failed' ? `That log failed its check${hl.last_log_trust.reason ? ` (${hl.last_log_trust.reason.replaceAll('_', ' ')})` : ''}, so it was not used. ` : 'A car that is parked with its logger off sends nothing; a logger that lost its network catches up when it is back. ';
@@ -684,7 +711,7 @@ async function mountCar(ctx) {
     if (trust && tone === 'ok') detail += trust === 'verified' ? 'Its signature was checked and matches a key tied to this car. ' : trust === 'unsigned' ? 'It carried no signature, so it is kept but marked unsigned. ' : 'It failed its check and was not used. ';
     if (pref) detail += `Preferred key: ${pref.key}${deviceName(pref).named ? ` (${deviceName(pref).text})` : ''}. `;
     if (S.waiting.length) detail += `${S.waiting.length === 1 ? 'One key is' : `${S.waiting.length} keys are`} waiting for a car below. `;
-    if (hl?.logs_waiting) detail += `${hl.logs_waiting} logs wait to be checked. `;
+    if (hl?.logs_waiting) detail += `${hl.logs_waiting === 1 ? '1 log waits' : `${format(hl.logs_waiting, 'count')} logs wait`} to be checked. `;
     return h('div', { class: ['sc-outcome', `sc-outcome--${tone}`], role: 'status', cover: 'faq.car-missing.outcomes' },
       h('span', { class: 'sc-outcome-ic' }, icon(ic)),
       h('div', null, h('p', { class: 'sc-outcome-head' }, head), detail ? h('p', { class: 'sc-outcome-text' }, detail.trim()) : null),
@@ -693,7 +720,7 @@ async function mountCar(ctx) {
 
   async function makeToken() {
     let t;
-    try { t = await ctx.api.post(`cars/${enc(cid)}/upload-tokens`, {}); } catch (e) { flash(`Could not make a token: ${errText(e)}`, { kind: 'error' }); return; }
+    try { t = await ctx.api.post(`cars/${enc(cid)}/upload-tokens`, {}); } catch (e) { if (!left(e)) flash(`Could not make a token: ${errText(e)}`, { kind: 'error' }); return; }
     await showSecret(ctx, t, `Upload token for ${car().name}`, 'The first log sent with it ties the CAN Bridge key to this car.');
     S.tokens = (await ctx.api.get(`cars/${enc(cid)}/upload-tokens`, { limit: 100 }).catch(() => null))?.items || [t, ...S.tokens];
     // the panel is drawn again with the new token: the button that made it keeps the focus the dialog gave back
@@ -707,7 +734,7 @@ async function mountCar(ctx) {
       S.tokens = S.tokens.map((x) => (x.id === t.id ? { ...x, ...r } : x));
       flash(`Token ${t.id} revoked.`);
       paintUploads();
-    } catch (e) { flash(`Could not revoke the token: ${errText(e)}`, { kind: 'error' }); }
+    } catch (e) { if (!left(e)) flash(`Could not revoke the token: ${errText(e)}`, { kind: 'error' }); }
   }
 
   async function keyChange(k, body, done) {
@@ -715,7 +742,7 @@ async function mountCar(ctx) {
       await ctx.api.patch(`can-keys/${enc(k.key)}`, body);
       flash(done);
       await refresh();
-    } catch (e) { flash(`Could not change the key: ${errText(e)}`, { kind: 'error' }); }
+    } catch (e) { if (!left(e)) flash(`Could not change the key: ${errText(e)}`, { kind: 'error' }); }
   }
 
   function paintUploads() {
@@ -825,7 +852,7 @@ async function mountCar(ctx) {
       const oid = `ll-overview-${cid}`;
       const shown = !!s?.overview;
       const ov = h('input', { type: 'checkbox', id: oid, role: 'switch', checked: shown, 'aria-label': `Show the live stream of ${car().name} on its Overview`,
-        onchange: () => setOverview(ov.checked, ov) });
+        onchange: () => { const want = ov.checked; overviews.run(() => setOverview(want, ov)); } });
       // (a sold car's is off: selling the car turns it off, and the server refuses it)
       if (!on || (sold && !shown)) ov.setAttribute('disabled', '');
       overview = h('div', { class: 'sc-live-overview', id: 'live-overview' },
@@ -858,7 +885,7 @@ async function mountCar(ctx) {
         intro: h('p', { class: 'note' }, 'The car\'s CAN Bridge then streams its values here with the car\'s upload token, and the car\'s Overview shows them as they change (you can turn that off below).'),
         run: async (cred) => {
           try { return await send({ confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) }); } catch (e) {
-            if (e.code === 'wrong_password' || e.code === 'wrong_two_step' || e.status === 429) throw e;
+            if (left(e) || e.code === 'wrong_password' || e.code === 'wrong_two_step' || e.status === 429) throw e;
             flash(liveError(e), { kind: 'error' });
             return null;
           }
@@ -880,6 +907,7 @@ async function mountCar(ctx) {
 
   /* The Overview's switch: no password again (the stream's was asked when it was turned on); 409 live_off while the
      stream is off, 409 car_sold for a sold car. */
+  const overviews = saveQueue(ctx); // (on and off again quickly: sent in that order)
   async function setOverview(on, input) {
     let got = null;
     try { got = await ctx.api.patch(`integrations/live-links/${enc(cid)}`, { overview: on }); } catch (e) {
@@ -976,21 +1004,24 @@ async function mountCar(ctx) {
   /* ---- Reference values (Battery, Efficiency and Software link here) */
   function paintRefs() {
     const s = S.settings;
-    const disp = (v, kind) => (v == null ? '' : String(Math.round(convert(v, kind) * 10) / 10));
+    // the units the fields are drawn in: what is typed is read in them, also once the units were changed in another
+    // tab and this page still shows the fields as they were
+    const own = { units: getUnits() };
+    const disp = (v, kind) => (v == null ? '' : String(Math.round(convert(v, kind, own) * 10) / 10));
     // the limits the server takes (metric), shown and checked in the person's unit
-    const lim = (a, b, kind) => (kind ? [Math.ceil(convert(a, kind) * 10) / 10, Math.floor(convert(b, kind) * 10) / 10] : [a, b]);
+    const lim = (a, b, kind) => (kind ? [Math.ceil(convert(a, kind, own) * 10) / 10, Math.floor(convert(b, kind, own) * 10) / 10] : [a, b]);
     const DEF = { capacity_new_kwh: 'capacity_new_kwh_default', full_range_new_km: 'full_range_new_km_default', efficiency_wh_per_km_override: 'efficiency_wh_per_km_default' };
     const defs = [
       ['capacity_new_kwh', 'Capacity when new', 'Leave empty to take it from the pack\'s first readings.', null, 'kWh', [10, 250], '0.1'],
-      ['full_range_new_km', 'Full range when new', 'Leave empty to take it from the first 30 days.', 'distance', unitLabel('distance'), [100, 1500], '0.1'],
+      ['full_range_new_km', 'Full range when new', 'Leave empty to take it from the first 30 days.', 'distance', unitLabel('distance', own), [100, 1500], '0.1'],
       ['warranty_threshold_pct', 'Warranty threshold', 'The share of the capacity when new that the battery warranty promises.', null, '%', [50, 95], '1'],
-      ['efficiency_wh_per_km_override', 'Consumption factor', 'Leave empty to work it out from energy and range.', 'efficiency', unitLabel('efficiency'), [60, 500], '0.1'],
+      ['efficiency_wh_per_km_override', 'Consumption factor', 'Leave empty to work it out from energy and range.', 'efficiency', unitLabel('efficiency', own), [60, 500], '0.1'],
       ['pack_new_kwh', 'New pack capacity when new', 'The usable capacity of the replacement pack when new.', null, 'kWh', [10, 250], '0.1'],
     ];
     const fields = defs.map(([k, label, hint, kind, u, [a, b], step]) => {
       const [lo, hi] = lim(a, b, kind);
       // what the car's build gives when nothing is typed (the empty input's placeholder)
-      const d = s[DEF[k]], dv = d == null ? undefined : kind ? String(Math.round(convert(d, kind) * 10) / 10) : String(d);
+      const d = s[DEF[k]], dv = d == null ? undefined : kind ? String(Math.round(convert(d, kind, own) * 10) / 10) : String(d);
       const range = `${num(lo)} to ${num(hi)} ${u}`;
       const required = k === 'warranty_threshold_pct';
       const f = field({ label: `${label} (${u})`, name: `sc-${k}`, path: k, type: 'number', value: kind ? disp(s[k], kind) : s[k] ?? '',
@@ -1005,7 +1036,7 @@ async function mountCar(ctx) {
         const n = raw === '' ? null : Number(raw);
         if (n != null && (!Number.isFinite(n) || n < lo || n > hi)) { f.setError(say); return; }
         f.setError(null);
-        const v = n == null ? null : kind ? Math.round(toMetric(n, kind) * 10) / 10 : n;
+        const v = n == null ? null : kind ? Math.round(toMetric(n, kind, own) * 10) / 10 : n;
         // the server's limits are in km and Wh/km: a range error is said again in the field's own unit
         patchSettings({ [k]: v }, label, (errs) => { const t = errs[k] || Object.values(errs)[0]; seen(f).setError(/between|at least|at most|range/i.test(t) ? say : t); });
       });
@@ -1014,7 +1045,7 @@ async function mountCar(ctx) {
     const pk = S.battery?.pack;
     const detected = !s.pack_replaced_date && pk?.source === 'detected' && pk.replaced_ms != null ? dayKey(pk.replaced_ms, tz()) : null;
     const swap = field({ label: 'Pack replaced on', name: 'sc-pack-date', type: 'date', path: 'pack_replaced_date', value: s.pack_replaced_date || '',
-      hint: `${detected ? `Detected from the pack's readings: ${detected}. ` : ''}The day a new pack went in: from then on the battery figures cover the new pack. Leave empty if it was never replaced.`, attrs: { disabled: ro, placeholder: detected || undefined } });
+      hint: `${detected ? `Detected from the pack's readings: ${formatDayKey(detected)}. ` : ''}The day a new pack went in: from then on the battery figures cover the new pack. Leave empty if it was never replaced.`, attrs: { disabled: ro, placeholder: detected || undefined } });
     swap.input.addEventListener('change', () => patchSettings({ pack_replaced_date: swap.input.value || null }, 'Pack replaced on', (errs) => seen(swap).setError(errs.pack_replaced_date || Object.values(errs)[0])));
     const sw = field({ label: 'Software version, typed', name: 'sc-sw', path: 'software_version_typed', value: s.software_version_typed || '', hint: 'Used only while no connected source (local TeslaMate, TeslaFi, the Tesla API or an import) has named the newest update, and only when it is newer than the last version a source named, such as 2026.38.4. Leave empty to use what the sources report.', attrs: { disabled: ro, autocomplete: 'off' } });
     sw.input.addEventListener('change', () => patchSettings({ software_version_typed: sw.input.value.trim() || null }, 'Software version', (errs) => seen(sw).setError(errs.software_version_typed || Object.values(errs)[0])));
@@ -1027,13 +1058,14 @@ async function mountCar(ctx) {
   /* ---- the recommended tyre pressures, typed (config.tyre_pressure_front_kpa / _rear_kpa, kPa) */
   function tyreSetting() {
     const cfg = car().config || {};
-    const u = unitLabel('pressure');
+    const own = { units: getUnits() }; // (as in paintRefs: typed in the unit the field names)
+    const u = unitLabel('pressure', own);
     const r2 = (x) => Math.round(x * 100) / 100;
-    const lo = Math.ceil(convert(100, 'pressure') * 100) / 100, hi = Math.floor(convert(600, 'pressure') * 100) / 100;
+    const lo = Math.ceil(convert(100, 'pressure', own) * 100) / 100, hi = Math.floor(convert(600, 'pressure', own) * 100) / 100;
     const say = `A number from ${lo} to ${hi} ${u}, or empty.`;
     const one = (k, label, hint) => {
       const cur = cfg[k]?.value;
-      const f = field({ label: `${label} (${u})`, name: `sc-${k}`, path: `config.${k}`, type: 'number', value: cur == null ? '' : String(r2(convert(cur, 'pressure'))),
+      const f = field({ label: `${label} (${u})`, name: `sc-${k}`, path: `config.${k}`, type: 'number', value: cur == null ? '' : String(r2(convert(cur, 'pressure', own))),
         hint: `${lo} to ${hi} ${u}. ${hint}`, attrs: { min: String(lo), max: String(hi), step: u === 'psi' ? '1' : '0.05', disabled: ro } });
       f.input.addEventListener('change', () => {
         if (f.input.validity.badInput) { f.setError(say); return; }
@@ -1041,11 +1073,11 @@ async function mountCar(ctx) {
         const n = raw === '' ? null : Number(raw);
         if (n != null && (!Number.isFinite(n) || n < lo || n > hi)) { f.setError(say); return; }
         f.setError(null);
-        patchCar({ config: { [k]: n == null ? null : Math.round(toMetric(n, 'pressure') * 10) / 10 } }, label, f);
+        patchCar({ config: { [k]: n == null ? null : Math.round(toMetric(n, 'pressure', own) * 10) / 10 } }, label, f);
       });
       return f;
     };
-    return setting('Tyre pressure', 'The cold pressures on the door placard. A typed pressure beats the one the car sends and the placard\'s for its wheel size; a tyre more than 10 % under it is flagged on the car page.',
+    return setting('Tyre pressure', 'The cold pressures on the door placard. A typed pressure beats the one the car sends and the placard\'s for its wheel size; a tyre more than 10% under it is flagged on the car page.',
       [one('tyre_pressure_front_kpa', 'Recommended pressure, front', 'Leave empty to use what the car sends.').el,
         one('tyre_pressure_rear_kpa', 'Recommended pressure, rear', 'Leave empty to use the front\'s when that is typed.').el]);
   }
@@ -1176,11 +1208,14 @@ async function mountCar(ctx) {
   }
 
   /* ---- the default price per kWh ({ value, currency } or null): Statistics estimates unpriced charges at it */
+  // (one bound for every currency: a kWh costs some 30 yen and over 1,000 rupiah; a server with a lower limit says so
+  // under the field)
+  const PRICE_MAX = 100000;
   function priceSetting() {
     const p = S.settings.default_price_per_kwh;
     const what = 'Default price per kWh';
     const val = field({ label: 'Price per kWh', name: 'sc-dp-value', path: 'default_price_per_kwh.value', type: 'number', value: p ? String(p.value) : '',
-      attrs: { min: '0', max: '10', step: 'any', inputmode: 'decimal', placeholder: '0.15', disabled: ro } });
+      attrs: { min: '0', max: String(PRICE_MAX), step: 'any', inputmode: 'decimal', placeholder: '0.15', disabled: ro } });
     const cur = field({ label: 'Currency', name: 'sc-dp-currency', path: 'default_price_per_kwh.currency', value: p?.currency || S.currency || '',
       attrs: { maxlength: '3', autocomplete: 'off', spellcheck: 'false', placeholder: 'USD', disabled: ro } });
     const onErrs = (errs) => {
@@ -1190,7 +1225,7 @@ async function mountCar(ctx) {
     const save = () => {
       const raw = val.input.value.trim(), n = Number(raw), c = cur.input.value.trim().toUpperCase();
       const bad = {};
-      if (raw === '' || !Number.isFinite(n) || n < 0 || n > 10) bad['default_price_per_kwh.value'] = 'A price from 0 to 10.';
+      if (raw === '' || !Number.isFinite(n) || n < 0 || n > PRICE_MAX) bad['default_price_per_kwh.value'] = `A price from 0 to ${format(PRICE_MAX, 'count')}.`;
       if (!/^[A-Z]{3}$/.test(c)) bad['default_price_per_kwh.currency'] = 'Three letters, such as USD or EUR.';
       else if (KNOWN_CURRENCIES && !KNOWN_CURRENCIES.has(c)) bad['default_price_per_kwh.currency'] = `${c} is not a currency. Its three letters, such as USD or EUR.`;
       onErrs(bad);
@@ -1224,7 +1259,7 @@ async function mountCar(ctx) {
       let bad = null;
       await patchSettings({ source_order: next.every((k, i) => k === def[i]) ? null : next }, what,
         (errs) => { bad = String(errs.source_order || Object.values(errs)[0]); });
-      pendingOrder = null;
+      if (pendingOrder === next) pendingOrder = null; // (moved again meanwhile: that order stays on screen)
       paintSources();
       focusAfter = null;
       const box = slots.sources.querySelector('.sc-order-msg');
@@ -1338,9 +1373,9 @@ async function mountCar(ctx) {
   replace(ctx.view, head,
     h('div', { class: 'settings-stack' },
       h('p', { class: 'note saving-note', cover: 'web.settings.car.autosave' }, icon('check', 'ico--sm'),
-        ro ? ' These settings are changed by an admin; you can read them here.' : ' Every change here is saved at once; there is no Save button. A short note confirms it.'),
+        ro ? ' These settings are changed by an admin; you can read them here.' : ' Every change here is saved at once, but for the default price per kWh, which has a Save button. A short note confirms it.'),
       slots.car, slots.look, slots.uploads, slots.sources, h('div', { class: 'sc-two' }, slots.tz, slots.battery), slots.charging, slots.refs));
-  ctx.events(['fleet'], (ev) => { if (ev.data?.car === cid && ev.data?.change === 'renamed' && ev.data.name !== S.car.name && !inFlight.car) refresh(); });
+  ctx.events(['fleet'], (ev) => { if (ev.data?.car === cid && ev.data?.change === 'renamed' && ev.data.name !== S.car.name && !saves.car.waiting) refresh(); });
   ctx.ready();
 }
 

@@ -310,7 +310,8 @@ def _now_object(app, car_id, t):
     received = (cur.start if silent else t - (t // 1000 % 12) * 1000) if cur is not None else None
     if vals is None:
         return {"car": car_id, "time_zone": meta["time_zone"], "state": "unknown", "since_ms": None, "at_ms": None,
-                "received_ms": received, "delay_s": None, "stale": True, "buses": [], "driving": False}
+                "here_since_ms": None, "received_ms": received, "smo_received_ms": received, "delay_s": None,
+                "stale": True, "buses": [], "driving": False}
     # state and since
     if silent and seg is not None and seg.kind == "parked":
         # nothing since the newest log, which ended parked: the car stays parked (or asleep, if that log closed quiet)
@@ -330,6 +331,10 @@ def _now_object(app, car_id, t):
             since = max(since, cur.start)
     else:
         state, since = FLEET_STATE[cur.kind], cur.start
+    # since when it stands where it is, charging there or not: its newest drive's end
+    here = None
+    if state in ("parked", "asleep", "charging"):
+        here = next((s.end for s in reversed(h.segs) if s.kind == "drive" and s.end <= tv), None)
     awake = state in ("driving", "charging", "parked")
     vbus_only = False
     reasons = []
@@ -424,7 +429,8 @@ def _now_object(app, car_id, t):
                  "energy_kwh": r(f["energy"], 3), "provisional": bool(app.cfg.provisional)}
     obj = {
         "car": car_id, "time_zone": meta["time_zone"],
-        "state": state, "since_ms": since, "at_ms": ts, "received_ms": received, "delay_s": dl if not silent else None,
+        "state": state, "since_ms": since, "here_since_ms": here, "at_ms": ts, "received_ms": received,
+        "smo_received_ms": received, "delay_s": dl if not silent else None,
         "stale": (t - received) > HOUR if received else True,
         "buses": buses, "driving": driving,
         "gear": None if legacy and seg.source != "can" else W("D" if driving and speed else "P", ts),
@@ -943,7 +949,8 @@ def synthetic_now(app, car_id, t, meta):
     awake = n["state"] in ("driving", "charging", "parked")
     return {
         "car": car_id, "time_zone": meta["time_zone"], "state": n["state"], "since_ms": n["since_ms"], "at_ms": at,
-        "received_ms": n["received_ms"], "delay_s": 75, "stale": n["stale"],
+        "here_since_ms": n["since_ms"] if n["state"] in ("parked", "asleep", "charging") else None,
+        "received_ms": n["received_ms"], "smo_received_ms": n["smo_received_ms"], "delay_s": 75, "stale": n["stale"],
         "buses": [{"bus": "vehicle", "awake": awake, "at_ms": at}, {"bus": "chassis", "awake": awake, "at_ms": at}],
         "driving": n["state"] == "driving",
         "soc_pct": W(n["soc_pct"], at), "usable_soc_pct": W(n["usable_soc_pct"], at), "range_km": W(n["range_km"], at),
@@ -981,7 +988,7 @@ def list_item(app, car_id, t):
         "last_activity_ms": last,
         "now": {
             "state": n["state"], "since_ms": n["since_ms"], "at_ms": n["at_ms"], "received_ms": n["received_ms"],
-            "stale": n["stale"], "soc_pct": _v(n.get("soc_pct")), "usable_soc_pct": _v(n.get("usable_soc_pct")),
+            "smo_received_ms": n["smo_received_ms"], "stale": n["stale"], "soc_pct": _v(n.get("soc_pct")), "usable_soc_pct": _v(n.get("usable_soc_pct")),
             "range_km": _v(n.get("range_km")),
             "ideal_range_km": _v(n.get("ideal_range_km")),
             "place": pl, "plugged": _v(ch.get("plugged")),

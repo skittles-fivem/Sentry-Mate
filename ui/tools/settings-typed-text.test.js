@@ -1,9 +1,11 @@
-// Saves on Settings: Cars, Settings: Integrations (MQTT) and Settings: Display, in Chromium on the dev API server:
+// Saves on Settings: Cars, Integrations (MQTT), Display, and Server and access, in Chromium on the dev API server:
 //   - what is typed and not saved yet stays when another setting of the page is saved: a price, a free Supercharging
 //     range that shares a day with another (with its reason), the MQTT user name and password;
 //   - a refused software version says why, also when the page was drawn again while the server was still answering it;
 //   - two changes made right after each other are both saved, the second with the version the first got back, never
 //     refused as "someone else changed these settings" (the first save is held by the test until the second is made);
+//   - both are saved too when the page is left in between, and one refused after that says so on the next page;
+//   - signing out waits a moment for them; after that nothing that still waits is sent, and a note says so;
 //   - the list of connections points to each one's page to remove it, not to a Remove that its rows do not have.
 // Run: node --test ui/tools/settings-typed-text.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -81,6 +83,10 @@ async function holdFirst(page, url) {
   });
   return { asked, go };
 }
+const leave = async (page) => {
+  await page.evaluate(async () => { (await import('/shared/state.js')).navigate('/help'); });
+  await page.waitForFunction(() => document.documentElement.dataset.ready === 'help', null, { timeout: 30000 });
+};
 const answered = async (page, saves, n) => {
   for (let i = 0; i < 150 && !(saves.length >= n && saves.every((s) => s.status !== null)); i++) await page.waitForTimeout(100);
   assert.deepEqual(saves.map((s) => s.status), Array(n).fill(200));
@@ -251,6 +257,147 @@ test('Display: two server defaults changed right after each other are both saved
     const now = await get('settings');
     assert.notEqual(now.units.distance, was.units.distance);
     assert.notEqual(now.units.temperature, was.units.temperature);
+    // the units they bring are in effect, and the page (built again for them) shows both
+    await page.waitForFunction((want) => [['Default distance', want.distance], ['Default temperature', want.temperature]].every(([name, v]) =>
+      document.querySelector(`[role="radiogroup"][aria-label="${name}"] button[aria-checked="true"]`)?.dataset.v === v), now.units, { timeout: 15000 });
+  });
+});
+
+test('Display: two server defaults changed just before the page is left are both saved', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, get, open, saves }) => {
+    await open('/settings/display', 'settings-display');
+    const was = await get('settings');
+    const first = await holdFirst(page, /\/api\/v1\/settings$/);
+    const other = (name) => page.locator(`[role="radiogroup"][aria-label="${name}"] button[aria-checked="false"]`);
+    await other('Default distance').click();
+    await other('Default temperature').click();
+    await first.asked;
+    await leave(page);
+    first.go();
+    await answered(page, saves, 2);
+    const now = await get('settings');
+    assert.notEqual(now.units.distance, was.units.distance);
+    assert.notEqual(now.units.temperature, was.units.temperature);
+  });
+});
+
+test('Display: a server default refused after the page was left says so on the next page', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, open }) => {
+    await open('/settings/display', 'settings-display');
+    let go, said;
+    const held = new Promise((r) => { go = r; }), asked = new Promise((r) => { said = r; });
+    await page.route(/\/api\/v1\/settings$/, async (route) => {
+      if (route.request().method() !== 'PATCH') { await route.continue(); return; }
+      said();
+      await held;
+      await route.fulfill({ status: 422, json: { error: { code: 'invalid', message: 'Made up.' } } }).catch(() => {}); // (the page may have given it up)
+    });
+    await page.locator('[role="radiogroup"][aria-label="Default distance"] button[aria-checked="false"]').click();
+    await asked;
+    await leave(page);
+    go();
+    await page.locator('.flash-note', { hasText: /Your change on “.+” was not saved/ }).waitFor({ timeout: 15000 });
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.ready), 'help', 'the next page stays');
+  });
+});
+
+// signs out as the account menu does; not waited for
+const signOut = (page) => page.evaluate(() => {
+  (async () => {
+    await (await import('/core/session.js')).signOut();
+    (await import('/shared/state.js')).navigate('/sign-in', { replace: true });
+  })();
+});
+const twoDefaults = async (page) => {
+  for (const name of ['Default distance', 'Default temperature']) await page.locator(`[role="radiogroup"][aria-label="${name}"] button[aria-checked="false"]`).first().click();
+};
+
+test('signing out right after two changes: both are saved first', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, open, saves }) => {
+    await open('/settings/display', 'settings-display');
+    const first = await holdFirst(page, /\/api\/v1\/settings$/);
+    await twoDefaults(page);
+    await first.asked;
+    await signOut(page);
+    await page.waitForTimeout(500);
+    first.go();
+    await answered(page, saves, 2);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'sign-in', null, { timeout: 30000 });
+  });
+});
+
+test('signing out while the server does not answer: the change that waits is not sent after it, and a note says so', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, open, saves }) => {
+    await open('/settings/display', 'settings-display');
+    let go, said;
+    const held = new Promise((r) => { go = r; }), asked = new Promise((r) => { said = r; });
+    await page.route(/\/api\/v1\/settings$/, async (route) => {
+      if (route.request().method() !== 'PATCH') { await route.continue(); return; }
+      said();
+      await held;
+      await route.abort().catch(() => {}); // (the page gave it up)
+    });
+    await twoDefaults(page);
+    await asked;
+    await signOut(page);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'sign-in', null, { timeout: 30000 });
+    await page.locator('.flash-note', { hasText: /You were signed out before your last change on “.+” was done/ }).waitFor({ timeout: 15000 });
+    go();
+    await page.waitForTimeout(1000);
+    assert.equal(saves.length, 1);
+  });
+});
+
+test('a car\'s page: two settings changed just before the page is left are both saved', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, get, open, saves }) => {
+    await open('/settings/cars/c1', 'settings-cars');
+    const was = await get('cars/c1/settings');
+    assert.ok(was.warranty_threshold_pct !== 75 && was.capacity_new_kwh !== 77);
+    const first = await holdFirst(page, /\/api\/v1\/cars\/c1\/settings$/);
+    for (const [name, v] of [['sc-warranty_threshold_pct', '75'], ['sc-capacity_new_kwh', '77']]) {
+      await page.fill(`input[name="${name}"]`, v);
+      await page.locator(`input[name="${name}"]`).blur();
+    }
+    await first.asked;
+    await leave(page);
+    first.go();
+    await answered(page, saves, 2);
+    assert.deepEqual(saves.map((s) => s.body.version), [was.version, was.version + 1]);
+    const now = await get('cars/c1/settings');
+    assert.deepEqual([now.warranty_threshold_pct, now.capacity_new_kwh], [75, 77]);
+  });
+});
+
+test('MQTT: a text and a switch changed just before the page is left are both saved', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, get, send, open, saves }) => {
+    const { password: _p, password_set: _s, ...cur } = await get('settings/mqtt');
+    await send('PUT', 'settings/mqtt', { ...cur, publish_location: true, confirm_password: 'sentry-mate-dev' });
+    await open('/settings/integrations?conn=mqtt&car=c1', 'settings-integrations');
+    await page.click('.cd-published > summary');
+    const first = await holdFirst(page, /\/api\/v1\/settings\/mqtt$/);
+    await page.locator('input[name="no_place"]').fill('Somewhere');
+    await page.click('label[for="si-loc"]');
+    await first.asked;
+    await leave(page);
+    first.go();
+    await answered(page, saves, 2);
+    const now = await get('settings/mqtt');
+    assert.deepEqual([now.no_place_text, now.publish_location], ['Somewhere', false]);
+  });
+});
+
+test('Server and access: two switches pressed right after each other are both saved', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, get, open, saves }) => {
+    await open('/settings/server', 'settings-server');
+    const was = await get('settings');
+    const first = await holdFirst(page, /\/api\/v1\/settings$/);
+    await page.evaluate(() => { for (const id of ['ss-release', 'ss-fr-auto']) document.getElementById(id).click(); });
+    await first.asked;
+    first.go();
+    await answered(page, saves, 2);
+    assert.deepEqual(saves.map((s) => s.body.version), [was.version, was.version + 1]);
+    const now = await get('settings');
+    assert.deepEqual([now.release_check.enabled, now.full_rebuild.auto], [!was.release_check.enabled, !was.full_rebuild.auto]);
   });
 });
 

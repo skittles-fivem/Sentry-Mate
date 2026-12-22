@@ -880,6 +880,8 @@ fn match_car(e: &Engine, car: CarId) -> Result<Matches> {
             to = to.max(mine[j].end_ms);
         }
         let charges: Vec<Charge> = crate::pipeline::all_rows(&e.inner.db, car, from, to + TIME_SLACK_MS + 1, None)?;
+        // (a place or an energy of an import that can't be right matches no invoice)
+        let charges: Vec<Charge> = charges.into_iter().map(|ch| e.row_read(ch)).collect();
         for s in &mine[i..=j] {
             let mut rows: Vec<Matched> = Vec::new();
             for source in Source::ALL {

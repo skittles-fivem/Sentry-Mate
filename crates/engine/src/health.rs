@@ -39,7 +39,7 @@ impl Engine {
             let m = fp.read_margin_ms(input, rank);
             let (lo, hi) = (from.saturating_sub(m), to.saturating_add(m));
             let pts = match input {
-                Input::Smo => self.smo_points(car, lo, hi)?,
+                Input::Smo => self.smo_settled(car, lo, hi)?,
                 _ => self.input_points(car, input, lo, hi)?,
             };
             by.push((pts, input));

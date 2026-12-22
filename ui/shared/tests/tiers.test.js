@@ -41,7 +41,7 @@ test('step ranges, cycle days and summaries in words', () => {
   assert.equal(T.cycleWords(1), 'Calendar month (from the 1st)');
   assert.equal(T.cycleWords(15), 'From the 15th of each month');
   assert.equal(T.cycleChoices().length, 28);
-  assert.equal(sp(T.tiersSummary({ steps: STEPS }, 'USD')), '3 kWh steps from $0.16/kWh');
+  assert.equal(sp(T.tiersSummary({ steps: STEPS }, 'USD')), '3 price steps from $0.16/kWh');
 });
 
 test('the worked example starts just under the second step, or at the household use', () => {
@@ -56,7 +56,7 @@ test('the worked example starts just under the second step, or at the household 
 
 test('the editor checks the steps the way the server does', () => {
   assert.deepEqual(T.tierErrors({ steps: STEPS, cycle_day: 1, base_kwh: 0 }), {});
-  const e = T.tierErrors({ steps: [{ from_kwh: 0, per_kwh: null }, { from_kwh: 0, per_kwh: 11 }, { from_kwh: null, per_kwh: 0.1 }], cycle_day: 29, base_kwh: -1 });
+  const e = T.tierErrors({ steps: [{ from_kwh: 0, per_kwh: null }, { from_kwh: 0, per_kwh: 100100 }, { from_kwh: null, per_kwh: 0.1 }], cycle_day: 29, base_kwh: -1 });
   assert.deepEqual(Object.keys(e).sort(), ['price.tiers.base_kwh', 'price.tiers.cycle_day', 'price.tiers.steps.0.per_kwh',
     'price.tiers.steps.1.from_kwh', 'price.tiers.steps.1.per_kwh', 'price.tiers.steps.2.from_kwh'].sort());
   assert.ok(T.tierErrors({ steps: [] })['price.tiers.steps']);

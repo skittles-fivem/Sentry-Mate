@@ -109,7 +109,8 @@ export async function mount(ctx) {
   const sentHere = new Map();  // command id -> { action, row, code: a car code went with it }
   const slotFor = (row, action) => cc.slotOf(action.verb, action.args) ?? row.id;
   const path = `${base}/commands`;
-  const sender = cc.commandSender({ post: (...a) => ctx.api.post(...a), newKey, now, tries: 3, waitMs: 1000, alive: ctx.alive });
+  // (a command ends with the page: it is never sent by a page that was left)
+  const sender = cc.commandSender({ post: (...a) => ctx.api.untilLeft.post(...a), newKey, now, tries: 3, waitMs: 1000, alive: ctx.alive });
   const missing = new Map();   // slot -> a press that got no answer: { verb, args, at_ms, before: the ids known then, action, row, code }
   const asked = new Map();     // command id -> when it was last read
   // (the server says where to read on: a read may come back short or empty, with more behind it)

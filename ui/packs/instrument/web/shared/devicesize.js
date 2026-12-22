@@ -54,15 +54,15 @@ export function writeDeviceSize(v, storage = defaultStorage()) {
   return n;
 }
 
-/** 'Automatic' or '110 %'. */
+/** 'Automatic' or '110%'. */
 export function deviceSizeLabel(v) {
   const n = normalDeviceSize(v);
-  return n == null ? 'Automatic' : `${n} %`;
+  return n == null ? 'Automatic' : `${n}%`;
 }
 
 /** The picker's options: [{ value: 'auto' | '80' ..., label }] with Automatic first. */
 export function deviceSizeOptions() {
-  return [{ value: 'auto', label: 'Automatic' }, ...DEVICE_SIZES.map((n) => ({ value: String(n), label: `${n} %` }))];
+  return [{ value: 'auto', label: 'Automatic' }, ...DEVICE_SIZES.map((n) => ({ value: String(n), label: `${n}%` }))];
 }
 
 /**
@@ -74,10 +74,10 @@ export function deviceSizeOptions() {
 export function deviceSizeNote(device, { account = null, shown = null } = {}) {
   const n = normalDeviceSize(device);
   if (n == null) {
-    const what = account != null ? `your account’s Interface size (${account} %` + (shown != null && shown !== account ? `, ${shown} % on this screen)` : ')') : 'your account’s Interface size';
+    const what = account != null ? `your account’s Interface size (${account}%` + (shown != null && shown !== account ? `, ${shown}% on this screen)` : ')') : 'your account’s Interface size';
     return `Automatic: this device uses ${what}. Pick a size to change it on this device only.`;
   }
-  return `This device shows everything at ${n} % of the standard size. Only this browser on this device; your account’s Interface size still applies on your other devices.`;
+  return `This device shows everything at ${n}% of the standard size. Only this browser on this device; your account’s Interface size still applies on your other devices.`;
 }
 
 /**

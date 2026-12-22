@@ -210,6 +210,11 @@ const PAUSE_MS = 120000;
 // random, so many open pages do not all read from a server that is just starting
 const MISSED_WAIT_MS = 2000;
 const MISSED_SPREAD_MS = 3000;
+// a read the server is too busy for (429) is sent this often in all, each time after the wait the server named and up
+// to so much more at random (twice as much each time), so the reads refused together do not all come back together
+const BUSY_TRIES = 5;
+const BUSY_TRIES_AHEAD = 2; // (a read ahead, that nobody waits for)
+const BUSY_SPREAD_MS = 500;
 // every kind of a car's rows (docs/ui-api.md, "Events")
 const ROW_KINDS = ['drives', 'charges', 'states', 'visits', 'updates'];
 
@@ -222,7 +227,8 @@ const HEAVY_PATH = /^\/cars\/[^/]+\/signals(\/latest)?$/;
  * their own. Options: base ('/api/v1'), fetch, EventSource, timers (setTimeout, clearTimeout), random,
  * window and document (the targets of 'online', 'pageshow' and 'visibilitychange'),
  * localNow, timeoutMs (30000 for reads; writes get twice that), retry429Ms (the longest Retry-After a
- * read waits for once by itself, 10000), heavyMax (reads that decode stored logs sent at once, 2).
+ * read waits out by itself, 10000; up to BUSY_TRIES in all, while its time lasts), heavyMax (reads that decode
+ * stored logs sent at once, 2).
  */
 export function createClient(options = {}) {
   const base = (options.base ?? API_BASE).replace(/\/+$/, '');
@@ -370,6 +376,7 @@ export function createClient(options = {}) {
     const onAbort = () => ctl.abort(signal.reason);
     if (signal) { if (signal.aborted) throw abortError(signal); signal.addEventListener('abort', onAbort, { once: true }); }
     const timer = timeoutMs > 0 ? setT(() => { timedOut = true; ctl.abort(); }, timeoutMs) : null;
+    const until = timeoutMs > 0 ? localNow() + timeoutMs : Infinity;
 
     // a read is always asked again, but with the tag of the answer the browser kept: an unchanged answer comes
     // back as 304 with no body (the browser hands the kept one over); a change is never kept
@@ -389,6 +396,7 @@ export function createClient(options = {}) {
         if (timedOut) { markNet(false); throw timeoutError(method, path); }
         if (signal?.aborted || isAbort(err)) throw abortError(signal);
         markNet(false);
+        askStream();
         throw new ApiError({ status: 0, code: 'network', method, path });
       }
       // (a kept answer of the service worker tells the server's time too, a little less exactly: only for the first)
@@ -396,9 +404,11 @@ export function createClient(options = {}) {
       if (!clock.known || res.headers?.get?.(STALE_HEADER) == null) clock.observeHeaders(res.headers, sent, (began && attempt === 0 && began.got) || localNow());
       observeBuild(res.headers?.get?.(BUILD_HEADER));
       markNet(true);
-      if (res.status === 429 && method === 'GET' && attempt === 0 && retry429) {
-        const wait = parseRetryAfter(res.headers?.get?.('Retry-After'), clock.now());
-        if (wait != null && wait <= retry429Ms) {
+      if (res.status === 429 && method === 'GET' && retry429 && attempt + 1 < (priority === 'low' ? BUSY_TRIES_AHEAD : BUSY_TRIES)) {
+        const asked = parseRetryAfter(res.headers?.get?.('Retry-After'), clock.now());
+        const wait = asked == null ? null : asked + Math.round(random() * BUSY_SPREAD_MS * 2 ** attempt);
+        // (a wait past the end of the read's time: the 429 is what the caller hears, not "took too long")
+        if (wait != null && asked <= retry429Ms && localNow() + wait < until) {
           try { await sleep(wait, ctl.signal); } catch { /* aborted or timed out: handled below */ }
           if (!ctl.signal.aborted) continue;
           clearT(timer);
@@ -995,6 +1005,24 @@ export function createClient(options = {}) {
     if (now) connect();
     else scheduleReconnect();
   }
+  /**
+   * A read got no answer while the stream still says it is open: a network that went away leaves the socket as it was,
+   * silent, until the watchdog's 35 s are over, and the page would say "Connected" beside its error. /me is asked once;
+   * no answer to that either, and nothing heard on the stream meanwhile: the stream is lost now.
+   */
+  let asking = false;
+  async function askStream() {
+    const es = hub.es;
+    if (asking || !es || hub.state !== 'open') return;
+    asking = true;
+    const from = localNow(), meta = {};
+    let there = true;
+    try {
+      await exchange('GET', 'me', { timeoutMs: FAST_PROBE_TIMEOUT_MS, meta, retry429: false });
+      there = meta.staleMs == null; // (the service worker's kept copy is no answer)
+    } catch (e) { there = !(e instanceof ApiError && e.status === 0); } finally { asking = false; }
+    if (!there && hub.es === es && hub.state === 'open' && hub.lastByteAt <= from) streamLost();
+  }
   function stopPauseTimer() { if (hub.pauseT) { clearT(hub.pauseT); hub.pauseT = null; } }
   /** Hidden: pause in PAUSE_MS, unless the tab is looked at before that. */
   function pauseSoon() {
@@ -1132,6 +1160,8 @@ export function createClient(options = {}) {
   if (typeof winTarget?.addEventListener === 'function') {
     winTarget.addEventListener('online', wake);
     winTarget.addEventListener('pageshow', wake);
+    // (no network at all: the open stream is dead, whatever its socket says; /me is asked as after any drop)
+    winTarget.addEventListener('offline', () => { if (hub.es && hub.state === 'open') streamLost(); });
   }
   if (typeof docTarget?.addEventListener === 'function') {
     docTarget.addEventListener('visibilitychange', () => { if (hidden()) pauseSoon(); else { stopPauseTimer(); wake(); } });

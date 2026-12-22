@@ -192,7 +192,7 @@ export async function mount(ctx) {
   const over = effBasis(c)?.explain || (lost ? 'on the way' : '');
   const eff = metric('Efficiency', c.efficiency_pct, 'percent', {
     cover: 'cd.stat.efficiency', digits: 1,
-    explain: c.efficiency_pct != null ? `${lost}${lost && effBasis(c) ? '; ' : lost ? ' ' : ''}${over}${est && !effBasis(c) ? ' (estimated)' : ''}${c.efficiency_pct > 100 ? '; above 100 % means a bad reading' : ''}` : null,
+    explain: c.efficiency_pct != null ? `${lost}${lost && effBasis(c) ? '; ' : lost ? ' ' : ''}${over}${est && !effBasis(c) ? ' (estimated)' : ''}${c.efficiency_pct > 100 ? '; above 100% means a bad reading' : ''}` : null,
     why: c.efficiency_note || (dc || invoiced != null ? effWords(c).title : why),
   });
   const avgTemp = metric('Outside', c.outside_avg_c, 'temperature', { cover: 'cd.stat.avg_temp', explain: c.battery_avg_c != null ? `average; battery ${format(c.battery_avg_c, 'temperature')}` : 'average of the session', why });
@@ -221,7 +221,7 @@ export async function mount(ctx) {
       c.fast_charger ? [h('dt', null, 'Charger'), h('dd', null, [c.fast_charger.brand, c.fast_charger.type === 'supercharger' ? 'Supercharger' : c.fast_charger.type, c.fast_charger.class].filter(Boolean).join(' '))] : null,
       c.flags?.gap_ms ? [h('dt', null, 'Missing'), h('dd', { class: 'warn' }, `${formatDuration(c.flags.gap_ms)} without data`)] : null,
       c.charger_type ? [h('dt', null, 'Kind of charger'), h('dd', null, chargerPick(ctx, c, base))] : null,
-      [h('dt', null, 'Data from'), h('dd', null, srcMark(c, { estimated: true }))]));
+      [h('dt', null, 'Source'), h('dd', null, srcMark(c, { estimated: true }))]));
 
   /* ---------- where */
   const mapEl = h('div', { class: 'map', role: 'img', 'aria-label': `Map of where the car charged: ${placeLabel(c)}` });
@@ -230,7 +230,9 @@ export async function mount(ctx) {
     h('span', { class: 'eyebrow' }, c.place?.kind ? `${c.place.kind[0].toUpperCase()}${c.place.kind.slice(1)}` : 'Not a saved place'),
     h('b', null, pHref ? h('a', { href: pHref }, placeLabel(c)) : placeLabel(c)),
     c.address?.short && c.place && chargerLocation(c.address.short) !== placeLabel(c) ? h('span', null, chargerLocation(c.address.short)) : null,
-    h('span', { class: 'faint' }, c.position?.accuracy_m != null ? `GPS within ${format(c.position.accuracy_m, 'length')}` : c.position?.lat != null ? spotText(c) : 'No GPS fix'),
+    // (a spot with no name is already named by its coordinates: not twice)
+    c.position?.accuracy_m != null || c.position?.lat == null || spotText(c) !== placeLabel(c)
+      ? h('span', { class: 'faint' }, c.position?.accuracy_m != null ? `GPS within ${format(c.position.accuracy_m, 'length')}` : c.position?.lat != null ? spotText(c) : 'No GPS fix') : null,
     pHref ? h('a', { class: 'panel-link', href: pHref }, c.place ? 'Edit this place' : 'Save as a place', icon('chev-r', 'ico--sm')) : null,
     ctx.admin && (c.place?.id || c.position?.lat != null) ? h('button', { class: 'btn btn--sm set-price', type: 'button',
       title: c.place?.id ? `Set the price at ${placeLabel(c)}` : 'Save this spot as a place, then set its price',
@@ -305,7 +307,7 @@ export async function mount(ctx) {
     h('span', { class: 'explain' }, cost ? [COST_SOURCE[cost.source] || cost.source,
       isManual ? manualWhy : c.price_per_kwh?.value != null ? ` · ${format(c.price_per_kwh.value, 'price_energy', { currency: cost.currency })} ${PRICE_BASIS[c.price_per_kwh.basis] || PRICE_BASIS.pack}` : '',
       !isManual ? taxText(cost) : '']
-      : price ? 'The place has a price, but it gave no figure for this charge.' : placeErr ? `The price of ${c.place.name} could not be loaded: ${placeErr.message}` : c.place ? `${c.place.name} has no price yet: add one on Places, or enter the cost below.` : 'Not at a saved place with a price: enter the cost below, or save the spot as a place with a price.'),
+      : price ? 'The place has a price, but it gave no figure for this charge.' : placeErr ? `The price of ${c.place.name} could not be loaded: ${placeErr.message}` : c.place ? `${c.place.name} has no price yet: add one on Places, or enter the cost of this charge here.` : 'Not at a saved place with a price: enter the cost of this charge here, or save the spot as a place with a price.'),
     cost?.source === 'manual' ? tag('Entered by hand', 'warm') : null);
   const invoices = invoiceFacts(c);
   const parts = (bd.parts || []).map((p) => ({ ...p }));
@@ -326,6 +328,7 @@ export async function mount(ctx) {
   const priceTz = place?.time_zone || car.time_zone || tz;
   const cycleFrom = bd.cycle && !placeErr ? ` (from ${formatDate(bd.cycle.start_ms, priceTz, { weekday: false })})` : '';
   const cycleNote = bd.cycle ? ` Tiered price: ${TI.splitText(steps, cur)}. This billing cycle${cycleFrom} had ${format(bd.cycle.before_kwh, 'energy')} before this charge${price?.tiers?.base_kwh ? `, household use of ${format(price.tiers.base_kwh, 'energy')} included` : ''}; a time-of-use rate still sets the price of its hours.` : '';
+  const noParts = cost?.source === 'free_supercharging' ? 'Free Supercharging: nothing to pay.' : cost ? 'This cost is one amount with no rates.' : 'There is no cost to break down yet.';
   const breakdown = dataTable(ctx, {
     title: 'How the cost was made', icon: 'stats', rows: parts, cls: 'cost-table',
     columns: [
@@ -337,7 +340,7 @@ export async function mount(ctx) {
       { key: 'cost', label: `Cost (${cur})`, num: true, render: (p) => formatMoney(p.cost, cur), csv: (p) => p.cost },
     ],
     csv: { filename: csvFilename(car.name, 'charge', day, 'cost'), columns: [{ label: 'Rate', value: (p) => p.rate }, { label: `Per kWh (${cur})`, value: (p) => p.per_kwh }, { label: `Per minute (${cur})`, value: (p) => p.per_minute }, { label: 'Energy (kWh)', value: (p) => p.kwh }, { label: 'Minutes', value: (p) => p.minutes }, { label: `Cost (${cur})`, value: (p) => p.cost }] },
-    empty: () => emptyState({ title: 'No parts', text: cost?.source === 'free_supercharging' ? 'Free Supercharging: nothing to pay.' : cost ? 'This cost is one amount with no rates.' : 'There is no cost to break down yet.' }),
+    empty: () => emptyState({ title: 'No parts', text: noParts }),
     note: cost?.source === 'tesla_invoice' || cost?.source === 'teslafi' ? `The fees on the ${invoiceSourceLabel(cost.source === 'teslafi' ? 'teslafi' : 'tesla')}${cost.tax != null ? ' and its tax, as billed, tax included' : cost.tax_note ? `, before tax (${taxNoteWords(cost.tax_note)})` : ', as billed'}.`
       : cost?.source === 'tariff' ? `Each rate of the place price for the time it applied${placeErr ? '' : `, in ${place?.time_zone ? "the place's" : "the car's"} time zone (${zoneName(t0, priceTz)})`}${bd.gap_ms ? `; ${formatDuration(bd.gap_ms)} without data is priced at the rate around it` : ''}.${cycleNote}` : null,
   });
@@ -375,7 +378,7 @@ export async function mount(ctx) {
     h('section', { class: 'panel panel-pad cost-panel', 'aria-label': 'Cost', id: 'cost' },
       h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('book'), 'Cost')),
       h('div', { class: 'cost-grid' },
-        h('div', { class: 'cost-left' }, costHead, invoices, facts, breakdown.el),
+        h('div', { class: 'cost-left' }, costHead, invoices, facts, parts.length ? breakdown.el : h('p', { class: 'note' }, noParts)),
         editor)),
     h('div', { hidden: true, cover: 'web.charge-cost.not-found' }, emptyState({ title: 'No such charge', text: 'A charge number that does not exist, or one of a car your account may not see, gives this same answer.' }))));
   await breakdown.ready;
@@ -412,7 +415,7 @@ export async function mount(ctx) {
       await m.ready;
       if (!ctx.alive()) return;
       carMarker(m, [pos.lon, pos.lat], { tone: 'warm' });
-      m.frame(() => m.map.jumpTo({ center: [pos.lon, pos.lat], zoom: 15, padding: { top: Math.min(placeCard.offsetHeight + rpx(24), mapEl.clientHeight * 0.5), left: 0, right: 0, bottom: 0 } }));
+      m.frame(() => m.map.jumpTo({ center: [pos.lon, pos.lat], zoom: 15, padding: { top: placeCard.getBoundingClientRect().bottom > mapEl.getBoundingClientRect().top + 1 ? Math.min(placeCard.offsetHeight + rpx(24), mapEl.clientHeight * 0.5) : 0, left: 0, right: 0, bottom: 0 } })); // (on a phone the card stands above the map)
     } catch (e) { console.warn(e); replace(mapEl, mapFallback()); }
   })();
 
@@ -452,15 +455,15 @@ export async function mount(ctx) {
   const supplyDefs = ac ? [
     { key: 'volts', name: 'Line voltage', unit: 'V', cover: 'cd.chart.ac_voltage', digits: 0, series: [{ label: 'Volts', data: V('ac_volts_v'), color: '--c-power' }],
       note: known('ac_volts_v') ? 'Per phase, at the car’s inlet. A dip under load means a long or thin supply cable.' : 'Line voltage was not recorded for this charge.' },
-    { key: 'amps', name: 'Current', unit: 'A', cover: ['cd.chart.ac_current', 'cd.chart.pilot_current'], digits: 0, zero: true, series: [{ label: 'Drawn', data: V('ac_amps_a'), color: '--c-charge', area: true }, { label: 'Pilot (allowed)', data: V('pilot_a'), color: '--warm', dash: true, step: true }],
+    { key: 'amps', name: 'Current', unit: 'A', cover: ['cd.chart.ac_current', 'cd.chart.pilot_current'], digits: 0, zero: true, series: [{ label: 'Drawn', data: V('ac_amps_a'), color: '--c-charge', area: true }, { label: 'Pilot (allowed)', data: V('pilot_a'), color: '--text-2', dash: true, step: true }],
       note: known('pilot_a') ? 'The pilot is the most the station lets the car draw; the car draws less near the end.' : 'The station’s pilot current is not in this record.' },
     { key: 'phases', name: 'Phases in use', unit: 'count', cover: 'cd.chart.phases', digits: 0, range: [0, 3.5], series: [{ label: 'Phases', data: V('phases'), color: '--c-soc', step: true }], showX: true,
       note: known('phases') ? 'Counted from the charger’s phase switches each second: 1 for a home socket, 3 for most European wall boxes.' : 'Phases were not recorded for this charge.' },
   ] : dc ? [
     { key: 'volts', name: 'Charger voltage (DC)', unit: 'V', cover: 'cd.chart.ac_voltage', digits: 0, series: [{ label: 'Charger', data: V('dc_volts_v'), color: '--c-power' }],
-      note: 'The charger’s output at the inlet; there is no AC line on a fast charge.' },
+      note: known('dc_volts_v') ? 'The charger’s output at the inlet; there is no AC line on a fast charge.' : 'The charger’s voltage was not recorded for this charge.' },
     { key: 'amps', name: 'Charger current (DC)', unit: 'A', cover: ['cd.chart.ac_current', 'cd.chart.pilot_current'], digits: 0, zero: true, series: [{ label: 'Charger', data: V('dc_amps_a'), color: '--c-charge', area: true }],
-      note: 'A fast charger has no pilot current: the car asks for the current it wants and the charger delivers it.' },
+      note: known('dc_amps_a') ? 'A fast charger has no pilot current: the car asks for the current it wants and the charger delivers it.' : 'The charger’s current was not recorded for this charge.' },
     { key: 'phases', name: 'Phases in use', unit: 'count', cover: 'cd.chart.phases', digits: 0, empty: true, showX: true, series: [],
       note: 'None: a fast charge is DC, so there are no AC phases.' },
   ] : [
@@ -474,11 +477,23 @@ export async function mount(ctx) {
       note: 'Not known for this charge.' },
   ];
 
+  // a line with no value is not named, and a chart with no line is its name and its words alone (an empty one showed a
+  // scale nobody measured); the times stand under the last chart drawn
+  const withLines = (defs) => {
+    const out = defs.map((df) => {
+      const lines = df.series.filter((s) => s.data.some((v) => v != null));
+      return { ...df, series: lines, empty: !lines.length, showX: false, note: df.note || (lines.length ? null : 'Not recorded for this charge.') };
+    });
+    const last = out.filter((df) => !df.empty).pop();
+    if (last) last.showX = true;
+    return out;
+  };
+
   const xMin = x[0], xMax = x[x.length - 1];
   let zoom = [xMin, xMax];
   const plots = [];
   const gaps = (c.gaps || []).map((g) => [g.start_ms / 1000, (g.end_ms ?? t1) / 1000]);
-  const blocks = [...chargeDefs.map((df) => ({ df, host: chargeHost })), ...supplyDefs.map((df) => ({ df, host: supplyHost }))].map(({ df, host }) => {
+  const blocks = [...withLines(chargeDefs).map((df) => ({ df, host: chargeHost })), ...withLines(supplyDefs).map((df) => ({ df, host: supplyHost }))].map(({ df, host }) => {
     const valEl = h('span', { class: 'val' });
     const target = h('div', { class: 'chart' });
     const block = h('div', { class: 'chart-block', dataset: { series: df.key }, cover: df.cover },
@@ -542,13 +557,14 @@ export async function mount(ctx) {
     for (const [a, b] of gaps) { const pa = u.valToPos(a, 'x', true), pb = u.valToPos(b, 'x', true); cx.fillRect(pa, top, Math.max(1, pb - pa), height); }
     cx.restore();
   };
-  const first = blocks[0];
+  const first = blocks.find((b) => !b.df.empty) || blocks[0];
   for (const { df, target } of blocks) {
     if (df.empty) continue;
     const make = (width, height) => {
       const cl = colors();
       return {
-        width, height, padding: [rpx(10), rpx(14), df.showX ? 0 : rpx(6), 0], legend: { show: false },
+        // (at the right: room for half of the last time under the chart)
+        width, height, padding: [rpx(10), rpx(26), df.showX ? 0 : rpx(6), 0], legend: { show: false },
         cursor: { sync: { key: `charge-${chid}`, setSeries: false }, drag: { x: true, y: false, setScale: false }, points: { size: rpx(8), width: rpx(2), stroke: cl.cursor } },
         select: { show: true },
         scales: { x: { time: true }, y: { auto: true, range: df.range ? () => df.range : df.zero ? (u, a, b) => [0, Math.max(1, (b || 0) * 1.15)] : undefined } },
@@ -641,16 +657,16 @@ function chargerPick(ctx, c, base) {
       await ctx.api.put(`${base}/charger-type`, { type: pick.value || null });
       flash('Kind of charger saved.', { next: true });
       ctx.reload();
-    } catch (e) { pick.disabled = false; pick.value = c.charger_type_set ? c.charger_type : ''; flash(`Could not save the kind of charger: ${e.message}`, { kind: 'error' }); }
+    } catch (e) { pick.disabled = false; pick.value = c.charger_type_set ? c.charger_type : ''; if (e?.name !== 'AbortError') flash(`Could not save the kind of charger: ${e.message}`, { kind: 'error' }); }
   } }, [['', c.charger_type_set ? 'Automatic' : `Automatic: ${now}`], ...Object.entries(CHARGER_TYPES)].map(([v, l]) => h('option', { value: v, selected: v === (c.charger_type_set ? c.charger_type : '') }, l)));
   return pick;
 }
 
 /* the words after a price per kWh, by its basis: the invoice's own rate, or worked out from the cost */
 const PRICE_BASIS = {
-  billed: 'per kWh billed (the invoice’s rate)',
-  billed_with_tax: 'per kWh billed, tax included (the invoice’s rate with its tax)',
-  billed_total: 'per kWh billed (worked out: the invoice total over the kWh billed)',
+  billed: 'over the energy billed (the invoice’s rate)',
+  billed_with_tax: 'over the energy billed, tax included (the invoice’s rate with its tax)',
+  billed_total: 'over the energy billed (worked out: the invoice total over the kWh billed)',
   grid: 'over the energy drawn',
   pack: 'over the energy added to the pack',
 };
@@ -675,7 +691,7 @@ function invoiceFacts(c) {
   return h('div', { class: 'cost-invoice', hidden: !list.length, cover: 'inv.charge.source' },
     list.map((i) => h('p', { class: 'cost-invoice-line' },
       h('span', { class: 'cost-invoice-what' }, i.applied
-        ? `${invoiceSourceLabel(i.source)} · ${i.site || 'Supercharger'}${i.share != null && i.share < 1 ? ` · ${formatNumber(i.share * 100, { maximumFractionDigits: 0 })} % of ${formatMoney(i.total, i.currency)} (the charge is in parts)` : ''}`
+        ? `${invoiceSourceLabel(i.source)} · ${i.site || 'Supercharger'}${i.share != null && i.share < 1 ? ` · ${formatNumber(i.share * 100, { maximumFractionDigits: 0 })}% of ${formatMoney(i.total, i.currency)} (the charge is in parts)` : ''}`
         : `${invoiceSourceLabel(i.source)}: ${formatMoney(i.total, i.currency)} (an entered cost is used instead) · ${i.site || 'Supercharger'}`),
       h('span', { class: 'faint block' }, [...(i.fees || []).map((f) => feeText(f, i.currency)), i.tax != null ? `Tax ${formatMoney(i.tax, i.currency)}` : null].filter(Boolean).join(' · ') || 'No fees listed',
         i.tax != null ? ` · ${formatMoney(i.total, i.currency)} as billed, tax included` : i.tax_note ? ` · before tax (${taxNoteWords(i.tax_note)})` : ''))),
@@ -725,7 +741,7 @@ function costEditor(ctx, { c, base, manual, cur, gridKwh, dc }) {
     if (nothing) { replace(preview, 'This charge cost nothing: it shows as Free.'); return; }
     const total = a == null || !Number.isFinite(a) ? null : m === 'total' ? a : m === 'per_kwh' ? a * (kwh || 0) : a * minutes;
     replace(preview, total == null ? 'Type an amount to see the total.'
-      : m === 'total' ? `${formatMoney(total, currency.value())} for the whole charge${kwh ? ` (${format(total / kwh, 'price_energy', { currency: currency.value() })})` : ''}.`
+      : m === 'total' ? `${formatMoney(total, currency.value())} for the whole charge${kwh ? ` (${format(total / kwh, 'price_energy', { currency: currency.value() })} over ${format(kwh, 'energy')})` : ''}.`
         : m === 'per_kwh' ? `${format(kwh, 'energy')} × ${format(a, 'price_energy', { currency: currency.value(), digits: 5 })} = ${formatMoney(total, currency.value())}.`
           : `${formatNumber(minutes, { maximumFractionDigits: 1 })} min × ${format(a, 'price_time', { currency: currency.value(), digits: 5 })} = ${formatMoney(total, currency.value())}.`);
   };
@@ -736,7 +752,7 @@ function costEditor(ctx, { c, base, manual, cur, gridKwh, dc }) {
       await ctx.api.del(`${base}/cost`);
       flash('Entered cost removed: the place price applies again.', { next: true });
       ctx.reload();
-    } catch (err) { f.setMessage(err?.message || 'The cost could not be removed. Try again.'); removeBtn.disabled = false; }
+    } catch (err) { if (err?.name !== 'AbortError') f.setMessage(err?.message || 'The cost could not be removed. Try again.'); removeBtn.disabled = false; }
   } }, icon('reset', 'ico--sm'), 'Remove the entered cost');
   const f = form({
     fields: [mode, amount, currency, billed, basis], submit: manual ? 'Save the new cost' : 'Save this cost', cls: 'cost-form',

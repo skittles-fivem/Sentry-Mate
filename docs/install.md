@@ -53,11 +53,10 @@ Every command is in [commands.md](commands.md). The bridge app in detail is in
   0.76 MB a minute driving. That is roughly 30 to 100 GB a year for a car
   awake 6 hours a day. Logs are kept; no command deletes them yet. A new
   upload is refused while free space is under twice its size plus 2 GiB.
-- Logs: Sentry Mate takes up to 200,000 per car key. The bridge writes about
-  one log a minute while the car is awake, so that is about 18 months at 6
-  hours a day, and 4 to 5 months for a car awake all day (for example in
-  Sentry Mode). After that every new log is refused, and no command frees
-  room yet.
+- Logs: Sentry Mate takes up to 5,000,000 per car key. The bridge writes
+  about one log a minute while the car is awake, so that is over 9 years for
+  a car awake all day (for example in Sentry Mode). After that every new log
+  is refused.
 - The Screenmate CAN Bridge app on the car's Screenmate, build 149 or later
   ([The CAN Bridge app](cars-and-bridge.md#the-can-bridge-app)).
 - Optional: a Tesla account, for reading the cars from Tesla's API as well
@@ -550,6 +549,20 @@ It shows the build, for example `sentry-mate 0.1.0 (build-1001, sha-6f83191,
 2026-11-17T19:06:35Z)`, and the log shows the same line at every start. The
 data, the tokens and the certificate stay.
 
+Every update leaves the image before it on the server's disk, unpacked about
+80 MB each. Once the new version runs and shows what you expect, remove the
+old ones (on TrueNAS with `sudo` in front, in *System → Shell*):
+
+```bash
+docker image prune -f --filter "label=org.opencontainers.image.title=Sentry Mate"
+```
+
+It removes only Sentry Mate images that have no tag any more and that no
+container uses, not even a stopped one. Your data, other apps' images and an
+image you keep by its own tag (`build-1001`) stay. Do it after the update,
+not before: going back to a removed version means pulling its `build-N` tag
+again, which needs the internet.
+
 `latest` moves to a newer build, not back to an older one (the check is only in the workflow runs created after the
 change that added it; an Image run from before it, started again, still has the old tag step and could move
 `latest` back, so do not re-run those). Every image also has a `build-N` and a `sha-` tag. To stay on one with
@@ -736,9 +749,10 @@ run the TrueNAS restore above.
 
 If a file of one car's history can no longer be read (a disk fault, a copy
 cut short), admins see a notice at the top of every page: *A file of
-\<car\>'s history is damaged and can't be read*, with the file's name. Pages
-that need the file answer with an error until it is mended. The notice says
-which of two kinds it is:
+\<car\>'s history is damaged and can't be read*, with the file's name. A
+damaged day of samples costs its own readings alone: pages show the rest
+until it is mended. Pages that need a damaged table answer with an error.
+The notice says which kind it is:
 
 - **It holds only what was decoded from the stored logs** (a day of decoded
   samples). A rebuild makes it again from the logs: *Rebuild all data* on

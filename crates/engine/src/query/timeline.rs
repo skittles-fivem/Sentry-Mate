@@ -4,7 +4,7 @@ use super::{List, Paging, Period, QResult, QueryError, Scoped, car_of, paginate,
 use crate::Engine;
 use crate::pipeline::all_rows;
 use db::{StateRow, UpdateRow};
-use model::{CarId, Charge, Drive, Source, State, StateSpan};
+use model::{Car, CarId, Charge, Drive, Inputs, Source, State, StateSpan};
 use serde::Serialize;
 
 /// Unknown for this long between drives and charges is a gap row of its own.
@@ -31,7 +31,7 @@ pub struct ParkedMs {
 pub struct Row {
     /// `<kind>:<start_ms>`.
     pub id: String,
-    /// `drive`, `charge`, `parked`, `gap`, `update`, `health_test`.
+    /// `drive`, `charge`, `parked`, `gap`, `update`, `update_offered`, `update_gone`, `health_test`.
     pub kind: &'static str,
     pub start_ms: u64,
     pub end_ms: Option<u64>,
@@ -57,7 +57,7 @@ pub struct Row {
     #[serde(flatten)]
     pub from: super::Sources,
     /// The fields an import filled where the car's own inputs had nothing ([`super::gapfill`]): field -> the imports
-    /// that gave it. Empty on every row but a drive that was filled.
+    /// that gave it. Empty on every row but a drive or charge that was filled.
     pub value_sources: super::gapfill::ValueSources,
     /// A drive's or charge's flags (`in_progress`, ...); null on the other rows.
     pub flags: Option<serde_json::Value>,
@@ -100,7 +100,14 @@ fn point(w: &super::Where) -> Point {
     Point { place: w.place.clone(), address: w.address.short.clone(), lat: w.lat, lon: w.lon, label: w.label.clone() }
 }
 
-/// Splits a car's time by state over `[a, b)`: asleep, awake (both buses), awake on the vehicle bus only, unknown.
+/// Whether a span is the car awake on its vehicle bus alone (the chassis asleep: charging, keeping the pack warm). Only
+/// the car's own log names the buses: an API's or an import's awake time is awake.
+fn vehicle_bus_only(s: &StateSpan) -> bool {
+    let on = |bus: &str| s.buses.iter().any(|b| b == bus);
+    s.state == State::Online && s.source == Source::Live && on("can0") && !on("can1")
+}
+
+/// Splits a car's time by state over `[a, b)`: asleep, awake, awake on the vehicle bus only, unknown.
 pub(crate) fn split(spans: &[StateSpan], a: u64, b: u64) -> ParkedMs {
     let mut p = ParkedMs::default();
     let mut covered = 0;
@@ -113,12 +120,32 @@ pub(crate) fn split(spans: &[StateSpan], a: u64, b: u64) -> ParkedMs {
         match s.state {
             State::Asleep => p.asleep += y - x,
             State::Unknown => p.unknown += y - x,
-            State::Online if s.buses.iter().any(|b| b == "can1") => p.awake += y - x,
-            State::Online => p.awake_vehicle_bus_only += y - x,
+            State::Online if vehicle_bus_only(s) => p.awake_vehicle_bus_only += y - x,
+            State::Online => p.awake += y - x,
         }
     }
     p.unknown += b.saturating_sub(a).saturating_sub(covered);
     p
+}
+
+/// The spans of `spans` (in time order and apart, as [`states_once`] gives them) that meet `[a, b)`.
+pub(crate) fn meeting(spans: &[StateSpan], a: u64, b: u64) -> &[StateSpan] {
+    let i = spans.partition_point(|s| s.end_ms <= a);
+    let j = spans.partition_point(|s| s.start_ms < b);
+    &spans[i..j.max(i)]
+}
+
+/// The source that knows the most of `[a, b)` (`spans` as [`meeting`] takes them); none when no span says anything.
+fn best_known(spans: &[StateSpan], a: u64, b: u64) -> Option<Source> {
+    let mut by: Vec<(Source, u64)> = Vec::new();
+    for s in meeting(spans, a, b).iter().filter(|s| s.state != State::Unknown) {
+        let ms = s.end_ms.min(b).saturating_sub(s.start_ms.max(a));
+        match by.iter_mut().find(|x| x.0 == s.source) {
+            Some(x) => x.1 += ms,
+            None => by.push((s.source, ms)),
+        }
+    }
+    by.into_iter().max_by_key(|x| x.1).map(|x| x.0)
 }
 
 /// `/timeline` filters.
@@ -131,7 +158,7 @@ pub struct TimelineQuery {
     pub q: Option<String>,
 }
 
-const KINDS: [&str; 6] = ["drive", "charge", "parked", "gap", "update", "health_test"];
+const KINDS: [&str; 8] = ["drive", "charge", "parked", "gap", "update", "health_test", "update_offered", "update_gone"];
 
 /// Words a row is found by, besides its codes.
 fn words(r: &Row) -> String {
@@ -141,6 +168,8 @@ fn words(r: &Row) -> String {
         "parked" => "parked",
         "gap" => "gap in the data",
         "health_test" => "battery health test service mode",
+        "update_offered" => "software update offered",
+        "update_gone" => "software update gone without installing",
         _ => "software update",
     });
     if let Some(g) = r.gap_reason {
@@ -153,6 +182,7 @@ fn words(r: &Row) -> String {
             "failed_check" => "a log failed its check",
             "unreadable" => "a log could not be read",
             "other_vin" => "a log names another car",
+            "arriving" => "logs arrived that are not worked on yet",
             _ => "frames were dropped",
         });
     }
@@ -169,19 +199,21 @@ fn words(r: &Row) -> String {
     s.to_lowercase()
 }
 
-/// A drive or charge row, and the spell between rows.
-type Piece = (u64, u64, Row);
+/// A drive's or charge's start, end, row and source.
+type Piece = (u64, u64, Row, Source);
 
 /// Rows of the stretch `[x, y)` between `before` and `after` (`after` none: the stretch still going, `y` now): parked,
 /// cut at unknown spans of [`GAP_MS`] or more into gap rows. `unknowns` are the stretch's unknown spans (with their
 /// reason when it is known already). `now_reasons` are what keeps the car awake now, for the parked row still going.
-/// `before` and `after` say what the battery had at the stretch's two ends alone: a row cut by a gap has its values at
-/// the cut from its own samples ([`fill_energy`]).
+/// `before` (of `source`) and `after` say what the battery had at the stretch's two ends alone: a row cut by a gap has
+/// its values at the cut from its own samples ([`fill_energy`]). `states` are the car's, each moment once
+/// ([`states_once`]).
 #[allow(clippy::too_many_arguments)]
 fn stretch_rows(
     x: u64,
     y: u64,
     before: &Row,
+    source: Source,
     after: Option<&Row>,
     unknowns: &[(u64, u64, Option<&'static str>)],
     states: &[StateSpan],
@@ -234,12 +266,12 @@ fn stretch_rows(
             outside_avg_c: None,
             cost: None,
             reference: None,
-            parked_ms: Some(split(states, from, to)),
+            parked_ms: Some(split(meeting(states, from, to), from, to)),
             // a stretch holds no charge, and the stored samples keep no modes or doors: the car's newest values give
             // the reasons of the row still going alone
             awake_reasons: if open && to == y { now_reasons.to_vec() } else { Vec::new() },
             gap_reason: None,
-            from: super::Sources::family(model::Source::Live),
+            from: super::Sources::family(best_known(states, from, to).unwrap_or(source)),
             value_sources: Default::default(),
             flags: None,
             version: None,
@@ -281,7 +313,8 @@ fn stretch_rows(
             parked_ms: Some(ParkedMs { unknown: gb - ga, ..ParkedMs::default() }),
             awake_reasons: Vec::new(),
             gap_reason: Some(known.unwrap_or_else(|| why(ga, gb))),
-            from: super::Sources::family(model::Source::Live),
+            // (a hole is one of the car's own log; after its newest data it is the history's before it)
+            from: super::Sources::family(known.map_or(Source::Live, |_| source)),
             value_sources: Default::default(),
             flags: None,
             version: None,
@@ -295,54 +328,200 @@ fn stretch_rows(
     parked(cur, y, out);
 }
 
-/// Calls `f` with each of the car's state spans from the one that holds `from` on, oldest first: rows joined where
-/// the same state and buses touch (they are stored cut at idle points), read a page at a time; `f` answers whether
-/// to go on. Rows of both sources come in time order; only touching rows of one source join.
-pub(crate) fn each_span(
+/// The time gone through for [`each_state_once`].
+struct Once<'a, F> {
+    shown: &'a super::system::Shown,
+    /// Only what ends after it is given.
+    from: u64,
+    /// Up to where the time was gone through.
+    at: u64,
+    /// The rows going on there.
+    going: Vec<StateSpan>,
+    /// The span being put together.
+    cur: Option<StateSpan>,
+    f: F,
+}
+
+impl<F: FnMut(StateSpan) -> QResult<bool>> Once<'_, F> {
+    /// Goes on to `t`; whether `f` wants more.
+    fn run_to(&mut self, t: u64) -> QResult<bool> {
+        let shown = self.shown;
+        while self.at < t {
+            let at = self.at;
+            self.going.retain(|s| s.end_ms > at);
+            let Some(end) = self.going.iter().map(|s| s.end_ms).min() else { break };
+            let end = end.min(t);
+            self.at = end;
+            // where the owner chose the import, its states alone count
+            let live_counts = shown.keep(Source::Live, Inputs::NONE, at);
+            let best = self.going.iter().filter(|s| live_counts || s.source != Source::Live).max_by_key(|s| {
+                (s.state != State::Unknown, shown.keep(s.source, s.inputs, at), s.source == Source::Live)
+            });
+            let Some(piece) = best.map(|s| StateSpan { start_ms: at, end_ms: end, ..s.clone() }) else { continue };
+            if piece.end_ms > self.from && !self.give(piece)? {
+                return Ok(false);
+            }
+        }
+        self.at = self.at.max(t);
+        Ok(true)
+    }
+
+    fn give(&mut self, s: StateSpan) -> QResult<bool> {
+        if let Some(l) = self.cur.as_mut()
+            && l.end_ms == s.start_ms
+            && l.state == s.state
+            && l.buses == s.buses
+            && l.source == s.source
+            && l.inputs == s.inputs
+        {
+            l.end_ms = s.end_ms;
+            return Ok(true);
+        }
+        match self.cur.replace(s) {
+            Some(done) => (self.f)(done),
+            None => Ok(true),
+        }
+    }
+}
+
+/// Calls `f` with the car's states from the one that holds `from` on, oldest first and apart: each moment once,
+/// whatever its own inputs and the imports say of it. A source that knows the state goes before one that says unknown
+/// (an import's sleep stands where the car's own log has a hole), then the side the overlap choice shows (`shown`),
+/// then the car's own; where the owner chose the import, its states alone count. As [`super::reports::unknown_spans`]
+/// tells the unknown time. Joined where the same state and buses touch; the rows stream past a page at a time, and `f` answers
+/// whether to go on.
+pub(crate) fn each_state_once(
     e: &Engine,
     car: CarId,
     from: u64,
-    source: Option<Source>,
-    mut f: impl FnMut(StateSpan) -> QResult<bool>,
+    shown: &super::system::Shown,
+    f: impl FnMut(StateSpan) -> QResult<bool>,
 ) -> QResult<()> {
-    let mut q = db::Query::between(from, u64::MAX).oldest_first().limit(db::MAX_PAGE);
-    q.source = source;
-    let mut cur: Option<StateSpan> = None;
-    loop {
-        let page = e.db().list::<StateRow>(car, &q)?;
-        for row in page.items {
-            let s = row.span;
-            match cur.as_mut() {
-                Some(l)
-                    if l.end_ms == s.start_ms
-                        && l.state == s.state
-                        && l.buses == s.buses
-                        && l.source == s.source
-                        && l.inputs == s.inputs =>
-                {
-                    l.end_ms = l.end_ms.max(s.end_ms);
-                }
-                _ => {
-                    if let Some(done) = cur.replace(s)
-                        && !f(done)?
-                    {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        match page.next {
-            Some(c) => q.after = Some(c),
-            None => break,
-        }
-    }
-    if let Some(done) = cur {
-        f(done)?;
+    let mut walk = Once { shown, from, at: 0, going: Vec::new(), cur: None, f };
+    let mut more = true;
+    super::reports::overlapping::<StateRow>(e, car, from, u64::MAX, None, false, |row| {
+        more = walk.run_to(row.span.start_ms)?;
+        walk.going.push(row.span);
+        Ok(more)
+    })?;
+    if more
+        && walk.run_to(u64::MAX)?
+        && let Some(done) = walk.cur.take()
+    {
+        (walk.f)(done)?;
     }
     Ok(())
 }
 
-/// The car's newest `k` state spans (CAN), newest first, joined as [`each_span`] joins them: read back from the
+/// The car's states that meet `[a, b)`, oldest first, each moment once ([`each_state_once`]); each keeps its own start
+/// and end.
+pub(crate) fn states_once(
+    e: &Engine,
+    car: CarId,
+    a: u64,
+    b: u64,
+    shown: &super::system::Shown,
+) -> QResult<Vec<StateSpan>> {
+    let mut out = Vec::new();
+    if a < b {
+        each_state_once(e, car, a, shown, |s| {
+            let inside = s.start_ms < b;
+            if inside {
+                out.push(s);
+            }
+            Ok(inside)
+        })?;
+    }
+    Ok(out)
+}
+
+/// When the history of a car that an import alone knows ends (it reports no more); none for a car with rows of its own
+/// inputs.
+pub(crate) fn imported_history_end(e: &Engine, car: CarId) -> QResult<Option<u64>> {
+    let q = db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) };
+    let db = e.db();
+    if !db.list::<StateRow>(car, &q)?.items.is_empty()
+        || !db.list::<Drive>(car, &q)?.items.is_empty()
+        || !db.list::<Charge>(car, &q)?.items.is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(db.entry(car)?.and_then(|x| x.summary.last_activity_ms))
+}
+
+/// Where the car's data ends (what follows it up to now is unknown): its newest state's end, of its own inputs or of an
+/// import that goes on after them, or its newest drive's or charge's where that is later. None when nothing says.
+fn data_end(e: &Engine, car: CarId) -> QResult<Option<u64>> {
+    let db = e.db();
+    let mut end = imported_history_end(e, car)?;
+    if end.is_none() {
+        let live = newest_spans(e, car, 1)?.first().map(|s| s.end_ms);
+        let q = db::Query { source: Some(Source::Teslamate), ..db::Query::default().limit(1) };
+        let imported = db.list::<StateRow>(car, &q)?.items.first().map(|s| s.span.end_ms);
+        end = live.max(imported);
+    }
+    if end.is_none() {
+        return Ok(None);
+    }
+    let newest = db::Query::default().limit(1);
+    let drive = db.list::<Drive>(car, &newest)?.items.first().map(|d| d.end_ms);
+    let charge = db.list::<Charge>(car, &newest)?.items.first().map(|c| c.end_ms);
+    Ok(end.max(drive).max(charge))
+}
+
+/// Since when nothing is known of a car whose newest data is [`GAP_MS`] old or more: where that data ends, whatever
+/// the car did then (asleep and silent for days is not known asleep). Every page counts the time from there on as
+/// unknown ([`super::reports::still_unknown`]).
+pub(crate) fn silent_since(e: &Engine, car: CarId) -> QResult<Option<u64>> {
+    let now = crate::now_ms();
+    Ok(data_end(e, car)?.filter(|&t| now.saturating_sub(t) >= GAP_MS))
+}
+
+/// Up to when the car's data says what it was doing: the end of its newest state that is not unknown, of any source.
+pub(crate) fn known_until(e: &Engine, car: CarId) -> QResult<Option<u64>> {
+    let mut out = None;
+    for source in [Source::Live, Source::Teslamate] {
+        let mut q = db::Query { source: Some(source), ..db::Query::default().limit(16) };
+        'pages: loop {
+            let page = e.db().list::<StateRow>(car, &q)?;
+            for s in &page.items {
+                if s.span.state != State::Unknown {
+                    out = out.max(Some(s.span.end_ms));
+                    break 'pages;
+                }
+            }
+            match page.next {
+                Some(c) => q.after = Some(c),
+                None => break,
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The state the car's own inputs said last, since when (its touching spans, whatever their buses and inputs: a new log
+/// or a bus that falls quiet starts no new state) and up to when.
+fn newest_state(e: &Engine, car: CarId) -> QResult<Option<(State, u64, u64)>> {
+    let mut q = db::Query { source: Some(Source::Live), ..db::Query::default().limit(64) };
+    let mut out: Option<(State, u64, u64)> = None;
+    loop {
+        let page = e.db().list::<StateRow>(car, &q)?;
+        for row in page.items {
+            let s = row.span;
+            match out.as_mut() {
+                Some((state, start, _)) if *state == s.state && s.end_ms >= *start => *start = s.start_ms.min(*start),
+                Some(_) => return Ok(out),
+                None => out = Some((s.state, s.start_ms, s.end_ms)),
+            }
+        }
+        match page.next {
+            Some(c) => q.after = Some(c),
+            None => return Ok(out),
+        }
+    }
+}
+
+/// The car's newest `k` state spans (CAN), newest first, joined where the same state and buses touch: read back from the
 /// newest row until `k` spans are whole.
 pub(crate) fn newest_spans(e: &Engine, car: CarId, k: usize) -> QResult<Vec<StateSpan>> {
     let mut q = db::Query { source: Some(Source::Live), ..db::Query::default().limit(64) };
@@ -398,7 +577,7 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
     }
     let db = e.db();
     let now = crate::now_ms();
-    let dx = super::drives::ctx(e, &c)?;
+    let dx = super::drives::ctx_rated(e, &c)?;
     let cx = super::charges::ctx(e, &c)?;
     let shown = super::system::Shown::new(e, car, None)?;
     // from the drive or charge before the period: the stretch after it may reach in
@@ -440,8 +619,9 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             ends: Ends::default(),
         })
     };
+    // the charges as the charges list shows them, filled too
     let charge_row = |ch: &Charge| -> QResult<Row> {
-        let v = super::charges::view(e, &c, ch, &cx)?;
+        let v = super::charges::view_filled(e, &c, ch, &cx, &gaps)?;
         let place = v.place.as_ref().map(|p| super::PlaceBrief { id: p.id.clone(), name: p.name.clone() });
         Ok(Row {
             id: format!("charge:{}", ch.start_ms),
@@ -478,7 +658,7 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             awake_reasons: vec!["charging"],
             gap_reason: None,
             from: v.from.clone(),
-            value_sources: Default::default(),
+            value_sources: v.value_sources.clone(),
             flags: serde_json::to_value(&v.flags).ok(),
             version: None,
             version_source: None,
@@ -489,15 +669,15 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
     };
     let mut pieces: Vec<Piece> = Vec::new();
     for d in super::drives::rows(e, car, &per, None)? {
-        pieces.push((d.start_ms, d.end_ms, drive_row(&d)?));
+        pieces.push((d.start_ms, d.end_ms, drive_row(&d)?, d.source));
     }
     for ch in super::charges::rows(e, car, &per, None)? {
-        pieces.push((ch.start_ms, ch.end_ms, charge_row(&ch)?));
+        pieces.push((ch.start_ms, ch.end_ms, charge_row(&ch)?, ch.source));
     }
     // the first one after the period ends the stretch the period's last one starts
     let next = match super::parked::next_busy(e, car, &shown, b)? {
-        Some(Ok(d)) => Some((d.start_ms, d.end_ms, drive_row(&d)?)),
-        Some(Err(ch)) => Some((ch.start_ms, ch.end_ms, charge_row(&ch)?)),
+        Some(Ok(d)) => Some((d.start_ms, d.end_ms, drive_row(&d)?, d.source)),
+        Some(Err(ch)) => Some((ch.start_ms, ch.end_ms, charge_row(&ch)?, ch.source)),
         None => None,
     };
     pieces.sort_by_key(|p| p.0);
@@ -517,7 +697,7 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
         }
     }
     // the newest data: what follows it up to now is unknown
-    let data_end = newest_spans(e, car, 1)?.first().map(|s| s.end_ms);
+    let data_end = data_end(e, car)?;
     if !has_next && let Some((j, end)) = prev {
         if pieces[j].2.end_ms.is_some() {
             if end < now {
@@ -532,26 +712,21 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
     between.retain(|&(x, y, _, _)| y > a && x < b);
     let mut out = Vec::new();
     if let (Some(lo), Some(hi)) = (between.iter().map(|s| s.0).min(), between.iter().map(|s| s.1).max()) {
-        // the stretches' state spans, and the unknown time in them: unknown spans, and what follows the newest data
-        let mut states: Vec<StateSpan> = Vec::new();
-        each_span(e, car, lo.saturating_sub(1), Some(Source::Live), |s| {
-            if s.start_ms >= hi {
-                return Ok(false);
-            }
-            if s.end_ms > lo {
-                states.push(s);
-            }
-            Ok(true)
-        })?;
-        let mut unknowns: Vec<(u64, u64, Option<&'static str>)> =
-            states.iter().filter(|s| s.state == State::Unknown).map(|s| (s.start_ms, s.end_ms, None)).collect();
+        // the stretches' states, each moment once, and the unknown time in them: where the car's own log has a hole no
+        // import knows (an import's own unknown time stays inside its parked row), and what follows the newest data
+        let states = states_once(e, car, lo, hi, &shown)?;
+        let mut unknowns: Vec<(u64, u64, Option<&'static str>)> = states
+            .iter()
+            .filter(|s| s.state == State::Unknown && s.source == Source::Live)
+            .map(|s| (s.start_ms, s.end_ms, None))
+            .collect();
         if let Some(t) = data_end.filter(|&t| t < now) {
             // no log has come since the newest data, but for the logs that arrived and are not worked on yet: those
             // are on their way into the history, not missing
             let pending = pending_spans(e, car).unwrap_or_default();
             unknowns.extend(tail_unknowns(t, now, &pending));
         }
-        let now_soc = db.entry(car)?.and_then(|x| x.summary.now).map(|n| (n.sample.car_soc(), n.sample.range_km));
+        let now_soc = db.entry(car)?.and_then(super::possible::now_of).map(|n| (n.sample.car_soc(), n.sample.range_km));
         let now_reasons =
             if between.iter().any(|b| b.3.is_none()) { super::now::parked_reasons_now(e, car)? } else { Vec::new() };
         // why the unknown spans are unknown, read once the first one is met
@@ -570,6 +745,7 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
                 x,
                 y,
                 &pieces[j].2,
+                pieces[j].3,
                 k.map(|k| &pieces[k].2),
                 &inside,
                 &states,
@@ -622,6 +798,7 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
         });
     }
     health_test_rows(e, car, now, &mut out)?;
+    super::offers::timeline_rows(e, car, &mut out)?;
     out.retain(|row| row.start_ms >= a && row.start_ms < b);
     out.sort_by_key(|row| row.start_ms);
     Ok(out)
@@ -770,8 +947,9 @@ fn health_test_rows(e: &Engine, car: CarId, now: u64, out: &mut Vec<Row>) -> QRe
 /// `/parked` measures a spell. At an end a gap or a health test cut, the values are those of the row's own sample
 /// nearest to it: never one from across the cut, whose loss is not this row's. With no sample in the row they are
 /// not known there.
-fn fill_energy(e: &Engine, car: CarId, rated_wh_km: Option<f64>, rows: &mut [Row]) -> QResult<()> {
-    let now = crate::now_ms();
+fn fill_energy(e: &Engine, c: &Car, rows: &mut [Row]) -> QResult<()> {
+    let (car, now) = (c.id, crate::now_ms());
+    let mut rated = super::parked::Rated::new(e, c);
     let mut sampler: Option<super::parked::Sampler<'_>> = None;
     for row in rows.iter_mut().filter(|r| r.kind == "parked") {
         let (x, y) = (row.start_ms, row.end_ms.unwrap_or(now));
@@ -793,8 +971,7 @@ fn fill_energy(e: &Engine, car: CarId, rated_wh_km: Option<f64>, rows: &mut [Row
         row.soc_delta_pct = r(end.soc.zip(start.soc).map(|(b, a)| b - a), 1);
         row.range_end_km = end.range_km;
         row.range_delta_km = r(end.range_km.zip(start.range_km).map(|(b, a)| b - a), 1);
-        let (k, method) =
-            super::parked::energy_of(Some(&first), Some(&last), start.range_km, end.range_km, rated_wh_km);
+        let (k, method) = rated.energy(Some(&first), Some(&last), start.range_km, end.range_km)?;
         row.energy_delta_kwh = r(k.map(|k| -k), 3);
         row.energy_basis = k.map(|_| if method == "range" { "estimated" } else { "measured" });
     }
@@ -810,7 +987,7 @@ fn parse_kinds(k: Option<&str>) -> QResult<Vec<&'static str>> {
     let mut out = Vec::new();
     for p in parts {
         let Some(k) = KINDS.iter().find(|k| **k == p) else {
-            return Err(QueryError::bad("kinds", &format!("{p}: drive, charge, parked, gap, update or health_test")));
+            return Err(QueryError::bad("kinds", &format!("{p}: one of {}", KINDS.join(", "))));
         };
         if !out.contains(k) {
             out.push(*k);
@@ -878,7 +1055,7 @@ pub fn timeline(e: &Engine, car: CarId, q: &TimelineQuery, paging: &Paging) -> Q
         Some(last) if more => Some(super::make_after(&key(last), &sig)?),
         _ => None,
     };
-    fill_energy(e, car, c.efficiency_wh_km, &mut rows)?;
+    fill_energy(e, &c, &mut rows)?;
     Ok(scoped(&c, List { items: rows, next, total: None }))
 }
 
@@ -959,23 +1136,27 @@ pub(crate) fn joined(spans: Vec<StateSpan>) -> Vec<StateSpan> {
 }
 
 /// `/cars/{car}/states`, newest first. A span belongs to the period by its start and keeps its own start, end and
-/// id (the stored rows are joined across the period's edges); the shares are of the period, clipped. `current` and
-/// `last_change_ms` are the car's newest span, whatever the period; only that span has `end_ms` null. The spans
-/// stream past (a page and the sums are kept, never the period's rows).
+/// id (the stored rows are joined across the period's edges); the shares are of the period, clipped. Every source's
+/// states, each moment once ([`each_state_once`]). `current` is the car's newest state whatever the period, since
+/// when its touching spans say so whatever their buses; only the span that ends with it has `end_ms` null.
+/// `last_change_ms` is since when the car drives, charges, is parked or asleep, as its Now says. The spans stream past
+/// (a page and the sums are kept, never the period's rows).
 pub fn states(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QResult<Scoped<States>> {
     let c = car_of(e, car)?;
     let (a, b) = period.bounds()?;
     let sig = format!("states|{car}|{}", period.sig());
     let limit = paging.limit()?;
     let after = super::read_after(paging, &sig)?;
-    let now = e.db().entry(car)?.and_then(|x| x.summary.now);
-    let current = newest_spans(e, car, 1)?.into_iter().next();
+    let now = e.db().entry(car)?.and_then(super::possible::now_of);
+    let current = newest_state(e, car)?;
+    let last_change_ms = super::now::state_now(e, car, now.as_ref())?.since_ms;
     let b_eff = b.min(crate::now_ms());
     let (mut known, mut driving, mut asleep, mut online) = (0u64, 0u64, 0u64, 0u64);
     let mut first: Option<u64> = None;
     let mut best = super::drives::Best::new(limit + 1, true, after);
     if a < b {
-        each_span(e, car, a.saturating_sub(1), Some(Source::Live), |s| {
+        let shown = super::system::Shown::new(e, car, None)?;
+        each_state_once(e, car, a.saturating_sub(1), &shown, |s| {
             if s.start_ms >= b {
                 return Ok(false);
             }
@@ -995,7 +1176,9 @@ pub fn states(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QResu
                 }
             }
             if s.start_ms >= a {
-                let going = now.is_some() && current.as_ref().is_some_and(|l| l.start_ms == s.start_ms);
+                // (the row nothing of the car's own inputs comes after)
+                let last = current.is_some_and(|(_, _, end)| s.end_ms >= end);
+                let going = now.is_some() && s.source == Source::Live && last;
                 let item = StateItem {
                     id: s.start_ms.to_string(),
                     state: state_word(s.state),
@@ -1009,8 +1192,7 @@ pub fn states(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QResu
             Ok(true)
         })?;
         // (a drive that began before the period and goes on into it too: its time in the period is driven, not parked)
-        let shown = super::system::Shown::new(e, car, Some(super::SourceFilter::Live))?;
-        super::reports::overlapping::<Drive>(e, car, a, b_eff, Some(Source::Live), false, |d| {
+        super::reports::overlapping::<Drive>(e, car, a, b_eff, None, false, |d| {
             if shown.keep(d.source, d.inputs, d.start_ms) {
                 driving += d.end_ms.min(b_eff).saturating_sub(d.start_ms.max(a));
             }
@@ -1026,11 +1208,11 @@ pub fn states(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QResu
             items,
             next,
             current: Current {
-                state: current.as_ref().map_or("unknown", |s| state_word(s.state)),
-                since_ms: current.as_ref().map(|s| s.start_ms),
+                state: current.map_or("unknown", |s| state_word(s.0)),
+                since_ms: current.map(|s| s.1),
                 at_ms: now.map(|n| n.at_ms),
             },
-            last_change_ms: current.as_ref().map(|s| s.start_ms),
+            last_change_ms,
             share_pct: Shares {
                 parked: pct(known.saturating_sub(driving), known),
                 asleep: pct(asleep, whole),
@@ -1064,18 +1246,56 @@ pub struct Activity {
     pub next: Option<String>,
 }
 
+/// `s` less the time of `taken` (in time order and apart): the pieces left of it.
+fn less(s: Segment, taken: &[Segment], out: &mut Vec<Segment>) {
+    let mut cur = s.start_ms;
+    let i = taken.partition_point(|x| x.end_ms <= cur);
+    for x in taken[i..].iter().take_while(|x| x.start_ms < s.end_ms) {
+        if x.start_ms > cur {
+            out.push(Segment { start_ms: cur, end_ms: x.start_ms, ..s.clone() });
+        }
+        cur = cur.max(x.end_ms);
+    }
+    if s.end_ms > cur {
+        out.push(Segment { start_ms: cur, ..s });
+    }
+}
+
+/// Adds `segs` to `taken` (in time order and apart) where nothing is yet: the earlier of two that overlap keeps their
+/// time.
+fn take_free(taken: &mut Vec<Segment>, mut segs: Vec<Segment>) {
+    segs.sort_by_key(|s| s.start_ms);
+    let mut free = Vec::with_capacity(segs.len());
+    let mut end = 0;
+    for mut s in segs {
+        s.start_ms = s.start_ms.max(end);
+        if s.end_ms > s.start_ms {
+            end = s.end_ms;
+            less(s, taken, &mut free);
+        }
+    }
+    taken.append(&mut free);
+    taken.sort_by_key(|s| s.start_ms);
+}
+
 /// The strip's segments of a period, clipped to it (default the last 24 hours) and to now, every one of them (what
-/// a trip's time in each state is summed from). Where CAN and imported state spans overlap, the side shown for that
-/// time is used, as the drive and charge lists choose.
+/// a trip's time in each state is summed from), oldest first and apart: a moment is in one of them alone. A drive goes
+/// before a charge, and both before an update, which takes no time the car slept: a fingerprint update's row runs from
+/// the last reading of the old firmware to the first of the new one, not from the install's start to its end, so it
+/// takes only time the car was awake. The states are each moment's once ([`states_once`]), and the time since the car's
+/// data stopped is unknown ([`super::reports::still_unknown`]).
 pub fn activity(e: &Engine, car: CarId, period: &Period) -> QResult<Scoped<Activity>> {
     let c = car_of(e, car)?;
     let now = crate::now_ms();
     let (a, b) = period.window(86_400_000, now)?;
     let b = b.min(now).max(a);
+    let shown = super::system::Shown::new(e, car, None)?;
+    let spans = states_once(e, car, a, b, &shown)?;
     let mut busy: Vec<Segment> = Vec::new();
+    let mut drives: Vec<Segment> = Vec::new();
     for d in super::drives::rows(e, car, &Period::new(Some(a.saturating_sub(86_400_000)), Some(b)), None)? {
         if d.end_ms > a {
-            busy.push(Segment {
+            drives.push(Segment {
                 kind: "driving",
                 start_ms: d.start_ms.max(a),
                 end_ms: d.end_ms.min(b),
@@ -1084,9 +1304,11 @@ pub fn activity(e: &Engine, car: CarId, period: &Period) -> QResult<Scoped<Activ
             });
         }
     }
+    take_free(&mut busy, drives);
+    let mut charges: Vec<Segment> = Vec::new();
     for ch in super::charges::rows(e, car, &Period::new(Some(a.saturating_sub(7 * 86_400_000)), Some(b)), None)? {
         if ch.end_ms > a {
-            busy.push(Segment {
+            charges.push(Segment {
                 kind: "charging",
                 start_ms: ch.start_ms.max(a),
                 end_ms: ch.end_ms.min(b),
@@ -1095,71 +1317,70 @@ pub fn activity(e: &Engine, car: CarId, period: &Period) -> QResult<Scoped<Activ
             });
         }
     }
-    let listed: std::collections::HashSet<u64> =
-        super::software::shown_updates(e, car, None)?.iter().map(|u| u.id).collect();
-    let updates = all_rows::<UpdateRow>(e.db(), car, a.saturating_sub(86_400_000), b, None)?;
-    for u in updates.into_iter().filter(|u| listed.contains(&u.id)) {
-        let end = u.update.end_ms.unwrap_or(b);
-        if end > a {
-            busy.push(Segment {
-                kind: "updating",
-                start_ms: u.update.start_ms.max(a),
-                end_ms: end.min(b),
-                reference: Some(serde_json::json!({ "update": u.id.to_string() })),
-                from: super::Sources::of(u.update.source, u.update.inputs),
-            });
-        }
-    }
-    busy.sort_by_key(|s| s.start_ms);
-    let mut out = Vec::new();
-    let shown = super::system::Shown::new(e, car, None)?;
-    let mut spans: Vec<StateSpan> = Vec::new();
-    each_span(e, car, a, None, |s| {
-        if s.start_ms >= b {
-            return Ok(false);
-        }
-        if s.end_ms > a && shown.keep(s.source, s.inputs, s.start_ms.max(a)) {
-            spans.push(s);
-        }
-        Ok(true)
-    })?;
-    for s in spans {
-        let kind = match s.state {
-            State::Asleep => "asleep",
-            State::Unknown => "unknown",
-            State::Online if s.buses.iter().any(|x| x == "can1") || s.source.is_imported() => "online",
-            State::Online => "online_vehicle_bus_only",
-        };
-        // the span with the drives and charges taken out
-        let mut cur = s.start_ms.max(a);
-        let end = s.end_ms.min(b);
-        let start = cur;
-        for x in busy.iter().filter(|x| x.end_ms > start && x.start_ms < end) {
-            if x.end_ms <= cur {
-                continue;
-            }
-            if x.start_ms > cur {
-                out.push(Segment {
-                    kind,
-                    start_ms: cur,
-                    end_ms: x.start_ms,
-                    reference: None,
-                    from: super::Sources::of(s.source, s.inputs),
-                });
-            }
-            cur = cur.max(x.end_ms);
-        }
-        if end > cur {
-            out.push(Segment {
-                kind,
-                start_ms: cur,
-                end_ms: end,
+    take_free(&mut busy, charges);
+    // the spans as segments, in the period
+    let mut states: Vec<Segment> = spans
+        .iter()
+        .map(|s| Segment {
+            kind: match s.state {
+                State::Asleep => "asleep",
+                State::Unknown => "unknown",
+                State::Online if vehicle_bus_only(s) => "online_vehicle_bus_only",
+                State::Online => "online",
+            },
+            start_ms: s.start_ms.max(a),
+            end_ms: s.end_ms.min(b),
+            reference: None,
+            from: super::Sources::of(s.source, s.inputs),
+        })
+        .filter(|s| s.end_ms > s.start_ms)
+        .collect();
+    if let Some(t) = super::reports::still_unknown(e, car)? {
+        let start = states.last().map_or(t, |s| s.end_ms.max(t)).max(a);
+        if start < b {
+            states.push(Segment {
+                kind: "unknown",
+                start_ms: start,
+                end_ms: b,
                 reference: None,
-                from: super::Sources::of(s.source, s.inputs),
+                from: states.last().map_or_else(|| super::Sources::family(Source::Live), |s| s.from.clone()),
             });
         }
     }
-    out.extend(busy.into_iter().filter(|s| s.end_ms > s.start_ms));
+    let naming = super::software::Naming::new(e, car)?;
+    let listed: std::collections::HashSet<u64> = naming.shown(None)?.iter().map(|u| u.id).collect();
+    let mut updates: Vec<Segment> = Vec::new();
+    for u in all_rows::<UpdateRow>(e.db(), car, a.saturating_sub(86_400_000), b, None)? {
+        if !listed.contains(&u.id) {
+            continue;
+        }
+        let (start, end) = (u.update.start_ms.max(a), u.update.end_ms.unwrap_or(b).min(b));
+        let segment = |start_ms: u64, end_ms: u64| Segment {
+            kind: "updating",
+            start_ms,
+            end_ms,
+            reference: Some(serde_json::json!({ "update": u.id.to_string() })),
+            from: super::Sources::of(u.update.source, u.update.inputs),
+        };
+        let first = states.partition_point(|s| s.end_ms <= start);
+        let inside = states[first..].iter().take_while(|s| s.start_ms < end);
+        if naming.event(u.id).is_some() {
+            updates.extend(
+                inside
+                    .filter(|s| !matches!(s.kind, "asleep" | "unknown"))
+                    .map(|s| segment(s.start_ms.max(start), s.end_ms.min(end))),
+            );
+        } else if end > start {
+            let asleep: Vec<Segment> = inside.filter(|s| s.kind == "asleep").cloned().collect();
+            less(segment(start, end), &asleep, &mut updates);
+        }
+    }
+    take_free(&mut busy, updates);
+    let mut out = Vec::with_capacity(states.len() + busy.len());
+    for s in states {
+        less(s, &busy, &mut out);
+    }
+    out.append(&mut busy);
     out.sort_by_key(|s| s.start_ms);
     Ok(scoped(&c, Activity { from_ms: a, to_ms: b, items: out, next: None }))
 }
@@ -1463,8 +1684,10 @@ pub fn gaps(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QResult
         };
         let before = drives.iter().rev().find(|d| d.end_ms <= s.start_ms);
         let after = drives.iter().find(|d| d.start_ms >= s.end_ms);
-        let jump =
-            before.and_then(|d| d.end_odometer_km).zip(after.and_then(|d| d.start_odometer_km)).map(|(x, y)| y - x);
+        let jump = before
+            .and_then(|d| Some((d.end_ms, d.end_odometer_km?)))
+            .zip(after.and_then(|d| Some((d.start_ms, d.start_odometer_km?))))
+            .and_then(|(p, q)| super::possible::driven(p.1, q.1, q.0.saturating_sub(p.0)));
         let places = e.places();
         let brief = |p: Option<&model::Position>| {
             p.and_then(|p| places.place_at(p.lat, p.lon))

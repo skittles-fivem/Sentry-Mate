@@ -580,6 +580,17 @@ pub struct MovedIn {
     pub log: Vec<crate::log::Line>,
 }
 
+/// How long after a move the old server is told again and again that this one serves ([`confirm`]): one that has not
+/// answered by then is taken to be gone for good.
+pub const TELL_OLD_FOR_MS: u64 = 30 * 86_400_000;
+
+impl MovedIn {
+    /// Whether the old server never heard that this one serves, and is not asked any more at `now_ms`.
+    pub fn old_is_gone(&self, now_ms: u64) -> bool {
+        !self.confirmed && !self.forced && now_ms.saturating_sub(self.at_ms.max(self.moved_ms)) >= TELL_OLD_FOR_MS
+    }
+}
+
 /// The note of a move that brought this server's data (none if it didn't come by a move).
 pub fn moved_in(data: &Path, vault: &Vault) -> Option<MovedIn> {
     let b = vault.read_file(&moved_in_path(data), MOVED_IN_LABEL).ok()??;
@@ -612,6 +623,42 @@ pub fn note_moved_in(data: &Path, vault: &Vault, text: &str) -> bool {
     crate::log::push(&mut n.log, now_ms(), text);
     let Ok(b) = serde_json::to_vec(&n).map(Zeroizing::new) else { return false };
     vault.write_file(&moved_in_path(data), MOVED_IN_LABEL, &b).is_ok()
+}
+
+/// Puts the time of the note's switch at `at_ms` (tests of a move long ago).
+#[doc(hidden)]
+pub fn date_moved_in_for_tests(data: &Path, vault: &Vault, at_ms: u64) -> Result<(), Error> {
+    let gone = || Error::Move("no note of a move".into());
+    let b = vault.read_file(&moved_in_path(data), MOVED_IN_LABEL)?.ok_or_else(gone)?;
+    let mut n: MovedInNote = serde_json::from_slice(&b).map_err(|e| Error::Move(e.to_string()))?;
+    (n.at_ms, n.moved_ms) = (at_ms, at_ms);
+    let b = Zeroizing::new(serde_json::to_vec(&n).map_err(|e| Error::Move(e.to_string()))?);
+    vault.write_file(&moved_in_path(data), MOVED_IN_LABEL, &b)?;
+    Ok(())
+}
+
+/// A move that stopped for the person because this server did not count as a new one (`not_empty`), while it counts
+/// as one now: its problem goes, so the server carries it on by itself. Run on start, before the move is looked at.
+/// Whether there was one.
+pub fn carry_on_when_new(data: &Path, keys: &Path) -> bool {
+    let staging = data.join(STAGING);
+    if !staging.is_dir() {
+        return false;
+    }
+    // (no new code is taken for it meanwhile)
+    let Ok(_claiming) = hold_claiming(&staging) else { return false };
+    let Ok(Some((key, mut st))) = load(data, keys) else { return false };
+    let stopped = st.problem.as_ref().is_some_and(|p| !p.retry && p.code == "not_empty");
+    if !stopped
+        || st.cancelled
+        || st.phase != Phase::Copying
+        || crate::import::unused_but(data, keys, &st.first_start_also).is_err()
+    {
+        return false;
+    }
+    st.problem = None;
+    crate::log::push(&mut st.log, now_ms(), "This server counts as a new one again: carrying on.");
+    seal_state(&key, &st).is_ok_and(|b| write_in(&staging, STATE, &b).is_ok())
 }
 
 /// The log of the move coming in here (staged, not switched yet): empty when there is none.

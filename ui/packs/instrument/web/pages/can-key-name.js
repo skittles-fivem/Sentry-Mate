@@ -24,7 +24,7 @@ export function renameKeyButton(ctx, k, admin, onSaved) {
   const d = deviceName(k);
   const label = d.named ? `Rename ${d.text}` : 'Name this device';
   return h('button', {
-    class: 'btn btn--sm btn--ghost key-rename', type: 'button', 'aria-label': label, title: label,
+    class: 'btn btn--sm key-rename', type: 'button', 'aria-label': label, title: label,
     onclick: async () => { const row = await renameKeyDialog(ctx, k); if (row && ctx.alive()) onSaved(row); },
   }, d.named ? 'Rename' : 'Name');
 }

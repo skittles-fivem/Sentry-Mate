@@ -66,7 +66,8 @@ pub struct Connector {
     /// export ([`Connector::for_export`]).
     #[serde(default)]
     pub identity: Identity,
-    /// The lifetime count of thermal foldbacks when it was first read: a foldback after it is a notice.
+    /// The lifetime count of thermal foldbacks when it was first read (or when the counter started again): the ones
+    /// after it are those since it was added.
     #[serde(default)]
     pub foldbacks_seen: Option<u64>,
     /// The market its part number said last. A new address forgets the part number until the unit there says it
@@ -81,9 +82,46 @@ pub struct Identity {
     pub firmware_version: Option<String>,
     pub part_number: Option<String>,
     pub serial_number: Option<String>,
+    /// Its count of thermal foldbacks as last read, for the notice (a new address starts it again, as the rest).
+    #[serde(default)]
+    pub foldbacks: Option<Foldbacks>,
+}
+
+/// The lifetime count of thermal foldbacks as last read, and when it last rose here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Foldbacks {
+    pub count: u64,
+    /// When it was last read higher than before.
+    #[serde(default)]
+    pub rose_ms: Option<u64>,
+    /// By how much it rose, in the days a notice of it stays.
+    #[serde(default)]
+    pub rose_by: u64,
+}
+
+impl Foldbacks {
+    /// Whether it rose within `days_ms` of `now_ms` (either way: the clock may have been set back since).
+    pub fn rose_within(&self, now_ms: u64, days_ms: u64) -> bool {
+        self.rose_ms.is_some_and(|t| now_ms.abs_diff(t) < days_ms)
+    }
 }
 
 impl Connector {
+    /// The lifetime count of thermal foldbacks read as `n` at `now_ms`. The first count read is what was there before
+    /// (also the first one read after an update of a server that kept none); one below what was there is a counter
+    /// that started again.
+    pub(crate) fn count_foldbacks(&mut self, n: u64, now_ms: u64) {
+        self.foldbacks_seen = Some(self.foldbacks_seen.map_or(n, |seen| seen.min(n)));
+        self.identity.foldbacks = Some(match self.identity.foldbacks {
+            Some(f) if n > f.count => {
+                let before = if f.rose_within(now_ms, crate::FOLDBACK_NOTICE_MS) { f.rose_by } else { 0 };
+                Foldbacks { count: n, rose_ms: Some(now_ms), rose_by: before + (n - f.count) }
+            }
+            Some(f) if n == f.count => f,
+            _ => Foldbacks { count: n, ..Foldbacks::default() },
+        });
+    }
+
     /// The connector without its serial number: what a plain export may carry.
     pub fn for_export(&self) -> Connector {
         let mut c = self.clone();
@@ -538,6 +576,33 @@ mod tests {
             foldbacks_seen: None,
             known_market: Market::Unknown,
         }
+    }
+
+    #[test]
+    fn a_thermal_foldback_is_told_for_some_days() {
+        const DAY: u64 = 86_400_000;
+        let told = |c: &Connector, now: u64| {
+            c.identity.foldbacks.filter(|f| f.rose_within(now, crate::FOLDBACK_NOTICE_MS)).map(|f| f.rose_by)
+        };
+        let mut c = connector();
+        // saved by an older server, which kept the count it was added with and told of every one since for good: what
+        // is there at the update is taken as seen
+        c.foldbacks_seen = Some(2);
+        let mut c: Connector = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+        c.count_foldbacks(5, 100 * DAY);
+        assert_eq!((told(&c, 100 * DAY), c.foldbacks_seen), (None, Some(2)));
+        // two more, then another one three days on: told together, until a week after the last
+        c.count_foldbacks(7, 101 * DAY);
+        assert_eq!(told(&c, 101 * DAY), Some(2));
+        c.count_foldbacks(8, 104 * DAY);
+        c.count_foldbacks(8, 105 * DAY);
+        assert_eq!(told(&c, 110 * DAY), Some(3));
+        assert_eq!(told(&c, 112 * DAY), None);
+        // the counter started again: counted from there
+        c.count_foldbacks(1, 113 * DAY);
+        assert_eq!((told(&c, 113 * DAY), c.foldbacks_seen), (None, Some(1)));
+        c.count_foldbacks(2, 114 * DAY);
+        assert_eq!(told(&c, 114 * DAY), Some(1));
     }
 
     /// A session as a version before kept it.

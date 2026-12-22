@@ -14,13 +14,14 @@ pub(crate) struct ScreenFirst {
 }
 
 impl ScreenFirst {
-    /// From the newest screen figure in the time just before `x` (the stretch before a day or a range counts too).
+    /// From the newest screen figure in the time just before `x` (the stretch before a day or a range counts too; a
+    /// damaged day before `x` has none, and costs what is read from `x` on nothing).
     pub(crate) fn before(e: &Engine, car: CarId, x: u64) -> QResult<ScreenFirst> {
         let back = x.saturating_sub(crate::pipeline::SOC_FALLBACK_AFTER_MS);
         if back >= x {
             return Ok(ScreenFirst::default());
         }
-        let f = e.db().read_fields::<Sample>(car, Input::Smo, back, x, &["soc_basis"])?;
+        let f = e.db().read_fields_past_damage::<Sample>(car, Input::Smo, back, x, &["soc_basis"])?;
         let basis = f.values.first().map(|(_, v)| v.as_slice()).unwrap_or_default();
         let last = f
             .t_ms

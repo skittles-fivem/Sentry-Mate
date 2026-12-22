@@ -48,9 +48,11 @@ export function spanWords(s) {
   if (n < 60) return `${n} s`;
   if (n < 3600) {
     const m = Math.floor(n / 60), r = n % 60;
-    return m < 5 && r >= 10 ? `${m} min ${r} s` : `${Math.round(n / 60)} min`;
+    if (m < 5 && r >= 10) return `${m} min ${r} s`;
   }
-  const hh = Math.floor(n / 3600), mm = Math.round((n % 3600) / 60);
+  // (whole minutes first, then hours: 7,180 s is 2 h, never 1 h 60 min)
+  const all = Math.round(n / 60), hh = Math.floor(all / 60), mm = all % 60;
+  if (!hh) return `${mm} min`;
   return mm ? `${hh} h ${mm} min` : `${hh} h`;
 }
 
@@ -66,7 +68,7 @@ export function rateWords(perS) {
   return perS <= 0 ? 'nothing moves' : `${exportBytes(perS)}/s`;
 }
 
-const pctText = (p) => `${format(Math.floor(p), 'number', { digits: 0 })} %`;
+const pctText = (p) => `${format(Math.floor(p), 'number', { digits: 0 })}%`;
 const clampPct = (p) => (p == null || !Number.isFinite(p) ? null : Math.max(0, Math.min(100, p)));
 
 /** The three steps (four for a file without encryption), each done, now or later. */
@@ -160,7 +162,7 @@ export function exportModel(e) {
   return {
     ...base, kind: 'ready', tone: 'ok', head: plain ? 'The export file is ready (not encrypted)' : 'The export file is ready',
     sub: [exportBytes(e.size), e.files != null ? `${format(e.files, 'count')} files` : null, e.kind ? (plain ? 'not encrypted, secrets left out' : 'encrypted') : null].filter(Boolean).join(' · '),
-    steps: stepsOf(plain ? 5 : 4, plain), percent: 100, percentText: '100 %', sha256: e.sha256 || null, checksum, canDownload: !!e.url,
+    steps: stepsOf(plain ? 5 : 4, plain), percent: 100, percentText: '100%', sha256: e.sha256 || null, checksum, canDownload: !!e.url,
     leftOut: plain && Array.isArray(e.left_out) ? e.left_out : [], addAgain: plain && Array.isArray(e.add_again) ? e.add_again : [],
   };
 }

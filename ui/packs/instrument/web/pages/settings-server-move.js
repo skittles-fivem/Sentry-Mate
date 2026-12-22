@@ -35,6 +35,8 @@ const bytes = (n) => (n == null ? DASH : format(n, 'bytes'));
 const count = (n) => (n == null ? DASH : format(n, 'count'));
 const pct = (a, b) => (a != null && b ? Math.max(0, Math.min(100, (a / b) * 100)) : 0);
 const errText = (e) => (e?.fields ? Object.values(e.fields).join(' ') : e?.message || errorWords(e).text);
+// (the page was left: the router's own note says what was refused, core/router.js counted())
+const isLeft = (e) => e?.name === 'AbortError';
 export const STAY = Symbol('stay');   // run() answers this to keep the dialog open
 const LIVE = new Set(['offered', 'copying', 'paused', 'moved']);
 
@@ -49,7 +51,7 @@ export function copyButton(text, label = 'Copy', { primary = false } = {}) {
   const said = h('span', { class: 'mv-copied', 'aria-live': 'polite' });
   const btn = h('button', { class: ['btn', primary && 'btn--primary'], type: 'button', onclick: async () => {
     try { await navigator.clipboard.writeText(text); said.textContent = 'Copied.'; } catch { said.textContent = 'This browser did not let the page copy: select the text and copy it by hand.'; }
-  } }, icon('check', 'ico--sm'), label);
+  } }, icon('copy', 'ico--sm'), label);
   return h('span', { class: 'mv-copy' }, btn, said);
 }
 
@@ -85,7 +87,8 @@ export function keyBox(key, file, look = 'su') {
 
 /**
  * The person's own password again (and the two-step code when the account asks for one) before a dangerous
- * action. run(credentials) does the call and returns its answer; the dialog stays open on a wrong password.
+ * action. run(credentials) does the call and returns its answer; the dialog stays open on a wrong password. When the page
+ * is left while it runs the dialog goes, and the answer still comes: what is shown only once is not lost.
  */
 export function askPassword(ctx, { title, intro, submit, danger = false, extra = [], noCode = false, run }) {
   const me = ctx.me || {};
@@ -118,7 +121,7 @@ export function askPassword(ctx, { title, intro, submit, danger = false, extra =
   const done = openDialog({ title, body: [intro, f.el], actions: [] });
   // focused without scrolling: a long intro (steps to follow) stays in view from its first line
   pass.input.focus({ preventScroll: true });
-  return done.then(() => result);
+  return done.then(() => f.running).then(() => result);
 }
 
 /* ---------------------------------------------------------------- the recovery key, from Settings (an admin who sees every car) */
@@ -141,6 +144,7 @@ async function keyDialog(ctx, key, { title, intro, file }) {
       { label: 'Done: delete the server\'s copy', kind: 'primary', onClick: async () => {
         if (!saved.checked) { say('Tick this first: save the key (Copy or Download), then tick "I have saved it".'); saved.focus(); return false; }
         try { await ctx.api.post('system/recovery-key/saved', {}); } catch (e) {
+          if (isLeft(e)) return true;
           say(`The server could not delete its copy (${errText(e)}). Press Done again; until it works the copy stays on the server.`);
           return false;
         }
@@ -180,7 +184,8 @@ export async function newRecoveryKey(ctx, { tz }) {
       h('p', null, 'Export files and copies of the data folder made before still open only with the old key: keep the old one as long as you keep those.')),
     run: (cred) => ctx.api.post('system/recovery-key/new', cred),
   });
-  if (!r || !ctx.alive()) return false;
+  if (!r) return false;
+  // (also when the page was left meanwhile: the old key stopped working)
   flash('A new recovery key was made. The old one no longer works.');
   // not ticked: the server keeps the new key's file, and Settings shows "Show the key again"
   return (await keyDialog(ctx, r.recovery_key, {
@@ -194,7 +199,7 @@ export async function markKeySaved(ctx) {
   const ok = await confirmDialog('Only if the SMRK- key is in a password manager or on paper, away from the server. The server then deletes its copy (RECOVERY-KEY.txt), and nobody can show the key again.',
     { title: 'Have you saved the recovery key?', ok: 'Yes, delete the server\'s copy' });
   if (!ok) return false;
-  try { await ctx.api.post('system/recovery-key/saved', {}); } catch (e) { flash(`The server could not delete its copy: ${errText(e)} Try again.`, { kind: 'error' }); return false; }
+  try { await ctx.api.post('system/recovery-key/saved', {}); } catch (e) { if (!isLeft(e)) flash(`The server could not delete its copy: ${errText(e)} Try again.`, { kind: 'error' }); return false; }
   flash('Saved. The server deleted its copy of the recovery key.');
   return true;
 }
@@ -271,6 +276,7 @@ export function movePanel(ctx, { tz, zone }) {
         S.move?.state === 'offered' ? h('b', null, 'The code waiting now stops working.') : null),
       run: (cred, v) => ctx.api.post('system/move', { ...cred, anywhere: !!v.anywhere, ...(busy ? { replace: true } : {}) }),
     });
+    if (r && !ctx.alive()) flash('A move code was made, but the page was left before it could show it. Make a new one when you need it.', { kind: 'info' });
     if (!r || !ctx.alive()) return;
     S.codeText = r.move_code;
     S.code = r.code?.id || null;
@@ -292,6 +298,7 @@ export function movePanel(ctx, { tz, zone }) {
       setMove(r);
       flash(r.cancelled === 'ended' ? 'The move was ended. This server keeps taking uploads.' : r.cancelled === 'revoked' ? 'The move code was cancelled: it no longer works.' : 'There was nothing to cancel.', { kind: 'info' });
     } catch (e) {
+      if (isLeft(e)) return;
       flash(e.code === 'finished' ? 'Too late to cancel: the move finished, the new server holds the data. Use Undo the move instead.' : `Could not cancel: ${errText(e)}`, { kind: 'error' });
       await refresh();
       return;
@@ -340,7 +347,7 @@ export function movePanel(ctx, { tz, zone }) {
     const bar = h('div', { class: 'bar mv-bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(Math.round(pct(p.bytes_done, p.bytes_total))) }, h('i'));
     setVars(bar, { '--w': `${pct(p.bytes_done, p.bytes_total).toFixed(1)}%` });
     return h('div', { class: 'mv-progress' }, bar,
-      h('p', { class: 'mv-bar-text' }, h('b', null, bytes(p.bytes_done)), ` of ${bytes(p.bytes_total)} ${label.toLowerCase()} (${format(pct(p.bytes_done, p.bytes_total), 'number', { digits: 0 })} %)`,
+      h('p', { class: 'mv-bar-text' }, h('b', null, bytes(p.bytes_done)), ` of ${bytes(p.bytes_total)} ${label.toLowerCase()} (${format(pct(p.bytes_done, p.bytes_total), 'number', { digits: 0 })}%)`,
         ` · ${count(p.files_done)} of ${count(p.files_total)} files`,
         p.round > 1 ? ` · round ${p.round}` : null,
         p.bytes_per_s ? ` · ${bytes(p.bytes_per_s)} per second` : null,
@@ -483,12 +490,12 @@ export function movePanel(ctx, { tz, zone }) {
       await ctx.api.del(`system/exports/${enc(S.exp.id)}`);
       S.exp = null; S.wantDownload = false;
       flash('The export file was cancelled.', { kind: 'info' });
-    } catch (e) { flash(`Could not cancel it: ${errText(e)}`, { kind: 'error' }); }
+    } catch (e) { if (!isLeft(e)) flash(`Could not cancel it: ${errText(e)}`, { kind: 'error' }); }
     if (ctx.alive()) { paintExp(); expLive.refresh(); }
   }
   async function removeExport() {
     if (!(await confirmDialog('The file is removed from this server. A copy you downloaded stays where you put it.', { title: 'Remove the export file?', ok: 'Remove it', danger: true }))) return;
-    try { await ctx.api.del(`system/exports/${enc(S.exp.id)}`); S.exp = null; flash('The export file was removed from the server.'); } catch (e) { flash(`Could not remove it: ${errText(e)}`, { kind: 'error' }); }
+    try { await ctx.api.del(`system/exports/${enc(S.exp.id)}`); S.exp = null; flash('The export file was removed from the server.'); } catch (e) { if (!isLeft(e)) flash(`Could not remove it: ${errText(e)}`, { kind: 'error' }); }
     if (ctx.alive()) paintExp();
   }
   function expPanel(e) {
@@ -572,13 +579,14 @@ export function movePanel(ctx, { tz, zone }) {
   h('div', { class: 'mv-ways' },
     h('section', { class: 'mv-way', 'aria-labelledby': 'mv-code-title' },
       h('h3', { id: 'mv-code-title' }, icon('share', 'ico--sm'), 'With a move code'),
-      h('p', { class: 'mv-when' }, h('b', null, 'When:'), ' both servers are on at the same time and the new one can reach this one (the same home network, or tick from anywhere). This server keeps taking uploads while the new one copies, and the new one takes over by itself at the end.'),
+      h('p', { class: 'mv-when' }, h('b', null, 'When:'), ' both servers are on at the same time and the new one can reach this one (the same home network, or any address if you allow that when you make the code). This server keeps taking uploads while the new one copies, and the new one takes over by itself at the end.'),
       moveBox, log.el),
     h('section', { class: 'mv-way', 'aria-labelledby': 'mv-file-title' },
       h('h3', { id: 'mv-file-title' }, icon('download', 'ico--sm'), 'With an export file'),
       h('p', { class: 'mv-when' }, h('b', null, 'When:'), ' the two servers can\'t reach each other, this one will be off before the new one starts, or you want a copy to keep as a backup. One file with everything; uploads that arrive after it was made are not in it.'),
       kindBox, expBox)),
-  h('p', { class: 'note mv-safe' }, icon('lock', 'ico--sm'), ' Neither way changes this server\'s data. Codes, passwords and recovery keys travel only over HTTPS. Times are in ', zone, '.'));
+  // (one line of text with its sign in it: as parts of their own a narrow window gave the sign a line of its own)
+  h('p', { class: 'note mv-safe' }, h('span', null, icon('lock', 'ico--sm'), ' Neither way changes this server\'s data. Codes, passwords and recovery keys travel only over HTTPS. Times are in ', zone, '.')));
 
   async function load() {
     try {

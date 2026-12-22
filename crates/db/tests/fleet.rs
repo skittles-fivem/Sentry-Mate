@@ -97,6 +97,26 @@ fn the_fleet_is_searched_and_paged_by_last_activity() {
     assert!(matches!(t.db.set_now(model::Now { car: 999, ..Default::default() }), Err(Error::NoSuchCar(999))));
 }
 
+/// A Now an older server kept ahead of the clock gives way to one that is not; an older one is ignored as ever.
+#[test]
+fn a_now_kept_ahead_of_the_clock_gives_way_to_one_of_now() {
+    let t = test_db(Options::default());
+    let car = t.db.create_car(new_car("Ahead", &["key-ahead"])).unwrap().id;
+    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    let wall = u64::try_from(wall).unwrap();
+    let at = |at_ms: u64| model::Now { car, at_ms, ..Default::default() };
+    let kept = || {
+        let s = t.db.entry(car).unwrap().unwrap().summary;
+        (s.now.unwrap().at_ms, s.last_activity_ms)
+    };
+    assert!(t.db.set_now(at(wall + H)).unwrap());
+    assert_eq!(kept(), (wall + H, Some(wall + H)));
+    assert!(t.db.set_now(at(wall)).unwrap());
+    assert_eq!(kept(), (wall, Some(wall)));
+    assert!(!t.db.set_now(at(wall - 60_000)).unwrap());
+    assert_eq!(kept(), (wall, Some(wall)));
+}
+
 #[test]
 fn every_car_id_is_listed_by_id_whatever_the_cars_activity() {
     let t = test_db(Options::default());

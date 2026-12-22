@@ -246,7 +246,7 @@ for (const pack of PACKS) {
         assert.match(rt, /Wall Connector Garage/);
         assert.match(rt, /Live/);
         assert.match(rt, /charging/i);
-        assert.match(rt, /\d+\s%\s\/\s\d+\s%/, 'worked % over 24 h and 7 d');
+        assert.match(rt, /\d+%\s\/\s\d+%/, 'worked % over 24 h and 7 d');
         assert.match(await rows.nth(2).innerText(), /Gen 2 Wall Connector/);
         assert.equal(await sideways(r.page), 0);
         await r.page.close();
@@ -264,6 +264,52 @@ for (const pack of PACKS) {
         await r.page.close();
         await context.close();
       }
+    } finally { await browser.close(); await server.stop(); }
+  });
+
+  test(`${pack}: Reports: Wall Connector says why a figure is missing, has all time, two currencies, and charts that did not load`, { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack);
+    const PATHNAME = '/api/v1/wall-connector-report';
+    try {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const totals = async (f) => {
+        const r = await open(context, server.origin, '/reports/wall-connector', 'wall-connector-report', { [PATHNAME]: f });
+        const text = await r.page.locator('.wcr-totals').innerText();
+        assert.deepEqual(r.errors, []);
+        await r.page.close();
+        return text;
+      };
+      const none = await totals((b) => {
+        Object.assign(b.totals, { cost: null, currency: null, cost_by_currency: [], efficiency: null });
+        for (const c of b.cars) c.efficiency = null;
+      });
+      assert.match(none, /No price is known for these sessions/);
+      assert.match(none, /The pack energy does not fit the wall energy/);
+      assert.doesNotMatch(none, /No session in this period|Needs sessions matched/);
+      const two = await totals((b) => Object.assign(b.totals, { cost: null, currency: null, cost_by_currency: [{ currency: 'CAD', amount: 3 }, { currency: 'USD', amount: 4.5 }] }));
+      assert.match(two, /3\.00\s*CAD\s[\s\S]*4\.50\s*USD/);
+      // all time asks without a start, by week, and has the sessions older than a month
+      let r = await open(context, server.origin, '/reports/wall-connector?connector=wc2&preset=all', 'wall-connector-report');
+      const asked = await r.page.evaluate((p) => performance.getEntriesByType('resource').map((e) => new URL(e.name)).filter((u) => u.pathname === p).map((u) => u.search), PATHNAME);
+      assert.ok(asked.length && asked.every((s) => !/from_ms/.test(s) && /group=week/.test(s)), asked.join(' '));
+      const shown = await r.page.evaluate(async (p) => (await (await fetch(`${p}?connector=wc2&group=week`)).json()).items.length, PATHNAME);
+      assert.match(await r.page.locator('.wcr-totals').innerText(), new RegExp(`Sessions\\s*${shown}\\b`));
+      assert.equal(await r.page.locator('.wcr-page .seg-btn[data-group="week"]').getAttribute('aria-pressed'), 'true');
+      await r.page.close();
+      // the chart's files do not come: the figures stay, the panel says so, and Try again draws it
+      const page = await context.newPage();
+      let blocked = true;
+      await page.route((u) => /uPlot\.iife\.min\.js$/.test(u.pathname), (route) => (blocked ? route.abort() : route.continue()));
+      await page.goto(`${server.origin}/reports/wall-connector`);
+      const again = page.locator('.wcr-chart-panel button:has-text("Try again")');
+      await again.waitFor({ timeout: 30000 });
+      assert.match(await page.locator('.wcr-totals').innerText(), /kWh/);
+      blocked = false;
+      await again.click();
+      await page.waitForFunction(() => document.querySelector('.wcr-chart-panel canvas'), null, { timeout: 15000 });
+      await page.close();
+      await context.close();
     } finally { await browser.close(); await server.stop(); }
   });
 
@@ -306,10 +352,13 @@ for (const pack of PACKS) {
         await page.mouse.move(1, 1);
         await page.evaluate(() => scrollTo(0, 0));
         assert.match(await page.locator('.wcr-page .tbl-panel').last().innerText(), /Hottest handle\s*[\s\S]*Hottest electronics/i, `${name}: both columns`);
-        // the temperatures now, in each connector's panel: a dash where none was ever read
+        // the temperatures now, in each connector's panel; a Gen 2 has none to read, and the page says why in place of dashes
         const tempsOf = (id) => page.locator(`.wcr-conn[data-connector="${id}"] .wcr-temps`);
         assert.match(await tempsOf('wc2').innerText(), /Temperatures\s*now\s*Handle\s*\d[\d.]*\s*°[CF]\s*Electronics\s*\d[\d.]*\s*°[CF]\s*Processor\s*\d[\d.]*\s*°[CF]/i, name);
-        assert.match(await tempsOf('wc3').innerText(), /not read yet\s*Handle\s*—\s*Electronics\s*—\s*Processor\s*—/i, name);
+        assert.equal(await tempsOf('wc3').count(), 0, `${name}: no dashes for what a Gen 2 cannot say`);
+        const gen2 = await page.locator('.wcr-conn[data-connector="wc3"]').innerText();
+        assert.match(gen2, /A Gen 2 Wall Connector has no API, so its temperatures and counters cannot be read\./, name);
+        assert.doesNotMatch(gen2, /°[CF]|not read yet/, `${name}: ${gen2}`);
         assert.deepEqual(await page.locator('.wcr-conn').evaluateAll((l) => l.map((e) => [e.dataset.connector, /last read/.test(e.innerText)]).sort()),
           [['wc1', true], ['wc2', true], ['wc3', false]], `${name}: one that never answered has no last read`);
         assert.match(await page.locator('.page-actions a:has-text("Settings")').getAttribute('href'), /\/settings\/integrations#wall-connector$/);
@@ -349,6 +398,26 @@ for (const pack of PACKS) {
           c = 35; age = 12 * 60_000;
           await says2('as read 12\\s+min ago\\s*Handle\\s*(35|95)(\\.0)?\\s*°[CF]');
           assert.equal((await box.boundingBox()).height, high, `${name}: an age moves nothing`);
+          await l.close();
+        }
+        // one with an API that was never read: a dash for each, also when that changes while the page is open
+        {
+          const l = await context.newPage();
+          let state = 'unreachable';
+          await l.route((u) => u.pathname === '/api/v1/wall-connector-report/live', async (route) => {
+            const res = await route.fetch({ headers: { ...route.request().headers(), 'if-none-match': '' } });
+            const body = await res.json();
+            body.connectors.find((y) => y.id === 'wc3').state = state;
+            await route.fulfill({ response: res, json: body });
+          });
+          await l.goto(server.origin + '/reports/wall-connector');
+          const box = l.locator('.wcr-conn[data-connector="wc3"]');
+          await box.locator('.wcr-temps').waitFor({ timeout: 20000 });
+          assert.match(await box.locator('.wcr-temps').innerText(), /not read yet\s*Handle\s*—\s*Electronics\s*—\s*Processor\s*—/i, name);
+          assert.doesNotMatch(await box.innerText(), /Gen 2/, name);
+          state = 'no_api';
+          await box.locator('.wcr-temps').waitFor({ state: 'detached', timeout: 20000 });
+          assert.match(await box.innerText(), /A Gen 2 Wall Connector has no API/, name);
           await l.close();
         }
         // a connector, then a week per bar

@@ -6,6 +6,7 @@
 import * as api from '../shared/api.js';
 import { h, replace } from '../shared/dom.js';
 import { icon } from './icons.js';
+import { flash } from './flash.js';
 import { pageInfo } from './pages.js';
 import { parseUrl } from '../shared/state.js';
 import { releaseDismissed, dismissRelease } from '../shared/release.js';
@@ -64,6 +65,7 @@ async function repair(car, button) {
     button.disabled = false;
     button.textContent = 'Repair';
     button.title = e?.message || 'The repair did not start';
+    flash(`The repair did not start: ${e?.message || 'try again.'}`, { kind: 'error' });
   }
 }
 
@@ -100,16 +102,48 @@ function render() {
   }));
 }
 
-/** Load the notices into the bar. Safe to call again (after a `notice` event, after signing in). */
-export async function loadNotices() {
+/** Load the notices into the bar. Safe to call again (after a `notice` event, after signing in). A read that fails
+ * leaves the ones shown, which are still the newest known, and is made once more a little later. */
+export const loadNotices = () => readNotices(false);
+
+const AGAIN_MS = 5000;
+let again = 0;        // the timer of the second try
+let person = 0;       // counts the sign-outs: an answer asked for before one is not the next person's
+let unread = false;   // the last read failed
+/** True when the notices could not be read the last time they were asked for. */
+export const noticesUnread = () => unread;
+async function readNotices(second) {
+  clearTimeout(again);
+  const who = person;
   try {
     const r = await api.get('notices', null, { keep: true }); // a page that lists notices too reuses it
+    if (who !== person) { firstDone(); return items; }
     items = r.items || [];
-  } catch { items = []; }
-  render();
+    unread = false;
+  } catch (e) {
+    if (who !== person) { firstDone(); return items; }
+    unread = e?.status !== 401;
+    if (e?.status === 401) items = []; // signed out
+    clearTimeout(again); // (two reads that failed: one second try)
+    if (!second && e?.status !== 401 && e?.status !== 403) again = setTimeout(() => readNotices(true), AGAIN_MS);
+  }
+  tell();
   firstDone();
-  for (const f of [...subs]) { try { f(items); } catch (e) { console.error(e); } }
   return items;
+}
+function tell() {
+  render();
+  for (const f of [...subs]) { try { f(items); } catch (e) { console.error(e); } }
+}
+
+/** Signed out: nothing of this person's notices is left for the next one. */
+export function forgetNotices() {
+  person++;
+  unread = false;
+  clearTimeout(again);
+  if (!items.length) return;
+  items = [];
+  tell();
 }
 
 /** The frame calls this once with the #notices element. */

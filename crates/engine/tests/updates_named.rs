@@ -229,6 +229,32 @@ fn teslamates_update_history_names_the_install_and_the_typed_version_is_not_used
     });
 }
 
+/// The Software page's full pack: from the pack readings kept per day of the car's logs, of the version that ran.
+#[test]
+fn a_versions_full_pack_is_what_the_pack_said_while_it_ran() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car(&k, 8).await;
+        k.db.upsert::<db::UpdateRow>(car, &[teslamate_row(car, 4, T0, T0 + 9 * MIN, "2026.40.2")]).unwrap();
+        k.db.upsert::<db::UpdateRow>(car, &[teslamate_row(car, 5, at(0, 29), at(0, 38), "2026.44.1")]).unwrap();
+        k.engine.idle().await;
+        let packs = |u: &query::software::Updates| u.items.iter().map(|r| r.full_pack_kwh).collect::<Vec<_>>();
+        assert_eq!(packs(&updates(&k.engine, car)), [None, None], "no log of either: not known");
+
+        // three days of the older version, and the day of the install with its last reading before the install
+        let mut meta = engine::records::car_meta(&k.db, car).unwrap();
+        for (t, kwh) in [(T0 + 86_400_000, 74.0), (T0 + 2 * 86_400_000, 70.0), (at(0, 10), 73.0)] {
+            let day = t / 86_400_000;
+            meta.days.insert(u32::try_from(day).unwrap());
+            let reading = query::battery::PackReading { t_ms: t, full_pack_kwh: Some(kwh), ..Default::default() };
+            let kept = serde_json::to_vec(&serde_json::json!({ "stamp": "made-up", "reading": reading })).unwrap();
+            k.db.kv().put(query::battery::PACK_NS, &format!("car/{car}/day/{day}"), &kept).unwrap();
+        }
+        engine::records::put_car_meta(&k.db, car, &meta).unwrap();
+        assert_eq!(packs(&updates(&k.engine, car)), [None, Some(73.0)], "the middle, and none of the newer version");
+    });
+}
+
 #[test]
 fn a_version_begun_after_the_install_wins_over_one_still_held_from_before() {
     rt().block_on(async {

@@ -7,8 +7,10 @@
 //! How much: a quarter of the memory free for it, counting what the cache holds, at least 16 MiB, at most
 //! [`crate::Options::max_cached_bytes`]. The memory free is the machine's available memory, or less when the
 //! process's memory cgroup (v2 or v1: a container's `--memory`, a systemd unit's `MemoryMax`; the tightest of its
-//! group and the parents) leaves less before its limit. Looked at again every few seconds, so the cache gives memory
-//! back when the machine or the container runs short. Without a way to tell (no `/proc`), 256 MiB.
+//! group and the parents) leaves less before its limit. Looked at again every few seconds while days are read, and once
+//! a minute whatever is read ([`PlainCache::fit_now`]), so the cache gives memory back when the machine or the
+//! container runs short. Without a way to tell (no `/proc`), 256 MiB. What is counted is what is held: a day kept has
+//! memory of its exact size ([`exact`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -62,6 +64,17 @@ pub(crate) fn stamp(file: &Path) -> std::io::Result<Option<Stamp>> {
 /// A snapshot's generation and its unpacked body.
 pub(crate) type Plain = Arc<(u64, Zeroizing<Vec<u8>>)>;
 
+/// A generation and its unpacked body, in memory of the body's exact size. Unpacking reserves four times the packed
+/// size and then doubles, and a day kept would keep all of that; so the body is copied once into its own size and the
+/// larger one is wiped (it is not made smaller in place: what moved would leave the old bytes behind).
+pub(crate) fn exact(generation: u64, body: Vec<u8>) -> Plain {
+    let body = Zeroizing::new(body);
+    if body.capacity() == body.len() {
+        return Arc::new((generation, body));
+    }
+    Arc::new((generation, Zeroizing::new(body.to_vec())))
+}
+
 struct Entry {
     stamp: Stamp,
     used: u64,
@@ -81,14 +94,17 @@ struct Map {
 }
 
 impl Map {
-    /// Lets the least recently used go down to the size allowed now.
-    fn fit(&mut self) {
+    /// Lets the least recently used go down to the size allowed now, and gives them (they are wiped when dropped).
+    fn fit(&mut self) -> Vec<Plain> {
+        let mut gone = Vec::new();
         while self.bytes > self.max {
             let Some(oldest) = self.files.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone()) else { break };
             if let Some(e) = self.files.remove(&oldest) {
                 self.bytes -= e.plain.1.len() as u64;
+                gone.push(e.plain);
             }
         }
+        gone
     }
 }
 
@@ -308,6 +324,16 @@ impl PlainCache {
         CacheStats { bytes: m.bytes, entries: m.files.len(), limit: m.max, limit_from: m.from, cap: self.cap }
     }
 
+    /// Works the size allowed out again (if not in the last [`LOOK_EVERY`]) and lets go what is over it: for a server
+    /// nobody reads from, whose cache would otherwise keep its size while the machine's other programs run short.
+    pub(crate) fn fit_now(&self) {
+        let mut m = self.looked();
+        let gone = m.fit();
+        // (wiping what goes can take a while: not with the lock held, a page's reads want it)
+        drop(m);
+        drop(gone);
+    }
+
     pub(crate) fn get(&self, file: &Path, stamp: Stamp) -> Option<Plain> {
         let mut m = self.looked();
         m.fit();
@@ -331,6 +357,12 @@ impl PlainCache {
                 m.bytes -= e.plain.1.len() as u64;
             }
         }
+    }
+
+    /// The length and the capacity of every body kept.
+    #[cfg(test)]
+    pub(crate) fn sizes(&self) -> Vec<(usize, usize)> {
+        self.lock().files.values().map(|e| (e.plain.1.len(), e.plain.1.capacity())).collect()
     }
 
     pub(crate) fn put(&self, file: &Path, stamp: Stamp, plain: Plain) {
@@ -523,6 +555,46 @@ mod tests {
         c.lock().looked = Some(long_ago);
         let s = c.stats();
         assert_eq!((s.limit, s.limit_from), (GB / 2, LimitFrom::Container), "{s:?}");
+    }
+
+    #[test]
+    fn a_cache_nobody_reads_from_shrinks_with_the_memory_free() {
+        let root = tree(&[
+            meminfo(40 * GB),
+            ("proc/self/cgroup", "0::/box\n".into()),
+            ("sys/fs/cgroup/box/memory.max", format!("{}\n", 8 * GB)),
+            ("sys/fs/cgroup/box/memory.current", format!("{}\n", GB)),
+        ]);
+        let c = PlainCache::with_root(64 * GB, root.path());
+        let day = |i: u64| PathBuf::from(format!("/made/up/cars/7/2026-01-0{i}.snap"));
+        for i in 1..=5 {
+            c.put(&day(i), Stamp::packed(1, 8 * MB, i), plain(1, 8 << 20));
+        }
+        c.fit_now();
+        let s = c.stats();
+        assert_eq!((s.bytes, s.entries), (40 * MB, 5), "there is room for all of them");
+        // the first is read again, then another program takes the memory
+        assert!(c.get(&day(1), Stamp::packed(1, 8 * MB, 1)).is_some());
+        std::fs::write(root.path().join("sys/fs/cgroup/box/memory.current"), format!("{}\n", 8 * GB)).unwrap();
+        let Some(long_ago) = std::time::Instant::now().checked_sub(LOOK_EVERY * 2) else { return };
+        c.lock().looked = Some(long_ago);
+        c.fit_now();
+        // a quarter of the 40 MB is under the floor; the two used last stay
+        let m = c.lock();
+        let mut left: Vec<PathBuf> = m.files.keys().cloned().collect();
+        left.sort();
+        assert_eq!((m.bytes, m.max, left), (FLOOR, FLOOR, vec![day(1), day(5)]));
+    }
+
+    #[test]
+    fn a_body_kept_has_memory_of_its_exact_size() {
+        let mut body = Vec::with_capacity(4096);
+        body.extend_from_slice(b"made up");
+        for body in [body, b"made up".to_vec()] {
+            let p = exact(3, body);
+            assert_eq!((p.0, p.1.as_slice(), p.1.capacity()), (3, b"made up".as_slice(), 7));
+        }
+        assert_eq!(exact(1, Vec::with_capacity(64)).1.capacity(), 0);
     }
 
     #[test]

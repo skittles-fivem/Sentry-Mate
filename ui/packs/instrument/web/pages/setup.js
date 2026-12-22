@@ -40,7 +40,7 @@ export const title = () => 'Set up';
 const bytes = (n) => (n == null ? DASH : format(n, 'bytes'));
 const count = (n) => (n == null ? DASH : format(n, 'count'));
 const pct = (a, b) => (a != null && b ? Math.max(0, Math.min(100, (a / b) * 100)) : 0);
-const pctText = (a, b) => `${format(pct(a, b), 'number', { digits: 0 })} %`;
+const pctText = (a, b) => `${format(pct(a, b), 'number', { digits: 0 })}%`;
 const errText = (e) => (e?.fields ? Object.values(e.fields).join(' ') : e?.message || errorWords(e).text);
 const wait = (e) => `Wait ${e?.retryAfterMs ? Math.ceil(e.retryAfterMs / 1000) : 60} s, then try again.`;
 const FINAL = new Set(['done', 'failed']);
@@ -558,7 +558,8 @@ export async function mount(ctx) {
     if (!j || !J.head) return;
     const move = j.kind === 'move_here';
     const list = move ? MOVE_STEPS : RESTORE_STEPS;
-    const shown = j.state === 'waiting' || j.state === 'stopped' ? (j.progress?.round > 1 ? 'catching_up' : 'copying') : j.state === 'failed' ? 'uploading' : j.state;
+    // (a restore stops only once its file is checked: at the switch)
+    const shown = !move && j.state === 'stopped' ? 'switching' : j.state === 'waiting' || j.state === 'stopped' ? (j.progress?.round > 1 ? 'catching_up' : 'copying') : j.state === 'failed' ? 'uploading' : j.state;
     const at = list.findIndex(([k]) => k === shown);
     const problemAt = (j.state === 'waiting' || j.state === 'stopped' || j.state === 'failed') ? at : -1;
     replace(J.head,

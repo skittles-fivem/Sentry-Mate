@@ -125,6 +125,31 @@ for (const [sizeName, size] of SIZES) {
   });
 }
 
+test('a year typed here shows in the line under the car\'s name at once', { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  try {
+    const { page, errors } = await openCar(browser, server, 'c2', SIZES[0][1]);
+    // the server's answer to the change: the car with the year typed
+    await page.route((u) => u.pathname === '/api/v1/cars/c2', async (route) => {
+      if (route.request().method() !== 'PATCH') { await route.fallback(); return; }
+      const car = await (await page.request.get(`${server.origin}/api/v1/cars/c2`)).json();
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ...car, year: 2031, version: car.version + 1 }) });
+    });
+    const head = page.locator('.now-head .page-sub');
+    assert.doesNotMatch(await head.innerText(), /2031/);
+    await row(page, 'Year').locator('.vi-edit').click();
+    const dlg = page.locator('dialog[open]');
+    await dlg.locator('input[name="v"]').fill('2031');
+    await dlg.locator('button[type="submit"]').click();
+    await page.waitForFunction(() => /2031/.test(document.querySelector('.now-head .page-sub')?.textContent || ''), null, { timeout: 10000 });
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
 test('the facts inputs disagree on show every input\'s value in its row\'s own words', { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer();

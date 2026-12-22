@@ -60,6 +60,8 @@ pub enum ServiceError {
     Stale,
     #[error("these cars are already on another Tesla account here: give that account its token instead")]
     AccountExists,
+    #[error("that token is of another Tesla account: none of this account's cars are on it")]
+    OtherAccount,
     #[error("that car is already matched to another Tesla vehicle")]
     CarTaken,
     /// A pull of an account that is paused, needs a new sign-in or has no poller, or of a vehicle not matched to a car.
@@ -79,8 +81,8 @@ pub enum ServiceError {
 }
 
 impl ServiceError {
-    /// The API error code: `tesla_refused` (422), `tesla_unreachable` (502), `account_exists` / `car_taken` (409)
-    /// ...
+    /// The API error code: `tesla_refused` (422), `tesla_unreachable` (502), `account_exists` / `other_account` /
+    /// `car_taken` (409) ...
     pub fn code(&self) -> &'static str {
         match self {
             ServiceError::NoSuchAccount => "no_such_tesla_account",
@@ -89,6 +91,7 @@ impl ServiceError {
             ServiceError::TooManySignIns => "too_many_sign_ins",
             ServiceError::Stale => "stale",
             ServiceError::AccountExists => "account_exists",
+            ServiceError::OtherAccount => "other_account",
             ServiceError::CarTaken => "car_taken",
             ServiceError::NotReading => "not_reading",
             ServiceError::Auth(AuthError::BadPaste(_) | AuthError::WrongState) => "invalid",
@@ -205,6 +208,13 @@ async fn to_the_end<T: Send + 'static>(
 fn clean_label(label: &str) -> String {
     let l: String = label.trim().chars().filter(|c| !c.is_control()).take(64).collect();
     if l.is_empty() { "Tesla account".to_string() } else { l }
+}
+
+/// Whether two vehicles of two accounts are the same car: the same tag, or `o` is a car whose tag was left behind (a
+/// plain export restored here) of the same VIN prefix.
+fn same_vehicle(o: &AccountCar, c: &AccountCar) -> bool {
+    (c.vin_tag.is_some() && o.vin_tag == c.vin_tag)
+        || (o.vin_tag.is_none() && o.vin_prefix.is_some() && o.vin_prefix == c.vin_prefix)
 }
 
 impl<S: Sink> Service<S> {
@@ -538,19 +548,20 @@ impl<S: Sink> Service<S> {
             }
         };
         let mut cars = poller::account_cars(&list, store);
-        let others: Vec<AccountCar> =
-            store.list().into_iter().filter(|a| a.id != account.id).flat_map(|a| a.cars).collect();
-        // a car on another account here: its tag, or a car whose tag was left behind (a plain export restored here)
-        // of the same VIN prefix (give that account its token instead)
-        let taken = |c: &AccountCar| {
-            others.iter().any(|o| {
-                (c.vin_tag.is_some() && o.vin_tag == c.vin_tag)
-                    || (o.vin_tag.is_none() && o.vin_prefix.is_some() && o.vin_prefix == c.vin_prefix)
-            })
-        };
-        if !cars.is_empty() && cars.iter().all(taken) {
+        let others: Vec<Account> = store.list().into_iter().filter(|a| a.id != account.id).collect();
+        let on = |a: &Account, c: &AccountCar| a.cars.iter().any(|o| same_vehicle(o, c));
+        if !cars.is_empty() && cars.iter().all(|c| others.iter().any(|a| on(a, c))) {
+            // every car is on another account here. When that is the one account Tesla stopped taking the sign-in of,
+            // this is its new sign-in; an account that works keeps its tokens (give it its token instead)
+            let holders: Vec<&Account> = others.iter().filter(|a| cars.iter().any(|c| on(a, c))).collect();
+            let r = match holders.as_slice() {
+                [a] if a.state == AccountState::SignInNeeded && a.region == region => {
+                    self.take_tokens(&a.id, creds, Some(redirect), http)
+                }
+                _ => Err(ServiceError::AccountExists),
+            };
             let _ = store.remove(&account.id);
-            return Err(ServiceError::AccountExists);
+            return r;
         }
         // a vehicle whose whole VIN is that of exactly one car here (a car no other account's vehicle is matched to,
         // and not a vehicle an admin left out on another account) is matched to it at once; the others wait for an
@@ -575,8 +586,41 @@ impl<S: Sink> Service<S> {
         Ok(account)
     }
 
-    /// A new refresh token for an account (after `sign_in_needed`): checked by one refresh before it is stored.
-    /// Goes on to its end when the caller goes away.
+    /// Stores an account's new tokens (whatever its version is now: the old ones are spent) and reads its cars with
+    /// them. `redirect`: how it was signed in, when it was.
+    fn take_tokens(
+        &self,
+        id: &str,
+        creds: Credentials,
+        redirect: Option<Redirect>,
+        http: Arc<Http>,
+    ) -> Result<Account, ServiceError> {
+        let (a, ()) = self.inner.store.update(id, None, |a, c| {
+            *c = creds;
+            a.redirect = redirect.unwrap_or(a.redirect);
+            a.state = AccountState::Ok;
+            a.last_error = None;
+        })?;
+        if self.running(id) {
+            self.wake(id);
+        } else {
+            self.spawn(id, Some(http))?;
+        }
+        tracing::info!(account = %id, "a Tesla account has new tokens");
+        Ok(a)
+    }
+
+    /// Whether `list`, the vehicles a token gives, is of another Tesla account than the one with `cars`: neither is
+    /// empty and they have no vehicle in common.
+    fn of_another(&self, cars: &[AccountCar], list: &[Vehicle]) -> bool {
+        let given = poller::account_cars(list, &self.inner.store);
+        let known = |g: &AccountCar| cars.iter().any(|c| c.tesla_id == g.tesla_id || same_vehicle(c, g));
+        !cars.is_empty() && !given.is_empty() && !given.iter().any(known)
+    }
+
+    /// A new refresh token for an account (after `sign_in_needed`): checked by one refresh, and by the vehicles it
+    /// gives (a token of another Tesla account is not taken), before it is stored. Goes on to its end when the caller
+    /// goes away.
     pub async fn replace_token(
         &self,
         id: &str,
@@ -592,24 +636,18 @@ impl<S: Sink> Service<S> {
         let (me, id) = (self.clone(), id.to_string());
         to_the_end(async move {
             let tokens = auth::refresh(&http, &refresh_token).await.map_err(ServiceError::Auth)?;
+            // (vehicles that can't be read now tell nothing: the token is taken, as Tesla took it)
+            if let Ok(list) = Client::new(http.clone()).products(&tokens.access).await
+                && me.of_another(&account.cars, &list)
+            {
+                return Err(ServiceError::OtherAccount);
+            }
             let creds = Credentials {
                 refresh: tokens.refresh.clone().unwrap_or(refresh_token),
                 access: Some(tokens.access),
                 access_expires_ms: now_ms + tokens.expires_in_s * 1000,
             };
-            // Stored whatever the version is now: the old token is spent.
-            let (a, ()) = me.inner.store.update(&id, None, |a, c| {
-                *c = creds;
-                a.state = AccountState::Ok;
-                a.last_error = None;
-            })?;
-            let running = lock(&me.inner.tasks).contains_key(&id);
-            if running {
-                me.wake(&id);
-            } else {
-                me.spawn(&id, Some(http))?;
-            }
-            Ok(a)
+            me.take_tokens(&id, creds, None, http)
         })
         .await
     }

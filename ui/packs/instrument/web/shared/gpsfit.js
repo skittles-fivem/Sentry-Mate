@@ -104,12 +104,12 @@ export function fitModel(s) {
     const what = PHASES[s.phase] || 'Starting';
     out.step = unit && s.total ? `${what}: ${formatNumber(s.done ?? 0)} of ${count(s.total, unit)}` : what;
     out.eta = Number.isFinite(s.eta_ms) ? `${durationText(s.eta_ms)} left` : '';
-    out.headline = `Finding the layout (${out.pct} %)`;
+    out.headline = `Finding the layout (${out.pct}%)`;
     if (s.server_busy) out.notes = `The server is also busy: ${s.server_busy}.`;
     // (a rebuild runs: the fit waits, its progress kept, and goes on once it ends)
     if (s.waiting) {
       const what = /^the full rebuild/.test(s.waiting) ? 'the full rebuild' : 'the rebuild';
-      out.headline = `Waiting for ${what} to end (${out.pct} % done)`;
+      out.headline = `Waiting for ${what} to end (${out.pct}% done)`;
       out.notes = `Waiting: ${s.waiting}.`;
     }
     return out;
@@ -202,7 +202,7 @@ export function gpsFit(api, car, { onChange = () => {} } = {}) {
  *   icon(name): the pack's icon element for the buttons (or null);
  *   inline: the Find button is left out of el (the caller places `find`, see gpsLayoutSection);
  *   onStatus(status): after every read.
- * -> { el, find, ready (the first read), status(), load(), stop() }
+ * -> { el, find, ready (the first read: null, or its error), status(), load(), stop() }
  */
 export function gpsFitBlock({ api, car, alive = () => true, confirm = async () => true, flash = () => {},
   errorText = (e) => e?.message || String(e), onApplied = () => {}, btnClass = 'btn btn--sm', applyClass = 'btn btn--sm',
@@ -229,6 +229,7 @@ export function gpsFitBlock({ api, car, alive = () => true, confirm = async () =
     notes);
 
   let busy = false;
+  let lost = null; // why the fit could not be read, while nothing is known of it
   function paint(s) {
     const m = fitModel(s);
     el.dataset.state = m.state;
@@ -240,8 +241,9 @@ export function gpsFitBlock({ api, car, alive = () => true, confirm = async () =
     apply.title = m.applyTitle;
     setVars(bar, { '--w': `${(m.bar * 100).toFixed(1)}%` });
     bar.setAttribute('aria-valuenow', String(m.pct));
-    pct.textContent = m.state === 'idle' ? '' : `${m.pct} %`;
-    head.textContent = m.headline;
+    pct.textContent = m.state === 'idle' ? '' : `${m.pct}%`;
+    // (before the first answer nothing is known, which is not "Not run yet.")
+    head.textContent = s ? m.headline : lost ? `The last fit could not be read: ${errorText(lost)}` : '';
     step.textContent = m.running ? [m.step, m.eta].filter(Boolean).join(' · ') : m.pairs;
     step.title = step.textContent;
     m.rows.forEach((r, i) => {
@@ -257,7 +259,7 @@ export function gpsFitBlock({ api, car, alive = () => true, confirm = async () =
   async function press() {
     busy = true;
     paint(fit.status());
-    try { await fit.start(); } catch (e) { if (alive()) flash(errorText(e), { kind: 'error' }); }
+    try { await fit.start(); } catch (e) { flash(alive() ? errorText(e) : `The GPS fit did not start: ${errorText(e)}`, { kind: 'error' }); }
     busy = false;
     if (alive()) paint(fit.status());
   }
@@ -274,12 +276,17 @@ export function gpsFitBlock({ api, car, alive = () => true, confirm = async () =
     try {
       await fit.apply();
       if (alive()) { flash('GPS layout applied. The car’s history is being rebuilt with it.'); onApplied(); }
-    } catch (e) { if (alive()) flash(errorText(e), { kind: 'error' }); }
+    } catch (e) { flash(alive() ? errorText(e) : `The GPS layout was not applied: ${errorText(e)}`, { kind: 'error' }); }
     busy = false;
     if (alive()) paint(fit.status());
   }
   paint(null);
-  const ready = fit.load().catch(() => {});
+  const ready = fit.load().then(() => null, (e) => {
+    if (e?.name === 'AbortError') return null;
+    lost = e;
+    if (alive() && !fit.status()) paint(null);
+    return e;
+  });
   return { el, find, ready, status: () => fit.status(), load: () => fit.load(), stop: () => fit.stop() };
 }
 
@@ -314,6 +321,7 @@ export function layoutModel(a, when = (ms) => new Date(ms).toISOString()) {
  *   password(opts): the pack's password dialog (applying a past fit asks the password again);
  *   when(ms): the pack's words for a moment;
  *   onApplied(): after Apply or Reset (the page reads its health again).
+ * A first read that fails is said on a line of its own, with Try again.
  * -> { el, ready (the first reads), load() (the layout read again), stop() }
  */
 export function gpsLayoutSection({ api, car, admin = false, when, alive = () => true, confirm = async () => true,
@@ -326,9 +334,27 @@ export function gpsLayoutSection({ api, car, admin = false, when, alive = () => 
   const at = h('span', { class: 'gl-when' });
   const reset = admin ? h('button', { class: [resetClass, 'gl-reset'], type: 'button', onclick: () => resetIt() }) : null;
   const fitHere = h('div', { class: 'gl-fit' });
+  // the first reads that failed, by what they read: the error, until one is answered
+  const lost = { layout: null, fit: null, past: null };
+  const lostWhy = h('span');
+  const again = h('button', { class: btnClass, type: 'button', onclick: () => readAgain() }, 'Try again');
+  const lostEl = h('p', { class: 'gp-empty gl-lost', role: 'status', hidden: true }, lostWhy, ' ', again);
+  async function track(key, reading) {
+    let e = null;
+    try { e = await reading; } catch (x) { e = x; }
+    lost[key] = e instanceof Error && e.name !== 'AbortError' ? e : null;
+    if (alive()) paint();
+  }
+  async function readAgain() {
+    again.disabled = true;
+    const reads = { layout: load, fit: () => block?.load(), past: () => past?.load() };
+    await Promise.all(Object.keys(lost).filter((k) => lost[k]).map((k) => track(k, reads[k]())));
+    again.disabled = false;
+  }
   async function load() {
     const a = await api.get(layoutPath(car));
     A = a;
+    lost.layout = null;
     if (alive()) paint();
     return a;
   }
@@ -337,6 +363,7 @@ export function gpsLayoutSection({ api, car, admin = false, when, alive = () => 
     onApplied: () => { load().catch(() => {}); onApplied(); },
     onStatus: (s) => {
       if (s && s.state !== 'idle') open = true;
+      if (s) lost.fit = null;
       // a run that ended is in the list now
       if (lastState === 'running' && s?.state !== 'running') past?.load().catch(() => {});
       lastState = s?.state;
@@ -356,14 +383,18 @@ export function gpsLayoutSection({ api, car, admin = false, when, alive = () => 
       // its width follows the line (the packs' pixel snap leaves it alone, so the buttons stay on the line)
       h('span', { class: 'gl-text', 'data-nosnap': '' }, val, at),
       admin ? h('span', { class: 'gl-acts' }, block.find, reset) : null),
+    lostEl,
     admin ? fitHere : null,
     past ? past.el : null);
 
   function paint() {
     const m = layoutModel(A, when);
     el.dataset.custom = m.custom ? 'true' : 'false';
-    val.textContent = m.value;
+    val.textContent = !A && lost.layout ? 'not known' : m.value;
     val.title = m.title;
+    const why = lost.layout || lost.fit || lost.past;
+    lostEl.hidden = !why;
+    lostWhy.textContent = why ? `${lost.layout ? 'The GPS layout' : lost.fit ? 'The last fit' : 'The past fits'} could not be read: ${errorText(why)}` : '';
     at.textContent = m.when ? ` · ${m.when}` : '';
     fitHere.hidden = !open;
     el.dataset.open = open ? 'true' : 'false';
@@ -385,12 +416,12 @@ export function gpsLayoutSection({ api, car, admin = false, when, alive = () => 
       A = await api.put(layoutPath(car), { layout: null });
       if (alive()) { flash('GPS layout reset to standard. The car’s history is being rebuilt.'); onApplied(); }
       block?.load().catch(() => {});
-    } catch (e) { if (alive()) flash(errorText(e), { kind: 'error' }); }
+    } catch (e) { flash(alive() ? errorText(e) : `The GPS layout was not reset: ${errorText(e)}`, { kind: 'error' }); }
     busy = false;
     if (alive()) paint();
   }
 
   paint();
-  const ready = Promise.all([load().catch(() => {}), block?.ready, past?.ready]).then(() => {});
+  const ready = Promise.all([track('layout', load()), track('fit', block?.ready), track('past', past?.ready)]).then(() => {});
   return { el, ready, load, stop: () => { block?.stop(); past?.stop(); } };
 }

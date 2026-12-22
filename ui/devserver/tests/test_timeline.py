@@ -46,7 +46,7 @@ class Timeline(ServerCase):
         # q also finds the words a page shows for the codes
         sw = self.c.get("/api/v1/cars/c1/timeline?q=software&limit=500")["items"]
         self.assertTrue(sw)
-        self.assertTrue(all(x["kind"] == "update" or "software" in str(x).lower() for x in sw))
+        self.assertTrue(all(x["kind"].startswith("update") or "software" in str(x).lower() for x in sw))
         for word, check in (("gap in the data", lambda x: x["kind"] == "gap"),
                             ("someone in the car", lambda x: "user_present" in (x.get("awake_reasons") or []))):
             got = self.c.get(f"/api/v1/cars/c1/timeline?q={word.replace(' ', '+')}&limit=500")["items"]

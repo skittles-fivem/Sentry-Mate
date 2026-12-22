@@ -88,6 +88,98 @@ for (const id of ['timeline', 'trip']) {
   }));
 }
 
+test('Travel, Statistics and Charges leave a sold car out until it is asked for', { skip: SKIP, timeout: 240000 }, () => withPage(async (page) => {
+  const cars = (await (await page.request.get(`${server.origin}/api/v1/cars?limit=200`)).json()).items;
+  const sold = cars.filter((c) => c.sold), kept = cars.filter((c) => !c.sold);
+  assert.ok(sold.length && kept.length > 1, 'the made-up fleet has a sold car');
+  const read = { travel: '/visits/summary', statistics: '/statistics', charges: '/charges' };
+  for (const id of ['travel', 'statistics', 'charges']) {
+    const asked = [];
+    const on = (r) => { const u = new URL(r.url()); if (u.pathname === `/api/v1${read[id]}`) asked.push(u.searchParams.get('cars')); };
+    page.on('request', on);
+    const eyebrow = async () => (await page.locator('.page-head').first().innerText()).toLowerCase();
+    await page.goto(`${server.origin}/${id}?preset=30d`);
+    await ready(page, id);
+    assert.deepEqual([...new Set(asked)], ['current'], `${id}: the first read and the page ask in the same words`);
+    assert.ok((await eyebrow()).includes(`${kept.length} cars, sold ones left out`), `${id}: ${await eyebrow()}`);
+    // the sold ones too: a pick of its own, kept in the address
+    asked.length = 0;
+    await page.locator('button[title*="this page covers"], button[title*="Which cars"]').first().click();
+    await page.getByRole('button', { name: 'Sold ones too' }).click();
+    await page.waitForFunction((x) => new URLSearchParams(location.search).get('cars') === 'all' && document.documentElement.dataset.ready === x, id, { timeout: 30000 });
+    assert.deepEqual([...new Set(asked)], ['all'], id);
+    assert.ok((await eyebrow()).includes(`all ${cars.length} cars`), `${id}: ${await eyebrow()}`);
+    page.off('request', on);
+  }
+}));
+
+test('Travel says which figures its filters narrow, and over how many AC charges the efficiency is', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
+  await page.goto(`${server.origin}/travel?preset=30d`);
+  await ready(page, 'travel');
+  const s = await (await page.request.get(`${server.origin}/api/v1/visits/summary?cars=current&from_ms=${NOW - 30 * DAY}&to_ms=${NOW}`)).json();
+  const text = await page.locator('.tv-page').innerText();
+  assert.match(text, /Distance, energy, efficiency and cost are of every drive and charge/);
+  assert.doesNotMatch(text, /narrow every figure/);
+  assert.ok(s.efficiency.charges_counted > 1);
+  assert.match(text, new RegExp(`over ${s.efficiency.charges_counted} AC charges that know both`));
+}));
+
+test('Charges: a rebuild that takes long is said to run, is followed to its end, and one car that fails stops no other', { skip: SKIP, timeout: 120000 }, () => withPage(async (page) => {
+  const rows = (await (await page.request.get(`${server.origin}/api/v1/charges?cars=current&limit=2`)).json()).items;
+  const gap = (car) => ({ ...rows[0], car, id: `${rows[0].id}-${car}`, flags: { ...rows[0].flags, gap_ms: 60000 } });
+  // the second car is only on the list's later rows
+  await page.route((u) => u.pathname === '/api/v1/charges' && u.searchParams.get('flags') === 'gap,in_progress', (route) => {
+    const all = new URL(route.request().url()).searchParams.get('limit') === '500';
+    return route.fulfill({ json: { items: all ? [gap('c1'), gap('c2')] : [gap('c1')], next: all ? null : 'more' } });
+  });
+  const asked = [];
+  let pending = true, health = 0;
+  await page.route(/\/cars\/c\d+\/rebuild$/, (route) => {
+    const car = /cars\/(c\d+)/.exec(route.request().url())[1];
+    asked.push(car);
+    return car === 'c1' ? route.fulfill({ status: 500, json: { error: { code: 'rebuild_failed', message: 'The rebuild failed.' } } })
+      : route.fulfill({ json: { car, status: 'running', logs_read: 1, logs_total: 9, took_ms: null } });
+  });
+  await page.route(/\/cars\/c2\/health/, (route) => { health += 1; return route.fulfill({ json: { rebuild_pending: pending } }); });
+  await page.goto(`${server.origin}/charges?preset=30d`);
+  await ready(page, 'charges');
+  const btn = page.getByRole('button', { name: 'Rebuild the period' });
+  await btn.scrollIntoViewIfNeeded();
+  await page.locator('.missing-table a').first().waitFor({ timeout: 15000 });
+  await btn.click();
+  await page.getByText(/goes on by itself/).first().waitFor({ timeout: 10000 });
+  assert.deepEqual(asked, ['c1', 'c2'], 'each car of the whole list, also after one that failed');
+  assert.equal(await btn.isDisabled(), true);
+  assert.equal(await page.getByText(/^Rebuilt from/).count(), 0, 'nothing says it is done');
+  pending = false;
+  await page.getByText(/The rebuild is over/).first().waitFor({ timeout: 15000 });
+  assert.ok(health >= 1);
+}));
+
+test('Charges: a number below 0 in a filter is no filter', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
+  const refused = [], asked = [];
+  page.on('response', (r) => { if (r.status() >= 400) refused.push(r.url()); });
+  page.on('request', (r) => { if (/\/charges\?/.test(r.url()) && r.url().includes('/api/')) asked.push(new URL(r.url()).searchParams); });
+  await page.goto(`${server.origin}/charges?preset=30d&min_cost=-5&min_dur=-1`);
+  await ready(page, 'charges');
+  await page.getByLabel('Shortest charging time (minutes)').fill('-3');
+  await page.waitForTimeout(1200);
+  assert.deepEqual(refused, []);
+  assert.ok(asked.length && asked.every((q) => !q.has('min_cost') && !q.has('min_duration_min')));
+  // and one above the most the server takes is sent as the most
+  asked.length = 0;
+  await page.getByLabel('Shortest charging time (minutes)').fill('999999999');
+  await page.getByLabel('Lowest cost').fill('99999999999');
+  await page.waitForTimeout(1200);
+  assert.deepEqual(refused, []);
+  assert.ok(asked.some((q) => q.get('min_duration_min') === '1000000' && q.get('min_cost') === '1000000000'), asked.map(String).join('\n'));
+  await page.getByLabel('Shortest charging time (minutes)').fill('');
+  await page.getByLabel('Lowest cost').fill('');
+  await page.waitForTimeout(1200);
+  // the place takes what width is left in the table
+  assert.ok(await page.locator('.charges-table .col-place.col-grow').count() > 0);
+}));
+
 test('a CSV that cannot be read says so and leaves the button for another try', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
   await page.route(/\/activity\?.*full=1/, (route) => route.fulfill({ status: 503, json: { error: { code: 'busy', message: 'Busy.' } } }));
   await page.goto(`${server.origin}/cars/c1/timeline?preset=7d`);
@@ -197,6 +289,26 @@ test('Timeline: Back on answers that turn out changed keeps the entries loaded, 
   assert.deepEqual([asked.calls.slice(3), asked.limits.slice(3)], [[0, 0], [150, 150]]);
 }));
 
+test('Logbook: Back keeps the order, the search and the place in the list', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
+  await page.goto(`${server.origin}/cars/c1/logbook?preset=all`);
+  await ready(page, 'logbook');
+  const read = (k, v) => page.waitForResponse((r) => { const u = new URL(r.url()); return u.pathname.endsWith('/cars/c1/logbook') && u.searchParams.get(k) === v; }, { timeout: 15000 });
+  const box = page.locator('.lb-table .vl-box'), drawn = () => page.waitForSelector('.lb-table tbody tr[data-vl-row]:not(.tbl-skel)', { timeout: 15000 });
+  await Promise.all([read('q', 'a'), page.locator('.lb-table .vl-search').fill('a')]);
+  await Promise.all([read('sort', 'from'), page.locator('.lb-table th button:has-text("From")').click()]);
+  await drawn();
+  await box.evaluate((b) => { b.scrollTop = 1000; });
+  assert.equal(await box.evaluate((b) => b.scrollTop), 1000, 'the made-up logbook is long enough');
+  await page.evaluate(() => { const a = document.createElement('a'); a.href = '/help'; document.querySelector('main').append(a); a.click(); });
+  await ready(page, 'help');
+  await page.goBack();
+  await ready(page, 'logbook');
+  await page.waitForFunction(() => Math.abs(document.querySelector('.lb-table .vl-box').scrollTop - 1000) <= 2, null, { timeout: 15000 });
+  await drawn();
+  assert.equal(await page.locator('.lb-table .vl-search').inputValue(), 'a');
+  assert.equal(await page.locator('.lb-table th:has-text("From")').getAttribute('aria-sort'), 'ascending');
+}));
+
 test('Timeline: a failed "Show older entries" keeps the list, and the next press goes on where it stopped', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
   const asked = await openList(page);
   for (const n of [100, 150]) { await older(page).click(); await entriesAre(page, n); }
@@ -233,7 +345,7 @@ test('Trip: every saved trip is offered, and the oldest of 130 can be renamed an
 }));
 
 for (const [what, answer, want] of [
-  ['a busy server', { status: 503, json: { error: { code: 'busy', message: 'Busy.' } } }, /^The route could not be loaded\. Try again/],
+  ['a busy server', { status: 503, json: { error: { code: 'busy', message: 'Busy.' } } }, /^The route could not be loaded\. Busy\./],
   ['too many drives', { status: 400, json: { error: { code: 'bad_input', message: 'Check the fields.', fields: { max_points: 'too few for the drives of the period' } } } }, /too many drives for one map/],
 ]) {
   test(`Travel: the route that could not be loaded says why: ${what}`, { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
@@ -245,3 +357,107 @@ for (const [what, answer, want] of [
     if (answer.status !== 400) assert.doesNotMatch(await read.innerText(), /too many drives/);
   }));
 }
+
+test('Timeline: an update found from fingerprints says when it was, not how long, and a parked row that gained energy did not use it', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
+  const t = TO - DAY, src = { source: 'smo', sources: ['smo'], source_label: 'SMO', ref: null };
+  const items = [
+    { id: `update:${t}`, kind: 'update', start_ms: t, end_ms: t + 9 * HOUR, duration_ms: 9 * HOUR, detected_by: 'fingerprint', version: null, changed_modules: ['bms'], ...src },
+    { id: `parked:${t - 5 * HOUR}`, kind: 'parked', start_ms: t - 5 * HOUR, end_ms: t, duration_ms: 5 * HOUR, start: { label: 'Home' }, parked_ms: { asleep: 5 * HOUR }, energy_delta_kwh: 0.4, energy_basis: 'measured', ...src },
+    { id: `parked:${t - 9 * HOUR}`, kind: 'parked', start_ms: t - 9 * HOUR, end_ms: t - 6 * HOUR, duration_ms: 3 * HOUR, start: { label: 'Home' }, parked_ms: { asleep: 3 * HOUR }, energy_delta_kwh: -0.6, energy_basis: 'measured', ...src },
+  ];
+  await page.route(/\/api\/v1\/cars\/c1\/timeline\?/, (route) => route.fulfill({ json: { car: 'c1', time_zone: 'America/Los_Angeles', items, next: null } }));
+  await page.goto(`${server.origin}/cars/c1/timeline?from=${FROM}&to=${TO}`);
+  await ready(page, 'timeline');
+  const row = (n) => page.locator('.tl-rows .tl-item:not(.tl-skel)').nth(n);
+  assert.match(await row(0).locator('.detail').innerText(), /some time between .+ and .+/);
+  assert.equal((await row(0).locator('.tl-dur').innerText()).trim(), '', 'no length');
+  assert.match(await row(1).locator('.detail').innerText(), /more in the pack/);
+  assert.doesNotMatch(await row(1).locator('.detail').innerText(), /used/);
+  assert.match(await row(2).locator('.detail').innerText(), /0\.60\skWh used/); // (under 1 kWh: two decimals, on every page)
+}));
+
+test('Charges: a chosen place that is not on the page of places read is still named as chosen', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
+  await page.route((u) => u.pathname === '/api/v1/places', (route) => route.fulfill({ json: { items: [{ id: 'p1', name: 'Home', lat: 34, lon: -118, kind: 'home', radius_m: 100, counts: { charges: 3 } }], next: null } }));
+  await page.goto(`${server.origin}/cars/c1/charges?places=p9999`);
+  await ready(page, 'charges');
+  const btn = page.locator('[data-cover~="charges.filter.geofence"]').first();
+  assert.match(await btn.innerText(), /The place in the link/);
+  assert.doesNotMatch(await btn.innerText(), /Any place/);
+}));
+
+test('Travel: stops with no known town are named so, never "null", and are no city of their country', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
+  await page.route((u) => u.pathname === '/api/v1/visits/cities', async (route) => {
+    const res = await route.fetch(), json = await res.json();
+    for (const x of json.items || []) Object.assign(x, { label: null, locality: null });
+    await route.fulfill({ response: res, json });
+  });
+  await page.goto(`${server.origin}/travel?preset=30d`);
+  await ready(page, 'travel');
+  assert.ok(await page.locator('.tv-city-btn', { hasText: 'No known town' }).count() > 0, 'the row of the cities table');
+  const counts = await page.locator('.tv-page td[data-label="Cities"]').allInnerTexts();
+  assert.ok(counts.length > 0 && counts.every((t) => t.trim() === '—'), `the countries' number of cities: ${counts.join()}`);
+  assert.equal(await page.locator('.tv-page [title*="null"]').count(), 0);
+  assert.doesNotMatch(await page.locator('.tv-page').innerText(), /\bnull\b/);
+}));
+
+test('Travel: a stop in another time zone than the page says which, and a car has one colour on every page', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
+  // (the two newest stops are one of each car, whatever the made-up days hold)
+  await page.route((u) => u.pathname === '/api/v1/visits', async (route) => {
+    const res = await route.fetch(), json = await res.json();
+    Object.assign(json.items[0], { car: 'c2', time_zone: 'America/Chicago' });
+    Object.assign(json.items[1], { car: 'c1', time_zone: 'America/Los_Angeles' });
+    await route.fulfill({ response: res, json });
+  });
+  await page.goto(`${server.origin}/travel?preset=30d`);
+  await ready(page, 'travel');
+  const stops = page.locator('.tv-tbl', { hasText: 'Recent stops' }).locator('tbody tr');
+  assert.match(await stops.filter({ hasText: 'Maple' }).first().innerText(), /[AP]M CST/);
+  assert.doesNotMatch(await stops.filter({ hasText: 'Comet' }).first().innerText(), /[AP]M [CP]ST/);
+  const got = await page.evaluate(async () => {
+    const { carColors } = await import('/core/fmt.js');
+    const list = (ids, o) => Object.fromEntries(carColors(ids, o));
+    return { some: list(['c3', 'c1']), other: list(['c1', 'c2', 'c3'], { warm: false }), many: [...carColors(['c6', 'c5', 'c4', 'c3', 'c2', 'c1']).values()] };
+  });
+  assert.equal(got.some.c1, got.other.c1);
+  assert.equal(got.some.c3, got.other.c3);
+  assert.equal(new Set(Object.values(got.other)).size, 3);
+  assert.equal(new Set(got.many).size, 6, `each its own while there are enough: ${got.many.join()}`);
+}));
+
+test('Statistics: a minute of unknown time is never 100% recorded', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
+  await page.route((u) => u.pathname === '/api/v1/cars/c1/statistics', async (route) => {
+    const res = await route.fetch(), json = await res.json();
+    for (const x of json.items || []) Object.assign(x.completeness, { recorded_pct: 99.99, unknown_ms: 60000 });
+    await route.fulfill({ response: res, json });
+  });
+  await page.goto(`${server.origin}/cars/c1/statistics?preset=year`);
+  await ready(page, 'statistics');
+  const value = page.locator('.st-totals .metric', { has: page.locator('.metric-label', { hasText: /^Data recorded$/ }) }).locator('.metric-value');
+  assert.match(await value.textContent(), /^\s*99\.9\s*%/);
+}));
+
+test('Places: with none saved the page says so once, and the map does not blame the filters', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
+  await page.route((u) => u.pathname === '/api/v1/places', (route) => route.fulfill({ json: { items: [], next: null, total: 0 } }));
+  await page.goto(`${server.origin}/places`);
+  await ready(page, 'places');
+  assert.equal(await page.getByText('No places yet').filter({ visible: true }).count(), 1);
+  await page.locator('.pl-map-card', { hasText: 'No place is saved yet.' }).waitFor({ timeout: 30000 });
+}));
+
+test('Trip on a phone: figures read from the left, and no hint for a mouse', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${server.origin}/cars/c1/trip?preset=7d`);
+  await ready(page, 'trip');
+  const cell = page.locator('.trip-page .tbl:not(.tbl--keep) .cell-num').first();
+  await cell.waitFor({ state: 'attached', timeout: 30000 });
+  // (Chromium 161 gives the style sheet's flex-start back under its newer name)
+  assert.match(await cell.evaluate((e) => getComputedStyle(e).alignItems), /^(flex|flow)-start$/);
+  // and where the figures really stand: each part of a cell at the cell's left edge, in cells with room to its right
+  const parts = await page.locator('.trip-page .tbl:not(.tbl--keep) .cell-num:visible').evaluateAll((cells) => cells.flatMap((c) => {
+    const box = c.getBoundingClientRect();
+    return [...c.children].map((x) => { const r = x.getBoundingClientRect(); return { text: x.textContent, off: r.left - box.left, room: box.right - r.right }; });
+  }));
+  assert.ok(parts.some((p) => p.room > 8), 'a figure narrower than its cell');
+  assert.deepEqual(parts.filter((p) => Math.abs(p.off) >= 1), []);
+  assert.equal(await page.locator('.trip-page .zoom-hint').filter({ visible: true }).count(), 0);
+}));

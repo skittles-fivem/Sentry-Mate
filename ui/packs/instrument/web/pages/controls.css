@@ -1,11 +1,11 @@
 /* Controls (pages/controls.js): the link to the car, the commands in panels, their progress, and both histories. */
 
-.ct-page { display: flex; flex-direction: column; gap: var(--gap); }
-.ct-page > * { margin-block: 0; }
+.ct-page { --head-gap: var(--gap); display: flex; flex-direction: column; gap: var(--gap); }
+.ct-page > :where(:not(.page-head)) { margin-block: 0; }
 .ct-top { display: flex; align-items: stretch; gap: var(--gap); }
 
 /* the status labels: equal cells, so an age that counts up moves nothing beside it */
-.ct-chips { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(round(12rem, var(--e)), 1fr)); gap: round(0.625rem, var(--e)); }
+.ct-chips { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(12rem, var(--e))), 1fr)); gap: round(0.625rem, var(--e)); }
 .ct-chip { --dot: var(--text-3); min-width: 0; padding: round(0.625rem, var(--e)) round(0.875rem, var(--e)); border: 1px solid var(--line); border-radius: round(0.875rem, var(--e)); background: var(--glass); }
 .ct-chip[data-tone="live"] { --dot: var(--live); }
 .ct-chip[data-tone="warm"] { --dot: var(--warm); border-color: var(--warm-line); background: var(--warm-soft); }
@@ -39,7 +39,7 @@
 .ct-panel { min-width: 0; margin: 0; }
 .ct-off, .ct-unsaid { margin: 0; }
 /* the state alone: two columns of rows */
-.ct-rows--now { display: grid; grid-template-columns: repeat(auto-fit, minmax(round(16rem, var(--e)), 1fr)); column-gap: round(2rem, var(--e)); align-items: start; }
+.ct-rows--now { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(16rem, var(--e))), 1fr)); column-gap: round(2rem, var(--e)); align-items: start; }
 .ct-panel > .ct-rows--now > .ct-row { border-top: 0; padding-block: round(0.5rem, var(--e)); }
 
 /* a row: what it is and how it stands, then what became of the last press (beside it where there is room, else under it), its buttons */

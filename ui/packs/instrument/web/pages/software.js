@@ -22,6 +22,8 @@
 // - Module firmware history (#firmware-history): GET /cars/{car}/firmware/history, every fingerprint each module
 //   has had (filter by module, paged with Show more) and a "versions over time" strip from its spans; reloads
 //   with the other lists on "rows" events with kind "updates". The car page links here.
+// - Updates offered (#updates-offered, update-offers.js): GET /cars/{car}/update-offers, one line per update that
+//   waited: offered, downloaded, then installed, replaced or gone without installing.
 
 import * as state from '../shared/state.js';
 import { h, replace, cover, setVars, disclose } from '../shared/dom.js';
@@ -40,6 +42,7 @@ import { isAdmin } from '../core/prefs.js';
 import { q, DASH } from '../core/fmt.js';
 import { srcTitle, hasKind } from '../core/source.js';
 import { historyRows } from './provisional.js';
+import { updateOffers } from './update-offers.js';
 
 export const id = 'software';
 export const css = true;
@@ -54,7 +57,7 @@ const SOURCE = {
   teslamate_local: ['TeslaMate', 'Read live from your local TeslaMate, which reports the installed version.', 'From TeslaMate'],
   teslafi_api: ['TeslaFi', 'Read live from TeslaFi, which reports the installed version.', 'From TeslaFi'],
   tesla_api: ['Tesla API', 'Read from the Tesla API, which names the installed version.', 'From the Tesla API'],
-  owner: ['Typed by the owner', 'An admin typed this version in Sentry Mate.', 'Typed by an admin'],
+  owner: ['Typed by an admin', 'An admin typed this version in Sentry Mate.', 'Typed by an admin'],
   build_match: ['Same build', 'Another update with exactly the same module builds has this version.', 'From an update with the same builds'],
 };
 // the sources that name an update found from fingerprints by themselves: a live input (the version it reported
@@ -135,7 +138,7 @@ export async function mount(ctx) {
       h('p', { class: 'note sw-notify', cover: 'projects.telegram-bot' }, icon('bolt', 'ico--sm'),
         ' Want a message when the software changes? Sentry Mate publishes a “software changed” event (MQTT and the events list) as soon as an update ends. ',
         h('a', { class: 'link', href: state.buildUrl('settings-integrations') }, 'Settings: Integrations'),
-        ' connects it to your chat or home automation. A pending update is not on the CAN bus, so there is no “update available” message.'),
+        ' connects it to your chat or home automation. A pending update is not on the CAN bus: the Overview and MQTT show one when the Tesla API or TeslaFi reports it.'),
       h('p', { class: 'note sw-reload-note' }, icon('live', 'ico--sm'), ' The lists reload by themselves when an update starts or ends; Reload is only for impatience. The version now does not depend on the period. An update belongs to the period when it started in it.')));
 
   function paintSummary(sm, rows) {
@@ -225,14 +228,15 @@ export async function mount(ctx) {
       key: 'duration', label: 'Took', num: true, cover: 'updates.table.duration', title: 'From the start of the update to its end, from the car’s own update status when recorded.',
       render: (r) => (r.end_ms == null
         ? h('span', { class: 'cell-text' }, pill('Installing', { tone: 'warm' }), h('span', { class: 'sub' }, `${formatDuration(r.duration_ms)} so far`))
-        : r.readings_gap ? h('span', { class: 'cell-text', title: 'No fingerprint readings for a day or more before the new ones: when it was installed in there is not known' }, h('span', { class: 'faint' }, 'not known'), h('span', { class: 'sub' }, `seen ${formatTime(r.end_ms, tz)}`))
+        // (found from fingerprints: the row runs from the last look at the old ones to the first at the new, no install time)
+        : r.readings_gap || r.detected_by === 'fingerprint' ? h('span', { class: 'cell-text', title: r.readings_gap ? 'No fingerprint readings for a day or more before the new ones: when it was installed in there is not known' : 'Found from the firmware fingerprints: it was installed some time between the last reading of the old ones and the first of the new ones' }, h('span', { class: 'faint' }, 'not known'), h('span', { class: 'sub' }, `seen ${formatTime(r.end_ms, tz)}`))
           : h('span', { class: 'cell-text' }, formatDuration(r.duration_ms), h('span', { class: 'sub' }, `ended ${formatTime(r.end_ms, tz)}`))),
-      csv: { label: 'Took (minutes)', value: (r) => (r.duration_ms == null ? '' : Math.round(r.duration_ms / 6000) / 10) },
+      csv: { label: 'Took (minutes)', value: (r) => (r.duration_ms == null || r.detected_by === 'fingerprint' ? '' : Math.round(r.duration_ms / 6000) / 10) },
     },
     {
       key: 'since', label: 'After the previous', num: true, cover: 'updates.table.since_previous', title: 'From the end of the update before to the start of this one, to the minute.',
       render: (r) => (r.since_previous_ms == null ? h('span', { class: 'cell-text' }, DASH, h('span', { class: 'sub' }, 'first one recorded'))
-        : h('span', { class: 'cell-text' }, formatDuration(r.since_previous_ms), h('span', { class: 'sub' }, `${formatNumber(r.since_previous_ms / 86400000, { maximumFractionDigits: 0 })} days`))),
+        : h('span', { class: 'cell-text' }, formatDuration(r.since_previous_ms))),
       csv: { label: 'After the previous (days)', value: (r) => (r.since_previous_ms == null ? '' : Math.round(r.since_previous_ms / 864000) / 100) },
     },
     {
@@ -254,13 +258,13 @@ export async function mount(ctx) {
       csv: { label: 'Charges on it', value: (r) => r.charges },
     },
     {
-      key: 'range', label: 'Range at 100 %', num: true, cover: 'updates.table.avg_range', title: 'The range a full battery gives while on this version (the car’s rated range scaled to 100 %).',
+      key: 'range', label: 'Range at 100%', num: true, cover: 'updates.table.avg_range', title: 'The range a full battery gives while on this version (the car’s rated range scaled to 100%).',
       render: (r) => q(r.full_range_km, 'distance', { why: 'No reading' }),
-      csv: column('Range at 100 %', 'full_range_km', 'distance'),
+      csv: column('Range at 100%', 'full_range_km', 'distance'),
     },
     {
-      key: 'pack', label: 'Full pack', num: true, title: 'Full-pack energy the battery management system reported while on this version. Imported rows have none.',
-      render: (r) => (r.full_pack_kwh == null ? h('span', { class: 'faint', title: 'Imported rows carry no battery-management reading.' }, 'not measured') : q(r.full_pack_kwh, 'energy')),
+      key: 'pack', label: 'Full pack', num: true, title: 'Full-pack energy the battery management system reported while on this version (the middle of the readings in the car’s logs).',
+      render: (r) => (r.full_pack_kwh == null ? h('span', { class: 'faint', title: 'No battery-management reading while on this version.' }, 'not measured') : q(r.full_pack_kwh, 'energy')),
       csv: column('Full pack', 'full_pack_kwh', 'energy'),
     },
   ];
@@ -318,7 +322,7 @@ export async function mount(ctx) {
     {
       key: 'changed', label: 'Software changed since', cover: 'summary.flag.software_update',
       title: 'The module builds changed after the last known version; the version it runs now has no name yet.',
-      render: (r) => (r.build_changed_since != null ? h('span', { class: 'warn' }, formatDateTime(r.build_changed_since, tz, { now: ctx.api.now() })) : h('span', { class: 'faint' }, 'no change since')),
+      render: (r) => (r.build_changed_since != null ? h('span', { class: 'warn' }, formatDateTime(r.build_changed_since, tz, { now: ctx.api.now() })) : h('span', { class: 'faint' }, 'no change')),
       csv: { label: 'Software changed since (UTC)', value: (r) => iso(r.build_changed_since) },
     },
     {
@@ -331,7 +335,7 @@ export async function mount(ctx) {
     title: 'Versions of every car', icon: 'fleet', path: 'fleet/versions', params: {}, limit: 50, cls: 'sw-fleet', csvName: 'versions of every car',
     csv: { all: true, columns: csvOf(fleetColumns) },
     side: h('label', { class: 'field field--search' }, search),
-    note: 'One row per car you may see, in one list instead of a page per car. Search by name or version; Show more pages through any number of cars.',
+    note: 'One row per car you may see, in one list instead of a page per car. Search by name or version.',
     columns: fleetColumns.filter((c) => !c.hidden),
     empty: () => emptyState({ icon: 'search', title: 'No car matches', text: search.value ? `No car name or version holds “${search.value}”. Clear the search to see every car.` : 'There is no car yet.' }),
   });
@@ -352,18 +356,19 @@ export async function mount(ctx) {
     fpSlot);
   fpPanel.hidden = true;
   const fpCards = new Map(); // update id -> { key, el, input }
-  const driveCache = new Map();
+  const driveCache = new Map(); // update id -> the drives beside it, once both are known (a failed read or a side with no drive yet is asked again)
   async function driveNear(r) {
     if (driveCache.has(r.id)) return driveCache.get(r.id);
+    const failed = {};
+    const side = (name) => (e) => { if (e?.name !== 'AbortError') failed[name] = true; return null; };
     const p = `cars/${enc(cid)}/drives`;
     const [b, a] = await Promise.all([
       // (two: a drive under way the history has no row of yet, which has no page to link to, may come first)
-      ctx.api.get(p, { to_ms: r.between_ms?.[0] ?? r.start_ms, sort: 'start', dir: 'desc', limit: 2 }).then((x) => historyRows(x.items)[0] || null).catch(() => null),
-      ctx.api.get(p, { from_ms: r.between_ms?.[1] ?? r.end_ms ?? r.start_ms, sort: 'start', dir: 'asc', limit: 1 }).then((x) => historyRows(x.items)[0] || null).catch(() => null),
+      ctx.api.get(p, { to_ms: r.between_ms?.[0] ?? r.start_ms, sort: 'start', dir: 'desc', limit: 2, summary: 0 }).then((x) => historyRows(x.items)[0] || null).catch(side('before')),
+      ctx.api.get(p, { from_ms: r.between_ms?.[1] ?? r.end_ms ?? r.start_ms, sort: 'start', dir: 'asc', limit: 1, summary: 0 }).then((x) => historyRows(x.items)[0] || null).catch(side('after')),
     ]);
-    const out = { before: b, after: a };
-    driveCache.set(r.id, out);
-    return out;
+    if (b && a) driveCache.set(r.id, { before: b, after: a, failed });
+    return { before: b, after: a, failed };
   }
   const driveLink = (d) => h('a', { class: 'link', href: state.buildUrl('drive', { car: cid, drive: d.id }) },
     `${formatDate(d.start_ms, tz, { year: true })} ${formatTime(d.start_ms, tz)}`, d.start?.label || d.end?.label ? ` (${[d.start?.label, d.end?.label].filter(Boolean).join(' → ')})` : '');
@@ -371,11 +376,14 @@ export async function mount(ctx) {
 
   function fpCard(r, near) {
     const at = (ms) => formatDateTime(ms, tz, { year: true });
-    const between = near.before || near.after
-      ? h('p', { class: 'sw-fp-between' }, icon('route', 'ico--sm'), h('span', null, 'Installed between ',
-        near.before ? ['the drive of ', driveLink(near.before)] : 'the start of the record', ' and ',
-        near.after ? ['the drive of ', driveLink(near.after)] : 'now (no drive since)', '.'))
-      : null;
+    const { before, after, failed } = near;
+    const between = failed.before && failed.after
+      ? h('p', { class: 'sw-fp-between' }, icon('route', 'ico--sm'), h('span', null, 'The drives before and after it could not be read. Reload tries again.'))
+      : before || after || failed.before || failed.after
+        ? h('p', { class: 'sw-fp-between' }, icon('route', 'ico--sm'), h('span', null, 'Installed between ',
+          before ? ['the drive of ', driveLink(before)] : failed.before ? 'a drive that could not be read' : 'the start of the record', ' and ',
+          after ? ['the drive of ', driveLink(after)] : failed.after ? 'a drive that could not be read' : 'now (no drive since)', '.'))
+        : null;
     const seen = h('p', { class: 'sw-fp-between' }, icon('clock', 'ico--sm'),
       h('span', null, r.readings_gap
         ? `Installed between ${at(r.between_ms[0])} and ${at(r.between_ms[1])} (no readings in between): the old fingerprints were last seen then, the new ones first seen then.`
@@ -412,7 +420,6 @@ export async function mount(ctx) {
           dz.close();
           fpCards.delete(r.id);
           flash(v ? `Named: this update installed ${v}. Later updates to the same fingerprints get the name too.` : 'The name is cleared.');
-          echoUntil = Date.now() + 5000;
           await reloadAll(false);
           // the card was drawn again: the focus goes back to its Edit button
           if (ctx.alive()) document.getElementById(`fp-${r.id}`)?.querySelector('.sw-fp-edit')?.focus({ preventScroll: true });
@@ -465,7 +472,7 @@ export async function mount(ctx) {
     const keep = new Set();
     const els = list.map((r, i) => {
       keep.add(r.id);
-      const key = JSON.stringify([r, nears[i].before?.id, nears[i].after?.id]);
+      const key = JSON.stringify([r, nears[i].before?.id, nears[i].after?.id, nears[i].failed]);
       const old = fpCards.get(r.id);
       // a card whose name box is open is left alone; an unchanged one is kept as it is
       if (old && (old.key === key || old.isOpen())) return old.el;
@@ -642,8 +649,9 @@ export async function mount(ctx) {
         setVars(t, { '--x': pc(s.from_ms) });
         return t;
       }));
+      const now = own.find((s) => s.current && (s.version || s.name_inferred));
       return h('div', { class: 'sw-fh-lane' },
-        h('span', { class: 'sw-fh-lane-name' }, name, m.current ? h('code', { class: 'sw-hex sw-hex--sub' }, m.current) : null),
+        h('span', { class: 'sw-fh-lane-name' }, name, now ? h('span', { class: 'sw-fh-lane-now' }, segName(now)) : null, m.current ? h('code', { class: 'sw-hex sw-hex--sub' }, m.current) : null),
         own.length ? track : h('span', { class: 'faint sw-fh-lane-none' }, 'never seen'));
     });
     replace(fhStrip,
@@ -652,8 +660,9 @@ export async function mount(ctx) {
       h('div', { class: 'sw-fh-axis', 'aria-hidden': 'true' }, h('span', null, fhDay(from)), h('span', null, fhDay(to))));
   }
 
+  const offers = updateOffers(ctx);
   replace(ctx.view, root);
-  root.append(head, summary, fpPanel, table.el, fwPanel, fhTable.el, fleetTable.el);
+  root.append(head, summary, offers.el, fpPanel, table.el, fwPanel, fhTable.el, fleetTable.el);
 
   /* ---------- naming a module's fingerprint segment (admin; the typed versions of the updates, no password) */
   async function nameSegment(r) {
@@ -671,7 +680,6 @@ export async function mount(ctx) {
         flash(`Saved: ${r.module_name || 'this module'} ran ${v} from ${fhDay(r.first_seen_ms)}.`);
         f.busy(false);
         f.el.closest('dialog')?.close();
-        echoUntil = Date.now() + 5000;
         reloadAll(false);
       },
     });
@@ -696,7 +704,6 @@ export async function mount(ctx) {
         await ctx.api.patch(`${path}/${enc(r.id)}`, { version: v || null });
         flash(v ? `Saved: this update installed ${v}.` : 'The typed version is forgotten.');
         f.el.closest('dialog')?.close();
-        echoUntil = Date.now() + 5000; // the server's "rows" event for this change would load the lists a second time
         reloadAll(false);
       },
     });
@@ -707,22 +714,22 @@ export async function mount(ctx) {
     });
   }
 
-  let echoUntil = 0;
   async function reloadAll(say) {
     reloadBtn.disabled = true;
-    try { ctx.movePeriod(); await Promise.all([table.reload(ctx.params), fleetTable.reload(), loadFirmware(), fhTable.reload()]); await fpPaint; if (say && ctx.alive()) flash('Loaded again.', { kind: 'info' }); } finally { reloadBtn.disabled = false; }
+    driveCache.clear();
+    try { ctx.movePeriod(); await Promise.all([table.reload(ctx.params), fleetTable.reload(), loadFirmware(), fhTable.reload(), offers.reload()]); await fpPaint; if (say && ctx.alive()) flash('Loaded again.', { kind: 'info' }); } finally { reloadBtn.disabled = false; }
   }
 
   ctx.events('rows', (ev) => {
     const d = ev?.data || {};
     if (!(d.kinds || []).includes('updates')) return;
-    if (Date.now() < echoUntil) { echoUntil = 0; return; } // the echo of a version just saved here
-    if (d.car === cid) { ctx.movePeriod(); table.reload(ctx.params, { quiet: true }); loadFirmware(); fhTable.reload(null, { quiet: true }); }
+    // (the event of a version just saved here loads the lists once more: it cannot be told from another change)
+    if (d.car === cid) { ctx.movePeriod(); table.reload(ctx.params, { quiet: true }); loadFirmware(); fhTable.reload(null, { quiet: true }); offers.reload(); }
     fleetTable.reload(null, { quiet: true });
   });
 
   // both lists are part of the first render: the page does not change height once it says it is ready
-  await Promise.all([table.ready, fleetTable.ready, loadFirmware(), fhTable.ready]);
+  await Promise.all([table.ready, fleetTable.ready, loadFirmware(), fhTable.ready, offers.ready]);
   await fpPaint;
   if (!ctx.alive()) return;
   if (!painted) paintSummary(null, []);

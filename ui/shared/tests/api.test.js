@@ -152,7 +152,7 @@ test('a read limited by Retry-After waits once by itself; a long wait is the cal
   const timers = { setTimeout: (fn, ms) => { waits.push(ms); return setTimeout(fn, 0); }, clearTimeout: (h) => clearTimeout(h) };
   let n = 0;
   const f = fakeFetch(() => (++n === 1 ? json(429, { error: { code: 'too_many_requests' } }, { 'Retry-After': '2' }) : json(200, { ok: n })));
-  const api = createClient({ fetch: f, timeoutMs: 0, ...timers });
+  const api = createClient({ fetch: f, timeoutMs: 0, random: () => 0, ...timers });
   assert.deepEqual(await api.get('fleet/summary'), { ok: 2 });
   assert.deepEqual(waits, [2000]);
   assert.equal(f.calls.length, 2);
@@ -162,6 +162,34 @@ test('a read limited by Retry-After waits once by itself; a long wait is the cal
   const writes = fakeFetch(() => json(429, {}, { 'Retry-After': '1' }));
   await assert.rejects(createClient({ fetch: writes, timeoutMs: 0, ...timers }).post('places', {}), (e) => e.status === 429);
   assert.equal(writes.calls.length, 1, 'writes are never repeated by themselves');
+});
+
+test('a read a busy server refuses again and again is sent 5 times, a little further apart each time, within its time', async () => {
+  const refused = () => json(429, { error: { code: 'too_many_requests' } }, { 'Retry-After': '1' });
+  const read = async (refusals, { timeoutMs = 30_000, priority = null } = {}) => {
+    const t = virtualTimers(), at = [];
+    let n = 0;
+    const f = fakeFetch(() => { at.push(t.now()); return ++n <= refusals ? refused() : json(200, { ok: true }); });
+    const api = createClient({ fetch: f, timeoutMs, random: () => 1, localNow: t.now, setTimeout: t.setTimeout, clearTimeout: t.clearTimeout });
+    let end = null;
+    if (priority) api.prefetch('fleet/summary', null, { priority }).then((v) => { end = v ?? 'none'; }, (e) => { end = e; });
+    else api.get('fleet/summary').then((v) => { end = v; }, (e) => { end = e; });
+    await t.advance(0); // (the first answer comes in before the clock moves: else its first timer is the read's own time)
+    await t.advance(60_000);
+    return { end, gaps: at.slice(1).map((x, i) => x - at[i]) };
+  };
+  const last = await read(4);
+  assert.deepEqual(last.end, { ok: true });
+  assert.deepEqual(last.gaps, [1500, 2000, 3000, 5000]);
+  const never = await read(99);
+  assert.equal(never.end.status, 429, 'then the page says it');
+  assert.equal(never.gaps.length, 4);
+  // a wait that would outlast the read's own time is not begun: a busy server, not one that took too long
+  const short = await read(99, { timeoutMs: 4000 });
+  assert.equal(short.end.status, 429);
+  assert.deepEqual(short.gaps, [1500, 2000]);
+  // a read ahead, that nobody waits for, adds little to a busy server
+  assert.equal((await read(99, { priority: 'low' })).gaps.length, 1);
 });
 
 test('the same read asked for twice at once is sent once', async () => {
@@ -671,6 +699,42 @@ test('live events: online, the tab shown again and pageshow connect at once inst
   lastEs().fire('open');
   win.dispatchEvent(new Event('online'));
   assert.equal(FakeEventSource.all.length, n + 3, 'an open, talking stream is left alone');
+});
+
+test('live events: a read that gets no answer finds an open stream dead, and so does going offline', async () => {
+  const { api, t, server, win } = outageClient();
+  api.events(() => {});
+  lastEs().fire('open');
+  await t.advance(1000);
+  // the server is there, only this one read failed: /me answers, the stream stays
+  const down = server.upAt;
+  server.upAt = t.now() + 1;
+  const failed = assert.rejects(api.get('cars'), (e) => e.code === 'network');
+  server.upAt = down;
+  await failed;
+  await t.advance(0);
+  assert.equal(api.eventsState().state, 'open');
+  // no answer to anything: the stream is not open any more
+  await t.advance(1000);
+  server.upAt = t.now() + 60_000;
+  await assert.rejects(api.get('cars'), (e) => e.code === 'network');
+  await t.advance(0);
+  assert.equal(api.eventsState().state, 'reconnecting');
+  assert.equal(lastEs().closed, true);
+
+  const off = outageClient();
+  off.api.events(() => {});
+  lastEs().fire('open');
+  off.win.dispatchEvent(new Event('offline'));
+  assert.equal(off.api.eventsState().state, 'reconnecting');
+  off.win.dispatchEvent(new Event('online'));
+  lastEs().fire('open');
+  assert.equal(off.api.eventsState().state, 'open');
+  // (nobody follows the stream, or it is not open: nothing is asked)
+  const n = server.asked.length;
+  win.dispatchEvent(new Event('offline'));
+  await t.advance(0);
+  assert.equal(server.asked.length, n);
 });
 
 test('live events: a stream silent for more than twice the keep-alive is opened again', async () => {

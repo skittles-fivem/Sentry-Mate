@@ -313,6 +313,15 @@ const lastOpened = () => { const c = readStore('localStorage', KEY_CAR); return 
  */
 export const lastCar = () => carPrefs().main_car || lastOpened();
 
+let onlyCar = null;
+/**
+ * The one car (not sold) the account sees, or null when there is none or a choice: what a link to a car's page leads to
+ * while no car was picked. The frame sets it from a whole list of cars; never kept, as the person picked nothing.
+ */
+export function setOnlyCar(id) { onlyCar = id == null ? null : String(id); }
+/** The car a link without one leads to: lastCar(), else the account's only one; null when the person has to choose. */
+export const linkCar = () => lastCar() || onlyCar;
+
 /**
  * The person picked a car (car switcher, a page's car picker, a car page that loaded): remember it as
  * `last_car`, here at once and on the server a moment later (only the newest of quick picks is sent). Call it
@@ -483,11 +492,11 @@ export function sharedPeriod(s = store.get()) {
  * The link to a page, carrying the current car (for car pages) and the chosen period (for period pages):
  * linkTo('drives') on /cars/c1/timeline?preset=7d -> '/cars/c1/drives?preset=7d'. params override. Links to
  * the car overview carry no period (it has its own); links from it carry the tab's, not the overview's.
- * A car page without a car to carry uses the last car; with no car known it links to Fleet.
+ * A car page without a car to carry uses the last car, else the only one (linkCar); with no car known it links to Fleet.
  */
 export function linkTo(page, params = {}) {
   const s = store.get();
-  const car = params.car !== undefined ? params.car : (s.car ?? lastCar());
+  const car = params.car !== undefined ? params.car : (s.car ?? linkCar());
   const period = params.period !== undefined ? params.period : sharesPeriod(page) ? sharedPeriod(s) : null;
   const needsCar = ROUTES.filter((r) => r.page === page).every((r) => r.keys.includes('car'));
   if (needsCar && !car) return buildUrl('fleet');

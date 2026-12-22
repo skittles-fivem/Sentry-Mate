@@ -17,13 +17,13 @@ import { format, formatMoney, convert, unitLabel, getUnits } from '../shared/uni
 import { formatDate, formatDateRange, formatDuration, dateFormat, startOf, addPeriod, DAY, shownZone, getAccountZone, zoneOwner } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
-import { periodInWords } from '../core/fmt.js';
+import { periodInWords, carColors } from '../core/fmt.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
 import { pageHead, panel, metric, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState, errorState, skel } from '../core/states.js';
 import { loadUPlot, mountPlot, valueAxis, colors, hexA, chartFont } from '../core/chart.js';
-import { firstReads, groupOf, statsFleetRead, statsList, mileageList, longestRead, CARS_AT_ONCE } from '../core/first-reads.js';
+import { firstReads, groupOf, statsFleetRead, statsList, mileageList, longestRead, carsInView, carsWords, CARS_AT_ONCE } from '../core/first-reads.js';
 import { placePopover } from '../core/popover.js';
 import { rpx } from '../core/display.js';
 
@@ -42,11 +42,15 @@ const GROUPS = [
   ['all', 'Whole period', () => 'The whole period as one row per car'],
 ];
 const GROUP_NAME = { day: 'day', week: 'week', month: 'month', year: 'year', all: 'whole period' };
-// line colours for cars, in order (the legend names each car)
-const CAR_COLORS = ['--live', '--c-charge', '--c-power', '--c-soc', '--c-regen', '--warm', '--c-elev'];
 const iso = (ms) => (ms == null ? '' : new Date(ms).toISOString());
 const sum = (xs) => xs.reduce((a, b) => a + (b ?? 0), 0);
 const known = (xs) => xs.filter((x) => x != null);
+// the sum of the known ones, or null when none is: an unknown figure is never shown as 0
+const sumKnown = (xs) => { const k = known(xs); return k.length ? sum(k) : null; };
+// less than this moved between two drives is not a gap (the logbook's 50 m)
+const GAP_KM = 0.05;
+// the cars taken off the odometer chart: kept when the page is built again by itself (a drive that ends)
+const carsOff = new Set();
 // the km of a row's drives whose energy is known: what its net and gross consumption are over (an answer without the
 // field: worked back from the row's own net)
 const kmWithEnergy = (r) => r.distance_with_energy_km ?? (r.net_wh_per_km > 0 ? (r.energy_used_kwh * 1000) / r.net_wh_per_km : 0);
@@ -73,8 +77,9 @@ const noEffWhy = (r) => {
 // several currencies, one per line (never added together)
 const stack = (items) => (items.length ? h('span', { class: 'st-money' }, items.map(([t, cur]) => h('span', null, t, items.length > 1 && cur ? h('small', { class: 'st-cur' }, ` ${cur}`) : null))) : null);
 const moneyStack = (list) => stack((list || []).filter((x) => x.amount != null).map((x) => [formatMoney(x.amount, x.currency), x.currency]));
-const priceStack = (list) => stack((list || []).filter((x) => x.value != null).map((x) => [format({ amount: x.value, currency: x.currency }, 'price_energy'), x.currency]));
-const perDistStack = (list) => stack((list || []).filter((x) => x.amount != null).map((x) => [format({ amount: x.amount, currency: x.currency }, 'money_per_distance'), x.currency]));
+// (the column's head names the unit, per kWh or per 100 km or mi: the cell is the money alone)
+const priceStack = (list) => stack((list || []).filter((x) => x.value != null).map((x) => [format({ amount: x.value, currency: x.currency }, 'price_energy', { unit: false }), x.currency]));
+const perDistStack = (list) => stack((list || []).filter((x) => x.amount != null).map((x) => [format({ amount: x.amount, currency: x.currency }, 'money_per_distance', { unit: false }), x.currency]));
 const moneyCsv = (list) => (list || []).map((x) => `${x.amount ?? x.value} ${x.currency}`).join('; ');
 // money per 100 km or mi: the number in the person's distance unit plus the currency (the unit is in the header)
 const perDistCsv = (list) => (list || []).filter((x) => x.amount != null).map((x) => `${Math.round(convert(x.amount, 'money_per_distance') * 10000) / 10000} ${x.currency}`).join('; ');
@@ -115,23 +120,23 @@ export async function mount(ctx) {
   if (!ctx.alive()) return;
   const carById = new Map(fleet.map((c) => [c.id, c]));
   if (fixedCar) carById.set(fixedCar.id, fixedCar);
-  const chosen = fixedCar ? [fixedCar.id] : (!q.cars || q.cars === 'all' ? 'all' : q.cars.split(',').filter(Boolean));
-  const viewCars = chosen === 'all' ? fleet.map((c) => c.id) : chosen.filter((c) => carById.has(c));
+  const view = fixedCar ? { chosen: [fixedCar.id], ids: [fixedCar.id], param: null } : carsInView(q.cars, fleet);
+  const { chosen, ids: viewCars } = view;
+  const picked = Array.isArray(chosen) ? viewCars : []; // the cars ticked (none: every car, or every car not sold)
   const multi = viewCars.length > 1 || !fixedCar;
-  const carsParam = fixedCar ? null : (chosen === 'all' ? 'all' : viewCars.join(','));
+  const carsParam = view.param;
   const carName = (cid) => carById.get(cid)?.name || cid;
   // the zone a car's periods and times are in: the account's own when it chose one, as the server groups them
   const carTz = (cid) => shownZone(carById.get(cid)?.time_zone || tz);
-  const colorOf = new Map(viewCars.map((cid, i) => [cid, CAR_COLORS[i % CAR_COLORS.length]]));
-  const scopeName = fixedCar ? fixedCar.name : chosen === 'all' ? (fleet.length === 1 ? fleet[0].name : fleet.length ? `All ${formatNumber(fleet.length)} cars` : 'No car yet')
-    : viewCars.length === 1 ? carName(viewCars[0]) : `${formatNumber(viewCars.length)} cars`;
+  const colorOf = carColors(viewCars);
+  const scopeName = fixedCar ? fixedCar.name : carsWords(view, fleet, formatNumber) || 'No car yet';
   const statsPath = fixedCar ? `cars/${enc(fixedCar.id)}/statistics` : 'statistics';
   const periodOf = (r) => ({ from: r.period_start_ms, to: r.period_end_ms });
   const linkFor = (page, r) => state.buildUrl(page, { car: r.car, period: periodOf(r) });
 
   const root = h('div', { class: 'stats-page', cover: ['shots.statistics', 'shots.mileage'] });
   replace(ctx.view, root);
-  if (!fixedCar && chosen !== 'all' && fleet.length && !viewCars.length) {
+  if (!fixedCar && fleet.length && !viewCars.length) {
     root.append(pageHead({ title: 'Statistics', sub: [period.label] }), panel({}, emptyState({ icon: 'stats', title: 'None of these cars is yours to see',
       text: 'The cars in this address are unknown or hidden from your account. Pick other cars.',
       action: h('a', { class: 'btn', href: state.buildUrl('statistics', { period: state.current().period, query: { group, cars: 'all' } }) }, 'Every car') })));
@@ -146,10 +151,12 @@ export async function mount(ctx) {
     const p0 = state.current().period;
     const all = !ids.length || (fleet.length > 1 && ids.length === fleet.length);
     ctx.navigate(ids.length === 1 ? state.buildUrl('statistics', { car: ids[0], period: p0, query: { group } })
-      : state.buildUrl('statistics', { period: p0, query: { group, cars: all ? 'all' : ids.join(',') } }));
+      : state.buildUrl('statistics', { period: p0, query: { group, cars: !ids.length ? 'current' : all ? 'all' : ids.join(',') } }));
   };
   function carPicker() {
-    const sel = new Set(chosen === 'all' ? [] : viewCars);
+    const sel = new Set(picked);
+    const anySold = fleet.some((c) => state.isSold(c));
+    const none = chosen === 'all' && anySold ? 'Every car, sold too' : 'Every car';
     let soldOpen = false;
     const text = h('span', { class: 'st-pick-text' });
     const btn = h('button', { class: 'btn st-pick-btn', type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', title: 'Which cars this page covers',
@@ -157,21 +164,22 @@ export async function mount(ctx) {
     const find = h('input', { class: 'input', type: 'search', placeholder: 'Find a car', 'aria-label': 'Find a car' });
     const list = h('div', { class: 'st-pick-list', role: 'group', 'aria-label': 'Cars' });
     const pop = h('div', { class: 'popover st-pick-pop', popover: 'auto', role: 'dialog', 'aria-label': 'Cars' },
-      h('p', { class: 'st-pick-hint' }, 'Tick one car, several, or none for every car. Every total, row, chart and milestone then covers the cars you picked, in one view, with a car column.'),
+      h('p', { class: 'st-pick-hint' }, 'Tick one car, several, or none for every car not sold. Every total, row, chart and milestone then covers the cars you picked, in one view, with a car column.'),
       fleet.length > 8 ? find : null, list,
       h('div', { class: 'st-pick-actions' },
         h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => { sel.clear(); paint(); } }, 'Every car'),
+        anySold ? h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => { pop.hidePopover(); goCars(fleet.map((c) => c.id)); } }, 'Sold ones too') : null,
         h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: () => { pop.hidePopover(); goCars([...sel]); } }, 'Show')));
     const paintText = () => {
       const names = fleet.filter((c) => sel.has(c.id)).map((c) => c.name);
-      text.textContent = names.length ? (names.length > 2 ? `${formatNumber(names.length)} cars` : names.join(', ')) : fleet.length === 1 ? fleet[0].name : 'Every car';
+      text.textContent = names.length ? (names.length > 2 ? `${formatNumber(names.length)} cars` : names.join(', ')) : fleet.length === 1 ? fleet[0].name : none;
       btn.classList.toggle('is-on', names.length > 0);
     };
     const paint = () => {
       const needle = find.value.trim().toLowerCase();
       const shown = fleet.filter((c) => !needle || c.name.toLowerCase().includes(needle));
       // sold cars wait behind "Sold cars (n)" unless picked or searched for
-      const { main, sold } = soldParts(shown, [...(chosen === 'all' ? [] : viewCars), ...sel], { search: !!needle });
+      const { main, sold } = soldParts(shown, [...picked, ...sel], { search: !!needle });
       const row = (c) => h('label', { class: 'check' },
         h('input', { type: 'checkbox', checked: sel.has(c.id), onchange: (e) => { if (e.target.checked) sel.add(c.id); else sel.delete(c.id); paintText(); } }),
         h('span', null, c.name), state.isSold(c) ? h('span', { class: 'tag tag--plain' }, 'Sold') : null, h('span', { class: 'faint st-pick-sub' }, [c.model, c.year].filter(Boolean).join(' · ')));
@@ -285,22 +293,26 @@ export async function mount(ctx) {
         : twoLine(format(r.distance_odometer_km, 'distance'), r.distance_logged_km != null ? `logged ${format(r.distance_logged_km, 'distance')}` : null)),
       csv: column('Distance by odometer', 'distance_odometer_km', 'distance') },
     { key: 'logged', label: 'Logged', csv: column('Distance logged', 'distance_logged_km', 'distance'), cls: 'st-hide', render: null },
+    { key: 'not_logged', label: 'Not logged', csv: column('Distance not logged', 'distance_not_logged_km', 'distance'), cls: 'st-hide', render: null },
     { key: 'temp', label: 'Outside', num: true, sort: true, value: (r) => r.outside_avg_c, cover: 'statistics.col.avg_temp', title: 'Average outside temperature while driving, weighted by driving time',
       render: (r) => twoLine(format(r.outside_avg_c, 'temperature'), r.outside_avg_c != null ? 'while driving' : 'no drive'), csv: column('Outside while driving', 'outside_avg_c', 'temperature') },
-    { key: 'eff', label: 'Efficiency', num: true, sort: true, value: (r) => r.driving_efficiency_pct, cover: 'statistics.col.driving_efficiency', title: 'The car’s rated consumption over the consumption measured while driving: above 100 % is better than rated',
+    { key: 'eff', label: 'Efficiency', num: true, sort: true, value: (r) => r.driving_efficiency_pct, cover: 'statistics.col.driving_efficiency', title: 'The car’s rated consumption over the consumption measured while driving: above 100% is better than rated',
       render: (r) => (r.driving_efficiency_pct != null
         ? h('span', { class: ['st-eff', r.driving_efficiency_pct >= 100 && 'is-good'], title: ratedText(r) }, pctText(r.driving_efficiency_pct, 0))
         : h('span', { class: 'faint', title: noEffWhy(r) }, '—')), csv: { label: 'Efficiency (%)', value: (r) => r.driving_efficiency_pct } },
-    { key: 'used', label: 'Energy used', num: true, sort: true, value: (r) => r.energy_used_kwh, cover: 'statistics.col.energy_used', title: 'Drawn from the pack while driving, then while parked (climate, Sentry, the car awake)',
-      render: (r) => twoLine(format(r.energy_used_kwh, 'energy'), r.energy_standing_kwh != null ? `parked ${format(r.energy_standing_kwh, 'energy')}` : null),
+    { key: 'used', label: 'Energy driving', num: true, sort: true, value: (r) => r.energy_used_kwh, cover: 'statistics.col.energy_used', title: 'Drawn from the pack while driving; the second line is what it gave while parked (climate, Sentry, the car awake)',
+      render: (r) => twoLine(format(r.energy_used_kwh, 'energy'), r.energy_standing_kwh != null ? `parked ${format(r.energy_standing_kwh, 'energy')}` : null,
+        r.drives && r.energy_used_kwh == null ? 'No drive of this period recorded its energy' : r.drives_with_energy < r.drives ? `Driving: the energy of ${formatNumber(r.drives_with_energy)} of ${formatNumber(r.drives)} drives; the others recorded none` : null),
       csv: column('Energy used driving', 'energy_used_kwh', 'energy') },
+    { key: 'n_energy', label: 'Drives with energy', cls: 'st-hide', render: null, csv: (r) => r.drives_with_energy },
     { key: 'standing', label: 'Energy parked', csv: column('Energy used parked', 'energy_standing_kwh', 'energy'), cls: 'st-hide', render: null },
     { key: 'added', label: 'Energy added', num: true, sort: true, value: (r) => r.energy_added_kwh, cover: 'statistics.link.charging_stats', title: 'Into the pack by charging, then the energy from the grid where it is known (measured on AC; billed, imported or estimated on fast charging); opens the charging habits of the period',
       render: (r) => h('span', { class: 'cell-text cell-num' },
         r.charges ? h('a', { class: 'main', href: `${linkFor('charges', r)}#habits`, cover: 'statistics.link.charging_stats', title: 'Charging habits and costs of this period' }, format(r.energy_added_kwh, 'energy')) : h('span', { class: 'main faint' }, format(r.energy_added_kwh, 'energy')),
-        r.energy_grid_kwh ? h('span', { class: 'sub' }, `grid ${format(r.energy_grid_kwh, 'energy')}`) : null),
+        r.energy_grid_kwh ? h('span', { class: 'sub', title: r.charges_with_grid < r.charges ? `From the grid over ${formatNumber(r.charges_with_grid)} of ${formatNumber(r.charges)} charges; not known for the others` : null }, `grid ${format(r.energy_grid_kwh, 'energy')}${r.charges_with_grid < r.charges ? ` (${formatNumber(r.charges_with_grid)} of ${formatNumber(r.charges)})` : ''}`) : null),
       csv: column('Energy added', 'energy_added_kwh', 'energy') },
     { key: 'grid', label: 'Energy from grid', csv: column('Energy from grid', 'energy_grid_kwh', 'energy'), cls: 'st-hide', render: null },
+    { key: 'n_grid', label: 'Charges with energy from grid', cls: 'st-hide', render: null, csv: (r) => r.charges_with_grid },
     { key: 'charges', label: 'Charges', num: true, sort: true, value: (r) => r.charges, cover: ['statistics.col.charges_count', 'statistics.link.charges'], title: 'Charges that started in the period; opens them on Charges',
       render: (r) => countLink(r.charges, 'charges', r, 'charges', 'statistics.link.charges'), csv: { label: 'Charges', value: (r) => r.charges } },
     { key: 'per_charge', label: 'Per charge', num: true, sort: true, value: (r) => r.energy_per_charge_kwh, cover: 'statistics.col.avg_energy_per_charge', title: 'Energy added per charge, on average',
@@ -368,11 +380,13 @@ export async function mount(ctx) {
     if (my !== gen || !ctx.alive()) return;
     const longest = await longestP;
     if (my !== gen || !ctx.alive()) return;
+    last = { rows, longest };
     paintMilestones(rows, mileage, longest);
     // ready once the odometer and the milestones are in too: nothing grows under the reader after that
     if (!shown) { shown = true; ctx.ready(); }
   }
   let shown = false;
+  let last = null;   // the rows and longest drives of the grouping shown, for the milestones after a second try
 
   // a few requests at a time
   async function eachCar(fn) {
@@ -404,12 +418,17 @@ export async function mount(ctx) {
     const distBy = !nLogged ? 'by odometer'
       : !odo.length ? 'logged distance: no odometer reading was usable'
         : `by odometer, logged where no odometer reading was usable (${formatNumber(nLogged)} ${nLogged === 1 ? 'row' : 'rows'})`;
-    const used = sum(rows.map((r) => r.energy_used_kwh));
-    const standing = sum(rows.map((r) => r.energy_standing_kwh));
+    // what the odometer moved between drives with no log of it, as Mileage and the logbook count it
+    const notLogged = sumKnown(rows.map((r) => r.distance_not_logged_km));
+    const standing = sumKnown(rows.map((r) => r.energy_standing_kwh));
     const added = sum(rows.map((r) => r.energy_added_kwh));
     const grid = sum(rows.map((r) => r.energy_grid_kwh));
+    const withGrid = sum(rows.map((r) => r.charges_with_grid ?? r.charges));
     const ms = sum(rows.map((r) => r.time_driven_ms));
     const drives = sum(rows.map((r) => r.drives));
+    // over the drives that know their energy: unknown when there are drives and none does
+    const withEnergy = sum(rows.map((r) => r.drives_with_energy ?? (r.energy_used_kwh != null ? r.drives : 0)));
+    const used = drives && !withEnergy ? null : sum(rows.map((r) => r.energy_used_kwh));
     const charges = sum(rows.map((r) => r.charges));
     const tW = sum(rows.map((r) => (r.outside_avg_c != null ? r.outside_avg_c * (r.time_driven_ms || 0) : 0)));
     const tMs = sum(rows.map((r) => (r.outside_avg_c != null ? r.time_driven_ms || 0 : 0)));
@@ -436,29 +455,37 @@ export async function mount(ctx) {
     const odoDropped = sum(rows.map((r) => r.completeness?.odometer_dropped));
     // over the drives with energy alone, as each row's own figures: a drive without any would make them too low
     const kmE = sum(rows.map(kmWithEnergy));
-    const net = kmE > 0.1 ? (used / kmE) * 1000 : null;
-    const gross = kmE > 0.1 && rows.some((r) => r.energy_standing_kwh != null) ? ((used + standing) / kmE) * 1000 : null;
+    const net = used != null && kmE > 0.1 ? (used / kmE) * 1000 : null;
+    const gross = net != null && standing != null ? ((used + standing) / kmE) * 1000 : null;
+    const usedText = [used == null ? null : `${format(used, 'energy')} driving${withEnergy < drives ? ` (energy of ${formatNumber(withEnergy)} of ${formatNumber(drives)} drives)` : ''}`,
+      standing == null ? 'parked use not known' : `${format(standing, 'energy')} parked`].filter(Boolean).join(', ');
+    const noNet = used == null ? 'No drive recorded its energy' : 'Not enough distance';
     let span = 0, rec = 0, unknown = 0, dropped = 0, imported = 0, open = 0;
     for (const r of rows) {
       const s = r.period_end_ms - r.period_start_ms, c = r.completeness || {};
       span += s; rec += s * (c.recorded_pct ?? 0) / 100; unknown += c.unknown_ms || 0; dropped += c.dropped_stretches || 0;
       imported += c.teslamate_rows || 0; open += (c.open_drive ? 1 : 0) + (c.open_charge ? 1 : 0);
     }
+    // (100 % only with no unknown time: a minute of a year never rounds up to it)
+    const recorded = !span ? null : unknown ? Math.min((rec / span) * 100, 99.9) : (rec / span) * 100;
     const none = !rows.length;
+    // (the rows begin with the car's first data, which can be well into the period: the share is of the time from there)
+    const firstMs = none ? null : Math.min(...rows.map((r) => r.period_start_ms));
+    const since = firstMs != null && period.from_ms && firstMs - period.from_ms > DAY ? `since ${formatDate(firstMs, tz, { weekday: false })}` : null;
     const nCars = new Set(rows.map((r) => r.car)).size;
     const across = multi && nCars ? ` across ${formatNumber(nCars)} ${nCars === 1 ? 'car' : 'cars'}` : ''; // (no rows: no car to count)
     replace(totalsSlot, panel({ title: 'Totals for the period', icon: 'stats', side: h('span', { class: 'faint st-side' }, `${period.label}${across}`) },
       h('div', { class: 'st-totals' },
         metric('Distance', dist, 'distance', { size: 'lg', why: none ? 'No data in this period' : 'No odometer reading',
-          explain: `${distBy}; ${format(logged, 'distance')} in logged drives${dist != null && dist - logged > 1 ? `, ${format(dist - logged, 'distance')} not logged` : ''}${odoDropped > 0 ? `; ${formatNumber(odoDropped)} odometer ${odoDropped === 1 ? 'reading' : 'readings'} left out` : ''}` }),
+          explain: `${distBy}; ${format(logged, 'distance')} in logged drives${notLogged > GAP_KM ? `, ${format(notLogged, 'distance')} not logged` : ''}${odoDropped > 0 ? `; ${formatNumber(odoDropped)} odometer ${odoDropped === 1 ? 'reading' : 'readings'} left out` : ''}` }),
         metric('Time driving', none ? null : ms, 'duration', { why: 'No data in this period', explain: `over ${formatNumber(drives)} ${drives === 1 ? 'drive' : 'drives'}` }),
-        metric('Energy used', none ? null : used + standing, 'energy', { why: 'No data in this period', explain: `${format(used, 'energy')} driving, ${format(standing, 'energy')} parked` }),
-        metric('Energy added', none ? null : added, 'energy', { why: 'No data in this period', explain: `into the pack over ${formatNumber(charges)} ${charges === 1 ? 'charge' : 'charges'}${grid ? `; ${format(grid, 'energy')} from the grid (measured on AC; billed, imported or estimated on fast charging)` : ''}` }),
-        metric('Net consumption', net, 'efficiency', { why: 'Not enough distance', explain: 'driving energy over the distance of drives with energy' }),
-        metric('Gross consumption', gross, 'efficiency', { why: net != null ? 'Parked use is not known' : 'Not enough distance', explain: net && gross ? `with parked use: ${pctText(((gross - net) / net) * 100, 0)} on top of driving` : 'driving and parked energy over the distance of drives with energy' }),
+        metric('Energy used', none || used == null ? null : used + (standing ?? 0), 'energy', { why: none ? 'No data in this period' : 'No drive recorded its energy', explain: usedText }),
+        metric('Energy added', none ? null : added, 'energy', { why: 'No data in this period', explain: `into the pack over ${formatNumber(charges)} ${charges === 1 ? 'charge' : 'charges'}${grid ? `; ${format(grid, 'energy')} from the grid${withGrid < charges ? ` over ${formatNumber(withGrid)} of ${formatNumber(charges)} charges` : ''} (measured on AC; billed, imported or estimated on fast charging)` : ''}` }),
+        metric('Net consumption', net, 'efficiency', { why: noNet, explain: 'driving energy over the distance of drives with energy' }),
+        metric('Gross consumption', gross, 'efficiency', { why: net != null ? 'Parked use is not known' : noNet, explain: net && gross ? `with parked use: ${pctText(((gross - net) / net) * 100, 0)} on top of driving` : 'driving and parked energy over the distance of drives with energy' }),
         metric('Outside while driving', tMs ? tW / tMs : null, 'temperature', { why: 'No drive', explain: 'average, weighted by driving time' }),
-        metric('Total cost', costList.length ? moneyStack(costList) : null, null, { why: charges ? 'No charge has a price' : 'No charge', explain: costList.length ? costExplain : 'per currency' }),
-        metric('Data recorded', span ? (rec / span) * 100 : null, 'percent', { digits: 1, why: 'No data in this period', explain: [unknown ? `${formatDuration(unknown)} unknown` : 'no unknown time', dropped ? `${formatNumber(dropped)} dropped ${dropped === 1 ? 'stretch' : 'stretches'}` : null, open ? `${formatNumber(open)} still open` : null, imported ? `${formatNumber(imported)} imported rows (estimated energy)` : null].filter(Boolean).join(' · ') }))));
+        metric('Total cost', costList.length ? moneyStack(costList) : null, null, { why: charges ? 'No charge has a price' : 'No charge', explain: costList.length ? costExplain : null }),
+        metric('Data recorded', recorded, 'percent', { digits: 1, why: 'No data in this period', explain: [since, unknown ? `${formatDuration(unknown)} unknown` : 'no unknown time', dropped ? `${formatNumber(dropped)} dropped ${dropped === 1 ? 'stretch' : 'stretches'}` : null, open ? `${formatNumber(open)} still open` : null, imported ? `${formatNumber(imported)} imported rows (estimated energy)` : null].filter(Boolean).join(' · ') }))));
   }
 
   /* ---------- table */
@@ -468,7 +495,7 @@ export async function mount(ctx) {
     table = dataTable(ctx, {
       title: `Per ${GROUP_NAME[group]}`, icon: 'calendar', side: h('span', { class: 'st-filter' }, h('span', { class: 'faint' }, 'One row per'), groupSeg), rows: sorted, columns: shownColumns, sort: { key: 'period', dir: 'desc' }, cls: 'st-table', cover: 'statistics.table',
       csv: { filename: csvFilename(scopeName, 'statistics', group), columns: csvColumns },
-      note: `One row per ${GROUP_NAME[group]}${multi ? ' and car' : ''}, newest first; drives and charges count by their start, so a ${GROUP_NAME[group]} adds up to Drives and Charges for the same dates. Open a period as a trip, or its drives, charges and charging habits. Efficiency is the rated consumption over the measured one (above 100 % beats the rating). The CSV adds the parts this table folds into second lines. There is no precision switch: net and gross consumption come from the pack’s own energy counters, so they are exact for a day as much as for a year. Rows at the edges of the period can be part periods; they say so.`,
+      note: `One row per ${GROUP_NAME[group]}${multi ? ' and car' : ''}, newest first; drives and charges count by their start, so a ${GROUP_NAME[group]} adds up to Drives and Charges for the same dates. Open a period as a trip, or its drives, charges and charging habits. Efficiency is the rated consumption over the measured one (above 100% beats the rating). The CSV adds the parts this table folds into second lines. There is no precision switch: net and gross consumption come from the pack’s own energy counters, so they are exact for a day as much as for a year. Rows at the edges of the period can be part periods; they say so.`,
       noteCover: 'statistics.filter.high_precision',
       empty: () => emptyState({ icon: 'stats', title: 'Nothing in this period', text: !viewCars.length ? 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.' : `${scopeName} has no recorded data in ${periodInWords(period)}. Pick a longer period, or another car.` }),
     });
@@ -487,7 +514,7 @@ export async function mount(ctx) {
     const g = mileGroup();
     if (g === 'day') return formatDate(ms, t, { weekday: false, year: false });
     if (g === 'week') { const m = /^(\d{4})-W(\d{2})$/.exec(lab); return m ? `W${Number(m[2])} ${m[1].slice(2)}` : lab; }
-    if (g === 'month') return dateFormat(t, { month: 'short', year: '2-digit' }).format(ms);
+    if (g === 'month') return dateFormat(t, { month: 'short', year: 'numeric' }).format(ms);
     return lab;
   };
 
@@ -501,6 +528,8 @@ export async function mount(ctx) {
       const m = await loadMileage();
       if (my !== gen || !ctx.alive()) return;
       await paintMileage(m);
+      // the odometer marks come from the same answers
+      if (my === gen && ctx.alive() && last) paintMilestones(last.rows, m, last.longest);
     };
     const failNote = failedCars.length && axis.length
       ? h('div', { class: 'note warn st-mile-fail', role: 'alert' }, icon('warn', 'ico--sm'),
@@ -515,7 +544,7 @@ export async function mount(ctx) {
       return {
         car: cid, start: first?.odometer_start_km ?? null, end: last?.odometer_end_km ?? null,
         distance: known(items.map((x) => x.distance_km)).length ? sum(items.map((x) => x.distance_km)) : null,
-        logged: sum(items.map((x) => x.logged_km)), not_logged: sum(items.map((x) => x.not_logged_km)),
+        logged: m == null ? null : sum(items.map((x) => x.logged_km)), not_logged: sumKnown(items.map((x) => x.not_logged_km)),
         per_year: m?.projection?.km_per_year ?? null, basis_days: m?.projection?.basis_days ?? null, failed: m == null,
       };
     });
@@ -536,6 +565,7 @@ export async function mount(ctx) {
     // summed over the cars for the distance chart
     const distTotal = axis.map(({ label }) => { const v = cars.map((cid) => mileage.get(cid).items.find((x) => x.label === label)?.distance_km).filter((v) => v != null); return v.length ? sum(v) : null; });
     const distLogged = axis.map(({ label }) => { const v = cars.map((cid) => mileage.get(cid).items.find((x) => x.label === label)?.logged_km).filter((v) => v != null); return v.length ? sum(v) : null; });
+    const distGap = axis.map(({ label }) => sumKnown(cars.map((cid) => mileage.get(cid).items.find((x) => x.label === label)?.not_logged_km)));
 
     const perCarTable = dataTable(ctx, {
       title: multi ? 'Each car' : 'This car', icon: 'car', rows: perCar, cls: 'st-percar', cover: 'mi.section.per_car',
@@ -545,13 +575,13 @@ export async function mount(ctx) {
         { key: 'car', label: 'Car', sort: true, value: (r) => carName(r.car), render: (r) => h('a', { class: 'st-car nowrap', href: state.buildUrl('car', { car: r.car }) }, h('i', { class: 'st-swatch', vars: { '--c': `var(${colorOf.get(r.car)})` } }), carName(r.car)) },
         { key: 'odo', label: 'Odometer', num: true, sort: true, value: (r) => r.end, render: (r) => twoLine(format(r.end, 'odometer'), r.start != null ? `from ${format(r.start, 'odometer')}` : r.failed ? 'could not be loaded' : 'no reading') },
         { key: 'distance', label: 'Distance', num: true, sort: true, value: (r) => r.distance, render: (r) => format(r.distance, 'distance') },
-        { key: 'logged', label: 'Logged', num: true, sort: true, value: (r) => r.logged, render: (r) => twoLine(format(r.logged, 'distance'), r.distance ? `${pctText(Math.min(100, (r.logged / r.distance) * 100), 0)} of it` : null) },
-        { key: 'not_logged', label: 'Not logged', num: true, sort: true, value: (r) => r.not_logged, render: (r) => twoLine(format(r.not_logged, 'distance'), r.not_logged > 0.5 ? 'driven in gaps' : 'none') },
+        { key: 'logged', label: 'Logged', num: true, sort: true, value: (r) => r.logged, render: (r) => twoLine(format(r.logged, 'distance'), r.distance && r.logged != null ? `${pctText(Math.min(100, (r.logged / r.distance) * 100), 0)} of it` : null) },
+        { key: 'not_logged', label: 'Not logged', num: true, sort: true, value: (r) => r.not_logged, render: (r) => twoLine(format(r.not_logged, 'distance'), r.not_logged == null ? null : r.not_logged > GAP_KM ? 'driven in gaps' : 'none') },
         { key: 'per_year', label: 'Per year', num: true, sort: true, value: (r) => r.per_year, title: 'At the pace of this period',
           render: (r) => twoLine(format(r.per_year, 'distance', { digits: 0 }), r.per_year != null ? `pace of ${formatNumber(Math.round(r.basis_days))} days` : 'needs a week of data') },
       ],
       sort: { key: 'car', dir: 'asc' },
-      note: 'Distance is by odometer. Logged is what recorded drives cover; not logged is what the car drove while nothing was recorded. The yearly figure projects this period’s pace over 365 days.',
+      note: 'Distance is by odometer. Logged is what recorded drives cover; not logged is what the odometer moved between them, as the logbook lists it. The two can add up to a little more or less than the odometer. The yearly figure projects this period’s pace over 365 days.',
     });
 
     const body = axis.length ? [
@@ -575,7 +605,14 @@ export async function mount(ctx) {
       failNote, body), perCarTable.el);
     if (!axis.length) return;
 
-    await loadUPlot();
+    try { await loadUPlot(); } catch {
+      // the figures stand without the drawing: said where it would be, and the milestones below are still made
+      if (!ctx.alive()) return;
+      for (const box of [odoBox, distBox]) {
+        replace(box, h('p', { class: 'note warn', role: 'alert' }, 'The chart could not be drawn: its library did not load. ', h('button', { class: 'btn btn--sm', type: 'button', onclick: retryMileage }, icon('reset', 'ico--sm'), 'Try again')));
+      }
+      return;
+    }
     if (!ctx.alive()) return;
     const xs = axis.map((_, i) => i);
     const labels = axis.map((a) => axisText(a.label, a.ms, a.tz));
@@ -606,11 +643,11 @@ export async function mount(ctx) {
     mountPlot(odoBox, (width, height) => {
       const c = colors();
       return {
-        width, height, padding: [rpx(10), rpx(14), 0, 0], legend: { show: false },
+        width, height, padding: [rpx(10), rpx(26), 0, 0], legend: { show: false },
         cursor: { y: false, points: { size: rpx(8), width: rpx(2), stroke: c.cursor }, drag: { x: false, y: false } },
         scales: { x: xScale, y: { auto: true } },
         axes: [catAxis(), valueAxis({ digits: 0, size: 64 })],
-        series: [{}, ...cars.map((cid) => { const col = cssVar(colorOf.get(cid)); return { label: carName(cid), stroke: col, width: rpx(2), spanGaps: false, points: { show: few, size: rpx(5), fill: col, stroke: col } }; })],
+        series: [{}, ...cars.map((cid) => { const col = cssVar(colorOf.get(cid)); return { label: carName(cid), show: !legend || !carsOff.has(cid), stroke: col, width: rpx(2), spanGaps: false, points: { show: few, size: rpx(5), fill: col, stroke: col } }; })],
         hooks: { setCursor: [(u) => {
           const i = u.cursor.idx;
           if (i == null || u.cursor.left < 0) { readOdo.textContent = 'Point at the chart for the odometer of a period.'; return; }
@@ -623,7 +660,11 @@ export async function mount(ctx) {
       replace(legend, cars.map((cid, k) => {
         const b = h('button', { class: 'legend-chip', type: 'button', 'aria-pressed': String(u.series[k + 1].show !== false), title: 'Show or hide this car' },
           h('i', { class: 'legend-swatch', vars: { '--c': `var(${colorOf.get(cid)})` } }), h('span', { class: 'name-cut' }, carName(cid)));
-        b.addEventListener('click', () => { const on = b.getAttribute('aria-pressed') !== 'true'; b.setAttribute('aria-pressed', String(on)); u.setSeries(k + 1, { show: on }); });
+        b.addEventListener('click', () => {
+          const on = b.getAttribute('aria-pressed') !== 'true';
+          if (on) carsOff.delete(cid); else carsOff.add(cid);
+          b.setAttribute('aria-pressed', String(on)); u.setSeries(k + 1, { show: on });
+        });
         return b;
       }));
     });
@@ -637,7 +678,7 @@ export async function mount(ctx) {
       const live = cssVar('--live'), gap = cssVar('--warm');
       const bars = uPlot.paths.bars({ size: [0.68, rpx(36), rpx(2)], radius: [0.2, 0], gap: 0 });
       return {
-        width, height, padding: [rpx(10), rpx(14), 0, 0], legend: { show: false },
+        width, height, padding: [rpx(10), rpx(26), 0, 0], legend: { show: false },
         cursor: { y: false, points: { show: false }, drag: { x: false, y: false } },
         scales: { x: xScale, y: { range: (_, a, b) => [0, Math.max(1, (b || 0) * 1.12)] } },
         axes: [catAxis(), valueAxis({ digits: 0, size: 52 })],
@@ -647,10 +688,10 @@ export async function mount(ctx) {
         hooks: { setCursor: [(u) => {
           const i = u.cursor.idx;
           if (i == null || u.cursor.left < 0) { readDist.textContent = 'Point at a bar for its distance.'; return; }
-          const tot = distTotal[i], lg = distLogged[i];
+          const tot = distTotal[i], lg = distLogged[i], gap = distGap[i];
           replace(readDist, h('b', null, fullLabel(i)), h('span', { class: 'st-read-item' }, `${format(tot, 'distance')} by odometer`),
             h('span', { class: 'st-read-item' }, `${format(lg, 'distance')} logged`),
-            tot != null && lg != null ? h('span', { class: 'st-read-item' }, `${format(Math.max(0, tot - lg), 'distance')} not logged`) : null);
+            gap != null ? h('span', { class: 'st-read-item' }, `${format(gap, 'distance')} not logged`) : null);
         }] },
       };
     }, [xs, dTot, dLog], ctx);
@@ -696,7 +737,9 @@ export async function mount(ctx) {
       const far = pick(rows, (r) => r.distance_odometer_km ?? r.distance_logged_km, -1);
       if (far) items.push(stone('odo', `Furthest ${what}`, `${format(far.distance_odometer_km ?? far.distance_logged_km, 'distance')} in ${rowName(far)}${who(far)}`, rowLink(far), 'record'));
     }
-    const eff = pick(rows.filter((r) => (r.distance_logged_km ?? 0) >= minKm), (r) => r.net_wh_per_km, 1);
+    // (one row alone is no record: there is nothing it was better than)
+    const enough = rows.filter((r) => r.net_wh_per_km != null && kmWithEnergy(r) >= minKm);
+    const eff = enough.length > 1 ? pick(enough, (r) => r.net_wh_per_km, 1) : null;
     if (eff) items.push(stone('leaf', group === 'all' ? 'Most efficient car' : `Most efficient ${what}`, `${format(eff.net_wh_per_km, 'efficiency')} net in ${rowName(eff)}${who(eff)}`, rowLink(eff), 'record',
       `among ${what === 'period' ? 'cars' : `${what}s`} with at least ${format(minKm, 'distance', { digits: 0 })} driven`));
     const chg = pick(rows, (r) => (r.energy_added_kwh ? r.energy_added_kwh : null), -1);
@@ -710,7 +753,7 @@ export async function mount(ctx) {
 
     replace(milestonesSlot, panel({ title: 'Milestones', icon: 'flag', cover: 'projects.achievements', side: h('span', { class: 'faint st-side' }, 'firsts and records in this period') },
       items.length ? h('ul', { class: 'st-stones' }, items) : emptyState({ icon: 'flag', title: 'No milestones yet', text: `Nothing in ${periodInWords(period)} stands out yet: milestones need drives and charges. Pick a longer period.` }),
-      h('p', { class: 'note' }, `Worked out from the rows above and each car’s longest drive. Odometer marks are in ${u}, the unit you picked; a mark shows the ${GROUP_NAME[mileGroup()]} the car passed it in.`)));
+      h('p', { class: 'note' }, `Worked out from the rows above and each car’s longest drive.${marks.length ? ` Odometer marks are in ${u}, the unit you picked; a mark shows the ${GROUP_NAME[mileGroup()]} the car passed it in.` : ''}`)));
   }
   function stone(ic, title, text, link, kind, hint = null) {
     return h('li', { class: ['st-stone', `st-stone--${kind}`] },

@@ -45,7 +45,7 @@ export function wallChargePanel(w, c = {}) {
   return panel({ title: 'From the wall', icon: 'plug', cls: 'wc-charge', side: h('span', { class: 'faint' }, w.source || WC_SOURCE) },
     h('div', { class: 'wc-charge-grid' },
       metric('Energy from the wall', w.energy_kwh, 'energy', { why: 'Not known', explain: `${w.name || 'The Wall Connector'}${w.in_progress ? ', so far' : ''}${w.energy_source === 'summed' ? ', summed from its readings' : ''}` }),
-      metric('Charging efficiency', pct, 'percent', { digits: 1, why: 'Needs the energy added to the pack', explain: pct == null ? null : `pack energy in ÷ wall energy${bad ? '; above 100 % means a bad reading' : ''}` }),
+      metric('Charging efficiency', pct, 'percent', { digits: 1, why: 'Needs the energy added to the pack', explain: pct == null ? null : `pack energy in ÷ wall energy${bad ? '; above 100% means a bad reading' : ''}` }),
       metric('Lost on the way', w.losses_kwh, 'energy', { why: 'Needs the energy added to the pack', explain: 'heat in the car\'s charger and the wiring' }),
       metric('Cost of the wall energy', w.cost == null ? null : formatMoney(w.cost, w.currency), null, { why: 'The place has no price', explain: per != null ? `${formatMoney(per, w.currency, { digits: 3 })} per kWh drawn` : null })),
     kv([

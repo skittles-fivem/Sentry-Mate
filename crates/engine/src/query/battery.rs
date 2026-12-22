@@ -21,8 +21,7 @@ use crate::Engine;
 use crate::records::{self, Outcome};
 use chrono::{Datelike, NaiveDate};
 use chrono_tz::Tz;
-use db::StateRow;
-use model::{Car, CarId, Charge, ChargeKind, Drive, Sample, Source, State};
+use model::{Car, CarId, Charge, ChargeKind, Drive, Sample, State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -43,6 +42,8 @@ const RECENT_DAYS: usize = 30;
 /// Days decoded for a trend, a step line or a month at most (thinned evenly beyond).
 const MAX_SPREAD_DAYS: usize = 120;
 const MONTH_DAYS: usize = 8;
+/// Days whose kept reading tells a software version's full pack, at most ([`kept_full_pack`]).
+const VERSION_DAYS: usize = 15;
 /// Buckets an answer may hold at most.
 const MAX_BUCKETS: u64 = 20_000;
 /// Local days a `/temperatures` answer may hold at most.
@@ -153,12 +154,17 @@ fn profile_of(c: &Car) -> dbc::Profile {
 
 /// The pack reading of one UTC record day (days since 1970), for an answer: [`work_out_day`]'s, a day one of whose
 /// logs did not read having none in this answer alone (nothing is kept for it: it is worked out again later), so a
-/// log that stays unreadable leaves a gap rather than fail every answer of the car.
+/// log that stays unreadable leaves a gap rather than fail every answer of the car. A day whose record is damaged has
+/// none either.
 pub(crate) fn day_pack(e: &Engine, c: &Car, d: u32) -> QResult<Option<PackReading>> {
-    Ok(work_out_day(e, c, d)?.unwrap_or_else(|why| {
-        tracing::debug!("car {}: the pack's reading of record day {d} is left out: {why}", c.id);
-        None
-    }))
+    let why = match work_out_day(e, c, d) {
+        Ok(Ok(reading)) => return Ok(reading),
+        Ok(Err(why)) => why,
+        Err(err) if err.is_damage() => err.to_string(),
+        Err(err) => return Err(err),
+    };
+    tracing::debug!("car {}: the pack's reading of record day {d} is left out: {why}", c.id);
+    Ok(None)
 }
 
 /// [`work_out_day`]'s reading of the day, a log of it that did not read failing it (the background's working out:
@@ -258,6 +264,19 @@ fn work_out_day(e: &Engine, c: &Car, d: u32) -> QResult<Worked> {
     // (only here when every log looked at was read, or is gone or damaged: a read that failed returned above)
     records::put(e.db(), PACK_NS, &key, &PackDay { stamp, reading: reading.clone() })?;
     Ok(Ok(reading))
+}
+
+/// The full pack over `[a, b)`: the middle of the pack's readings kept of `days` (the car's record days) in it, at most
+/// [`VERSION_DAYS`] spread evenly. A day not worked out yet, or one that does not read, has none: nothing is decoded
+/// for it here (the Software page asks this of every version a car had).
+pub(crate) fn kept_full_pack(e: &Engine, car: CarId, days: &BTreeSet<u32>, a: u64, b: u64) -> Option<f64> {
+    if a >= b {
+        return None;
+    }
+    let days: Vec<u32> = days.range(records::day_of(a)..=records::day_of(b - 1)).copied().collect();
+    let read = |d: u32| records::kept::<PackDay>(e.db(), PACK_NS, &day_key(car, d)).ok().flatten()?.reading;
+    let seen = thin(&days, VERSION_DAYS).into_iter().filter_map(read);
+    median(seen.filter(|p| (a..b).contains(&p.t_ms)).filter_map(|p| p.full_pack_kwh).collect())
 }
 
 /// At most `n` of `days`, evenly spread (the first and the last kept).
@@ -508,7 +527,7 @@ fn each_sample(
     for s in model::Stream::ALL {
         days.extend(
             e.db()
-                .days::<Sample>(car, s)?
+                .days_past_damage::<Sample>(car, s)?
                 .into_iter()
                 .map(|d| d.start_ms)
                 .filter(|&d| d.saturating_add(DAY) > a && d < b),
@@ -521,7 +540,7 @@ fn each_sample(
     Ok(())
 }
 
-/// [`each_sample`] of `[x, y)`, within one UTC day.
+/// [`each_sample`] of `[x, y)`, within one UTC day. A stream's day that is damaged costs its own readings alone.
 fn each_sample_of_day(
     e: &Engine,
     car: CarId,
@@ -541,7 +560,7 @@ fn each_sample_of_day(
         read.push("soc_basis");
     }
     for s in model::Stream::ALL {
-        let cols = e.db().read_fields::<Sample>(car, s, x, y, &read)?;
+        let cols = e.fields_read_past_damage(car, s, x, y, &read)?;
         let out = e.stream_out(car, s)?;
         for (i, &t) in cols.t_ms.iter().enumerate().filter(|(_, t)| !out.has(**t)) {
             for (k, (_, col)) in cols.values.iter().enumerate().take(names.len()) {
@@ -700,8 +719,23 @@ fn raw_slots_of(e: &Engine, car: CarId, day: u64, x: u64, y: u64) -> QResult<Vec
     Ok(out)
 }
 
+/// A whole UTC day's slots, as kept.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct RawDay {
+    slots: Vec<RawSlot>,
+    /// The day after was looked at to judge the day's last readings ([`crate::guarding::looked_after`]).
+    by_next: bool,
+}
+
+fn raw_day(e: &Engine, car: CarId, day: u64) -> QResult<RawDay> {
+    let looked = crate::guarding::looked_after();
+    let slots = raw_slots_of(e, car, day, day, day.saturating_add(DAY))?;
+    Ok(RawDay { slots, by_next: crate::guarding::looked_after() != looked })
+}
+
 /// The car's samples of `[a, b)` summed per [`RAW_SLOT`] (each slot also cut at `cut`, so no slot holds samples on
-/// both sides of it), in time order. A UTC day the period holds whole is kept, with a stamp of that day's files.
+/// both sides of it), in time order. A UTC day the period holds whole is kept, with a stamp of the files of that day,
+/// the one before it and, where its last readings rest on it, the one after it.
 fn raw_slots(e: &Engine, car: CarId, a: u64, b: u64, cut: Option<u64>) -> QResult<Vec<RawSlot>> {
     if a >= b {
         return Ok(Vec::new());
@@ -710,27 +744,33 @@ fn raw_slots(e: &Engine, car: CarId, a: u64, b: u64, cut: Option<u64>) -> QResul
     let days = stamps.days(&model::Stream::ALL, a, b);
     // (a new number when what a slot holds or how it is read changes: kept days are made again)
     let key =
-        super::dayparts::key_of(&[&"raw-slots 4", &RAW_NAMES, &RAW_SLOT, &crate::pipeline::SOC_FALLBACK_AFTER_MS]);
-    // (a day's battery % rests on the screen's figure of the day before's last minutes too)
+        super::dayparts::key_of(&[&"raw-slots 6", &RAW_NAMES, &RAW_SLOT, &crate::pipeline::SOC_FALLBACK_AFTER_MS]);
+    // (a day's battery % rests on the screen's figure of the day before's last minutes too, and its first readings are
+    // judged by those)
     let whole: Vec<(u64, u64)> = days
         .iter()
         .filter(|&&d| d >= a && d.saturating_add(DAY) <= b && cut.is_none_or(|c| c <= d || c >= d + DAY))
         .map(|&d| (d, stamps.of_days(d.saturating_sub(DAY), d, key)))
         .collect();
-    let kept = super::dayparts::parts(
-        e,
-        car,
-        "raw-slots",
-        super::dayparts::Keep::Stored,
-        &whole,
-        || Ok(()),
-        |_, d| raw_slots_of(e, car, d, d, d + DAY),
-    )?;
+    let keep = |name: &'static str, want: &[(u64, u64)]| {
+        let stored = super::dayparts::Keep::Stored;
+        super::dayparts::parts(e, car, name, stored, want, || Ok(()), |_, d| raw_day(e, car, d))
+    };
+    let mut kept = keep("raw-slots", &whole)?;
+    // (the few whose last readings the day after says are wrong or right: by its files too)
+    let by_next: Vec<usize> = (0..kept.len()).filter(|&i| kept[i].by_next).collect();
+    if !by_next.is_empty() {
+        let stamp = |d: u64| stamps.of_days(d.saturating_sub(DAY), d.saturating_add(DAY), key);
+        let want: Vec<(u64, u64)> = by_next.iter().map(|&i| (whole[i].0, stamp(whole[i].0))).collect();
+        for (i, p) in by_next.into_iter().zip(keep("raw-slots-next", &want)?) {
+            kept[i] = p;
+        }
+    }
     let mut kept = kept.into_iter().zip(whole.iter().map(|x| x.0)).peekable();
     let mut out = Vec::new();
     for day in days {
         if let Some((p, _)) = kept.next_if(|(_, d)| *d == day) {
-            out.extend(p.iter().cloned());
+            out.extend(p.slots.iter().cloned());
             continue;
         }
         let (x, y) = (day.max(a), day.saturating_add(DAY).min(b));
@@ -750,34 +790,32 @@ fn on_slots(edges: &[u64]) -> bool {
     edges.iter().all(|t| t.is_multiple_of(RAW_SLOT))
 }
 
-/// The first day with samples (either source), as the start of a period without `from_ms`.
+/// The first day with samples (either source), as the start of a period without `from_ms`. The days of a damaged
+/// month's pack are none to start from.
 fn first_sample_ms(e: &Engine, car: CarId) -> QResult<Option<u64>> {
     let mut first: Option<u64> = None;
     for s in model::Stream::ALL {
-        if let Some(d) = e.db().days::<Sample>(car, s)?.first() {
+        if let Some(d) = e.db().days_past_damage::<Sample>(car, s)?.first() {
             first = Some(first.map_or(d.start_ms, |f| f.min(d.start_ms)));
         }
     }
     Ok(first)
 }
 
-/// The car's CAN state spans meeting `[a, b)`, oldest first, a page at a time.
+/// The car's state spans meeting `[a, b)`, oldest first, each moment once whatever source knows it
+/// ([`super::timeline::each_state_once`]): what an import knows is known where the car's own log has nothing.
 fn each_state(e: &Engine, car: CarId, a: u64, b: u64, mut f: impl FnMut(&model::StateSpan)) -> QResult<()> {
     if a >= b {
         return Ok(());
     }
-    let mut q = db::Query::between(a, b).oldest_first().limit(500);
-    q.source = Some(Source::Live);
-    loop {
-        let page = e.db().list::<StateRow>(car, &q)?;
-        for s in &page.items {
-            f(&s.span);
+    let shown = super::system::Shown::new(e, car, None)?;
+    super::timeline::each_state_once(e, car, a, &shown, |s| {
+        let inside = s.start_ms < b;
+        if inside {
+            f(&s);
         }
-        match page.next {
-            Some(c) => q.after = Some(c),
-            None => return Ok(()),
-        }
-    }
+        Ok(inside)
+    })
 }
 
 /// Local midnights from the one that starts the day of `a` to the first at or after `b`, each `step` days apart
@@ -801,11 +839,16 @@ fn local_edges(a: u64, b: u64, tz: Tz, step: u64) -> QResult<Vec<u64>> {
 /// Sample days the car's own rated consumption is taken over (newest first).
 const FACTOR_DAYS: usize = 14;
 
-/// One UTC day's sums of the car's energy over its range (kept per day in [`PACK_NS`], read again only when the day's
-/// samples change): `Σ energy/range` and `Σ 1/range` (so a buffer can be taken off afterwards), `Σ range/ideal`.
+/// One UTC day's sums of the car's energy over its range (kept per day in [`PACK_NS`], read again only when the files
+/// they rest on change): `Σ energy/range` and `Σ 1/range` (so a buffer can be taken off afterwards), `Σ range/ideal`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct FactorDay {
+    /// Of the files of the day and the one before it.
     stamp: String,
+    /// Of the files of the day after, where the day's last readings were judged by it
+    /// ([`crate::guarding::looked_after`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
     n: u64,
     s_en: f64,
     s_inv: f64,
@@ -814,22 +857,38 @@ struct FactorDay {
     last_ms: u64,
 }
 
-fn factor_day(e: &Engine, car: CarId, start_ms: u64, stamp: String) -> QResult<FactorDay> {
+/// The day's part of [`own_factor`]. A stream's day that is damaged costs its own readings alone: every list of drives
+/// rests on this, whatever days it shows.
+fn factor_day(e: &Engine, car: CarId, start_ms: u64, stamps: &super::dayparts::Stamps) -> QResult<FactorDay> {
+    // (the number: a new one when how a day is read changes; 3: stamped by its files, those beside it too)
+    let of = |from: u64, to: u64| format!("3:{:x}", stamps.of_days(from, to, 3));
+    let stamp = of(start_ms.saturating_sub(DAY), start_ms);
+    let after = start_ms.saturating_add(DAY);
+    let next = of(after, after);
     let key = format!("car/{car}/factor/{start_ms}");
-    if let Some(kept) = records::kept::<FactorDay>(e.db(), PACK_NS, &key)?
+    // (one that cannot be read is worked out again)
+    if let Some(kept) = records::kept::<FactorDay>(e.db(), PACK_NS, &key).ok().flatten()
         && kept.stamp == stamp
+        && kept.next.as_ref().is_none_or(|n| *n == next)
     {
         return Ok(kept);
     }
     let mut fd = FactorDay { stamp, ..FactorDay::default() };
+    let met = e.db().damage_met(car);
+    let looked = crate::guarding::looked_after();
     for s in model::Stream::ALL {
-        let cols = e.db().read_fields::<Sample>(
+        let read = e.fields_read(
             car,
             s,
             start_ms,
             start_ms.saturating_add(DAY),
             &["energy_remaining_kwh", "range_km", "ideal_range_km"],
-        )?;
+        );
+        let cols = match read {
+            Ok(cols) => cols,
+            Err(err) if err.is_damage() => continue,
+            Err(err) => return Err(err.into()),
+        };
         let col = |k: usize, i: usize| {
             cols.values.get(k).and_then(|c| c.1.get(i).copied().flatten()).filter(|v| v.is_finite())
         };
@@ -853,7 +912,13 @@ fn factor_day(e: &Engine, car: CarId, start_ms: u64, stamp: String) -> QResult<F
             }
         }
     }
-    records::put(e.db(), PACK_NS, &key, &fd)?;
+    fd.next = (crate::guarding::looked_after() != looked).then_some(next);
+    // (not kept without a stream's readings, or judged without a damaged day beside them: they count again once the
+    // file is mended, whatever its size then; and one that cannot be kept, as on a full disk, is worked out again next
+    // time)
+    if e.db().damage_met(car) == met {
+        let _ = records::put(e.db(), PACK_NS, &key, &fd);
+    }
     Ok(fd)
 }
 
@@ -984,7 +1049,7 @@ pub(crate) fn rated_for_drives(e: &Engine, c: &Car) -> QResult<(Option<f64>, Opt
             None => (None, None),
         });
     }
-    let buffer = recent_packs_newest_buffer(e, c)?;
+    let buffer = buffer_worked_out(e, c)?;
     if let Some(v) = sane_factor(own_factor(e, c, buffer)?.rated) {
         return Ok((Some(v), Some("measured")));
     }
@@ -995,20 +1060,14 @@ pub(crate) fn rated_for_drives(e: &Engine, c: &Car) -> QResult<(Option<f64>, Opt
 }
 
 fn own_factor(e: &Engine, c: &Car, buffer: Option<f64>) -> QResult<OwnFactor> {
-    // the days the car has samples of, newest first, each with what its samples take on disk
-    const N: usize = model::Stream::ALL.len();
-    let mut days: BTreeMap<u64, [u64; N]> = BTreeMap::new();
-    for (k, stream) in model::Stream::ALL.into_iter().enumerate() {
-        for d in e.db().days::<Sample>(c.id, stream)? {
-            days.entry(d.start_ms).or_default()[k] = d.bytes;
-        }
-    }
+    // the days the car has samples of, each read again when any stream's data for it changes (its size on disk may be
+    // the same then: its files' stamps are not)
+    let stamps = super::dayparts::Stamps::of(e, c.id)?;
+    let days = stamps.days(&model::Stream::ALL, 0, u64::MAX);
     let (mut rated, mut ratio, mut readings, mut as_of) = (Vec::new(), Vec::<(f64, u64)>::new(), 0u64, None);
     let mut has_ideal = false;
-    for (&start, sizes) in days.iter().rev().take(FACTOR_DAYS) {
-        // one part per stream, so a day is read again when any stream's data for it changes
-        let stamp = sizes.iter().map(u64::to_string).collect::<Vec<_>>().join(":");
-        let fd = factor_day(e, c.id, start, stamp)?;
+    for &start in days.iter().rev().take(FACTOR_DAYS) {
+        let fd = factor_day(e, c.id, start, &stamps)?;
         if fd.n > 0 {
             let w = (fd.s_en - buffer.unwrap_or(0.0) * fd.s_inv) / fd.n as f64 * 1000.0;
             if w > 0.0 {
@@ -1251,7 +1310,7 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
     let c = car_of(e, car)?;
     let s = super::fleet::settings_of(e, car)?;
     let shown = Shown::new(e, car, None)?;
-    let now = e.db().entry(car)?.and_then(|x| x.summary.now);
+    let now = e.db().entry(car)?.and_then(super::possible::now_of);
     let smp = now.as_ref().map(|n| n.sample.clone()).unwrap_or_default();
     let (start, swap) = pack_start(e, &c, &s, &shown)?;
     let since = swap.map_or(0, |w| w.at_ms);
@@ -1293,10 +1352,11 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
         Ok(true)
     })?;
     let (mut drive_kwh, mut drives_n) = (0.0, 0u64);
+    let drive_rated = rated_for_drives(e, &c)?.0;
     each_row::<Drive>(e, car, 0, u64::MAX, None, &shown, true, |d| {
         drives_n += 1;
         imported |= d.source.is_imported();
-        drive_kwh += d.energy_used_kwh.unwrap_or(0.0);
+        drive_kwh += super::drives::listed(&d, drive_rated).0.unwrap_or(0.0);
         Ok(true)
     })?;
     let (new_kwh, new_source, new_is_full) = new_capacity(e, &c, &s, start, swap, &shown, pc)?;
@@ -1344,12 +1404,19 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
         None => None,
     };
     let from_energy = usable.zip(rated).filter(|(_, w)| *w > 0.0).map(|(u, w)| u * 1000.0 / w);
-    // the current range at 100 %: the car's own range over its charge level, else the usable energy at the factor
+    // the current range at 100 %: the car's own range over its charge level of the same moment, else the usable energy
+    // at the factor
+    let (times, from) = (records::now_at(e.db(), car)?, records::now_from(e.db(), car)?);
+    let level = if smp.car_soc().is_some() { "soc" } else { "extra.soc_estimate" };
+    let both = ["range_km", level];
+    // (the local TeslaMate sends each only when it changes: its two are the car's now, however old either is)
+    let as_changed = both.iter().all(|f| from.get(*f) == Some(&model::Input::TeslamateLocal));
+    let at = both.map(|f| times.get(f).copied().filter(|_| !as_changed));
     let full_now = smp
         .range_km
         .zip(smp.car_soc().or(smp.extra.soc_estimate))
         .filter(|(_, soc)| *soc >= 5.0)
-        .map(|(rg, soc)| rg / soc * 100.0)
+        .and_then(|(rg, soc)| super::possible::full_range(rg, soc, at))
         .or(from_energy);
     let (chem, chem_src, found) = super::fleet::chemistry_of(e, car)?;
     let energy_now = smp.energy_remaining_kwh.or(newest.as_ref().and_then(|p| p.energy_kwh));
@@ -1449,7 +1516,7 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
             usable_soc_pct: r(usable_soc, 2),
             band: json!({
                 "low_pct": 20, "high_pct": if lfp { 100 } else { 80 },
-                "charge_limit_pct": r(newest.as_ref().and_then(|p| p.charge_limit_pct), 0),
+                "charge_limit_pct": r(charge_limit(e, car, newest.as_ref(), &smp)?, 0),
             }),
             chemistry: json!({
                 "value": chem, "source": chem_src,
@@ -1805,6 +1872,35 @@ pub fn capacity(
     };
     let x_word = if by_odo { "odometer" } else { "time" };
     Ok(super::scoped_days(e, &c, Capacity { group, x: x_word, items, trend: trend_v, pack: pack_json(swap), next }))
+}
+
+/// [`recent_packs_newest_buffer`] of the days worked out already, for the lists that need the rated consumption on every
+/// load ([`rated_for_drives`]): a day whose newest log just came, or that is being made again, is passed over rather
+/// than decoded while the page waits (the buffer hardly changes from day to day). Only when no day has one yet is one
+/// decoded.
+fn buffer_worked_out(e: &Engine, c: &Car) -> QResult<Option<f64>> {
+    let meta = records::meta(e.db(), c.id)?;
+    let mut passed_over = false;
+    for &d in meta.days.iter().rev().take(RECENT_DAYS) {
+        let (day, not_done) = super::pack_logs::light(|| day_pack(e, c, d));
+        if not_done {
+            passed_over = true;
+        } else if let Some(b) = day?.and_then(|p| p.buffer_kwh) {
+            return Ok(Some(b));
+        }
+    }
+    if passed_over { recent_packs_newest_buffer(e, c) } else { Ok(None) }
+}
+
+/// The charge limit the car said last, on its CAN bus or to an API: the newest pack reading's or an API's newest
+/// answer's, by when each was sent (as the Now's: [`super::now`]); else the one of the newest values.
+fn charge_limit(e: &Engine, car: CarId, newest: Option<&PackReading>, now: &Sample) -> QResult<Option<f64>> {
+    let mut said: Vec<(u64, f64)> = newest.and_then(|p| Some((p.t_ms, p.charge_limit_pct?))).into_iter().collect();
+    for input in [model::Input::TeslaApi, model::Input::TeslafiApi, model::Input::TeslamateLocal] {
+        let api = records::api_meta(e.db(), car, input)?.meta;
+        said.extend(api.charge_limit_soc.map(|v| (api.at_ms, v)));
+    }
+    Ok(said.into_iter().max_by_key(|l| l.0).map(|l| l.1).or(now.extra.charge_limit_pct))
 }
 
 /// The newest buffer the pack named (looking back at most [`RECENT_DAYS`] record days).
@@ -2423,12 +2519,14 @@ pub fn efficiency(
     let mut last_end: Option<u64> = None;
     // a live drive's outside temperature where only the chosen import has one ([`super::gapfill`])
     let gaps = super::gapfill::Gaps::new(e, car, None)?;
+    let drive_rated = rated_for_drives(e, &c)?.0;
     each_row::<Drive>(e, car, a, end, None, &shown, false, |mut d| {
         if d.outside_temp_avg_c.is_none() && d.distance_km.is_some_and(|k| k >= min_km) {
             gaps.drive(&mut d)?;
         }
-        let (dk, de) = (d.distance_km.unwrap_or(0.0), d.energy_used_kwh.unwrap_or(0.0));
-        let dk_e = if d.energy_used_kwh.is_some() { dk } else { 0.0 };
+        let (energy, dist) = super::drives::listed(&d, drive_rated);
+        let (dk, de) = (dist.unwrap_or(0.0), energy.unwrap_or(0.0));
+        let dk_e = if energy.is_some() { dk } else { 0.0 };
         all_n += 1;
         all_km += dk;
         all_kwh += de;
@@ -2440,8 +2538,8 @@ pub fn efficiency(
         km += dk;
         kwh += de;
         km_e += dk_e;
-        without += u64::from(d.energy_used_kwh.is_none());
-        estimated += u64::from(d.source.is_imported());
+        without += u64::from(energy.is_none());
+        estimated += u64::from(super::drives::estimated(&d));
         last_end = Some(d.end_ms);
         match d.outside_temp_avg_c {
             Some(t) => {
@@ -2522,6 +2620,7 @@ pub fn efficiency(
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TempStat {
     pub min_c: Option<f64>,
+    /// The mean of the days' means.
     pub avg_c: Option<f64>,
     pub max_c: Option<f64>,
     pub coverage_pct: f64,
@@ -2594,7 +2693,8 @@ fn temp_quantiles_of(e: &Engine, car: CarId, x: u64, y: u64) -> QResult<TempQ> {
 }
 
 /// Per local day (`edges[i]..edges[i + 1]`, within `[lo, end)`), the 15 % and 85 % quantiles of the outside
-/// temperature. A day the period holds whole is kept, with a stamp of the files of the UTC days it meets.
+/// temperature. A day the period holds whole is kept, with a stamp of the files of the UTC days it meets (a temperature
+/// is judged by itself, never by the days beside).
 fn temp_quantiles(e: &Engine, car: CarId, edges: &[u64], lo: u64, end: u64) -> QResult<Vec<TempQ>> {
     let n = edges.len().saturating_sub(1);
     let stamps = super::dayparts::Stamps::of(e, car)?;
@@ -2607,7 +2707,7 @@ fn temp_quantiles(e: &Engine, car: CarId, edges: &[u64], lo: u64, end: u64) -> Q
             continue;
         }
         if edges[i] >= lo && edges[i + 1] <= end {
-            let key = super::dayparts::key_of(&[&"temp-quantiles 2", &edges[i + 1]]);
+            let key = super::dayparts::key_of(&[&"temp-quantiles 3", &edges[i + 1]]);
             whole.push((edges[i], stamps.of_days(edges[i] / DAY * DAY, (edges[i + 1] - 1) / DAY * DAY, key)));
             at.push(i);
         } else {
@@ -2631,7 +2731,8 @@ fn temp_quantiles(e: &Engine, car: CarId, edges: &[u64], lo: u64, end: u64) -> Q
 }
 
 /// `/cars/{car}/temperatures` (default the whole history): every reading, so the lowest and highest are true; the
-/// days are the car's own.
+/// days are the car's own, and an average is the mean of the days' means (a day of long drives has many more readings
+/// than one parked, and would count for that many days).
 pub fn temperatures(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Scoped<Temperatures>> {
     let c = car_of(e, car)?;
     let none = |cov: f64| TempStat { min_c: None, avg_c: None, max_c: None, coverage_pct: cov };
@@ -2685,7 +2786,8 @@ pub fn temperatures(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QRe
     let span = end - lo;
     unknown += span.saturating_sub(covered);
     let known_pct = r(Some(span.saturating_sub(asleep + unknown) as f64 * 100.0 / span as f64), 1).unwrap_or(0.0);
-    let mut all = [MinMax::default(); 3];
+    // per day: outside, cabin, battery
+    let mut by_day = vec![[MinMax::default(); 3]; days];
     let mut daily = Vec::with_capacity(days);
     let push = |i: usize, mm: &MinMax, q: (Option<f64>, Option<f64>), daily: &mut Vec<TempDay>| {
         let (x, y) = (edges[i].max(lo), edges[i + 1].min(end));
@@ -2702,17 +2804,15 @@ pub fn temperatures(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QRe
     };
     if on_slots(&edges) {
         // local days of whole slots: the slots' sums, and each day's quantiles (kept per day)
-        let mut mm = vec![MinMax::default(); days];
         for s in raw_slots(e, car, lo, end, None)? {
-            all[0].merge(&s.outside);
-            all[1].merge(&s.cabin);
-            all[2].merge(&s.battery);
             let i = edges.partition_point(|&m| m <= s.t).saturating_sub(1).min(days - 1);
-            mm[i].merge(&s.outside);
+            by_day[i][0].merge(&s.outside);
+            by_day[i][1].merge(&s.cabin);
+            by_day[i][2].merge(&s.battery);
         }
         let qs = temp_quantiles(e, car, &edges, lo, end)?;
         for i in 0..days {
-            push(i, &mm[i], (qs[i].0, qs[i].1), &mut daily);
+            push(i, &by_day[i][0], (qs[i].0, qs[i].1), &mut daily);
         }
     } else {
         let mut cur: Option<usize> = None;
@@ -2725,12 +2825,12 @@ pub fn temperatures(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QRe
             *mm = MinMax::default();
         };
         each_sample(e, car, lo, end, &["outside_temp_c", "inside_temp_c", "battery_temp_c"], |t, v| {
-            for k in 0..3 {
-                if let Some(x) = v[k] {
-                    all[k].add(x);
+            let i = edges.partition_point(|&m| m <= t).saturating_sub(1).min(days - 1);
+            for (m, x) in by_day[i].iter_mut().zip(v) {
+                if let Some(x) = x {
+                    m.add(*x);
                 }
             }
-            let i = edges.partition_point(|&m| m <= t).saturating_sub(1).min(days - 1);
             // the days before this one are done (those without samples too)
             while cur.is_none_or(|c| c < i) {
                 if let Some(c) = cur {
@@ -2751,19 +2851,28 @@ pub fn temperatures(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QRe
             flush(i, &mut day_vals, &mut day_mm, &mut daily);
         }
     }
-    let stat = |m: &MinMax| TempStat {
-        min_c: r(m.min, 1),
-        avg_c: r((m.n > 0).then(|| m.sum / m.n as f64), 1),
-        max_c: r(m.max, 1),
-        coverage_pct: if m.n > 0 { known_pct } else { 0.0 },
+    let stat = |k: usize| {
+        let mut means = MinMax::default();
+        let (mut min, mut max) = (None::<f64>, None::<f64>);
+        for m in by_day.iter().map(|d| &d[k]).filter(|m| m.n > 0) {
+            means.add(m.sum / m.n as f64);
+            min = min.into_iter().chain(m.min).reduce(f64::min);
+            max = max.into_iter().chain(m.max).reduce(f64::max);
+        }
+        TempStat {
+            min_c: r(min, 1),
+            avg_c: r((means.n > 0).then(|| means.sum / means.n as f64), 1),
+            max_c: r(max, 1),
+            coverage_pct: if means.n > 0 { known_pct } else { 0.0 },
+        }
     };
     Ok(super::scoped_days(
         e,
         &c,
         Temperatures {
-            outside: stat(&all[0]),
-            cabin: stat(&all[1]),
-            battery: stat(&all[2]),
+            outside: stat(0),
+            cabin: stat(1),
+            battery: stat(2),
             missing_ms: json!({ "asleep": asleep, "unknown": unknown }),
             daily,
         },
@@ -2774,6 +2883,127 @@ pub fn temperatures(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QRe
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use db::StateRow;
+    use model::Source;
+
+    /// A day of many readings weighs no more than one of few; the lowest and highest are of every reading.
+    #[test]
+    fn the_average_temperature_is_the_mean_of_the_days_means() {
+        use super::super::dayparts::tests as kit;
+        let (_dir, e) = kit::engine();
+        let car = kit::a_car(&e);
+        let day0 = 1_780_000_000_000 / DAY * DAY;
+        let at = |t_ms: u64, c: f64| Sample { t_ms, outside_temp_c: Some(c), ..Sample::default() };
+        let mut pts: Vec<Sample> =
+            (0..100u64).map(|i| at(day0 + 12 * 3_600_000 + i * 1000, if i == 0 { 28.0 } else { 30.0 })).collect();
+        pts.push(at(day0 + DAY + 12 * 3_600_000, 10.0));
+        e.db().write_points(car, model::Source::Live, day0, day0 + 2 * DAY, &pts).unwrap();
+        let p = Period::new(Some(day0), Some(day0 + 2 * DAY));
+        let t = temperatures(&e, car, &p, day0 + 2 * DAY).unwrap().body;
+        assert_eq!((t.outside.min_c, t.outside.avg_c, t.outside.max_c), (Some(10.0), Some(20.0), Some(30.0)));
+    }
+
+    /// A day's last readings jump: the car's, or a fault, as the day after goes on. What is kept of the day follows the
+    /// day after it as that comes and is written again.
+    #[test]
+    fn what_is_kept_of_a_day_follows_the_day_after_it() {
+        use super::super::dayparts::Stamps;
+        use super::super::dayparts::tests as kit;
+        let (_dir, e) = kit::engine();
+        let car = kit::a_car(&e);
+        let day = 1_780_000_000_000 / DAY * DAY;
+        let next = day + DAY;
+        // (made up: a reading every 10 s of ten minutes)
+        let ten_minutes = |from: u64, of: &dyn Fn(u64) -> (f64, f64)| -> Vec<Sample> {
+            let one = |i: u64| {
+                let (soc, km) = of(i);
+                Sample {
+                    t_ms: from + i * 10_000,
+                    soc: Some(soc),
+                    range_km: Some(km),
+                    energy_remaining_kwh: Some(60.0),
+                    ..Sample::default()
+                }
+            };
+            (0..60).map(one).collect()
+        };
+        let (full, low) = ((80.0, 400.0), (30.0, 150.0));
+        let ends = ten_minutes(next - 600_000, &|i| if i < 57 { full } else { low });
+        e.db().write_points(car, Source::Live, day, next, &ends).unwrap();
+        let check = |readings: u64, lowest: f64, what: &str| {
+            for _ in 0..2 {
+                let slots = raw_slots(&e, car, day, next, None).unwrap();
+                assert_eq!(slots, raw_slots_of(&e, car, day, day, next).unwrap(), "{what}");
+                assert_eq!(slots.iter().map(|s| s.soc.0).sum::<u64>(), readings, "{what}");
+                assert_eq!(slots.last().unwrap().soc.2, lowest, "{what}");
+                let factor = factor_day(&e, car, day, &Stamps::of(&e, car).unwrap()).unwrap();
+                assert_eq!(factor.n, readings, "{what}");
+                // (then from the store, as after a restart)
+                e.forget_stamped();
+            }
+        };
+        check(60, 30.0, "nothing after it yet");
+        for _ in 0..2 {
+            for (goes_on, readings, lowest) in [(low, 60, 30.0), (full, 57, 80.0)] {
+                let after = ten_minutes(next, &|_| goes_on);
+                e.db().write_points(car, Source::Live, next, next + DAY, &after).unwrap();
+                check(readings, lowest, &format!("the day after goes on at {} %", goes_on.0));
+            }
+        }
+    }
+
+    /// The time an import knows is not unknown on Temperatures.
+    #[test]
+    fn time_an_import_knows_is_not_missing_from_the_temperatures() {
+        use super::super::dayparts::tests as kit;
+        let (_dir, e) = kit::engine();
+        let car = kit::a_car(&e);
+        let day0 = 1_780_000_000_000 / DAY * DAY;
+        let h = 3_600_000;
+        let row = |id: u64, source: Source, state: State, a: u64, b: u64| StateRow {
+            id,
+            span: model::StateSpan {
+                car,
+                state,
+                start_ms: day0 + a * h,
+                end_ms: day0 + b * h,
+                buses: Vec::new(),
+                source,
+                inputs: model::Inputs::NONE,
+            },
+        };
+        let rows = [
+            row(1, Source::Live, State::Unknown, 0, 24),
+            row(2, Source::Teslamate, State::Asleep, 0, 16),
+            row(3, Source::Teslamate, State::Online, 16, 20),
+        ];
+        e.db().upsert(car, &rows).unwrap();
+        let p = Period::new(Some(day0), Some(day0 + DAY));
+        let t = temperatures(&e, car, &p, day0 + DAY).unwrap().body;
+        assert_eq!(t.missing_ms, json!({ "asleep": 16 * h, "unknown": 4 * h }));
+        let (spans, _) = sleep_spans(&e, car, day0, day0 + DAY, 0).unwrap();
+        let got: Vec<(&str, u64)> = spans.iter().map(|s| (s.state, (s.end_ms - s.start_ms) / h)).collect();
+        assert_eq!(got, [("asleep", 16), ("unknown", 4)]);
+    }
+
+    #[test]
+    fn the_charge_limit_is_the_one_said_last_by_the_car_or_an_api() {
+        use super::super::dayparts::tests as kit;
+        let (_dir, e) = kit::engine();
+        let car = kit::a_car(&e);
+        let none = Sample::default();
+        let read = |t_ms: u64, pct: f64| PackReading { t_ms, charge_limit_pct: Some(pct), ..PackReading::default() };
+        assert_eq!(charge_limit(&e, car, None, &none).unwrap(), None);
+        let rec = records::ApiMetaRec {
+            meta: tesla::ApiMeta { at_ms: 2_000, charge_limit_soc: Some(90.0), ..Default::default() },
+            ..Default::default()
+        };
+        records::put_api_meta(e.db(), car, model::Input::TeslaApi, &rec).unwrap();
+        // a car whose limit only the API says, one whose log said another before, and one whose log is newer
+        assert_eq!(charge_limit(&e, car, None, &none).unwrap(), Some(90.0));
+        assert_eq!(charge_limit(&e, car, Some(&read(1_000, 80.0)), &none).unwrap(), Some(90.0));
+        assert_eq!(charge_limit(&e, car, Some(&read(3_000, 80.0)), &none).unwrap(), Some(80.0));
+    }
 
     #[test]
     fn a_full_pack_that_rises_and_stays_is_a_replaced_pack() {

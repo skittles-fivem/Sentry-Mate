@@ -566,7 +566,8 @@ impl SampleBuilder {
 
         let tyres = self.tyres(end_us);
         let tpms_bar = tyres.bar;
-        let extra = self.extra(end_us, &tyres, (charging, battery_power_kw));
+        let ac_kw = ac_v.zip(ac_a).map(|(v, a)| v * a / 1000.0);
+        let extra = self.extra(end_us, &tyres, (charging, battery_power_kw), ac_kw);
 
         let mut out = Sample {
             extra,
@@ -616,8 +617,34 @@ impl SampleBuilder {
         Some(if gps && stands { 0.0 } else { v })
     }
 
-    /// The less frequent values. Codes are kept in the slots; the few words are made here.
-    fn extra(&self, end_us: u64, tyres: &Tyres, (charging, pack_kw): (Option<bool>, Option<f64>)) -> SampleExtra {
+    /// The line phases an AC charge uses. The charger runs its own legs (`PCS_chgPHxEnable`) side by side on a
+    /// single-phase line, so they are the line's phases only where the car says the line has three
+    /// (`PCS_gridConfig`); where it says nothing, the line's own power tells, over the volts times amps of one phase
+    /// (`one_kw`), and with that not known either, nothing does.
+    fn phases(&self, end_us: u64, one_kw: Option<f64>) -> Option<f64> {
+        let num = |f: Field| self.best(f, end_us).map(|(v, _)| v);
+        let legs = [Field::PhaseA, Field::PhaseB, Field::PhaseC].map(|f| num(f).map(|v| v >= 0.5));
+        if legs.iter().all(Option::is_none) {
+            return None;
+        }
+        let on = legs.iter().filter(|p| **p == Some(true)).count() as f64;
+        match num(Field::GridConfig) {
+            _ if on == 0.0 => Some(0.0),
+            Some(line) if line < 1.5 => Some(1.0),
+            Some(_) => Some(on),
+            None => crate::charges::phases_by_line(one_kw?, num(Field::AcPower)).filter(|n| (1.0..=3.0).contains(n)),
+        }
+    }
+
+    /// The less frequent values. Codes are kept in the slots; the few words are made here. `ac_kw`: the AC line's
+    /// volts times amps, one phase's.
+    fn extra(
+        &self,
+        end_us: u64,
+        tyres: &Tyres,
+        (charging, pack_kw): (Option<bool>, Option<f64>),
+        ac_kw: Option<f64>,
+    ) -> SampleExtra {
         let num = |f: Field| self.best(f, end_us).map(|(v, _)| v);
         let flag = |f: Field| num(f).map(|v| v >= 0.5);
         let config = |f: Field| self.best_cand(f, end_us).map(|(v, _, i)| self.table.cands[i].label(v));
@@ -631,9 +658,7 @@ impl SampleBuilder {
             (None, None) => None,
             (a, b) => Some(a == Some(true) || b == Some(true)),
         };
-        let phases = [Field::PhaseA, Field::PhaseB, Field::PhaseC].map(flag);
-        let charger_phases =
-            phases.iter().any(Option::is_some).then(|| phases.iter().filter(|p| **p == Some(true)).count() as f64);
+        let charger_phases = self.phases(end_us, ac_kw);
         // the lowest of the limits the car is told (a 0 is no limit given)
         let limit = [(Field::PilotLimit, "pilot"), (Field::CableLimit, "cable"), (Field::CarLimit, "car")]
             .into_iter()
@@ -785,7 +810,9 @@ impl SampleBuilder {
     /// ([`wheel_of_sensors`]), and are none while those do not say. 0x31F has neither.
     fn tyres(&self, end_us: u64) -> Tyres {
         let hold = self.params.hold_ms;
-        let wheels = WHEEL_PRESSURES.map(|n| self.series(n, end_us, hold));
+        // (all four at 0: the page sent empty; one flat tyre is a reading)
+        let read = |bar: [Option<f64>; 4]| if bar == [Some(0.0); 4] { [None; 4] } else { bar };
+        let wheels = read(WHEEL_PRESSURES.map(|n| self.series(n, end_us, hold)));
         if wheels.iter().any(Option::is_some) {
             let mut out = Tyres { bar: wheels, mapped: Some(true), ..Tyres::default() };
             // a sensor's wheel changes only when the tyres are moved: held as the car's configuration is
@@ -800,7 +827,7 @@ impl SampleBuilder {
             }
             return out;
         }
-        let named = NAMED_PRESSURES.map(|n| self.series(n, end_us, hold));
+        let named = read(NAMED_PRESSURES.map(|n| self.series(n, end_us, hold)));
         Tyres { bar: named, mapped: named.iter().any(Option::is_some).then_some(true), ..Tyres::default() }
     }
 
@@ -1107,6 +1134,7 @@ const LIVE_FIELDS: &[Field] = &[
     Field::PhaseA,
     Field::PhaseB,
     Field::PhaseC,
+    Field::GridConfig,
     Field::PilotLimit,
     Field::CableLimit,
     Field::CarLimit,
@@ -1226,6 +1254,32 @@ pub fn drop_carried_soc_after(points: &mut [Sample], soc: Option<f64>, usable: O
     }
 }
 
+/// The figures a local TeslaMate's samples repeat ([`drop_repeated`]), by the names of a [`Sample`]'s fields.
+pub const REPEATED: [&str; 3] = ["odometer_km", "range_km", "ideal_range_km"];
+
+/// Takes out of the local TeslaMate's `points` (by time) an odometer or range that is the last one it sent again.
+/// TeslaMate sends a value only when it changes, and each sample made for another value has them all, so one with the
+/// time of a sample may be hours old, and would stand over what another input read since. The samples of a car in use
+/// (in gear, moving or charging) keep theirs: a drive and a charge start and end at them. `last`: the newest of each
+/// ([`REPEATED`]) stored before the points, so the first of them is judged as in a longer read.
+pub fn drop_repeated(points: &mut [Sample], mut last: [Option<f64>; 3]) {
+    for p in points {
+        let in_use = p.charging == Some(true)
+            || p.gear.is_some_and(|g| g != model::Gear::P)
+            || p.speed_kmh.is_some_and(|v| v > 0.0);
+        for (v, last) in [&mut p.odometer_km, &mut p.range_km, &mut p.ideal_range_km].into_iter().zip(&mut last) {
+            if v.is_none() {
+                continue;
+            }
+            if v == last && !in_use {
+                *v = None;
+            } else {
+                *last = *v;
+            }
+        }
+    }
+}
+
 /// A battery %, a range or an energy of exactly 0 beside another figure that says the pack is far from empty is no
 /// reading (a message sent before the screen or the pack has worked its figure out, at a wake-up or as the car goes
 /// to sleep), so none of them is kept: a chart would draw the car empty, and carry that through the night. A %
@@ -1275,6 +1329,28 @@ mod tests {
 
     fn at(s: f64) -> u64 {
         T0 + (s * 1e6) as u64
+    }
+
+    #[test]
+    fn what_a_waking_car_sends_empty_is_no_reading() {
+        let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+        let all = |b: &mut SampleBuilder, s: f64, v: [f64; 3]| {
+            b.value(at(s), "DI_vehicleSpeed", v[0]);
+            b.value(at(s), "UI_odometer", v[1]);
+            for n in WHEEL_PRESSURES {
+                b.value(at(s), n, v[2]);
+            }
+        };
+        b.value(at(0.5), "DI_vehicleSpeed", -40.0);
+        all(&mut b, 1.1, [-40.0, 0.0, 0.0]);
+        b.value(at(1.2), "Odometer3B6", 40_000.0);
+        all(&mut b, 2.1, [-6.0, 40_000.0, 2.9]);
+        b.value(at(2.2), WHEEL_PRESSURES[3], 0.0);
+        b.value(at(3.1), "DI_vehicleSpeed", 0.0);
+        let (v, _) = b.finish();
+        assert_eq!((v[0].speed_kmh, v[0].odometer_km, v[0].tpms_bar), (None, Some(40_000.0), [None; 4]));
+        assert_eq!(v[1].speed_kmh, Some(-6.0), "slowly backwards");
+        assert_eq!(v[1].tpms_bar, [Some(2.9), Some(2.9), Some(2.9), Some(0.0)], "one flat tyre");
     }
 
     #[test]
@@ -1655,6 +1731,46 @@ mod tests {
         let mut day = vec![at(90_000_000, Some(81.0), Some(79.0), 102.0), at(90_001_000, Some(82.0), None, 102.0)];
         drop_carried_soc_after(&mut day, Some(81.0), Some(78.0));
         assert_eq!((day[0].soc, day[0].extra.usable_soc, day[1].soc), (None, Some(79.0), Some(82.0)));
+    }
+
+    #[test]
+    fn an_odometer_or_a_range_the_local_teslamate_sent_again_is_no_new_reading() {
+        let at = |t_ms: u64, range: f64, odo: f64| Sample {
+            t_ms,
+            range_km: Some(range),
+            odometer_km: Some(odo),
+            ..Sample::default()
+        };
+        let charging = |t_ms: u64, range: f64, odo: f64| Sample { charging: Some(true), ..at(t_ms, range, odo) };
+        let mut pts = vec![
+            at(1_000, 300.0, 100.0),
+            // sent for another value, hours later
+            at(3_600_000, 300.0, 100.0),
+            at(7_200_000, 299.0, 100.0),
+            // a charge starts at the range it was
+            charging(7_300_000, 299.0, 100.0),
+            charging(7_400_000, 310.0, 100.0),
+            at(7_500_000, 310.0, 100.0),
+        ];
+        let figures = |p: &[Sample]| p.iter().map(|p| (p.range_km, p.odometer_km)).collect::<Vec<_>>();
+        let whole = {
+            let mut p = pts.clone();
+            drop_repeated(&mut p, [None; 3]);
+            figures(&p)
+        };
+        let odo = Some(100.0);
+        let want = [
+            (Some(300.0), odo),
+            (None, None),
+            (Some(299.0), None),
+            (Some(299.0), odo),
+            (Some(310.0), odo),
+            (None, None),
+        ];
+        assert_eq!(whole, want);
+        // a read that starts later, with the newest stored before it, is judged the same
+        drop_repeated(&mut pts[1..], [odo, Some(300.0), None]);
+        assert_eq!(figures(&pts[1..]), want[1..]);
     }
 
     #[test]

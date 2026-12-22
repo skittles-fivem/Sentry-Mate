@@ -23,15 +23,21 @@ export const lvVolts = (v) => format(v, 'voltage', { digits: PACK_DIGITS });
 /** The voltage of one of its cells, or how far they are apart: "3.94 V"; "—" without a reading. */
 export const lvCell = (v) => format(v, 'voltage', { digits: 2 });
 
-/** The 12 V battery's state by its own current (A, positive charging it): resting, charging or discharging; null without one. */
-export function lvState(a) {
+/** The DC-DC converter feeds the 12 V system from this output (A) on. */
+const DCDC_ON_A = 1;
+
+/** The 12 V battery's state by its own current (A, positive charging it): charging or discharging, and with next to
+ * none, what holds it: the car, while its DC-DC converter gives current (`dcdcA`, A), or nothing (resting); null
+ * without a current. */
+export function lvState(a, dcdcA = null) {
   if (!Number.isFinite(a)) return null;
-  return Math.abs(a) < 0.2 ? 'resting' : a > 0 ? 'charging' : 'discharging';
+  if (Math.abs(a) >= 0.2) return a > 0 ? 'charging' : 'discharging';
+  return Number.isFinite(dcdcA) && dcdcA >= DCDC_ON_A ? 'kept charged by the car' : 'resting';
 }
 
 /** The 12 V battery in words: "15.7 V · resting" (the state left out without a current); null without a voltage. */
-export function lvWords(v, a) {
+export function lvWords(v, a, dcdcA = null) {
   if (!Number.isFinite(v)) return null;
-  const s = lvState(a);
+  const s = lvState(a, dcdcA);
   return s ? `${lvVolts(v)} · ${s}` : lvVolts(v);
 }

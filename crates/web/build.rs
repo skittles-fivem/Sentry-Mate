@@ -7,6 +7,10 @@
 //! With `SENTRY_MATE_UI_BUNDLE=DIR` (the release build: `ui/tools/bundle/bundle.mjs DIR`), each pack's bundled and
 //! minified files in `DIR/<pack>/web/` are embedded too, as its `bundle`: served in place of the sources' files of the
 //! same path. Without it (tests, a plain `cargo build`) the packs are served as they are in `ui/packs`.
+//!
+//! The text files get a brotli copy beside them, made here once. Not a source the bundle replaces (only an uploaded
+//! pack laid over the built-in one, or an old tab, still asks for it), and no file a gzip copy (only a browser without
+//! brotli asks for it): the server makes those the first time they are asked for.
 
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -17,9 +21,9 @@ use std::path::{Path, PathBuf};
 #[allow(dead_code)]
 mod compress;
 
-/// The brotli and gzip copies of a file (by the SHA-256 of its bytes), made once and kept in `OUT_DIR` so a rebuild
-/// after one file changed compresses only that file. `None` for a file that stays as it is.
-fn precompress(cache: &Path, path: &Path, rel: &str) -> std::io::Result<Option<(String, PathBuf, PathBuf)>> {
+/// The brotli copy of a file (by the SHA-256 of its bytes), made once and kept in `OUT_DIR` so a rebuild after one
+/// file changed compresses only that file. `None` for a file that stays as it is.
+fn precompress(cache: &Path, path: &Path, rel: &str) -> std::io::Result<Option<(String, PathBuf)>> {
     if !compress::compressible(rel) {
         return Ok(None);
     }
@@ -28,19 +32,17 @@ fn precompress(cache: &Path, path: &Path, rel: &str) -> std::io::Result<Option<(
         return Ok(None);
     }
     let sum = hex::encode(Sha256::digest(&data));
-    let (br, gz) = (cache.join(format!("{sum}.br")), cache.join(format!("{sum}.gz")));
-    if !br.is_file() || !gz.is_file() {
-        let (b, g) = (compress::brotli(&data, 11), compress::gzip(&data, 9));
+    let br = cache.join(format!("{sum}.br"));
+    if !br.is_file() {
+        let b = compress::brotli(&data, 11);
         if !compress::worth(data.len(), b.len()) {
             return Ok(None);
         }
         let tmp = cache.join(format!("{sum}.tmp"));
-        std::fs::write(&tmp, &g)?;
-        std::fs::rename(&tmp, &gz)?;
         std::fs::write(&tmp, &b)?;
         std::fs::rename(&tmp, &br)?;
     }
-    Ok(Some((sum, br, gz)))
+    Ok(Some((sum, br)))
 }
 
 fn dev_only(rel: &str) -> bool {
@@ -97,7 +99,7 @@ fn main() -> std::io::Result<()> {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").map_err(std::io::Error::other)?);
     let cache = out_dir.join("precompressed");
     std::fs::create_dir_all(&cache)?;
-    let mut packed: BTreeMap<String, (PathBuf, PathBuf)> = BTreeMap::new();
+    let mut packed: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut code = String::from("pub static PACKS: &[BuiltinPack] = &[\n");
     let mut dirs: Vec<_> = std::fs::read_dir(&packs)
         .map_err(|e| std::io::Error::other(format!("the built-in UI packs ({}): {e}", packs.display())))?
@@ -120,8 +122,9 @@ fn main() -> std::io::Result<()> {
         )
         .map_err(std::io::Error::other)?;
         for (rel, path) in files {
-            if let Some((sum, br, gz)) = precompress(&cache, &path, &rel)? {
-                packed.insert(sum, (br, gz));
+            let replaced = bundle.is_some() && compress::bundled(&rel);
+            if !replaced && let Some((sum, br)) = precompress(&cache, &path, &rel)? {
+                packed.insert(sum, br);
             }
             let abs = path.canonicalize()?;
             writeln!(code, "        ({rel:?}, include_bytes!({:?})),", abs.display().to_string())
@@ -138,8 +141,8 @@ fn main() -> std::io::Result<()> {
             let mut bfiles = Vec::new();
             walk(&bweb, &bweb, &mut bfiles)?;
             for (rel, path) in bfiles {
-                if let Some((sum, br, gz)) = precompress(&cache, &path, &rel)? {
-                    packed.insert(sum, (br, gz));
+                if let Some((sum, br)) = precompress(&cache, &path, &rel)? {
+                    packed.insert(sum, br);
                 }
                 let abs = path.canonicalize()?;
                 writeln!(code, "        ({rel:?}, include_bytes!({:?})),", abs.display().to_string())
@@ -150,15 +153,10 @@ fn main() -> std::io::Result<()> {
     }
     code.push_str("];\n");
     // one copy of each, though the same file is in several packs (the vendored libraries, ui/shared)
-    code.push_str("pub static PRECOMPRESSED: &[(&str, &[u8], &[u8])] = &[\n");
-    for (sum, (br, gz)) in &packed {
-        writeln!(
-            code,
-            "    ({sum:?}, include_bytes!({:?}), include_bytes!({:?})),",
-            br.display().to_string(),
-            gz.display().to_string()
-        )
-        .map_err(std::io::Error::other)?;
+    code.push_str("pub static PRECOMPRESSED: &[(&str, &[u8])] = &[\n");
+    for (sum, br) in &packed {
+        writeln!(code, "    ({sum:?}, include_bytes!({:?})),", br.display().to_string())
+            .map_err(std::io::Error::other)?;
     }
     code.push_str("];\n");
     let out = out_dir.join("builtin_packs.rs");

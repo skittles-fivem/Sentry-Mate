@@ -138,6 +138,7 @@ async fn the_cars_list_pages_sorts_filters_and_hides_what_an_account_may_not_see
         "since_ms",
         "at_ms",
         "received_ms",
+        "smo_received_ms",
         "stale",
         "soc_pct",
         "usable_soc_pct",
@@ -811,6 +812,9 @@ async fn the_fleet_follows_the_logs_rules_of_health_and_the_time_logs_arrived() 
     assert!(item["now"]["since_ms"].is_u64(), "{item}");
     assert_eq!(item["now"]["since_ms"], now["since_ms"], "{item} {now}");
     let received = item["now"]["received_ms"].as_u64().unwrap();
+    // (the logs' own arrival, for the settings page: here the car's only input)
+    assert_eq!(item["now"]["smo_received_ms"].as_u64(), Some(received), "{item}");
+    assert_eq!(now["smo_received_ms"].as_u64(), Some(received), "{now}");
     assert!((sent_from..=sent_to).contains(&received), "{received} not in {sent_from}..{sent_to}");
     // the made-up day is long past: silent by its data, with the real last upload said; its newest log failed
     let codes: Vec<&str> = item["attention"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();

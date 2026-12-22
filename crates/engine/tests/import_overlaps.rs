@@ -379,3 +379,58 @@ fn an_update_both_imports_have_is_one_update() {
     assert_eq!(u["summary"]["count"], 2, "{}", u["items"]);
     assert_eq!(j(&query::reports::totals(&k.engine, k.car, None).unwrap())["updates"], 2);
 }
+
+#[test]
+fn time_an_import_knows_is_no_gap_in_either_list_of_data_health() {
+    let k = kit();
+    let tm = Source::Teslamate;
+    let (rows, d0) = imported_days(&k);
+    k.db.upsert(k.car, &rows).unwrap();
+    // nothing was logged from 08:00 to 10:00 (a blink of a state at 09:30 apart); the import knows it up to 09:00
+    let half = d0 + 9 * H + 30 * MIN;
+    let mut lost = state(&k, Source::Live, 0, d0 + 8 * H, half);
+    lost.span.state = State::Unknown;
+    let mut lost_too = state(&k, Source::Live, 0, half + 400, d0 + 10 * H);
+    lost_too.span.state = State::Unknown;
+    k.db.upsert(
+        k.car,
+        &[
+            state(&k, tm, 1, T0 - 5 * DAY, d0 + 9 * H),
+            state(&k, Source::Live, 0, d0 + 6 * H, d0 + 8 * H),
+            lost,
+            state(&k, Source::Live, 0, half, half + 400),
+            lost_too,
+            state(&k, Source::Live, 0, d0 + 10 * H, d0 + DAY),
+        ],
+    )
+    .unwrap();
+    let p = Period::new(Some(d0), Some(d0 + DAY));
+    let spans = |v: &Value| -> Vec<(Value, Value)> {
+        v.as_array().unwrap().iter().map(|g| (g["start_ms"].clone(), g["end_ms"].clone())).collect()
+    };
+    let want = vec![(json!(d0 + 9 * H), json!(d0 + 10 * H))];
+    let gaps = j(&query::reports::gaps(&k.engine, k.car, &p, &Paging::default()).unwrap());
+    assert_eq!(spans(&gaps["items"]), want);
+    let health = j(&query::system::health(&k.engine, k.car, &p).unwrap());
+    assert_eq!(spans(&health["unknown_spans"]), want);
+}
+
+#[test]
+fn the_last_charge_is_the_one_shown_not_an_imports_copy_of_it() {
+    let k = kit();
+    let tm = Source::Teslamate;
+    let (mut rows, d0) = imported_days(&k);
+    rows.push(drive(&k, Source::Live, 0, d0 + 8 * H, d0 + 9 * H, 2000.0, 60.0));
+    k.db.upsert(k.car, &rows).unwrap();
+    // both inputs saw one charge; the import's copy starts two minutes later, so it is the newest row stored
+    let live = charge(&k, Source::Live, 0, d0 + 10 * H, d0 + 12 * H, 20.0);
+    let copy = charge(&k, tm, 100, d0 + 10 * H + 2 * MIN, d0 + 12 * H, 19.0);
+    k.db.upsert(k.car, &[live.clone(), copy]).unwrap();
+    k.db.upsert(
+        k.car,
+        &[state(&k, tm, 1, T0 - 5 * DAY, d0 + 13 * H), state(&k, Source::Live, 0, d0 + 7 * H, d0 + 13 * H)],
+    )
+    .unwrap();
+    let last = query::signals::last_key(&k.engine, k.car).unwrap();
+    assert_eq!(last.charge, Some((live.id, live.end_ms)));
+}

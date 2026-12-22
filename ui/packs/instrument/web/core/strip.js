@@ -39,12 +39,27 @@ export function axisTicks(from, to, tz, n = 5) {
 
 /**
  * The strip: activityStrip(items, from_ms, to_ms, { tz, now, size: 'lg' | 'sm', axis: true, legend: true }).
- * items: the /activity segments. Time after now is left empty (not yet happened).
+ * items: the /activity segments. Time after now is left empty (not yet happened); time before it that no segment covers
+ * is said to be unknown.
  */
+const GAP_MS = 10 * 60000; // (the newest log is a few minutes old: that is no gap)
+function withGaps(items, from, end) {
+  if (!items.length) return items;
+  const out = [];
+  let at = from;
+  const gap = (to) => { if (to - at >= GAP_MS) out.push({ kind: 'unknown', start_ms: at, end_ms: to }); };
+  for (const s of [...items].sort((a, b) => a.start_ms - b.start_ms)) {
+    gap(Math.min(s.start_ms, end));
+    out.push(s);
+    at = Math.max(at, s.end_ms ?? end);
+  }
+  gap(end);
+  return out;
+}
 export function activityStrip(items, from, to, { tz, now = null, size = 'lg', axis = true, legend = true, kinds = null } = {}) {
   const lg = size === 'lg';
   const end = now != null ? Math.min(to, now) : to;
-  const segs = items.filter((s) => (s.end_ms ?? end) > from && s.start_ms < end).map((s) => {
+  const segs = withGaps(items, from, end).filter((s) => (s.end_ms ?? end) > from && s.start_ms < end).map((s) => {
     const k = KINDS[s.kind] || KINDS.unknown;
     const a = Math.max(from, s.start_ms), b = Math.min(end, s.end_ms ?? end);
     const el = h('i', { dataset: { state: k.state }, title: `${k.label}: ${formatTime(a, tz)} – ${formatTime(b, tz)} (${formatDuration(b - a)})` });
@@ -63,7 +78,7 @@ export function activityStrip(items, from, to, { tz, now = null, size = 'lg', ax
   const ticks = axis ? axisTicks(from, to, tz) : [];
   const axisEl = axis ? h('div', { class: lg ? 'tl-axis' : 'tl-axis strip-axis--sm', 'aria-hidden': 'true' }, ticks.map((t) => {
     const s = h('span', null, t.text);
-    setVars(s, { '--x': `${t.x.toFixed(2)}%` });
+    setVars(s, { '--x': `${t.x.toFixed(2)}%`, '--xn': t.x.toFixed(2) });
     return s;
   })) : null;
   const show = (kinds || Object.keys(KINDS)).map((k) => KINDS[k]).filter((k) => !kinds ? used.has(k.state) || ['driving', 'charging', 'parked', 'asleep', 'unknown'].includes(k.state) : true);

@@ -16,7 +16,7 @@
 //! car (its owner and meta records, its newest judged log, its door placard's pressures) come from memory once known,
 //! as they are on disk; a car's own pages read the store as always.
 
-use super::now::{STALE_MS, state_word};
+use super::now::STALE_MS;
 use super::vehicle::BuildRead;
 use super::{CarRef, List, Paging, PlaceBrief, QResult, QueryError, Scoped, car_of, paginate, place_ref, r, scoped};
 use crate::car_picture::{self, Clean, Crop, Kind as PictureKind};
@@ -33,6 +33,8 @@ pub struct CarNow {
     pub since_ms: Option<u64>,
     pub at_ms: Option<u64>,
     pub received_ms: Option<u64>,
+    /// When the car's newest log arrived (`received_ms` is an API input's newest reading too).
+    pub smo_received_ms: Option<u64>,
     pub stale: bool,
     pub soc_pct: Option<f64>,
     /// What of it can be used now (below it while the battery is cold), as the car's app shows; none when not known.
@@ -210,6 +212,9 @@ pub(crate) fn seed_listed(e: &Engine, car: CarId) -> QResult<()> {
     let meta = listed_meta(e, car)?;
     listed_last_judged(e, car, &meta)?;
     tyre_recommended_of(e, car, &o, Some(&meta), [None, None], BuildRead::Kept, Reads::Listed)?;
+    if let Some(x) = e.db().entry(car)?.map(super::possible::entry) {
+        car_now(e, &x, &meta, o.sold, true, now_ms());
+    }
     Ok(())
 }
 
@@ -295,9 +300,13 @@ fn attention_with(
     if let Some(n) = &x.summary.now {
         let silent = now.saturating_sub(n.at_ms) > STALE_MS;
         let detail = serde_json::json!({ "last_data_ms": n.at_ms });
+        // (a charging car whose buses sleep sends nothing: it still charges for as long as its last word of it holds,
+        // and once the car is asleep the charge has ended, not stopped)
+        let charge_over = now.saturating_sub(n.at_ms) >= timeline::charge_carry_ms(&n.sample);
+        let asleep = n.state == Some(model::State::Asleep) || meta.state_since_word.as_deref() == Some("asleep");
         if silent && n.drives() {
             out.push(Noted { code: "stopped_mid_drive", since_ms: Some(n.at_ms), detail });
-        } else if silent && n.sample.charging == Some(true) {
+        } else if silent && charge_over && !asleep && n.sample.charging == Some(true) {
             out.push(Noted { code: "stopped_mid_charge", since_ms: Some(n.at_ms), detail });
         }
     }
@@ -362,12 +371,40 @@ fn attention_with(
     Ok(out)
 }
 
-pub(crate) fn item(e: &Engine, x: &FleetEntry, now: u64) -> CarItem {
-    let c = &x.car;
+/// The car's Now in a list item, by the Overview's rules ([`super::now::listed_now`]; `since`: with since when it is
+/// in its state).
+fn car_now(
+    e: &Engine,
+    x: &FleetEntry,
+    meta: &std::sync::Arc<records::CarMeta>,
+    sold: bool,
+    since: bool,
+    now: u64,
+) -> CarNow {
     let places = e.places();
     let n = x.summary.now.as_ref();
-    let s = n.map(|n| &n.sample);
-    let place = s.and_then(|s| s.lat.zip(s.lon)).and_then(|(a, b)| places.place_at(a, b));
+    let place = n.and_then(|n| n.sample.lat.zip(n.sample.lon)).and_then(|(a, b)| places.place_at(a, b));
+    let l = super::now::listed_now(e, &x.car, n, meta, sold, since, now);
+    CarNow {
+        state: l.state,
+        since_ms: l.since_ms,
+        at_ms: l.at_ms,
+        received_ms: l.received_ms,
+        smo_received_ms: l.smo_received_ms,
+        stale: l.stale,
+        soc_pct: l.soc_pct,
+        usable_soc_pct: l.usable_soc_pct,
+        range_km: l.range_km,
+        ideal_range_km: l.ideal_range_km,
+        place: place.map(|p| PlaceBrief { id: place_ref(p.id), name: p.name.clone() }),
+        plugged: l.plugged,
+        charge_power_kw: l.charge_power_kw,
+    }
+}
+
+/// A car's list item, from its fleet entry, its meta record and whether it is sold (as the caller read both).
+fn item(e: &Engine, x: &FleetEntry, meta: &std::sync::Arc<records::CarMeta>, sold: bool, now: u64) -> CarItem {
+    let c = &x.car;
     let (zone, zone_source) = e.car_zone(c);
     CarItem {
         id: CarRef(c.id),
@@ -382,21 +419,7 @@ pub(crate) fn item(e: &Engine, x: &FleetEntry, now: u64) -> CarItem {
         last_activity_ms: x.summary.last_activity_ms,
         sources: super::source_refs(&car_origins(x)),
         source_label: model::Origin::label_of(&car_origins(x)),
-        now: CarNow {
-            state: state_word(n),
-            since_ms: None,
-            at_ms: n.map(|n| n.at_ms),
-            received_ms: None,
-            stale: n.is_none_or(|n| now.saturating_sub(n.at_ms) > STALE_MS),
-            soc_pct: r(s.and_then(model::Sample::car_soc), 1),
-            usable_soc_pct: r(s.and_then(super::now::usable_of), 2),
-            range_km: r(s.and_then(|s| super::now::possible_range(s.range_km)), 1),
-            ideal_range_km: r(s.and_then(|s| super::now::possible_range(s.ideal_range_km)), 1),
-            place: place.map(|p| PlaceBrief { id: place_ref(p.id), name: p.name.clone() }),
-            // (the Now keeps no charge kind or power once the car is not charging, so these are of the newest second)
-            plugged: n.and_then(|n| super::now::plugged_now(&n.sample, n.drives(), &|_| n.at_ms, n.at_ms)),
-            charge_power_kw: r(s.and_then(|s| s.charge_power_kw), 1),
-        },
+        now: car_now(e, x, meta, sold, false, now),
         attention: Vec::new(),
         sold: false,
         sold_date: None,
@@ -422,7 +445,7 @@ fn entries(e: &Engine, visible: &[CarId]) -> QResult<Vec<FleetEntry>> {
     let mut q = db::FleetQuery { search: None, limit: 500, after: None };
     loop {
         let page = e.db().fleet(&q)?;
-        out.extend(page.cars.into_iter().filter(|x| visible.contains(&x.car.id)));
+        out.extend(page.cars.into_iter().filter(|x| visible.contains(&x.car.id)).map(super::possible::entry));
         match page.next {
             Some(n) => q.after = Some(n),
             None => return Ok(out),
@@ -472,8 +495,8 @@ fn cars_of(
         std::collections::HashMap::with_capacity(all.len());
     for x in all {
         next_car(e, x.car.id)?;
-        let mut i = item(e, x, now);
         let o = listed_owner(e, x.car.id)?;
+        let mut i = item(e, x, &listed_meta(e, x.car.id)?, o.sold, now);
         typed_over(&mut i, &o);
         owners.insert(x.car.id, o);
         items.push(i);
@@ -603,11 +626,11 @@ fn summary_of(e: &Engine, all: &[FleetEntry]) -> QResult<FleetSummary> {
             s.sold += 1;
             continue;
         }
-        let i = item(e, x, now);
+        let n = car_now(e, x, &listed_meta(e, x.car.id)?, false, false, now);
         s.cars += 1;
-        s.stale += u64::from(i.now.stale);
+        s.stale += u64::from(n.stale);
         let b = &mut s.by_state;
-        *match i.now.state {
+        *match n.state {
             "driving" => &mut b.driving,
             "charging" => &mut b.charging,
             "parked" => &mut b.parked,
@@ -883,14 +906,38 @@ fn put_owner(e: &Engine, car: CarId, o: &Owner) -> QResult<()> {
     Ok(records::put_noted(e.db(), NS, &owner_key(car), o, note)?)
 }
 
-/// What the cars of one page add to their list item, from the db's small per-car records (no car store is opened,
-/// but for a car with no key, no token and no history of its own, whose import is read waiting no longer than a Now's
-/// read, [`attention_of`]): when their newest state began, when their newest log arrived, and their attention codes.
-/// A list reads them through its digest, the car's own page from the store ([`Reads`]).
+/// Whether the car is without an import's consumption factor that it would take: it has no factor at all, or the
+/// owner's override stands with none kept behind it.
+pub fn lacks_factor(e: &Engine, car: CarId) -> crate::Result<bool> {
+    let Some(c) = e.db().car(car)? else { return Ok(false) };
+    if c.efficiency_wh_km.is_none() {
+        return Ok(true);
+    }
+    let o: Owner = records::get(e.db(), NS, &owner_key(car))?.unwrap_or_default();
+    Ok(o.settings.efficiency_wh_per_km_override.is_some() && o.efficiency_before.is_none())
+}
+
+/// Keeps the consumption factor an import brought (Wh per km) behind the owner's override when there was none to keep,
+/// so taking the override away gives the import's figure and not none ([`crate::importer::fill_factor`]).
+pub(crate) fn note_imported_factor(e: &Engine, car: CarId, v: f64) -> crate::Result<()> {
+    let _one = crate::lock(&e.inner.claim);
+    let mut o: Owner = records::get(e.db(), NS, &owner_key(car))?.unwrap_or_default();
+    if o.settings.efficiency_wh_per_km_override.is_none() || o.efficiency_before.is_some() {
+        return Ok(());
+    }
+    o.efficiency_before = Some(v);
+    let note = || crate::digest::Note::Owner(std::sync::Arc::new(o.clone()));
+    records::put_noted(e.db(), NS, &owner_key(car), &o, note)
+}
+
+/// What the cars of one page add to their list item: since when they are in their state and their attention codes,
+/// from the db's small per-car records. A car's store is read only when something of the car changed since the last
+/// list ([`super::now::listed_now`]) and for a car with no key, no token and no history of its own, whose import is
+/// read ([`attention_of`]), waiting no longer than a Now's read. A list reads the records through its digest, the
+/// car's own page from the store ([`Reads`]).
 fn fill_page(e: &Engine, x: &FleetEntry, o: &Owner, i: &mut CarItem, now: u64, reads: Reads) -> QResult<()> {
     let meta = meta_as(e, i.id.0, reads)?;
-    i.now.since_ms = meta.state_since_ms;
-    i.now.received_ms = super::now::received_of(e, &x.car, &meta);
+    i.now = car_now(e, x, &meta, o.sold, true, now);
     i.attention = attention_with(e, x, &meta, o, now, reads)?.into_iter().map(|a| a.code).collect();
     Ok(())
 }
@@ -1215,7 +1262,7 @@ pub fn car(e: &Engine, car: CarId) -> QResult<CarDetail> {
         None => Configured::new(serde_json::Value::Null, None),
     };
     config.insert("paint_color", colour);
-    let mut it = item(e, &x, now_ms());
+    let mut it = item(e, &x, &meta_as(e, c.id, Reads::Stored)?, o.sold, now_ms());
     typed_over(&mut it, &o);
     if let Some(t) = shown_trim(&vehicle) {
         it.trim = Some(t);
@@ -1442,6 +1489,7 @@ pub fn patch_car(e: &Engine, car: CarId, body: &Body) -> QResult<Patched<CarDeta
     }
     errs.check()?;
     let renamed = name.as_ref().is_some_and(|n| *n != c.name);
+    let typed = !config.is_empty() || zone.is_some();
     if let Some(n) = name {
         c.name = n;
     }
@@ -1480,6 +1528,10 @@ pub fn patch_car(e: &Engine, car: CarId, body: &Body) -> QResult<Patched<CarDeta
     }
     if sold.is_some() {
         e.emit(crate::Event::Fleet { car, change: "sold", name: None });
+    }
+    // (its trim, model, year or time zone, which every page that names the car shows)
+    if typed && !renamed {
+        e.emit(crate::Event::Fleet { car, change: "config", name: None });
     }
     Ok(Patched::Done(self::car(e, car)?))
 }
@@ -1774,17 +1826,29 @@ fn inputs_of(e: &Engine, c: &model::Car, order: &model::SourceOrder) -> QResult<
 }
 
 /// The span a car's imported points of `site` cover, from its sample stream (the first day's first point to the
-/// last day's last).
+/// last day's last, of the days that read).
 fn import_points_span(e: &Engine, car: CarId, site: model::ImportSite) -> QResult<Option<(u64, u64)>> {
     let stream = model::Stream::of_site(site);
-    let days = e.db().days::<model::Sample>(car, stream)?;
-    let (Some(first), Some(last)) = (days.first(), days.last()) else { return Ok(None) };
+    let days = e.db().days_past_damage::<model::Sample>(car, stream)?;
     const DAY: u64 = 86_400_000;
-    let a = e.db().read_points::<model::Sample>(car, stream, first.start_ms, first.start_ms.saturating_add(DAY))?;
-    let b = e.db().read_points::<model::Sample>(car, stream, last.start_ms, last.start_ms.saturating_add(DAY))?;
-    let lo = a.iter().map(|s| s.t_ms).min();
-    let hi = b.iter().map(|s| s.t_ms).max();
-    Ok(lo.zip(hi).map(|(lo, hi)| (lo, hi.max(lo))))
+    // the times alone: no field of the points is needed (they are in time order)
+    let times = |day: u64| -> QResult<Vec<u64>> {
+        Ok(e.db().read_fields_past_damage::<model::Sample>(car, stream, day, day.saturating_add(DAY), &[])?.t_ms)
+    };
+    let mut lo = None;
+    for d in &days {
+        lo = times(d.start_ms)?.first().copied();
+        if lo.is_some() {
+            break;
+        }
+    }
+    let Some(lo) = lo else { return Ok(None) };
+    for d in days.iter().rev() {
+        if let Some(&hi) = times(d.start_ms)?.last() {
+            return Ok(Some((lo, hi.max(lo))));
+        }
+    }
+    Ok(None)
 }
 
 /// The car's imported history, by site: where its points are, else where its rows are.
@@ -1938,7 +2002,7 @@ fn number(body: &Body, k: &str, lo: f64, hi: f64, nullable: bool, errs: &mut Err
     }
 }
 
-/// `default_price_per_kwh`: `{ value, currency }` (0 to 10 a kWh, three letters), or null to forget it.
+/// `default_price_per_kwh`: `{ value, currency }` (0 to 100000 a kWh, three letters), or null to forget it.
 fn price_per_kwh(v: &serde_json::Value, errs: &mut Errs) -> Option<Option<PricePerKwh>> {
     const K: &str = "default_price_per_kwh";
     let m = match v {
@@ -1953,9 +2017,9 @@ fn price_per_kwh(v: &serde_json::Value, errs: &mut Errs) -> Option<Option<PriceP
         errs.bad(&format!("{K}.{k}"), "Unknown field.");
     }
     let value = match m.get("value").and_then(serde_json::Value::as_f64).filter(|x| x.is_finite()) {
-        Some(x) if (0.0..=10.0).contains(&x) => Some(x),
+        Some(x) if (0.0..=places::price::MAX_PER_KWH).contains(&x) => Some(x),
         Some(_) => {
-            errs.rule(&format!("{K}.value"), "Must be between 0 and 10.");
+            errs.rule(&format!("{K}.value"), "Must be between 0 and 100000.");
             None
         }
         None => {
@@ -2754,5 +2818,50 @@ mod digest_tests {
         hold.write().unwrap();
         drop(hold);
         same(&e, &[car], "the hold's write");
+    }
+
+    /// An import's span is the first and last time of its points, read as times alone; it follows every write.
+    #[test]
+    fn an_imports_span_is_that_of_its_points() {
+        use super::super::dayparts::tests::{a_car, engine};
+        use model::ImportSite::{Teslafi, Teslamate};
+        const DAY: u64 = 86_400_000;
+        const T: u64 = 20_454 * DAY;
+        let (_dir, e) = engine();
+        let (car, other) = (a_car(&e), a_car(&e));
+        let put = |car: CarId, site: model::ImportSite, from: u64, to: u64, times: &[u64]| {
+            let pts: Vec<model::Sample> =
+                times.iter().map(|&t_ms| model::Sample { t_ms, ..model::Sample::default() }).collect();
+            e.db().write_points(car, model::Stream::of_site(site), from, to, &pts).unwrap();
+        };
+        // the spans, and that whole points say the same
+        let spans = |car: CarId| -> Vec<(&'static str, u64, u64)> {
+            let got: Vec<_> = imports_of(&e, car).unwrap().iter().map(|i| (i.site, i.from_ms, i.to_ms)).collect();
+            let mut want = Vec::new();
+            for site in model::ImportSite::ALL {
+                let pts = e.db().read_points::<model::Sample>(car, model::Stream::of_site(site), 0, u64::MAX).unwrap();
+                if let (Some(a), Some(b)) = (pts.first(), pts.last()) {
+                    want.push((site.word(), a.t_ms, b.t_ms));
+                }
+            }
+            assert_eq!(got, want);
+            got
+        };
+        assert!(spans(car).is_empty());
+        // one day, one point; then more of that day; then many days
+        put(car, Teslamate, T, T + DAY, &[T + 5_000]);
+        assert_eq!(spans(car), [("teslamate", T + 5_000, T + 5_000)]);
+        put(car, Teslamate, T, T + DAY, &[T + 5_000, T + 9_000, T + DAY - 1]);
+        assert_eq!(spans(car), [("teslamate", T + 5_000, T + DAY - 1)]);
+        put(car, Teslamate, T + 40 * DAY, T + 41 * DAY, &[T + 40 * DAY, T + 40 * DAY + 1_000]);
+        assert_eq!(spans(car), [("teslamate", T + 5_000, T + 40 * DAY + 1_000)]);
+        // a second site; the last day of the first taken off; all of it moved to the other car
+        put(car, Teslafi, T - DAY, T, &[T - 7_000]);
+        put(car, Teslamate, T + 40 * DAY, T + 41 * DAY, &[]);
+        assert_eq!(spans(car), [("teslamate", T + 5_000, T + DAY - 1), ("teslafi", T - 7_000, T - 7_000)]);
+        put(car, Teslamate, T, T + DAY, &[]);
+        put(other, Teslamate, T, T + DAY, &[T + 5_000, T + DAY - 1]);
+        assert_eq!(spans(car), [("teslafi", T - 7_000, T - 7_000)]);
+        assert_eq!(spans(other), [("teslamate", T + 5_000, T + DAY - 1)]);
     }
 }

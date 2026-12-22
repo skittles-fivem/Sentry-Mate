@@ -42,8 +42,9 @@ pub use input::{Compression, Encoding};
 pub use map::CLOSED_AT_LAST;
 pub use report::{CarReport, Links, Report, Skip, TableReport};
 pub use rows::{
-    AddressRow, Batch, ChargePointRow, ChargeRefs, ChargeRow, DriveRefs, DriveRow, FullVin, MAPPING_VERSION, PlaceRow,
-    PositionRow, SeenCost, Sink, SinkError, StateRow, Target, TmCar, UpdateRow, position_of,
+    AddressRow, Batch, ChargePointRow, ChargeRefs, ChargeRow, DriveRefs, DriveRow, FullVin, MAPPING_VERSION,
+    OfferedStep, PlaceRow, PositionRow, SeenCost, Sink, SinkError, StateRow, Target, TmCar, UpdateOffered, UpdateRow,
+    position_of,
 };
 pub use schema::Table;
 pub use state::{ImportState, Mark, STATE_VERSION};

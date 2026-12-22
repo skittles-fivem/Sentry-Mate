@@ -6,7 +6,7 @@ The owner's instruction: find every problem and bug in every page and every feat
 
 How it was done: the code was split into areas (below). In each round one hunter per area listed every feature, route, endpoint and job of its area and tried to break each one (edge cases, hostile input, concurrency, data correctness, every page at phone, laptop, 1440p and 4K sizes, light and dark, each interface size). A second pass then tried to refute every finding against the code and the docs; only what it could reproduce counted. Each confirmed bug got a failing test first where that was feasible, then the fix.
 
-State: rounds 1 to 8 done, and the owner's reports from the real server in the same weeks. Round 2: its 41 earlier reports all confirmed and fixed but two kept as limits, 13 more found and fixed. Round 3: 18 found, 17 fixed, 1 kept. Round 4 (a review of every round-3 change and the flows no round had driven): 8 found, all fixed. Round 5 (six angles at once, with what changed from 2026-11-25 first): 12 fixed, 5 left open, 4 refuted. Round 6 (the same angles, round 5's own changes first): 16 fixed, 4 more left open, 4 refuted. The owner asked for two rounds, so the hunt stops after round 6 whatever it found. Round 4 still found bugs, so by the owner's stop rule the hunt ended there; the owner then asked for two rounds more (5 and 6). From round 1: 172 bugs fixed, 11 found and open, 39 archived with their pack, 12 reports refuted. The owner's reports are all fixed but one in part: the full rebuild's cost a log on their server is lower now where it grew with the history, and its windows, which their server's Rebuild speed line showed taking 85 % of it, are built once per day of logs; what that gives there is read on their server. Rounds 7 and 8 (one evening, by reading, each find checked by a second reader): 8 and 22 found, all fixed.
+State: rounds 1 to 9 done, and the owner's reports from the real server in the same weeks. Round 2: its 41 earlier reports all confirmed and fixed but two kept as limits, 13 more found and fixed. Round 3: 18 found, 17 fixed, 1 kept. Round 4 (a review of every round-3 change and the flows no round had driven): 8 found, all fixed. Round 5 (six angles at once, with what changed from 2026-11-25 first): 12 fixed, 5 left open, 4 refuted. Round 6 (the same angles, round 5's own changes first): 16 fixed, 4 more left open, 4 refuted. The owner asked for two rounds, so the hunt stops after round 6 whatever it found. Round 4 still found bugs, so by the owner's stop rule the hunt ended there; the owner then asked for two rounds more (5 and 6). From round 1: 172 bugs fixed, 11 found and open, 39 archived with their pack, 12 reports refuted. The owner's reports are all fixed but one in part: the full rebuild's cost a log on their server is lower now where it grew with the history, and its windows, which their server's Rebuild speed line showed taking 85 % of it, are built once per day of logs; what that gives there is read on their server. Rounds 7 and 8 (one evening, by reading, each find checked by a second reader): 8 and 22 found, all fixed.
 
 - [The owner's five decisions](#the-owners-five-decisions)
 - [Round 2](#round-2)
@@ -16,6 +16,7 @@ State: rounds 1 to 8 done, and the owner's reports from the real server in the s
 - [Round 6](#round-6)
 - [Round 7](#round-7)
 - [Round 8](#round-8)
+- [Round 9](#round-9)
 - [Reported by the owner from the real server](#reported-by-the-owner-from-the-real-server)
 - [Found and not fixed](#found-and-not-fixed)
 - [Archived with their pack](#archived-with-their-pack)
@@ -296,6 +297,47 @@ Checked in round 6 and found working: round 5's live-work handoff (no deadlock, 
 - **Journeys:** a sold car still got TeslaFi's "no new data" notice; the audit log called costs "entered" that nobody had typed.
 
 The page tests of these rounds found one more: a live refresh that came before a table's first answer threw that answer away, so the page said it was ready with nothing drawn, and jumped after (`core/table.js`). And the place editor is never built again under the reader.
+
+## Round 9
+
+2026-12-21 and 22. The whole app again, part by part, and what it shows as a whole.
+
+How it was done:
+
+- **Readers per part:** the engine, the web server, storage, the outside connections and the pages were read in parts, one reader each. A second reader checked every report against the code before it counted. The fixes were read again as a whole diff, and that found more. Figures were followed from the input to the page: a drive's, a charge's, the live values, the totals, on a phone and on a computer.
+- **A robot that presses everything:** a browser went through every page of the real server with made-up cars and pressed the controls (of many alike, some; most changes were refused in the browser, so saving was not tried this way), on a phone and a computer, light and dark, in km and in miles, as an admin and as an account that only watches. It compared figures between pages, reloaded, went Back, went offline, let the session end and used two tabs. No figure differed between two pages; most of what it noted was the server's request limit, met by the robot itself.
+- **Pictures at six sizes:** the pages were looked at as pictures: a desktop, a laptop, a phone, a 4K screen, a narrow window at a small interface size and a wide dark one at a large one.
+- **A gap test:** `ui/tools/page-gaps.test.js` measures the room between the cards, heads, notes and tables of every page at those six sizes, so an uneven gap fails a test.
+- **A simulator of whole drives:** `crates/engine/tests/drive_sim.rs` plays made-up days through the real way in: signed logs of the bridge, the live stream and the Tesla API, with logs that come late or not at all, a drive over midnight, a clock change, walking pace and an update between two drives. `drive_sim_bad_data.rs` plays drives with wrong readings on the live inputs.
+
+What was found and fixed, by area:
+
+- **Inputs:** a wrong reading of one input could reach the car's values and its history; every input now passes one failsafe ([Readings that can not be right](../cars-and-bridge.md#readings-that-can-not-be-right)). A charge on one phase was counted as two or three. A charge an API reads slowly ended early and lost energy. Repeats, kept copies and clocks that run ahead could pass for the newest data.
+- **Now and MQTT:** "Parked since" and "Driving since" started again after a short stretch without data; a charge that ran out in the car's sleep still showed power; a schedule whose time had passed was shown; the port read closed with the cable in. New software and somebody in the car are events now.
+- **Figures:** the same drives added up differently on Drives, Efficiency and Statistics; energy nobody knows was shown as 0 and is a dash; "not logged" had more than one figure; the energy of a stay over midnight went to one day; a charge stopped at 80 % was in the wrong band; a drive under 0.5 km had a consumption; costs in two currencies met in one report; sold cars were counted without being asked for.
+- **Logs and storage:** the limit of 200,000 logs per car key would have been met within months, and is 5,000,000; one damaged log or day took more than its own readings with it; a restore whose last step was refused waited without a word.
+- **Imports:** the currency of TeslaMate's costs was never asked; the car's consumption factor was not taken over; an update between two TeslaFi months was lost; rows given a car later were not counted as that car's everywhere; a fault in one import could stop the others.
+- **Outside connections:** a dead connection was used again; one invoice Tesla does not give held up the others; one refusal stopped a TeslaFi account for good; a token of another account was not told as that; settings that could not be read were taken for none.
+- **Pages, saving:** a change is saved though the page is left at once, and a refused one is told. A page is not built again while it saves. A price per kWh can be up to 100,000, as 10 was too little for some currencies.
+- **Pages, reading:** a read a busy server refuses is sent up to 5 times; a page that failed comes back by itself; "Connected" stayed after the network was lost; units and the time zone chosen in another tab reach the open page; Back keeps a long list's order, search and place.
+- **Pages, looks and words:** gaps, cut words, heads that did not stand over their figures, tables wider than their box, and words that said more than is known. One set of rules now makes the gaps on every page.
+- **Full rebuild:** with none running the page showed "Never run" beside past runs; it shows the state and the runs.
+- **Accounts:** some checks of what an account may see and change were made stricter.
+- **New from it:** the history of the updates a car was offered ([how](../cars-and-bridge.md#the-updates-a-car-was-offered)).
+
+Stored data is put right by the update itself. One thing has to be asked: the currency of a TeslaMate import made before, on the Import page.
+
+Left as it is, and why:
+
+- **A wrong value a car could have, said steadily by the only input there is,** is believed: nothing else says otherwise.
+- **A gear P an older server worked out and stored** can not be told from one the car sent, so it stays.
+- **The climate's set points and the heater, pilot and phases along a charge curve** are not kept in the history: that needs a new rules version, and so every history made again.
+- **SMO may take back an API's newer speed, gear or place** when its own is up to 60 s older: the order of the inputs is kept on purpose.
+- **A Screenmate moved to another car of the same kind** is noticed only by the VIN in its logs.
+- **The hill corrected consumption** is given by the API only; the Drives page showed nothing for it and lost the choice.
+- **A purpose set by a place's rule** goes with the place. How many rules name it is said before it is deleted.
+- **A TeslaMate import's currency, once told, can not be changed:** costs already put in are never written over.
+- **An old "From the start" price** that came from an emptied date can not be told from one that was meant so.
 
 ## Reported by the owner from the real server
 

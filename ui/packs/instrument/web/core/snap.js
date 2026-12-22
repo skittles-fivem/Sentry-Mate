@@ -95,7 +95,8 @@ function tablePlan(t) {
   const tw = t.getBoundingClientRect().width;
   if (!tw || ws.some((w) => !w)) return null;
   if (!ws.some(off) && !off(tw)) return null;
-  const scrolls = t.parentElement && tw > t.parentElement.clientWidth + 0.5;
+  const box = t.parentElement;
+  const scrolls = box && tw > box.clientWidth + 0.5;
   let grow = 0;
   ws.forEach((w, i) => { if (w > ws[grow]) grow = i; });
   // to the nearest px (a column with no room to spare loses half a pixel at most); in a table wider than its box,
@@ -103,7 +104,14 @@ function tablePlan(t) {
   // (keepWidths: just as wide as they are, but fixed: a long list has only the rows in view, and its columns would
   // move as other rows come into it)
   const px = keepWidths ? ws.slice() : ws.map((w) => (scrolls ? Math.ceil(w - 0.01) : Math.round(w)));
-  const total = keepWidths ? tw : scrolls ? px.reduce((a, b) => a + b, 0) : Math.round(tw);
+  // (a table that fits is never rounded up past its box: at a display scale like 125 % that is no whole number of CSS
+  // pixels wide, 1088.8 say, and a table of 1089 in it got a scrollbar)
+  let room = Infinity;
+  if (box && !scrolls && !keepWidths) {
+    const bs = getComputedStyle(box);
+    room = box.getBoundingClientRect().width - ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'].reduce((a, k) => a + (parseFloat(bs[k]) || 0), 0);
+  }
+  const total = keepWidths ? tw : scrolls ? px.reduce((a, b) => a + b, 0) : Math.min(Math.round(tw), Math.floor(room + 0.01));
   if (!scrolls && !keepWidths) px[grow] = total - px.reduce((a, b, i) => (i === grow ? a : a + b), 0);
   const sets = cells.map((c, i) => {
     const cs = getComputedStyle(c);
@@ -140,6 +148,12 @@ function contentBox(e, u) {
 }
 const wraps = (e) => { const p = e.parentElement; if (!p) return false; const ps = getComputedStyle(p); return /flex/.test(ps.display) && ps.flexWrap !== 'nowrap'; };
 const edged = (s) => s.backgroundColor !== 'rgba(0, 0, 0, 0)' || s.backgroundImage !== 'none' || SIDES.some((k) => s[`border${k}Style`] !== 'none' && parseFloat(s[`border${k}Width`]) > 0);
+// an item of a flex row that takes the room the others leave, with no edge to show
+const fills = (e, s) => {
+  if (!(parseFloat(s.flexGrow) > 0) || edged(s) || !e.parentElement) return false;
+  const ps = getComputedStyle(e.parentElement);
+  return /flex/.test(ps.display) && ps.flexDirection.startsWith('row');
+};
 const seen = (s) => s.backgroundColor !== 'rgba(0, 0, 0, 0)' || s.backgroundImage !== 'none' || s.borderTopStyle !== 'none';
 function grow(u, q) {
   if (u.top == null || q.top < u.top) u.top = q.top;
@@ -268,8 +282,10 @@ function boxPass(boxes) {
     // pixel wider can push what shares its line onto the next, and the block it is in grows or shrinks by a line
     // (what follows it still lands on whole pixels: nudge() moves it there without a change of layout); and on any
     // screen an item of a flex row that wraps keeps its width: the items (and a spacer) stretched to fill a line, each
-    // held at its width rounded up, no longer fit on it, and the last one went to a line of its own
-    if (w && (keepWidths || (narrow && !edged(cs)) || wraps(e) || past(b, w - b.width, end))) w = 0;
+    // held at its width rounded up, no longer fit on it, and the last one went to a line of its own; and so does an item
+    // without edges that fills its flex row (a readout beside a chart's name): its width is what the others leave, and held
+    // there it took a later loss of room out of them
+    if (w && (keepWidths || (narrow && !edged(cs)) || wraps(e) || fills(e, cs) || past(b, w - b.width, end))) w = 0;
     if (!w && !h) continue;
     // min-width and min-height size the border box only for border-box boxes
     const side = (ks) => (cs.boxSizing === 'content-box' ? ks.reduce((x, k) => x + (parseFloat(cs[k]) || 0), 0) : 0);
@@ -337,6 +353,7 @@ const sizeKey = (b) => `${b.width} ${b.height}`;
 // the grids, tables, boxes and lined elements in root (and root itself), as snapAll walks them
 function collect(root, into) {
   const { grids, tables, boxes, lined } = into;
+  const cellsAlone = phone();
   // walk the page, but not into tables, pictures or closed <details> (a grid inside a table cell is left alone)
   const accept = (e) => {
     if (e.localName === 'table') { tables.push(e); return NodeFilter.FILTER_REJECT; }
@@ -359,6 +376,10 @@ function collect(root, into) {
     if (d === 'grid' || d === 'inline-grid') grids.push(e);
     if (BOXES.has(d)) boxes.push(e);
     lined.push(e);
+    // on a phone, not into a grid of plain coloured cells ([data-snap-cells], hundreds of them): its columns are left alone
+    // there, so a run could only take a fraction of a pixel off the gap beside each cell. The grid itself is noted as ever:
+    // a change in it is found, and its size is watched
+    if (cellsAlone && e.hasAttribute('data-snap-cells')) return NodeFilter.FILTER_REJECT;
     return NodeFilter.FILTER_SKIP;
   };
   if (root !== document.body && accept(root) !== NodeFilter.FILTER_SKIP) return;
@@ -434,7 +455,15 @@ function cellLines(cells, lined) {
 }
 const lists = () => ({ grids: [], tables: [], boxes: [], lined: [] });
 
+// Each run over the whole page is a performance measure (sm-snap: ui/tools/perf/measure.js reads them), taken off the
+// page's timeline at once, so a page left open keeps none of them; an observer gets it all the same.
 export function snapAll() {
+  const start = performance.now();
+  snapPage();
+  // (a browser that takes no { start } throws: the page goes on without the measure)
+  try { performance.measure('sm-snap', { start }); performance.clearMeasures('sm-snap'); } catch { /* not measured */ }
+}
+function snapPage() {
   holdScroll(document.body);
   const page = document.documentElement, wide = () => page.scrollWidth > page.clientWidth;
   restore();

@@ -5,7 +5,8 @@
 //! - [`Admin`]: the same, for admins only (`403 not_allowed`); routes the policy marks admin-only are refused for
 //!   others before the handler, this is a second line for handlers that serve both.
 //! - [`CarParam`]: the `{car}` of the path, checked: it exists and the account sees it.
-//! - [`CarsParam`]: `cars=` (and `car=`), checked the same way; `None` means every car the account sees.
+//! - [`CarsParam`]: `cars=` (and `car=`), checked the same way: every car the account sees, those not sold, or the
+//!   ones named.
 //! - [`JsonBody`]: a request's JSON object, at most [`crate::MAX_BODY`] (less without a session: [`BodyLimit`]), with
 //!   typed getters that answer
 //!   `400 bad_input` naming the field. The guard can't see into bodies: a car a body names is read with
@@ -232,9 +233,17 @@ impl<S: Send + Sync> FromRequestParts<S> for CarParam {
     }
 }
 
-/// `cars=` (or `car=`), each checked: `None` is every car the account sees (`cars=all` or none named).
+/// `cars=` (or `car=`), each checked. The words are worked out by the handler (`resources::statistics::cars_of`): which
+/// cars are sold is read from the database, never on the server's async threads.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CarsParam(pub Option<Vec<CarId>>);
+pub enum CarsParam {
+    /// Every car the account sees, the sold ones too (`cars=all`, or none named).
+    #[default]
+    All,
+    /// Those not sold (`cars=current`); every one when all of them are.
+    Current,
+    Named(Vec<CarId>),
+}
 
 impl<S: Send + Sync> FromRequestParts<S> for CarsParam {
     type Rejection = std::convert::Infallible;

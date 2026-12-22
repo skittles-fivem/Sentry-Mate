@@ -118,7 +118,7 @@ export function streamDeckSection(ctx, { cars = [] } = {}) {
         const ids = picker.ticked();
         if (!ids.length) { picker.none(); return STAY; }
         try { return await ctx.api.post(DECK_BASE, deckBody(ids, cred)); } catch (e) {
-          if (e.code === 'wrong_password' || e.code === 'wrong_two_step' || e.status === 429) throw e;
+          if (e?.name === 'AbortError' || e.code === 'wrong_password' || e.code === 'wrong_two_step' || e.status === 429) throw e;
           flash(deckErrorText(e), { kind: 'error' });
           return null;
         }
@@ -148,8 +148,8 @@ export function streamDeckSection(ctx, { cars = [] } = {}) {
     const said = h('span', { class: 'faint sd-copied', 'aria-live': 'polite' });
     const box = h('div', { class: 'row sd-secret-row' }, input,
       h('button', { class: 'btn btn--sm', type: 'button', onclick: async () => {
-        try { await navigator.clipboard.writeText(link); said.textContent = 'Copied.'; } catch { input.select(); said.textContent = 'Select and copy it by hand (Ctrl+C).'; }
-      } }, icon('check', 'ico--sm'), 'Copy'), said);
+        try { await navigator.clipboard.writeText(link); said.textContent = 'Copied.'; } catch { input.select(); said.textContent = 'It is selected: press Ctrl+C (on a phone, tap Copy) to copy it.'; }
+      } }, icon('copy', 'ico--sm'), 'Copy'), said);
     // (shown at once, and the link when the server has said how this page reached it)
     const address = h('div', null, h('p', { class: 'faint' }, 'Looking up the server address…'));
     readNetwork(ctx).then((network) => replace(address, addressPart({ network, who: 'the computer with the Stream Deck', here: true, draw: (at) => {

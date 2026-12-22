@@ -13,7 +13,8 @@
 //      the tab has: the page on screen is never reloaded, a form in it may be half filled);
 //   5. calls mount(ctx). The page draws into ctx.view and calls ctx.ready() after its first render with
 //      data, or ctx.fail(err) when it cannot load. See core/README.md for ctx.
-// Leaving a page cancels everything it started (ctx.api, ctx.on, ctx.every, ctx.events, ctx.onCleanup).
+// Leaving a page cancels everything it started (ctx.api, ctx.on, ctx.every, ctx.events, ctx.onCleanup), but not what it
+// is saving: that goes on until the person signs out, and one that is refused is told in a note (counted()).
 //
 // Fast page changes: a link under the pointer (or touched, or focused; a table's row or a period, as it is pressed)
 // gets its page ready ahead (warm(): the module, the chart library, the car and, beside the module, the page's first
@@ -26,27 +27,28 @@ import * as api from '../shared/api.js';
 import * as state from '../shared/state.js';
 import { loadPage, reloadPage, isPageFailed, firstPageDrawn, buildChanged } from '../shared/build.js';
 import { scrolling, afterScroll, SCROLL_REST_MS } from './stage.js';
-import { h, replace, holdScroll, dropHold, builtWith, ready as markReady, failed as markFailed, unready, setTitle as docTitle, on } from '../shared/dom.js';
-import { resolvePeriod, periodParams, periodMoves, shownZone, dayKey } from '../shared/time.js';
+import { h, replace, holdScroll, dropHold, builtWith, settled, ready as markReady, failed as markFailed, unready, setTitle as docTitle, on } from '../shared/dom.js';
+import { resolvePeriod, periodParams, periodMoves, shownZone, getAccountZone, dayKey } from '../shared/time.js';
 import { setPeriodShown } from './period.js';
-import { pageInfo } from './pages.js';
+import { pageInfo, showsPeriod } from './pages.js';
 import * as frame from './frame.js';
 import * as session from './session.js';
 import { firstReads } from './first-reads.js';
 import { forgetSorts } from './table.js';
 import { noticesLoaded } from './notices.js';
-import { errorState, statePanel, loadingPage } from './states.js';
-import { showPending } from './flash.js';
+import { errorState, errorWords, statePanel, loadingPage } from './states.js';
+import { flash, showPending } from './flash.js';
 import { fieldIdsFromStart } from './form.js';
-import { closeDialogs } from './dialog.js';
-import { getMe, getPrefs, isAdmin } from './prefs.js';
+import { closeDialogs, pageDialogs } from './dialog.js';
+import { getMe, getPrefs, isAdmin, followUnits, unitsNow } from './prefs.js';
+import { convert, toMetric } from '../shared/units.js';
 import { holdSnap } from './snap.js';
 import { watchLinks, warmModules, prefetchApi, pageSheet, pageSheetsOff, setStale, signedInHint, pageParts, preloadModules } from '../shared/prefetch.js';
 
 const BARE = new Set(['sign-in', 'setup', 'two-step-setup']);
 // the main sections: their modules load when the browser is idle after the first page; then the other pages opened
 // most
-const MAIN = ['car', 'drives', 'drive', 'charges', 'battery', 'statistics', 'timeline', 'fleet', 'thermal', 'logbook', 'settings-display'];
+const MAIN = ['car', 'fleet', 'drives', 'drive', 'charges', 'battery', 'statistics', 'timeline', 'thermal', 'logbook', 'settings-display'];
 // the light display face (41 KB) is drawn with on these pages alone (their style sheets; fonts.test.js looks): it loads
 // as one of them is opened, before its text is laid out. On idle its file is only fetched (see idleFiles): a face that
 // loads runs the whole-pixel snap over the page on screen
@@ -55,7 +57,7 @@ let lightAsked = false;
 const loadLight = () => { lightAsked = true; globalThis.document?.fonts?.load?.('300 1em "SM Inter Display"').catch(() => {}); };
 // the mono face the same way: the pages that draw with it themselves (fonts.test.js looks; any page's error code is in
 // it too, and may swap late)
-const MONO = new Set(['car', 'fleet', 'drives', 'charges', 'health', 'help', 'import', 'pi-logs', 'places', 'signals-chart', 'software', 'settings-app-log', 'settings-cars', 'settings-car-control', 'settings-integrations', 'settings-server', 'setup', 'two-step-setup']);
+const MONO = new Set(['car', 'fleet', 'health', 'help', 'import', 'pi-logs', 'places', 'signals-chart', 'software', 'settings-app-log', 'settings-cars', 'settings-car-control', 'settings-integrations', 'settings-server', 'setup', 'two-step-setup']);
 let monoAsked = false;
 const loadMono = () => { monoAsked = true; globalThis.document?.fonts?.load?.('400 1em "SM JetBrains Mono"').catch(() => {}); };
 // pages that may show kept answers at once (marked stale until checked): not forms
@@ -143,22 +145,24 @@ const queryKey = (q) => JSON.stringify(Object.entries(q || {}).sort());
 
 // The lists of the pages left, for Back and Forward and for the page a live refresh builds: how many rows each had and
 // in what order, by the page's address with its period and its own filters (LISTS_KEPT of them, in memory alone).
-// { name: { count, sort: { key, dir, by } or null, now? } }; now(): the rows of a page still on screen
+// { name: { count, sort: { key, dir, by } or null, keep?, now? } }; keep: what else a list wants back (the search and the
+// place in the box of a windowTable); now(): the rows of a page still on screen
 const LISTS_KEPT = 20;
 const leftLists = new Map();
 // what the page has now; a list it was given and has not made yet stays as it was given
 function listsOf(m, live) {
   const out = {}, now = (f) => (live ? { now: f } : {});
-  for (const [name, l] of Object.entries(m.ctx?.leftLists || {})) out[name] = { count: l.count, sort: l.sort, ...(l.now ? now(l.now) : {}) };
-  for (const [name, l] of m.ctx?.lists || []) out[name] = { count: l.count(), sort: l.sort?.() || null, ...now(l.count) };
+  for (const [name, l] of Object.entries(m.ctx?.leftLists || {})) out[name] = { count: l.count, sort: l.sort, keep: l.keep, ...(l.now ? now(l.now) : {}) };
+  for (const [name, l] of m.ctx?.lists || []) out[name] = { count: l.count(), sort: l.sort?.() || null, keep: l.keep?.() || null, ...now(l.count) };
   return Object.keys(out).length ? out : null;
 }
 /** Taken before the page on screen (if any) is cleaned up: its lists are kept, or handed to its live refresh. */
 function takeLists(s, { live, back }) {
   const key = `${routeKey(s)}|${queryKey(s.query)}`;
-  const m = mounted?.ctx ? mounted : null;
-  const was = m ? `${m.key}|${queryKey(m.ctx.query)}` : null; // (its own filters: m.queryKey may be the next page's by now)
-  const lists = m ? listsOf(m, live) : null;
+  const m = mounted?.ctx || mounted?.held ? mounted : null;
+  const was = m ? `${m.key}|${m.ctx ? queryKey(m.ctx.query) : m.queryKey}` : null; // (its own filters: m.queryKey may be the next page's by now)
+  // (one that waits to try again: the lists of the page still on screen)
+  const lists = m?.held ? m.lists && Object.fromEntries(Object.entries(m.lists).map(([name, l]) => [name, { count: l.now ? l.now() : l.count, sort: l.sort, keep: l.keep }])) : m ? listsOf(m, live) : null;
   if (live) return was === key ? lists : null;
   if (!session.status()?.signedIn) { leftLists.clear(); return null; } // (another account starts with none)
   if (lists) {
@@ -170,9 +174,12 @@ function takeLists(s, { live, back }) {
   return back && leftLists.has(key) ? { ...leftLists.get(key) } : null;
 }
 
-/** The zone for pages without a car: the last car's, else this browser's. */
+/** The zone for pages without a car: the last car's, else this browser's. zoneHeard: a car has said its zone. */
+let zoneHeard = false;
 let fallbackZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-export const setFallbackZone = (tz) => { if (tz) fallbackZone = tz; };
+export const setFallbackZone = (tz) => { if (tz) { fallbackZone = tz; zoneHeard = true; } };
+// how long the first page of a visit waits for the car whose zone its times are in
+const ZONE_MS = 1500;
 export const defaultZone = () => fallbackZone;
 
 // The period a warm and the mount after it share: a warm's period is taken by the next mount of the same address
@@ -184,7 +191,7 @@ const PERIOD_KEEP_MS = 10000;
 let warmedPeriod = null; // { key, at, period }
 let mountPeriod = null;  // the same, of the last mount
 function periodOf(s, info, tz, { warming = false, live = false } = {}) {
-  if (!info.period) return null;
+  if (!showsPeriod(info, s.car)) return null;
   const key = JSON.stringify([s.page, s.car, s.period ?? null, info.period, tz]);
   const recent = (p) => (p && p.key === key && Date.now() - p.at < PERIOD_KEEP_MS ? p : null);
   const kept = live ? null : recent(warmedPeriod) || (warming ? recent(mountPeriod) : null);
@@ -210,6 +217,42 @@ function inUse() {
   return [...frame.view().querySelectorAll('textarea')].some((x) => x.value !== x.defaultValue);
 }
 
+// Units or the account's time zone chosen in another tab (core/prefs.js, putUnits): the page is built again in them, in
+// this one place. Not while a number typed on it would then be read in another unit: a dialog, a form half filled, or
+// anything typed on a settings page or in the place editor, or a number in a field that is still in use. (Words that
+// only narrow a list are no reason to wait.) Nor while something is being saved: the page built again would show what
+// was there before.
+const followed = () => mounted?.gated && !BARE.has(mounted.id);
+function typing() {
+  if (!followed()) return false;
+  if (document.querySelector('dialog[open], [popover]:popover-open')) return true;
+  if (mounted.scope.saves > 0) return true;
+  const s = state.current(), isForm = !takesStale(s.page) || isEditor(s);
+  return [...frame.view().querySelectorAll(CONTROLS)].some((el) => (isForm || el.closest('form') || (el.type === 'number' && el === document.activeElement)) && changedByReader(el) && !leftAsDrawn(el));
+}
+// (a table sets the picker of its order itself, and a list with nothing chosen in it shows its first line: neither is
+// something the reader typed)
+function leftAsDrawn(el) {
+  if (el.tagName !== 'SELECT') return false;
+  if (el.matches('.tbl-sort-pick')) return true;
+  const all = [...el.options];
+  return !all.some((o) => builtWith(o, 'selected') ?? o.defaultSelected) && el.selectedIndex === all.findIndex((o) => !o.disabled);
+}
+// the filters an address holds as they were typed, in the units shown: the same distance and speed in the new ones
+const TYPED = { drives: { min_distance: 'distance', min_speed: 'speed' } };
+function unitsChange() {
+  if (!followed()) return null;
+  const s = state.current();
+  const was = Object.entries(TYPED[s.page] || {}).map(([k, kind]) => [k, kind, toMetric(s.query?.[k], kind)]).filter(([, , v]) => v != null);
+  return () => {
+    if (was.length) {
+      const patch = Object.fromEntries(was.map(([k, kind, v]) => [k, String(Math.round(convert(v, kind) * 100) / 100)]));
+      if (mounted.ctx) mounted.ctx.setQuery(patch); else state.setQuery(patch);
+    }
+    reload();
+  };
+}
+
 /** Start following the address. Call once, after the frame exists. */
 export function startRouter() {
   // Back / Forward: the browser's own scroll restore is off (it would act on the page before the new one has any height);
@@ -230,6 +273,7 @@ export function startRouter() {
   state.subscribe((s) => queueMicrotask(() => onState(s)));
   state.startRouting();
   watchLinks(warm);
+  followUnits({ typing, change: unitsChange });
   // the first page's module, car and first reads load while the session is checked, not after it (a signed-out
   // browser's reads come back 401 and are forgotten; the sign-in page shows as it would). A browser with no note that it
   // was signed in reads nothing, but its page's files are asked for all the same: they are the same for everyone
@@ -293,10 +337,16 @@ function onState(s) {
   if (s !== state.current()) return; // a newer change is on its way
   if (mounted && mounted.key === routeKey(s)) {
     const qk = queryKey(s.query);
-    if (qk === mounted.queryKey) return; // the same filters, or the page set them itself (ctx.setQuery)
+    if (qk === mounted.queryKey) {
+      // the same filters, or the page set them itself (ctx.setQuery). An address that says the same in other words took
+      // the page's word that it is ready away (state.navigate), and nothing else would give it back
+      if (mounted.saidReady) markReady(mounted.id);
+      return;
+    }
     mounted.queryKey = qk;
     const onQuery = mounted.instance?.onQuery || mounted.mod?.onQuery;
-    if (onQuery) {
+    // (not a page that shows an error, or that could not be read yet: that one is built from the start)
+    if (onQuery && !mounted.held && !mounted.failed) {
       // back / forward between filters: the page updates itself, and is ready again once onQuery resolves
       const m = mounted;
       m.ctx.query = s.query;
@@ -328,8 +378,9 @@ function unmountCurrent(keep = false) {
     try { m.instance?.unmount?.(); } catch (e) { console.error(e); }
     for (const f of m.cleanups.splice(0).reverse()) { try { f(); } catch (e) { console.error(e); } }
   };
-  if (keep) return finish;
-  closeDialogs();
+  // (a live refresh that failed was never on screen: nothing of it is kept for the one that tries again)
+  if (keep && !m.held) return finish;
+  if (!keep) closeDialogs();
   finish();
   return null;
 }
@@ -337,12 +388,16 @@ function unmountCurrent(keep = false) {
 // A live refresh (ctx.refresh: a drive or charge started or ended) builds the page again in an invisible box of
 // the view's size, and puts it in the view in one step once it is drawn and has stopped changing: the old page
 // stays on screen until then, so nothing goes away, shows a loading skeleton, and comes back.
-let staged = null;   // { stage, commit, drop }
+let staged = null;   // { stage, commit, drop, hold }
 // keepOld: a newer live refresh takes over, and the page still on screen is cleaned up when that one commits
 function dropStage(keepOld = false) { const f = staged?.drop(keepOld) || null; staged = null; return f; }
 // The controls of a page, each with a key that stays the same when the page is built again: its name, id or label,
 // and its place among the controls with that key.
 const CONTROLS = 'input, select, textarea';
+// what a control said at its last `change`: chosen, or typed to the end, not half typed
+const chosen = new WeakMap();
+const saysNow = (el) => `${el.checked}|${el.value}`;
+globalThis.addEventListener?.('change', (e) => { if (e.target?.matches?.(CONTROLS)) chosen.set(e.target, saysNow(e.target)); }, { capture: true });
 function controlKeys(root) {
   const seen = new Map();
   return [...root.querySelectorAll(CONTROLS)].map((el) => {
@@ -398,8 +453,34 @@ const STAGE_MS = 12000;
 // a page a live refresh put on screen stays at least as long as it took to come, at most this long, before the next live
 // refresh: the controls of the page on screen are dead while the next one is built
 const REST_MS = 10000;
+// What a page could not get is asked for again this long after (then twice as long, up to a minute), and at once when
+// the live stream opens: the server is back
+const AGAIN_MS = 2000;
+const AGAIN_MAX_MS = 60000;
+// an answer that stays as it is (signed out, not allowed, not there), or a file that reloading the tab may bring
+const isFinal = (err) => [401, 403, 404].includes(err?.status) || isPageFailed(err);
+/**
+ * Runs f(tries) once: f(tries + 1) when the wait after that many tries is over (a tab nobody looks at waits until it is
+ * looked at), or f(0) as the live stream opens or the browser is online again. tries null: only as they are. Not after
+ * `signal` aborts.
+ */
+function tryAgain(tries, signal, f) {
+  if (signal.aborted) return;
+  let due = false, timer = 0;
+  const offs = [];
+  const stop = () => { clearTimeout(timer); for (const off of offs.splice(0)) off(); };
+  const run = () => { due = true; if (document.hidden) return; stop(); f(tries + 1); };
+  if (tries != null) timer = setTimeout(run, Math.min(AGAIN_MAX_MS, AGAIN_MS * 2 ** tries));
+  // (not within the stream's own event: a page that is left ends its part of the stream)
+  const back = () => { stop(); setTimeout(() => { if (!signal.aborted) f(0); }, 0); };
+  offs.push(api.on('events', (info) => { if (info.state === 'open') back(); }));
+  offs.push(on(globalThis, 'online', back));
+  offs.push(on(document, 'visibilitychange', () => { if (due) run(); }));
+  signal.addEventListener('abort', stop, { once: true });
+}
 // onSwap runs as soon as the new page is in the view: what it draws later goes there, not into the stage taken away
-function stageView(view, finishOld, onSwap) {
+// (saving: whether the page on screen still saves something the reader did while this one was built)
+function stageView(view, finishOld, onSwap, saving) {
   // the old page's clean-up is let go of once it is handed on or run: the new page keeps this stage as long as it
   // lives, and would keep the page before it, and that one the page before, each with everything it drew
   const takeOld = () => { const f = finishOld; finishOld = null; return f; };
@@ -410,13 +491,18 @@ function stageView(view, finishOld, onSwap) {
     visibility: 'hidden', pointerEvents: 'none', zIndex: '-1',
   });
   document.body.append(stage);
-  let done = false, ready = false, quietT = 0, maxT = 0, mo = null;
+  let done = false, ready = false, held = false, quietT = 0, maxT = 0, mo = null;
   const end = () => { done = true; clearTimeout(maxT); clearTimeout(quietT); mo?.disconnect(); stage.remove(); if (staged?.stage === stage) staged = null; };
   function commit() {
-    if (done) return;
+    if (done || held) return;
     // while the page scrolls the swap waits for the scroll to rest: the new page puts its maps and charts on screen in one task
     if (scrolling()) { clearTimeout(quietT); quietT = setTimeout(commit, SCROLL_REST_MS); return; }
+    // while the page on screen saves, the swap waits for its answer: a change not saved yet would be put into the new
+    // page and sent a second time
+    if (saving()) { clearTimeout(quietT); quietT = setTimeout(commit, 200); return; }
     const nodes = [...stage.childNodes];
+    // (moved to another place in the document, a box that scrolls is at its top again: a long list's stays at its row)
+    const boxes = [...stage.querySelectorAll('.vl-box')].map((e) => [e, e.scrollTop]).filter(([, y]) => y > 0);
     end();
     // what the reader typed or chose in the page on screen is put into the same controls of the new page
     const kept = readerChanges(view);
@@ -425,6 +511,7 @@ function stageView(view, finishOld, onSwap) {
     for (let e = document.activeElement; e && e !== view && view.contains(e); e = e.parentElement) path.unshift([...e.parentElement.children].indexOf(e));
     holdScroll(view);
     view.replaceChildren(...nodes);
+    for (const [e, y] of boxes) e.scrollTop = y;
     onSwap();
     putBack(view, kept); // (the page's own handlers may draw)
     setStale(false); // the page built again has checked answers only
@@ -439,13 +526,13 @@ function stageView(view, finishOld, onSwap) {
   // reads take (a busy server, a computer that slept): the old page is never swapped for an empty one. One that says
   // neither is shown after STAGE_MS, once it has no request under way and has drawn something.
   function mounted(busy) {
-    if (done || ready) return;
+    if (done || ready || held) return;
     maxT = setTimeout(() => { if (busy() > 0 || !stage.hasChildNodes()) mounted(busy); else commit(); }, STAGE_MS);
   }
   // after ready: wait until the new page has stopped changing (charts drawn, late parts loaded)
   // and has no request of its own under way (a route or a list that loads after ready), at most 6 s
   function settle(busy = () => 0) {
-    if (done) return;
+    if (done || held) return;
     ready = true;
     clearTimeout(maxT);
     const later = setTimeout(() => commit(), 6000);
@@ -458,7 +545,9 @@ function stageView(view, finishOld, onSwap) {
     again();
   }
   const drop = (keepOld) => { if (done) return null; end(); const f = takeOld(); if (keepOld) return f; f?.(); return null; };
-  staged = { stage, commit, mounted, settle, drop };
+  // what is in it failed: it never goes on screen. It stays, with the old page's clean-up, until another takes over
+  const hold = () => { held = true; clearTimeout(maxT); clearTimeout(quietT); mo?.disconnect(); };
+  staged = { stage, commit, mounted, settle, drop, hold };
   return staged;
 }
 
@@ -477,7 +566,8 @@ function firstStage(view, onCommit) {
   const root = document.documentElement;
   const r = view.getBoundingClientRect();
   // laid over the page (data-snap-over, data-nosnap): its coming and going is no change for the whole-pixel snap
-  const cover = h('div', { class: view.className + ' view-cover', 'aria-hidden': 'true', 'data-snap-over': '', 'data-nosnap': '' }, [...view.childNodes].map((n) => n.cloneNode(true)));
+  // (inert: its copies of links and fields are nobody's to click, and the key Tab goes past them)
+  const cover = h('div', { class: view.className + ' view-cover', 'aria-hidden': 'true', inert: '', 'data-snap-over': '', 'data-nosnap': '' }, [...view.childNodes].map((n) => n.cloneNode(true)));
   Object.assign(cover.style, {
     position: 'absolute', top: `${r.top + window.scrollY}px`, left: `${r.left + window.scrollX}px`, width: `${r.width}px`, boxSizing: 'border-box',
     minHeight: '0', pointerEvents: 'none', zIndex: '1',
@@ -496,20 +586,94 @@ function firstStage(view, onCommit) {
   return { stage: view, commit, drop };
 }
 
+// What pages save goes on after they are left, but only for the person who did it: signing out ends it, and nothing that
+// waits its turn is sent any more (it would go out as whoever signs in next). signOut() waits a moment for it first.
+let lasting = api.scope();
+session.onSession(({ signedIn }) => { if (!signedIn) { lasting.abort(); lasting = api.scope(); } });
+const LAST_SAVES_MS = 3000;
+session.beforeSignOut(() => Promise.race([Promise.allSettled([...underWay].map((w) => w.done)), new Promise((r) => { setTimeout(r, LAST_SAVES_MS); })]));
+
+// What pages are saving now: { id, left(), done }, the page, whether another one took its place meanwhile, the save
+const underWay = new Set();
+const lateSaves = (id = null) => [...underWay].some((w) => (id == null || w.id === id) && w.left());
+// A page that was left (or is being built again) has saved its last: the page there now read its data before that
+function savedLate(id) {
+  if (!session.status()?.signedIn || lateSaves() || !mounted || isEditor(state.current()) || (mounted.id !== id && !takesStale(mounted.id))) return;
+  if (mounted.ctx) mounted.ctx.refresh(); else mounted.changed = true;
+}
+
 // A page's API client that also counts its requests under way (a live refresh waits for them, see stageView).
-// With a tracker its reads may take kept answers at once until the page is drawn (api.staleTracker).
-function counted(sc, tracker = null) {
-  let n = 0;
+// With a tracker its reads may take kept answers at once until the page is drawn (api.staleTracker). It counts what the
+// page is saving too (saves): its own writes, and any promise given to saving(), as a queue of changes. The page is not
+// built again until they are done.
+// A write is not cut off as the page is left. The page can't say any more that it was refused: a note does, and the page
+// gets an AbortError, as for a read that was cut off. untilLeft has the writes that do end with the page (a command to
+// the car, a part of an upload); the sign-in and set-up pages have those only. gone(): the page is off the screen.
+function counted(sc, tracker, id, gone) {
+  let n = 0, saves = 0, toldOut = false;
+  const mine = lasting;
   const track = (p) => { n++; const off = () => { n--; }; p.then(off, off); return p; };
+  const count = (p) => { saves++; const off = () => { saves--; }; p.then(off, off); return p; };
+  const saving = (p) => {
+    const w = { id, left: () => sc.aborted, done: p };
+    underWay.add(w);
+    const off = () => { underWay.delete(w); if (sc.aborted) savedLate(id); };
+    count(p).then(off, off);
+    return p;
+  };
+  const page = pageInfo(id)?.title || 'the page before';
+  const refused = (method, e) => {
+    const why = e?.fields ? Object.values(e.fields).join(' ') : errorWords(e).text;
+    flash(method === 'POST' ? `What you did on “${page}” did not work: ${why}` : `Your change on “${page}” was not saved: ${why}`, { kind: 'error' });
+  };
+  const write = async (method, path, body, o) => {
+    // (a control used while the page is built again behind it: what it saves is not put into the new page as well)
+    // (not one that is still being typed in: the save is another control's then)
+    const at = document.activeElement;
+    const by = sc.aborted && !gone() && at?.matches(CONTROLS) && chosen.get(at) === saysNow(at) ? at : null;
+    const now = by && saysNow(by);
+    const dlg = pageDialogs().pop(); // (the one it is saved from, if any)
+    try {
+      const r = await mine.send(method, path, body, o);
+      if (by && saysNow(by) === now) settled(by);
+      return r;
+    } catch (e) {
+      if (mine.aborted && api.isAbort(e)) {
+        if (!toldOut) flash(`You were signed out before your last change on “${page}” was done: it may not be saved.`, { kind: 'error' });
+        toldOut = true;
+        throw e;
+      }
+      // (a dialog stays while the page under it is built again, and says it itself; one whose page was left is closed)
+      if (!sc.aborted || api.isAbort(e) || dlg?.open || (!gone() && document.querySelector('dialog[open]'))) throw e;
+      refused(String(method).toUpperCase(), e);
+      // (a switch or a list put into the new page would send what was refused once more)
+      if (by && !gone() && (by.tagName === 'SELECT' || by.type === 'checkbox' || by.type === 'radio') && saysNow(by) === now) settled(by);
+      throw new DOMException('The page was left.', 'AbortError');
+    }
+  };
+  const verbs = (f) => ({
+    send: f,
+    post: (path, body, o) => f('POST', path, body, o),
+    put: (path, body, o) => f('PUT', path, body, o),
+    patch: (path, body, o) => f('PATCH', path, body, o),
+    del: (path, o) => f('DELETE', path, undefined, o),
+  });
+  const untilLeft = verbs((...a) => count(sc.send(...a)));
   const st = (o) => (tracker?.open ? { ...o, stale: tracker } : o);
   return {
     ...sc,
     get busy() { return n; },
+    get saves() { return saves; },
+    saving,
     get aborted() { return sc.aborted; },
+    /** Off the screen: left, not only being built again (aborted is true for both). */
+    get left() { return gone(); },
     get: (path, params, o) => track(sc.get(path, params, st(o))),
     page: (path, params, o) => track(sc.page(path, params, st(o))),
     list: (path, params, o) => { const l = sc.list(path, params, st(o)); const all = l.all.bind(l); return Object.assign(l, { all: (...b) => track(all(...b)) }); },
     pager: (path, params, o) => sc.pager(path, params, st(o)),
+    ...(BARE.has(id) ? untilLeft : verbs((...a) => saving(write(...a)))),
+    untilLeft,
   };
 }
 
@@ -519,17 +683,22 @@ function pageCss(id) { return pageSheet(id, pageSheetHref(id)); }
 const dropCss = pageSheetsOff;
 
 // wall: the account may only set two-step sign-in up (core/session.js gate): its page is shown at every address
-async function mount(s, { keepScroll = false, live = false, wall = false } = {}) {
+// retried (a live mount after a failure): { tries: how many failed since the server was last heard to be there, lists:
+// the lists the failed page was given, over: what is on screen is this page's error, not the page }
+async function mount(s, { keepScroll = false, live = false, wall = false, retried = null } = {}) {
   const my = ++seq;
   const restoreY = popped && !keepScroll && !live ? left.get(addressNow()) ?? null : null;
   const back = popped;
   popped = false;
   // the wall page is no car's and no period's: it loads nothing of the address it stands at
   if (wall) s = { ...s, car: null, period: null };
-  const listsLeft = takeLists(s, { live, back });
+  const listsLeft = retried ? retried.lists && { ...retried.lists } : takeLists(s, { live, back });
+  const listsGiven = listsLeft && { ...listsLeft }; // (the page takes from its own)
+  const refreshing = live && !retried?.over; // the page itself is on screen, not its error
   // (the clean-up of what was there is handed to the stage alone: this page's own functions must not hold it)
   let finishOld = both(dropStage(live), unmountCurrent(live));
   if (!live) {
+    unitsNow(); // (nothing typed is left to read in the old ones)
     unready(); setStale(false); forgetSorts();
     if (LIGHT.has(s.page)) loadLight();
     if (MONO.has(wall ? 'two-step-setup' : s.page)) loadMono();
@@ -557,18 +726,19 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     view = frame.view();
     if (rec.ctx) rec.ctx.view = view;
     staging = false;
+    if (!refreshing && shownOnce) sayReady(); // (over an error: ready once it is what is on screen)
     const now = performance.now();
     restUntil = now + Math.min(now - startedAt, REST_MS);
     askedRefresh();
   };
-  const st = live ? stageView(frame.view(), finishOld, onSwap) : null;
+  const st = live ? stageView(frame.view(), finishOld, onSwap, () => lateSaves(id)) : null;
   finishOld = null;
   let view = st ? st.stage : frame.view();
   let first = null; // the first draw's box (firstStage), once the page module is in
   const shown = () => { if (st) st.commit(); first?.commit(); };
   const info = pageInfo(id);
   // the dock's period bar is there from the first paint on a page with a period (core/frame.js fills it in)
-  if (!live) document.documentElement.toggleAttribute('data-has-period', !!info?.period);
+  if (!live) document.documentElement.toggleAttribute('data-has-period', showsPeriod(info, s.car));
   // the first page of a visit waits for the notices bar (at most NOTICES_MS) before it shows its skeleton and itself:
   // a bar that came in after them would push the whole page down
   const noticesIn = firstMount && !BARE.has(id) ? Promise.race([noticesLoaded, new Promise((r) => { setTimeout(r, NOTICES_MS); })]) : null;
@@ -580,18 +750,44 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     worker: firstMount && !!globalThis.navigator?.serviceWorker?.controller,
     onStale: () => { if (alive()) setStale(true); },
     onFresh: ({ changed, failed }) => {
-      if (!alive() || failed) return;
-      if (!changed) setStale(false);
-      else if (rec.ctx) rec.ctx.refresh();
-      else rec.changed = true; // the page gets it once it is there
+      if (!alive()) return;
+      if (changed) rebuild();
+      else if (failed) checkAgain(0);
+      else setStale(false);
     },
   }) : null;
-  const scope = counted(api.scope(), tracker);
-  const cleanups = [];
+  let gone = false; // the page is off the screen (one being built again stays on it until the new one is in)
+  const scope = counted(api.scope(), tracker, id, () => gone);
+  const cleanups = [() => { gone = true; }];
   // the page is built in one go from kept answers: the whole-pixel snap runs once, when it is drawn (core/snap.js)
-  const rec = { key: routeKey(s), queryKey: queryKey(s.query), ctx: null, instance: null, mod: null, cleanups, scope, tracker, release: holdSnap() };
+  // (gated: the session was asked, so the units are the person's; a live refresh keeps a page on screen that has them)
+  const rec = { id, key: routeKey(s), queryKey: queryKey(s.query), ctx: null, instance: null, mod: null, cleanups, scope, tracker, release: holdSnap(),
+    gated: live, saidReady: refreshing && document.documentElement.dataset.ready === id };
   mounted = rec;
   const alive = () => mounted === rec && my === seq;
+  const sayReady = () => { rec.saidReady = true; markReady(id); };
+  const rebuild = () => { if (rec.ctx) rec.ctx.refresh(); else rec.changed = true; }; // (the page gets it once it is there)
+  // one small read of what the page needs: whether the server can be asked at all
+  const probe = () => scope.get(s.car ? api.apiPath`cars/${s.car}` : 'maps/config', null, { fresh: true, timeoutMs: 10000 });
+  // kept answers on screen that could not be checked: the page is built again, once the server answers
+  const checkAgain = (tries) => tryAgain(tries, scope.signal, async (n) => {
+    try { await probe(); } catch (e) { if (!isFinal(e)) { checkAgain(n); return; } }
+    if (alive()) rebuild();
+  });
+  const mountAgain = (tries, over) => { if (alive()) mount(state.current(), { keepScroll: true, live: true, retried: { tries, over, lists: listsGiven } }); };
+  // A live refresh that could not get its page leaves the one on screen as it is (that one's own requests ended as the
+  // refresh began, so the first wait is short) and tries again. True when it does: the failure is not shown then.
+  const holdBack = (err) => {
+    if (rec.held) return true;
+    if (!st || !staging || isFinal(err)) return false;
+    rec.held = true;
+    rec.lists = listsGiven;
+    if (refreshing) rec.drawn = true; // (the page on screen is the one whose place Back must find)
+    st.hold();
+    rec.release();
+    tryAgain(retried?.tries ?? 0, scope.signal, (n) => mountAgain(n, !refreshing));
+    return true;
+  };
 
   document.documentElement.dataset.screen = BARE.has(id) ? 'bare' : 'app';
   view.setAttribute('aria-busy', 'true');
@@ -602,9 +798,9 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   const toTop = () => { if (keepScroll || live || topped) return; topped = true; dropHold(); window.scrollTo(0, 0); };
   let shownCar = null; // the car once loaded: the trail of a page that fails before it is built names it
   const showError = (err, retry = () => mount(state.current(), { keepScroll: true })) => {
-    if (!alive()) return;
+    if (!alive() || holdBack(err)) return;
     // failed before the page was built: the trail and the title are this page's, never the one before
-    if (!rec.ctx && !live) {
+    if (!rec.ctx && !refreshing) {
       frame.setCrumbs(frame.defaultCrumbs(s, info || null, shownCar));
       // (what is not there says so: the tab is not named after a page that is not shown)
       if (info && id !== 'not-found') docTitle(err?.status === 404 ? 'Not found' : info.title, shownCar?.name);
@@ -615,7 +811,15 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     shown();
     frame.view().removeAttribute('aria-busy');
     focusBack();
+    rec.saidReady = false;
     markFailed(id === 'not-found' ? 'not-found' : id);
+    // the server is back, or the page heard of a change (ctx.refresh): it is built over its error, which stays until then
+    if (isFinal(err) || rec.failed) return;
+    rec.failed = true;
+    // no answer, or a server that is busy or failing, may be over by the next try, stream or not: by the clock too. (What
+    // it refused stays refused: only as the stream opens. No stream before it is known who is signed in.)
+    const passes = err?.status === 0 || err?.status === 429 || err?.status >= 500;
+    tryAgain(passes || !session.status() ? retried?.tries ?? 0 : null, scope.signal, (n) => mountAgain(n, true));
   };
 
   // where may this page be shown?
@@ -623,11 +827,13 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   try {
     gate = await session.gate(id, s.path + (location.search || '') + (location.hash || '')); // the section too (/help#licences)
   } catch (err) {
+    if (!alive() || holdBack(err)) return;
     frame.update({ s, info, car: null, period: null });
     showError(err);
     return;
   }
   if (!alive()) return;
+  rec.gated = true;
   if (gate.redirect) { state.navigate(gate.redirect, { replace: true }); return; }
   if (gate.wall) { mount(s, { keepScroll: false, live: false, wall: true }); return; }
 
@@ -651,7 +857,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   };
   if (!live) chartFiles(id);
   const builtBefore = !buildChanged();
-  const files = live ? null : loadPage(load);
+  const files = refreshing ? null : loadPage(load);
   files?.catch(() => {});
 
   // the car of a car page
@@ -663,7 +869,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
       // and the side bar follows the stream; a record that differs in nothing else does not build the page again)
       car = frame.withHeard(await scope.get(api.apiPath`cars/${s.car}`, null, { maxAgeMs: 15000, except: ['now'] }));
     } catch (err) {
-      if (api.isAbort(err) || !alive()) return;
+      if (api.isAbort(err) || !alive() || holdBack(err)) return;
       // not found, or not for this account (a 403 that is not the two-step set-up): the id is not kept in this browser
       if (err.status === 404 || (err.status === 403 && err.code !== 'two_step_setup')) state.forgetCar(s.car);
       frame.update({ s, info, car: null, period: null });
@@ -684,6 +890,13 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
       if (api.isAbort(err) || !alive()) return;
     }
     if (!alive()) return;
+  } else if (!zoneHeard && !getAccountZone() && !BARE.has(id) && id !== 'fleet') {
+    // the first page of a visit is one without a car (Places, Integrations): its times are in the zone the clock at the
+    // top shows, not in this browser's until a car's page was open. The side bar asks for the same list (All cars shows
+    // each car's times in its own zone: it does not wait)
+    const heard = api.page('cars', { sort: 'custom', limit: 50 }, { maxAgeMs: 30000 }).then((p) => setFallbackZone(zoneAmong(p.items))).catch(() => {});
+    await Promise.race([heard, new Promise((r) => { setTimeout(r, ZONE_MS); })]);
+    if (!alive()) return;
   }
   const tz = shownZone(car?.time_zone || fallbackZone); // the account's own zone when it chose one
   const period = periodOf(s, info, tz, { live });
@@ -696,7 +909,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     // lose what is typed, open or scrolled to; the next page loads in full)
     // (a new build was first named after the files were asked for, by the car's answer say: asked again, so the address
     // is loaded in full; files not asked for yet do that by themselves)
-    mod = await (live ? load() : asked && builtBefore && buildChanged() ? loadPage(load) : files);
+    mod = await (refreshing ? load() : asked && builtBefore && buildChanged() ? loadPage(load) : files);
     if (!alive()) return;
     if (mod.css) await pageCss(id);
   } catch (err) {
@@ -716,7 +929,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     view = first.stage;
   }
 
-  const moves = !!info.period && periodMoves(s.period);
+  const moves = !!period && periodMoves(s.period);
   let onDay = null;
   const ctx = {
     id, info, view, state: s, query: s.query, car, carId: s.car, tz, period,
@@ -736,7 +949,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     every(ms, f) { const t = setInterval(() => { if (alive()) f(); }, ms); cleanups.push(() => clearInterval(t)); return t; },
     events(types, f) { return scope.events((ev) => { if (alive()) f(ev); }, { types: [].concat(types) }); },
     ready() {
-      if (!alive()) return;
+      if (!alive() || rec.held) return;
       tracker?.close();
       ctx.leftLists = null; // (taken by now; a list made later starts with one page)
       if (!BARE.has(id)) signedInHint(true);
@@ -752,10 +965,11 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
         focusBack();
         const fonts = document.fonts;
         const loading = fonts && fonts.status === 'loading';
-        if (markFirst && !loading) markReady(id);
+        const mark = () => { if (alive() && (refreshing || !staging)) sayReady(); }; // (else as it is swapped in)
+        if (markFirst && !loading) mark();
         rec.release();
-        if (loading) fonts.ready.then(() => { if (alive()) markReady(id); });
-        else if (!markFirst) markReady(id);
+        if (loading) fonts.ready.then(mark);
+        else if (!markFirst) mark();
       };
       if (first) {
         // a first draw is put in place, said ready and snapped in one task, once the page's own code after ready() has
@@ -797,13 +1011,15 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
       ctx.state = next;
       return next;
     },
-    navigate: (href, opts) => state.navigate(href, opts),
-    reload: () => mount(state.current(), { keepScroll: true }),
+    // (a page that was left moves nobody: a save of it may end long after)
+    navigate: (href, opts) => (gone ? undefined : state.navigate(href, opts)),
+    reload: () => (gone ? undefined : mount(state.current(), { keepScroll: true })),
     // live data changed (a 'rows' event): build the page again without taking the one on screen away first
     // (asked before this page was ready and on screen: once it is, so a slow load is never started over and over, and a
     // finished page is never thrown away for the next one)
     refresh: () => {
       if (!alive()) return;
+      if (rec.failed) { mountAgain(0, true); return; }
       if (!shownOnce || staging) { refreshAsked = true; return; }
       if (refreshWaits) return;
       const again = () => { refreshWaits = false; ctx.refresh(); };
@@ -812,8 +1028,9 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
       // the new page is built in one task of tens of ms (its tables, charts and maps), and its swap waits for the scroll
       // to rest anyway: building it then takes no frame from a scroll
       if (scrolling()) { refreshWaits = true; afterScroll(again); return; }
-      // it ends this page's requests: not while a dialog waits for its answer, nor under the price editor, whose save is one
-      if (document.querySelector('dialog[open][data-busy], dialog.pp-dialog[open]')) { refreshWaits = true; setTimeout(again, 1000); return; }
+      // it ends this page's requests: not while something is being saved or a dialog waits for its answer, nor under the
+      // price editor, whose save is one
+      if (scope.saves > 0 || document.querySelector('dialog[open][data-busy], dialog.pp-dialog[open]')) { refreshWaits = true; setTimeout(again, 1000); return; }
       mount(state.current(), { keepScroll: true, live: true });
     },
   };
@@ -830,11 +1047,11 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     const due = () => alive() && shownOnce && !document.hidden && dayKey(api.now(), tz) !== day && !inUse();
     const look = async () => {
       if (asking || !due()) return;
-      // a computer just woken may not reach the server yet, and a page built then would be an error in place of this one:
-      // one small read first, asked again at the next look when it fails
+      // a computer just woken may not reach the server yet, and the controls of this page are dead from when the next one
+      // is begun: one small read first, asked again at the next look when it fails
       asking = true;
       try {
-        await scope.get(s.car ? api.apiPath`cars/${s.car}` : 'maps/config', null, { fresh: true, timeoutMs: 10000 });
+        await probe();
         if (!due()) return;
         onDay?.();
         ctx.refresh();
@@ -846,7 +1063,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
 
   docTitle(typeof mod.title === 'function' ? mod.title(ctx) : info.title, car?.name);
   // (a live refresh keeps the trail on screen: the page sets its own again, so it never flips to the usual one)
-  if (!live) frame.setCrumbs(frame.defaultCrumbs(s, info, car));
+  if (!refreshing) frame.setCrumbs(frame.defaultCrumbs(s, info, car));
 
   // a page that asks for its data one answer after another (`readsAhead`): its first reads go out side by side now, and
   // its mount joins them or takes them warm. A link under the pointer did that already (warm() above; nothing is sent
@@ -872,7 +1089,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   // start a whole-page snap of its own)
   setTimeout(() => afterScroll(rec.release), 2000);
   rec.drawn = true; // (a live refresh too: its page is the one whose place Back must find)
-  if (live) { st.mounted(() => scope.busy); showPending(); return; }
+  if (live) { firstMount = false; st.mounted(() => scope.busy); showPending(); return; }
   // a link to a section of a page (/cars/c1/charges?…#habits): open the page there (it wins over a place kept for Back)
   let target = null;
   try { target = location.hash.length > 1 ? document.getElementById(decodeURIComponent(location.hash.slice(1))) : null; } catch { /* not valid percent-encoding: no section to open */ }

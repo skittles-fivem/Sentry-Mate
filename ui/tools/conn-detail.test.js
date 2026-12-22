@@ -277,6 +277,8 @@ for (const pack of PACKS) {
           const shown = await page.locator('.cd-lede-n').innerText();
           assert.equal(Number(/^([\d,]+) logs/.exec(shown)[1].replace(/,/g, '')), count, `${pack}: the count goes along: ${shown}`);
         }
+        // (a read may still be on its way through the routes above: its answer is gone once the context closes)
+        await page.unrouteAll({ behavior: 'wait' });
         assert.deepEqual(errors, []);
         await context.close();
       }
@@ -286,3 +288,103 @@ for (const pack of PACKS) {
     }
   });
 }
+
+test('instrument: a feed whose server started again, and one that got more than a read gives while the list is held', { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer('instrument');
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+    await context.addInitScript(fakeStream);
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    let top = 100; // the ring's newest: items 1 to top, the newest 2,000 kept
+    let slow = null, underWay = null; // holds the answers of the feed, made before the wait
+    await page.route((u) => u.pathname === '/api/v1/integrations/connections/tiles/feed', async (route) => {
+      const { 'if-none-match': _, ...headers } = route.request().headers();
+      const res = await route.fetch({ headers });
+      const body = await res.json();
+      const q = new URL(route.request().url()).searchParams;
+      const limit = Number(q.get('limit') || 100), since = Number(q.get('since') || 0), before = Number(q.get('before') || top + 1);
+      const all = [];
+      for (let s = Math.min(top, before - 1); s > Math.max(since, top - 2000, 0); s--) all.push({ ...body.items[0], seq: s });
+      const items = all.slice(0, limit);
+      const kept = Math.min(top, 2000);
+      const { etag: __, ...out } = res.headers();
+      const answer = { ...body, items, next: all.length > limit ? items.at(-1).seq : null, seq: top, kept, matching: kept };
+      if (slow) { underWay(); await slow; }
+      await route.fulfill({ status: 200, headers: out, json: answer }).catch(() => {});
+    });
+    const feed = (n) => { top = n; return page.evaluate((s) => window.__send('feed', { seqs: { tiles: s } }), n); };
+    // (the number ends the first cell; the next cell may start with a figure)
+    const rows = () => page.$$eval('.cd-table tr[data-vl-row] > td:first-child', (els) => els.map((e) => Number(/#([\d,]+)$/.exec(e.textContent.trim())?.[1].replace(/,/g, ''))));
+    const topIs = (n) => page.waitForFunction((s) => Number(/#([\d,]+)$/.exec((document.querySelector('.cd-table tr[data-vl-row="0"] > td:first-child')?.textContent || '').trim())?.[1].replace(/,/g, '')) === s, n, { timeout: 15000 });
+    await page.goto(`${server.origin}/settings/integrations?conn=tiles`);
+    await topIs(100);
+    // the server started again: its list counts from 1
+    await feed(3);
+    await topIs(3);
+    assert.deepEqual(await rows(), [3, 2, 1]);
+    // the same while the list is paused: the rows stay until it goes on
+    await feed(40);
+    await topIs(40);
+    const pause = page.locator('.seg-btn', { hasText: 'Pause' });
+    await pause.click();
+    const held = await rows();
+    await feed(2);
+    await page.locator('.cd-new:has-text("2 new")').waitFor({ timeout: 15000 });
+    assert.deepEqual(await rows(), held, 'the rows on screen stay');
+    await pause.click();
+    await topIs(2);
+    assert.deepEqual(await rows(), [2, 1]);
+    // paused, and 700 come at once: one read gives 500
+    await feed(50);
+    await topIs(50);
+    await pause.click();
+    const before = await rows();
+    await feed(750);
+    await page.locator('.cd-new:has-text("500+ new")').waitFor({ timeout: 15000 });
+    assert.deepEqual(await rows(), before, 'the rows on screen stay');
+    await page.locator('.cd-new').click();
+    await topIs(750);
+    const now = await rows();
+    for (let i = 1; i < now.length; i++) assert.equal(now[i], now[i - 1] - 1, `none skipped: ${now}`);
+    assert.ok(await page.locator('.cd-new').isHidden());
+
+    // going on, and an item comes while a read is under way: its answer is older, so the list reads once more
+    await pause.click();
+    let answerNow;
+    const read = new Promise((r) => { underWay = r; });
+    slow = new Promise((r) => { answerNow = r; });
+    await feed(751);
+    await read;
+    await feed(752);
+    answerNow();
+    await topIs(752);
+    assert.deepEqual((await rows()).slice(0, 3), [752, 751, 750]);
+
+    // the window of a list whose rows moved on while it was read: the next one starts right after its last row
+    const got = await page.evaluate(async () => {
+      const { _held, WINDOW } = await import('/pages/conn-detail.js');
+      let newest = 5000;
+      const buf = _held({ keyOf: (r) => r.k, fetch: async (after) => {
+        const from = after ?? newest;
+        return { items: Array.from({ length: 500 }, (_, i) => ({ k: from - i })), next: from - 500 };
+      } });
+      buf.reset({});
+      await buf.ensure(WINDOW);
+      const plain = await buf.end();
+      newest = 5030;
+      buf.prepend(Array.from({ length: 30 }, (_, i) => ({ k: 5030 - i })));
+      return { plain, moved: await buf.end(), last: buf.rows().at(-1).k, n: buf.rows().length };
+    });
+    assert.deepEqual(got, { plain: 3000, moved: 3030, last: 3031, n: 2000 });
+    // ("N new" reads once more for what came meanwhile: that read may still be on its way through the route above)
+    await page.unrouteAll({ behavior: 'wait' });
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+});

@@ -277,6 +277,11 @@ fn lists_answer_as_before(digest: bool) {
         a.iter().filter(|i| i["car"] == json!(format!("c{car}"))).map(|i| i["code"].as_str().unwrap().into()).collect()
     };
     assert!(codes(ids[0]).is_empty(), "a sold car raises nothing");
+    let silent = |car: CarId| {
+        let h = query::system::health(&e, car, &query::Period::all()).unwrap().body;
+        h.reasons.contains(&"upload_silence")
+    };
+    assert!(silent(ids[3]) && !silent(ids[0]), "nor is it silent for Data health and MQTT: no upload is expected");
     assert!(codes(ids[1]).contains(&"tyre_low".to_string()), "{:?}", codes(ids[1]));
     assert!(!codes(ids[1]).contains(&"trust_failed".to_string()), "{:?}", codes(ids[1]));
     assert!(codes(ids[3]).contains(&"trust_failed".to_string()), "{:?}", codes(ids[3]));

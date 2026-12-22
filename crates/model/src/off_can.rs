@@ -57,7 +57,7 @@ pub struct OffCan {
     /// How far the sunroof is open, %.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sunroof_pct: Option<f64>,
-    /// When a scheduled charge starts (UTC ms).
+    /// When a scheduled charge starts (UTC ms). As the input gave it: one that has passed is left out by [`fuse`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled_charge_start_ms: Option<u64>,
     /// The scheduled departure time (UTC ms).
@@ -227,8 +227,12 @@ pub fn fuse(now_ms: u64, readings: &[Reading<'_>], order: &SourceOrder) -> OffCa
         windows: [None, None, None, None],
         sunroof_state: pick(&rs, Kind::Body, st, &|o| o.sunroof_state.clone().filter(|s| !s.trim().is_empty())),
         sunroof_pct: pick(&rs, Kind::Body, st, &|o| o.sunroof_pct.filter(|p| (0.0..=100.0).contains(p))),
-        scheduled_charge_start_ms: pick(&rs, Kind::Schedule, st, &|o| o.scheduled_charge_start_ms),
-        scheduled_departure_ms: pick(&rs, Kind::Schedule, st, &|o| o.scheduled_departure_ms),
+        // (a time that has passed is no schedule any more: an input goes on answering the last one for weeks. It is
+        // left out, not moved on to the next day, which would be a guess)
+        scheduled_charge_start_ms: pick(&rs, Kind::Schedule, st, &|o| {
+            o.scheduled_charge_start_ms.filter(|t| *t > now_ms)
+        }),
+        scheduled_departure_ms: pick(&rs, Kind::Schedule, st, &|o| o.scheduled_departure_ms.filter(|t| *t > now_ms)),
         route_destination: pick(&rs, Kind::Route, st, &|o| {
             o.route_destination.clone().filter(|s| !s.trim().is_empty())
         }),
@@ -308,6 +312,29 @@ mod tests {
         );
         assert_eq!(n.locked.as_ref().map(|l| (l.value, l.input)), Some((false, Input::TeslafiApi)));
         assert_eq!(n.version.as_ref().map(|v| v.input), Some(Input::TeslaApi));
+    }
+
+    /// A schedule time that has passed is none, however newly it was read; a coming one is given, also where the first
+    /// input's has passed.
+    #[test]
+    fn a_schedule_time_that_has_passed_is_left_out() {
+        let now = 1_800_000_000_000;
+        let at = |start: u64, departure: u64| OffCan {
+            scheduled_charge_start_ms: Some(start),
+            scheduled_departure_ms: Some(departure),
+            ..OffCan::default()
+        };
+        let times = |readings: &[Reading<'_>]| {
+            let n = fuse(now, readings, &SourceOrder::default());
+            (n.scheduled_charge_start_ms.map(|t| t.value), n.scheduled_departure_ms.map(|t| (t.value, t.input)))
+        };
+        let (past, coming) = (at(now - 11 * 24 * H, now), at(now + H, now + 2 * H));
+        let old = Reading { input: Input::TeslaApi, at_ms: now - 60_000, values: &past };
+        assert_eq!(times(&[old]), (None, None));
+        let shown = |i: Input| (Some(now + H), Some((now + 2 * H, i)));
+        let new = Reading { values: &coming, ..old };
+        assert_eq!(times(&[new]), shown(Input::TeslaApi));
+        assert_eq!(times(&[old, Reading { input: Input::TeslafiApi, ..new }]), shown(Input::TeslafiApi));
     }
 
     /// A reading of `input` `ago_ms` before `10 * H`.

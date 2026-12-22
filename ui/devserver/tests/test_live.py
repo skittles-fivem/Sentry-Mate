@@ -30,7 +30,7 @@ CHARGE_PLAIN = ["finish_ms", "charge_id", "target_pct", "to_full_kwh_basis", "to
 
 class Now(ServerCase):
     def check_shape(self, n):
-        for k in ("state", "since_ms", "received_ms", "delay_s", "buses", "driving", "time_zone", "flags", "charge",
+        for k in ("state", "since_ms", "here_since_ms", "received_ms", "smo_received_ms", "delay_s", "buses", "driving", "time_zone", "flags", "charge",
                   "location", "tyres_kpa", "tyres_slots_mapped", "tyre_recommended_kpa", "drive", "awake_reasons",
                   "software", "est_basis"):
             self.assertIn(k, n)
@@ -386,7 +386,7 @@ class OffCan(ServerCase):
         return out
 
     def check(self, o):
-        self.assertEqual(set(o), set(OFF_CAN) | {"windows", "route"})
+        self.assertEqual(set(o), set(OFF_CAN) | {"windows", "route", "update_gone"})
         self.assertEqual(set(o["windows"]), set(WINDOWS))
         self.assertEqual(set(o["route"]), set(ROUTE))
         for k, v in self.values(o).items():

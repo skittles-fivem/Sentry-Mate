@@ -58,3 +58,18 @@ test('the bars of index.html are drawn with the sprite\'s shapes and are for the
     for (const [, rest] of parts) assert.match(rest, /aria-hidden="true"/);
   }
 });
+
+test('every icon a page asks for by name is in the sprite, and a Copy button has the copy sign, not a tick', () => {
+  const names = new Set([...html.matchAll(/<symbol id="i-([\w-]+)"/g)].map((m) => m[1]));
+  const missing = [], ticks = [];
+  for (const dir of ['pages', 'core']) {
+    for (const f of fs.readdirSync(path.join(WEB, dir)).filter((x) => x.endsWith('.js'))) {
+      const src = read(dir, f);
+      for (const [, id] of src.matchAll(/\bicon\('([a-z0-9-]+)'/g)) if (!names.has(id)) missing.push(`${f}: ${id}`);
+      // (a tick says it is copied before anything was)
+      if (/clipboard\.writeText[\s\S]{0,700}?icon\('check'/.test(src)) ticks.push(f);
+    }
+  }
+  assert.deepEqual(missing, []);
+  assert.deepEqual(ticks, []);
+});

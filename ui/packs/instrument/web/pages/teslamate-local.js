@@ -26,7 +26,7 @@
 // API: GET/PUT/PATCH/DELETE integrations/teslamate, POST integrations/teslamate/test, PUT integrations/teslamate/cars,
 // POST integrations/teslamate/pull ("Pull now": the database catch-up run now, pull-now.js).
 
-import { h, replace } from '../shared/dom.js';
+import { h, replace, keepFocus } from '../shared/dom.js';
 import { TM_BASE, TM_DEFAULTS, TM_HOST_HINT, tmPinNote, tmTlsPort, MQTT_STATE, DB_STATE, UNENCRYPTED_LABEL, UNENCRYPTED_WARNING, tmErrorText, tmWords, tmStale, tmDraft, tmCheck, tmPutBody, tmRemovePassword, tmMatchChanges, tmPreselect, tmHeadline } from '../shared/teslamate.js';
 import { icon } from '../core/icons.js';
 import { kv, tag, pill, note, metric, figures } from '../core/page.js';
@@ -35,7 +35,7 @@ import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { dateTime, ago, num, tzName } from '../core/fmt.js';
 import { askPassword } from './settings-server-move.js';
-import { pullBlock } from './pull-now.js';
+import { pullBlock, quietly, inUse, redrawFacts, redrawTable } from './pull-now.js';
 
 const LOCAL = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 const at = (ms) => `${dateTime(ms, LOCAL)} ${tzName(LOCAL)}`;
@@ -47,7 +47,8 @@ const EVERY_CAR_ONLY = 'Only an admin who sees every car can change this.';
 const PART_NAME = { mqtt: 'MQTT', database: 'database' };
 
 /**
- * The Local TeslaMate section. Returns { el, load() } (load reads and paints; the page awaits it before ready()).
+ * The Local TeslaMate section. Returns { el, load(), refresh() } (load reads and paints; the page awaits it before
+ * ready(). refresh reads it again quietly: the states and figures are put in new, a form or a match being changed never).
  * With `part` ('mqtt' or 'database'): one connection's page, { parts: { status, settings, cars, activity },
  * load(), fix(row), focus(name) }. `onRemoved` is called after a Remove (the page stays, showing the steps to add it
  * again; the lists of connections are read again by it).
@@ -65,6 +66,9 @@ export function teslamateSection(ctx, { cars = [], part: scope = null, onRemoved
     body);
 
   let t = null;
+  // loads begun, whether the last one failed, and what the settings and matches drawn now were drawn from
+  let loads = 0, failed = false, drawn = '';
+  const settingsOf = (x) => JSON.stringify([x.version, x.enabled, x.paused, (x.cars || []).map((c) => [c.teslamate_car, c.display_name, c.match, c.suggested])]);
   const carName = (id) => cars.find((c) => c.id === id)?.name || id;
 
   async function load() {
@@ -73,19 +77,45 @@ export function teslamateSection(ctx, { cars = [], part: scope = null, onRemoved
       replace(body, h('div', { class: 'panel panel-pad' }, note(icon('lock', 'ico--sm'), ' Only an admin sees and changes the local TeslaMate: its connections, status and cars. Every page still says where its data came from, "Data from local TeslaMate" included.')));
       return;
     }
+    loads++;
+    let got;
     try {
-      t = await ctx.api.get(TM_BASE);
+      got = await ctx.api.get(TM_BASE);
     } catch (e) {
-      if (e?.name === 'AbortError') return;
+      if (e?.name === 'AbortError' || !ctx.alive()) return;
+      // (what was read before stays on the page)
+      if (t) { flash(`The local TeslaMate settings could not be read again: ${errorWords(e).text}`, { kind: 'error' }); return; }
+      failed = true;
       replace(headPill, pill('Not read', { tone: 'warm' }));
-      const why = h('p', { class: 'warn' }, icon('warn', 'ico--sm'), ' The local TeslaMate settings could not be read: ', errorWords(e).text);
+      const why = [h('p', { class: 'warn' }, icon('warn', 'ico--sm'), ' The local TeslaMate settings could not be read: ', errorWords(e).text),
+        h('button', { class: 'btn btn--sm', type: 'button', onclick: () => load() }, icon('reset', 'ico--sm'), 'Try again')];
       if (parts) { replace(parts.status, why); replace(parts.settings); replace(parts.cars); return; }
       replace(body, h('div', { class: 'panel panel-pad' }, why));
       return;
     }
     if (!ctx.alive()) return;
+    failed = false;
+    t = got;
     paint();
   }
+  const refresh = quietly(async () => {
+    if (!admin || !ctx.alive()) return;
+    if (!t) { if (failed) await load(); return; }
+    const began = loads;
+    const got = await ctx.api.get(TM_BASE);
+    // (a change saved meanwhile read the page itself)
+    if (!ctx.alive() || began !== loads) return;
+    if (settingsOf(got) !== drawn) {
+      if (!inUse(...(parts ? Object.values(parts) : [body]))) { t = got; keepFocus(document.body, paint); return; }
+      // a form or a match is being changed: it was drawn from what was saved before, and is sent with that version (the
+      // server then says that someone else changed it); only the states are the new ones
+      t = { ...t, status: got.status };
+      paintNow(false);
+      return;
+    }
+    t = got;
+    paintNow();
+  });
   const after = async (r, msg) => {
     if (!r) return false;
     if (r.stale) { flash(r.stale, { kind: 'info' }); await load(); return false; }
@@ -108,15 +138,33 @@ export function teslamateSection(ctx, { cars = [], part: scope = null, onRemoved
   // a test and the car matches: the admin's session alone, no password asked again; other errors in a flash
   const direct = async (b, fn, f = null) => {
     b.disabled = true;
+    b.setAttribute('aria-busy', 'true');
     try { return await guarded(fn, f)(); } catch (e) {
       if (e?.name !== 'AbortError') flash(errorWords(e).text, { kind: 'error' });
       return null;
-    } finally { b.disabled = false; }
+    } finally { b.disabled = false; b.removeAttribute('aria-busy'); }
   };
 
-  function paint() {
+  function paintHead() {
     const [word, tone] = every || t.enabled ? tmHeadline(t) : ['No car you see is read by it', 'plain'];
     replace(headPill, pill(word, { tone, lg: true }));
+  }
+  // the states and figures put in new, in place; the matches too unless one is being changed
+  function paintNow(withCars = true) {
+    paintHead();
+    if (parts) {
+      redrawFacts(parts.status, statusBody({ page: true }));
+      redrawFacts(parts.activity, t.enabled && every ? activityBody() : null);
+    } else {
+      const now = body.querySelector('.ta-status');
+      if (now) redrawFacts(now, [...statusPanel().children]);
+    }
+    const table = (parts ? parts.cars : body).querySelector(':scope > .ta-account');
+    if (withCars && table && !inUse(table)) redrawTable(table, carsPanel(), settingsOf(t) !== drawn);
+  }
+  function paint() {
+    drawn = settingsOf(t);
+    paintHead();
     if (parts) { paintParts(); return; }
     // the whole section is only built for an admin of some cars (a non-admin has the note above): nothing here can be
     // changed, so the status and the cars of theirs, or why there is nothing to show
@@ -146,6 +194,7 @@ export function teslamateSection(ctx, { cars = [], part: scope = null, onRemoved
       pullBlock(ctx, {
         path: `${TM_BASE}/pull`,
         what: 'TeslaMate\'s database',
+        onDone: () => refresh(),
         buttons: [{ label: 'Pull now', icon: 'pulse', body: {}, busy: 'Running the database catch-up…', title: 'Runs the database catch-up now instead of at its next time.' }],
         note: 'Runs the database catch-up now, with the same read-only queries as on its schedule. A catch-up already running is joined. MQTT needs no pull: it is live.',
       }));
@@ -332,7 +381,7 @@ export function teslamateSection(ctx, { cars = [], part: scope = null, onRemoved
       const bad = tmCheck(part, d, t.enabled ? saved : null);
       if (Object.keys(bad).length) { f.setErrors(bad); return; }
       replace(testOut, h('p', { class: 'setting-note' }, isDb ? 'Testing: connecting to the database and looking for TeslaMate\'s tables. Nothing is saved.' : 'Testing: connecting to the broker and listening a few seconds for TeslaMate\'s cars. It subscribes only and publishes nothing; nothing is saved.'));
-      const r = await direct(testBtn, () => ctx.api.post(`${TM_BASE}/test`, { target: part, [part]: d }), f);
+      const r = await direct(testBtn, () => ctx.api.untilLeft.post(`${TM_BASE}/test`, { target: part, [part]: d }), f);
       if (!r || r.fieldErr || r.stale) replace(testOut);
       if (!r || r.fieldErr) return;
       if (r.stale) { flash(r.stale, { kind: 'info' }); await load(); return; }
@@ -412,5 +461,5 @@ export function teslamateSection(ctx, { cars = [], part: scope = null, onRemoved
       h('p', { class: 'setting-note' }, `A TeslaMate car is read only once it is matched to a car here${every ? ' or to a new car' : ''}. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches (local TeslaMate is read without whole VINs, so its cars are never matched automatically).`));
   }
 
-  return parts ? { parts, load, fix, focus, titles: { activity: 'Messages today and the last catch-up' } } : { el, load };
+  return parts ? { parts, load, refresh, fix, focus, titles: { activity: 'Messages today and the last catch-up' } } : { el, load, refresh };
 }

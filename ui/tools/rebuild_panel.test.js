@@ -55,7 +55,7 @@ async function withPage(extra, fn, viewport = { width: 1440, height: 900 }) {
   const browser = await playwright.chromium.launch();
   const server = await devServer(extra);
   try {
-    const context = await browser.newContext({ viewport });
+    const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
     // (the page's live stream, for a test that sends it an event of its own)
     await context.addInitScript(() => {
       const Real = window.EventSource;
@@ -99,7 +99,7 @@ test('Data health has the full rebuild as a button in the row that says how far 
     assert.deepEqual(await acts(page), ['Cancel full rebuild', 'Start now', 'Tonight']);
     // Start now: the step and how far it is
     await page.locator('#full-rebuild button', { hasText: 'Start now' }).click();
-    await page.waitForFunction(() => /^Running: (Copying|Decoding|Working|Waiting|Switching).* · \d+ %$/i.test(document.querySelector('[data-keep="rebuild-row"]')?.textContent || ''));
+    await page.waitForFunction(() => /^Running: (Copying|Decoding|Working|Waiting|Switching).* · \d+%$/i.test(document.querySelector('[data-keep="rebuild-row"]')?.textContent || ''));
     // (the buttons are off until the answer to Start now is in: a press before that does nothing)
     await page.locator('#full-rebuild button:enabled:visible', { hasText: 'Pause' }).waitFor();
     // Pause again: an event the server had read before the Pause and sent after it does not bring back the state before
@@ -123,9 +123,9 @@ test('the fit says how far it is by the work, with a time left', { skip: !playwr
     const head = await page.locator('#gps-layout .gf-head').innerText();
     const step = await page.locator('#gps-layout .gf-step').innerText();
     // 272 of 22,402 logs read is about 1 %, not the 30 % the weights of the phases gave
-    assert.equal(head, 'Finding the layout (1 %)');
+    assert.equal(head, 'Finding the layout (1%)');
     assert.match(step, /Reading the logs’ GPS frames: 272 of 22,402 logs/);
-    assert.match(await page.locator('#gps-layout .gf-pct').innerText(), /^1 %$/);
+    assert.match(await page.locator('#gps-layout .gf-pct').innerText(), /^1%$/);
     // the time left from the speed so far (272 logs in 55 s): about 1 h 19 min
     assert.match(step, /· about 1 h 1\d min left$/, step);
     assert.equal(await page.locator('#gps-layout .gf-bar').getAttribute('aria-valuenow'), '1');
@@ -198,6 +198,50 @@ test('past fits: listed, opened, applied with the password, removed; on desktop 
   });
 });
 
+test('GPS layout: reads that fail are told as that, and are read again', { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+  await withPage(['--gps-fit', 'history'], async (page) => {
+    let failing = true;
+    const failed = (route) => route.fulfill({ status: 503, json: { error: { code: 'busy', message: 'The made-up server is busy.' } } });
+    await page.route((u) => u.pathname.startsWith('/api/v1/cars/c1/gps-layout'), (route) => (failing ? failed(route) : route.fallback()));
+    await page.reload();
+    const lost = page.locator('#gps-layout .gl-lost');
+    await lost.waitFor({ timeout: 30000 });
+    assert.match(await lost.innerText(), /The GPS layout could not be read: The made-up server is busy\./);
+    assert.equal(await page.locator('#gps-layout .gl-val').innerText(), 'not known');
+    const fits = page.locator('#gps-fits');
+    assert.match(await fits.innerText(), /The past fits could not be read\./);
+    assert.match(await fits.innerText(), /The layouts used over time could not be read\./);
+    assert.doesNotMatch(await page.locator('#gps-layout').innerText(), /has run yet|Not run yet|not been changed/);
+    failing = false;
+    await lost.getByRole('button', { name: 'Try again' }).click();
+    await lost.waitFor({ state: 'hidden', timeout: 15000 });
+    await page.waitForFunction(() => document.querySelectorAll('#gps-fits .gp-list:not(.gp-changes) > .gp-row').length > 0);
+    assert.doesNotMatch(await page.locator('#gps-layout .gl-val').innerText(), /not known|…/);
+
+    // a past fit whose details cannot be read says so, not that none ran; opened again it is read again
+    await page.route((u) => /\/gps-layout\/fits\/[^/]+$/.test(u.pathname), (route) => (failing ? failed(route) : route.fallback()));
+    failing = true;
+    const row = page.locator('#gps-fits .gp-list:not(.gp-changes) > .gp-row').nth(3);
+    await row.getByRole('button', { name: 'Open' }).click();
+    await row.locator('.gp-wait', { hasText: 'This fit could not be read' }).waitFor({ timeout: 10000 });
+    failing = false;
+    await row.getByRole('button', { name: 'Close' }).click();
+    await row.getByRole('button', { name: 'Open' }).click();
+    await row.locator('.gp-result .gp-head').waitFor({ timeout: 10000 });
+
+    // Show more that fails says so
+    await page.route((u) => u.pathname === '/api/v1/cars/c1/gps-layout/fits', async (route) => {
+      if (new URL(route.request().url()).searchParams.has('after')) { await failed(route); return; }
+      const { 'if-none-match': _, ...headers } = route.request().headers();
+      const res = await route.fetch({ headers });
+      await route.fulfill({ response: res, json: { ...await res.json(), next: 'p2', total: 9 } });
+    });
+    await page.reload();
+    await page.locator('#gps-fits button', { hasText: 'Show more' }).first().click();
+    await page.locator('.flash-note', { hasText: 'The made-up server is busy.' }).waitFor({ timeout: 10000 });
+  });
+});
+
 test('a watch account sees no past fits', { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer(['--gps-fit', 'history', '--role', 'watch']);
@@ -245,4 +289,28 @@ test('an admin of some cars is offered none of the every-car actions of a run', 
     await browser.close();
     await server.stop();
   }
+});
+test('a cancel that waits for a car\'s switch says so, and its button stays off', { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+  await withPage(['--full-rebuild', 'running'], async (page) => {
+    let cancelled = false;
+    // the run is in a car's switch: the cancel is taken once that car is switched
+    await page.route((u) => /\/full-rebuild$/.test(u.pathname), async (route) => {
+      const m = route.request().method();
+      if (m === 'DELETE') cancelled = true;
+      if (!cancelled) { await route.continue(); return; }
+      const body = await (await page.request.get(route.request().url(), { headers: { 'X-Sentry-Mate': '1' } })).json();
+      await route.fulfill({ status: 200, json: { ...body, state: 'running', cancelling: true, phase: 'switching', cars_done: 1 } });
+    });
+    await page.locator('#full-rebuild button:enabled:visible', { hasText: 'Cancel full rebuild' }).click();
+    await page.locator('dialog[open] button', { hasText: 'Cancel full rebuild' }).click();
+    const note = page.locator('.flash-note', { hasText: /full rebuild/i });
+    await note.waitFor({ timeout: 10000 });
+    const text = await note.innerText();
+    assert.match(text, /stops once the car under way is switched/);
+    assert.doesNotMatch(text, /old history was kept/);
+    await page.waitForTimeout(500);
+    const btn = page.locator('#full-rebuild button:visible', { hasText: 'Cancelling' });
+    assert.equal(await btn.count(), 1);
+    assert.ok(await btn.isDisabled(), 'nothing more to press while it stops');
+  });
 });

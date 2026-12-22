@@ -3,17 +3,17 @@
 // itself when a car is added, renamed or changes state (live events). Each person can pin cars; pinned
 // cars come first in "Your order" (preferences pinned_cars).
 
-import { shownZone } from '../shared/time.js';
+import { shownZone, formatDayKey } from '../shared/time.js';
 import { invalidate } from '../shared/api.js';
 import * as state from '../shared/state.js';
 import { h, replace, setVars } from '../shared/dom.js';
-import { format } from '../shared/units.js';
+import { format, getUnits, possible } from '../shared/units.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, panelLink } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
-import { statePill, STATES, ago, agoEl, carMeta, when, dur, batteryNow } from '../core/fmt.js';
+import { statePill, STATES, ago, agoEl, carMeta, when, dur, batteryNow, zoneTail } from '../core/fmt.js';
 import { getPrefs, savePrefs, onPrefs, isAdmin } from '../core/prefs.js';
 import { flash } from '../core/flash.js';
 import { srcMark } from '../core/source.js';
@@ -98,14 +98,18 @@ export async function mount(ctx) {
     soldBtn.setAttribute('aria-pressed', String(showSold));
     replace(soldBtn, icon(showSold ? 'check' : 'flag', 'ico--sm'), `Sold cars (${formatNumber(soldN)})`);
     soldBtn.title = showSold ? 'Hide the sold cars again' : 'Show the sold cars in the list, marked Sold';
-    table.el.classList.toggle('hide-sold', !showSold && !searchIn.value.trim());
+    table.el.classList.toggle('hide-sold', soldHidden());
+    table.recount();
   }
+  const soldHidden = () => !showSold && !searchIn.value.trim();
+  // the range in the person's choice, as the Overview's gauge: ideal where it is chosen and the car gives one
+  const rangeOf = (n) => (getUnits().range === 'ideal' && n?.ideal_range_km != null ? n.ideal_range_km : n?.range_km);
   const isSold = state.isSold;
   const soldCell = (c) => h('span', { class: 'faint' }, '—');
 
   // the list
   const params = () => fleetQuery({ search: searchIn.value, state: stateFilter, sort, dir });
-  const searchIn = h('input', { class: 'input', type: 'search', placeholder: 'Search name, model or VIN prefix', value: search, 'aria-label': 'Search cars' });
+  const searchIn = h('input', { class: 'input', type: 'search', placeholder: 'Name, model or VIN prefix', value: search, 'aria-label': 'Search cars' });
   const stateSel = h('select', { class: 'select', 'aria-label': 'State' },
     h('option', { value: '' }, 'All states'), Object.entries(STATES).map(([k, v]) => h('option', { value: k, selected: k === stateFilter }, v.label)));
   const sortSel = h('select', { class: 'select', 'aria-label': 'Order', cover: ['cars.list.order', 'faq.reorder-cars', 'web.settings.general.car-order'] },
@@ -133,7 +137,7 @@ export async function mount(ctx) {
     };
     return h('span', { class: 'pin-cell' },
       h('button', { class: ['btn btn--ghost btn--icon btn--sm pin-btn', on && 'is-on'], type: 'button', 'aria-pressed': String(on), title: on ? 'Unpin: list it by last activity' : 'Pin: list it first in Your order',
-        'aria-label': `${on ? 'Unpin' : 'Pin'} ${c.name || 'this car'}`, onclick: () => setPinned([...pinned.filter((x) => x !== c.id), ...(on ? [] : [c.id])], on ? `${c.name} unpinned.` : `${c.name} pinned: it comes first in Your order.`) }, icon('flag', 'ico--sm')),
+        'aria-label': `${on ? 'Unpin' : 'Pin'} ${c.name || 'this car'}`, onclick: () => setPinned([...pinned.filter((x) => x !== c.id), ...(on ? [] : [c.id])], on ? `${c.name} unpinned.` : `${c.name} pinned: it comes first in Your order.`) }, icon('flag', 'ico--sm'), h('span', { class: 'pin-word' }, on ? 'Pinned' : 'Pin')),
       on && sort === 'custom' ? h('button', { class: 'btn btn--ghost btn--icon btn--sm', type: 'button', disabled: i === 0, 'aria-label': `Move ${c.name} up`, title: 'Move up', onclick: move(-1) }, icon('chev-l', 'ico--sm rot-90')) : null,
       on && sort === 'custom' ? h('button', { class: 'btn btn--ghost btn--icon btn--sm', type: 'button', disabled: i === pinned.length - 1, 'aria-label': `Move ${c.name} down`, title: 'Move down', onclick: move(1) }, icon('chev-r', 'ico--sm rot-90')) : null);
   };
@@ -168,15 +172,15 @@ export async function mount(ctx) {
       h('span', { class: 'car-meta' }, carMeta(c), ' ', c.vin_prefix ? h('span', { class: 'key-chip', title: 'VIN prefix (the serial number is never stored)' }, c.vin_prefix) : null,
         !c.name && isAdmin() ? [' · ', h('a', { class: 'link', href: state.buildUrl('settings-cars', { car: c.id }) }, 'Name it')] : null),
       srcMark(c, { short: true, cls: 'car-src' })) },
-    { key: 'state', label: 'State', render: (c) => isSold(c) ? h('span', { class: 'cell-since' }, h('b', { class: 'sold-word' }, 'Sold'), h('span', null, c.sold_date ? `on ${c.sold_date}` : 'date not given')) : h('span', { class: 'cell-since' },
+    { key: 'state', label: 'State', render: (c) => isSold(c) ? h('span', { class: 'cell-since' }, h('b', { class: 'sold-word' }, 'Sold'), h('span', null, c.sold_date ? `on ${formatDayKey(c.sold_date)}` : 'date not given')) : h('span', { class: 'cell-since' },
       statePill(c.now?.state, { stale: c.now?.stale }),
-      h('span', null, c.now?.since_ms ? `since ${when(c.now.since_ms, shownZone(c.time_zone))}` : 'no data yet')) },
+      h('span', null, c.now?.since_ms ? `since ${when(c.now.since_ms, shownZone(c.time_zone))}${zoneTail(c.now.since_ms, shownZone(c.time_zone), shownZone(ctx.tz))}` : 'no data yet')) },
     { key: 'soc', label: 'Battery', sort: 'soc', firstDir: 'desc', title: 'Battery % as the car shows it (what can be used now) and estimated range, last known value', render: (c) => {
       if (isSold(c)) return soldCell(c);
       const soc = batteryNow(c.now);
       const bar = h('span', { class: ['bar', soc != null && soc < 20 && 'bar--low', c.now?.stale && 'bar--muted'] }, h('i'));
       setVars(bar, { '--w': `${Math.max(0, Math.min(100, soc ?? 0))}%` });
-      return h('span', { class: 'cell-batt' }, bar, h('span', { class: 'cell-batt-text' }, h('b', null, format(soc, 'percent')), h('span', null, format(c.now?.range_km, 'range'))));
+      return h('span', { class: 'cell-batt' }, bar, h('span', { class: 'cell-batt-text' }, h('b', null, format(soc, 'percent')), h('span', null, format(possible(rangeOf(c.now), 0), 'range'))));
     } },
     { key: 'place', label: 'Place', render: (c) => {
       if (isSold(c)) return soldCell(c);
@@ -184,7 +188,7 @@ export async function mount(ctx) {
       const what = n.state === 'charging' && n.charge_power_kw != null ? `Charging at ${format(n.charge_power_kw, 'power')}` : n.plugged ? 'Plugged in' : n.state === 'driving' ? 'On the road' : null;
       return h('span', { class: 'cell-place' }, h('b', null, n.place?.name || (n.state === 'driving' ? 'Driving' : 'No saved place')), what ? h('span', null, what) : null);
     } },
-    { key: 'age', label: 'Data', sort: 'last_activity', firstDir: 'desc', title: 'When the newest value was recorded. Logs arrive about a minute after the car records them; stale means no upload for over an hour.', render: (c) => {
+    { key: 'age', label: 'Data', sort: 'last_activity', firstDir: 'desc', title: 'When the newest value was recorded. Logs arrive about a minute after the car records them; stale means no newer data for over an hour (an upload of older logs does not count).', render: (c) => {
       const n = c.now || {};
       if (isSold(c)) return h('span', { class: 'cell-since' }, h('span', { class: 'age age--old' }, n.at_ms ? agoEl(n.at_ms, shownZone(c.time_zone)) : 'no data'), h('span', null, 'history kept'));
       return h('span', { class: 'cell-since' },
@@ -193,6 +197,7 @@ export async function mount(ctx) {
     } },
     { key: 'pin', label: 'Order', cls: 'col-pin', csv: false, render: pinBtn },
   ];
+  const noMatch = () => emptyState({ icon: 'search', title: 'No car matches', text: `Nothing matches${searchIn.value.trim() ? ` "${searchIn.value.trim()}"` : ''}${stateFilter ? ` in the state ${STATES[stateFilter].label.toLowerCase()}` : ''}. Clear the search or pick All states.` });
   const table = dataTable(ctx, {
     title: 'Cars', icon: 'car', path: 'cars', params: params(), columns, limit: FLEET_PAGE, csvName: 'cars', sort: headSort(), keepSort: false,
     onSort: (sNow) => {
@@ -204,8 +209,10 @@ export async function mount(ctx) {
     cover: ['cars.list.cards', 'cars.list.live_refresh', 'faq.null-panels'],
     rowHref: (c) => state.linkTo('car', { car: c.id }),
     rowClass: (c) => (isSold(c) ? 'is-sold' : null),
-    empty: () => (searchIn.value.trim() || stateFilter
-      ? emptyState({ icon: 'search', title: 'No car matches', text: `Nothing matches${searchIn.value.trim() ? ` "${searchIn.value.trim()}"` : ''}${stateFilter ? ` in the state ${STATES[stateFilter].label.toLowerCase()}` : ''}. Clear the search or pick All states.` })
+    isHidden: (c) => isSold(c) && soldHidden(),
+    hiddenTotal: () => (soldHidden() ? soldN : 0),
+    allHidden: () => (stateFilter ? noMatch() : emptyState({ icon: 'flag', title: 'Every car here is sold', text: 'Press "Sold cars" above the list to see them.' })),
+    empty: () => (searchIn.value.trim() || stateFilter ? noMatch()
       : emptyState({ icon: 'car', title: 'No cars yet', text: 'The reason and the fix are shown above.' })),
   });
   table.el.classList.add('fleet-table');
@@ -243,19 +250,19 @@ export async function mount(ctx) {
       const pressed = !stale && stateFilter === key;
       const attrs = { class: ['state-tile', stale && 'state-tile--stale'], dataset: { state: stale ? null : key } };
       const kids = [h('span', { class: 'state-tile-label' }, icon(ic), h('span', { class: 'state-tile-name' }, label)), h('span', { class: 'state-tile-value' }, formatNumber(value)), h('span', { class: 'state-tile-sub' }, subText)];
-      if (stale) return h('div', { ...attrs, title: 'Cars with no upload for over an hour. Their last known state is shown and counted under it as well.' }, kids);
+      if (stale) return h('div', { ...attrs, title: 'Cars with no newer data for over an hour. Their last known state is shown and counted under it as well.' }, kids);
       return h('button', { ...attrs, type: 'button', 'aria-pressed': String(pressed), title: pressed ? 'Show every state' : `Show only ${label.toLowerCase()} cars`,
         onclick: () => { stateSel.value = pressed ? '' : key; apply(); } }, kids);
     };
     const n = s.cars || 0, b = s.by_state || {};
-    const share = (v) => (n ? `${Math.round((v / n) * 100)} % of cars` : '—');
+    const share = (v) => (n ? `${Math.round((v / n) * 100)}% of cars` : '—');
     replace(board,
       tile('driving', 'Driving', 'steer', b.driving || 0, share(b.driving || 0)),
       tile('charging', 'Charging', 'bolt', b.charging || 0, share(b.charging || 0)),
-      tile('parked', 'Parked', 'park', b.parked || 0, 'awake, not moving'),
+      tile('parked', 'Parked', 'park', b.parked || 0, 'not moving'),
       tile('asleep', 'Asleep', 'moon', b.asleep || 0, 'sleeping'),
       tile('unknown', 'Unknown', 'question', b.unknown || 0, 'no log for now'),
-      tile('stale', 'Stale', 'clock', s.stale || 0, 'no upload for over 1 h', { stale: true }));
+      tile('stale', 'Stale', 'clock', s.stale || 0, 'no upload for over 1\u00a0h', { stale: true }));
   }
 
   // namesFresh: after a 'fleet' event (car added, removed or renamed) the names are asked again, not cached

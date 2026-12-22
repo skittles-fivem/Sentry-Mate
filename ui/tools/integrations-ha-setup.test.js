@@ -21,7 +21,7 @@ try { playwright = require('playwright'); } catch { /* not installed: skip */ }
 
 const PACKS = (process.env.PACKS || BUILTIN_PACKS.join(',')).split(',').filter(Boolean);
 const H = { 'X-Sentry-Mate': '1' };
-const CODES = ['no_host', 'invalid_settings', 'connection_refused', 'auth_failed', 'tls_failed', 'pin_mismatch', 'timeout'];
+const CODES = ['no_host', 'invalid_settings', 'settings_unreadable', 'connection_refused', 'auth_failed', 'tls_failed', 'pin_mismatch', 'timeout'];
 
 function devServer(pack) {
   return new Promise((resolve, reject) => {
@@ -89,7 +89,7 @@ for (const pack of PACKS) {
         assert.equal(await page.$eval('#si-ha-setup .si-setup-head [data-steps-done]', (el) => el.dataset.stepsDone), '4/4');
         // every error code, each with its fix
         const codes = await page.$$eval('#si-ha-setup .si-codes [data-code]', (ds) => ds.map((d) => d.dataset.code));
-        assert.deepEqual(codes.sort(), [...CODES].sort(), `${pack}: all seven codes`);
+        assert.deepEqual(codes.sort(), [...CODES].sort(), `${pack}: every code`);
         // the snippets: the broker ACL on the real prefixes, Home Assistant's steps, the automation on the exact event id
         const acl = await snippet(page, 'acl');
         for (const line of ['topic write sentrymate/#', 'topic write homeassistant/#', 'topic read homeassistant/status', 'topic read sentrymate/#']) assert.ok(acl.includes(line), `${pack}: ACL has ${line}: ${acl}`);

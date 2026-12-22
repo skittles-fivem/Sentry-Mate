@@ -140,6 +140,9 @@ cut short) is where it can lose something. It never does so quietly:
   with how many logs it could not read (`crates/engine/tests/pipeline.rs`:
   `a_full_rebuild_keeps_the_old_history_when_a_stored_log_cant_be_read`,
   `a_rebuild_that_cant_read_a_stored_log_ends_failed_and_says_so`).
+- **What the pages show meanwhile.** A damaged day of samples costs its own readings alone: the lists, charts and
+  battery figures go past it and show the rest, and they are whole again once the file reads. The time in each speed
+  band fails for a period that needs the day. A page that needs a damaged table answers with an error.
 - **A damaged day of decoded samples** (`db/cars/<car>/seg/samples.can` or `charge.can`: a day's file or a
   month's pack). Everything in it is made again from the stored logs, so a rebuild that meets it sets the file aside
   (`<name>.damaged` beside it), widens its window over the time the file covered and decodes the logs of that time
@@ -283,7 +286,13 @@ A battery %, range or pack energy of exactly 0 beside another figure that says t
 messages a car sends at a wake-up, before the screen or the pack has worked its figure out) is no reading: before,
 one such 0 was kept and the Overview's battery chart carried it through the night as a flat 0 %. `/series` leaves
 such a 0 out of samples stored before, and of the imports' and APIs', as it reads them.
-Proof: `an_ideal_range_that_cannot_go_with_the_rated_range_is_left_out`, `a_zero_beside_a_figure_that_says_otherwise_is_no_reading`.
+What a file import brought (TeslaMate, TeslaFi, a plain export) is judged as it is read, never when it is stored: a
+value no car can have, or one that jumps away and comes back within ten minutes, is left out alone, and an imported
+drive or charge that has one is put right by its own samples (`crates/timeline/src/guard/imported.rs`). An import made
+long ago is covered too, with nothing to import again; no rules version changes. Only what is kept of the days that
+have an import is worked out once more, as it is asked for.
+Proof: `what_an_import_stored_is_judged_as_it_is_read`, `a_right_file_is_not_touched`.
+And of the two before: `an_ideal_range_that_cannot_go_with_the_rated_range_is_left_out`, `a_zero_beside_a_figure_that_says_otherwise_is_no_reading`.
 
 <a id="rules-8"></a>
 ### rules-8: the local TeslaMate's battery % is read differently
@@ -403,6 +412,19 @@ GPS speed in 0x3D9. Newer software sends two other signed figures in that messag
 parked and driving), so parked seconds got speeds of 0 to 255 km/h the car never had. The message is now read as the GPS speed only when it is laid out as one (the speed limit's offset beside it), and gives a
 car in P no speed. Both turn signals for under two seconds, the flash as the car locks, are no longer the hazard lights.
 Drives and charges go by the gear and the charger and stay. Proof: `the_other_layout_of_0x3d9_is_no_gps_speed`.
+
+<a id="rules-14"></a>
+### rules-14: one-phase charges, charges an API reads slowly, and TeslaMate's repeats
+
+A Model 3 or Y's charger runs several of its own legs side by side on a line of one phase, and they were counted as
+phases of the line. The phases are now the line's, as the car says it, else worked out from the line's power. A charge
+an API read runs up to the reading that sees it over (it ended a second after the last reading that saw it charging),
+and has all its energy however slowly the API is set to be read. An odometer or range the local TeslaMate only repeated
+beside another value, while the car is not in use, no longer stands over what another input read since. Readings that
+can not be right (a record whose values came in the wrong places, the empty first seconds of a waking car) are left out
+of the history as it is read ([how they are told](cars-and-bridge.md#readings-that-can-not-be-right)); the stored ones
+stay. Drives and charges are made again from the stored data; nothing is imported again. Proof:
+`a_charge_read_every_ten_minutes_has_all_its_energy`.
 
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it

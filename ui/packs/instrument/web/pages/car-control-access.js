@@ -41,6 +41,8 @@ export function askControl(ctx, { title, intro = null, submit, danger = false, l
       try {
         return (await run({ confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) }, values)) ?? {};
       } catch (e) {
+        // (the page was left: what was refused is told in a note already, core/router.js)
+        if (e?.name === 'AbortError') throw e;
         if (e.code === 'password_needed') e.code = 'wrong_password';
         if (e.code === 'wrong_code') e.code = 'wrong_two_step';
         if (['wrong_password', 'wrong_two_step'].includes(e.code) || e.status === 429) throw e;
@@ -235,7 +237,7 @@ export async function accessDialog(ctx, { account, carName, car = null }) {
   const message = h('p', { class: 'form-message', role: 'alert', hidden: true });
   const say = (t) => { message.hidden = !t; message.textContent = t || ''; if (t) message.scrollIntoView({ block: 'nearest' }); };
   const unfold = (f) => { const d = f.el.closest('details.cc-car'); if (d) d.open = true; };
-  let saved = false, told = false;
+  let saved = false, told = false, saving = null;
   async function save() {
     say(null);
     const changed = forms.filter((f) => f.changed());
@@ -244,7 +246,9 @@ export async function accessDialog(ctx, { account, carName, car = null }) {
     const r = await askControl(ctx, {
       title: a.own ? 'Save your car-code slots?' : `Change what ${a.name} may do?`, submit: 'Save', less: !changed.some((f) => f.adds()),
       intro: h('div', { class: 'cc-access' }, changed.map((f) => h('div', null, h('p', null, h('b', null, carName(f.car))), h('ul', { class: 'cc-plain' }, f.words().map((t) => h('li', null, t)))))),
-      run: (cred) => ctx.api.put(ccAccountPath(a.account), { version: a.version, [a.admin ? 'admin_cc' : 'cars']: Object.fromEntries(changed.map((f) => [f.car, f.body()])), ...cred }),
+      // (it ends with the page, and says so below)
+      run: (cred) => ctx.api.untilLeft.put(ccAccountPath(a.account), { version: a.version, [a.admin ? 'admin_cc' : 'cars']: Object.fromEntries(changed.map((f) => [f.car, f.body()])), ...cred })
+        .catch((e) => { if (e?.name === 'AbortError') return { failed: e }; throw e; }),
     });
     if (!r) return false;
     if (r.failed) {
@@ -274,11 +278,12 @@ export async function accessDialog(ctx, { account, carName, car = null }) {
       forms.map((f) => (one ? h('section', null, h('h3', { class: 'cc-car-name' }, carName(f.car)), f.el)
         : h('details', { class: 'cc-car', open: f.car === open }, h('summary', null, h('b', null, carName(f.car)), f.said), f.el))),
       message),
-    actions: [{ label: 'Cancel', value: false }, { label: 'Save', kind: 'primary', value: true, onClick: save }],
+    actions: [{ label: 'Cancel', value: false }, { label: 'Save', kind: 'primary', value: true, onClick: () => (saving = save()) }],
   });
   const off = guard(message, dirty, (b) => b === b.closest('.dialog-actions')?.firstElementChild);
   await shown;
   off();
+  await saving; // (this dialog goes with its page, before what was being saved has ended)
   if (dirty() && !ctx.alive() && !told) flash(`Car control of ${a.name}: the page was left, so your changes were not saved.`, { kind: 'info' });
   return saved;
 }

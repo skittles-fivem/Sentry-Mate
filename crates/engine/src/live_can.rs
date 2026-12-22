@@ -65,6 +65,9 @@ pub const KEEP_MS: u64 = 24 * 3_600_000;
 const SWEEP_MS: u64 = 60_000;
 /// A car's profile is looked up again after this (ms): a changed setting follows.
 const OPEN_TTL_MS: u64 = 60_000;
+/// A log of the car's Screenmate that has just come and names another car's VIN: the Screenmate sits in that car, so
+/// its live stream is not read for this long (ms). It sends a log a minute, each of which says so again.
+pub(crate) const OTHER_CAR_MS: u64 = 10 * 60_000;
 /// The buses whose frames are read: the vehicle bus and the chassis bus (not the Screenmate's own).
 const CAR_BUSES: [u8; 2] = [0, 1];
 /// A frame this far ahead of the server's clock is not read (ms): its values would stay "newest" for that long.
@@ -76,6 +79,10 @@ const AHEAD_MS: u64 = 5_000;
 /// ([`crate::Options::live_now_fresh_ms`]): through a shorter one (a tunnel) the Overview kept showing the stream, so
 /// its "Driving since" stays.
 const RESUME_GAP_MS: u64 = 3_000;
+/// This many frames in a row, each this much (µs) older than the newest one read, are a sender whose clock was set
+/// back: its view begins anew, as it would stand still until that clock got there again.
+const SET_BACK_FRAMES: u32 = 200;
+const SET_BACK_US: u64 = 60_000_000;
 
 /// One car's live values as they stand ([`Engine::live_can_now`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +109,8 @@ pub struct LiveCanNow {
     /// When (frame time, ms) what the stream says the car does (driving, charging or neither:
     /// [`crate::query::now::live_doing`]) last changed: the Overview's "since" while the stored Now has not caught up.
     pub doing_since_ms: Option<u64>,
+    /// The odometer then (km): where a drive began that the stream saw begin.
+    pub doing_odometer_km: Option<f64>,
     /// The 12 V battery's cells as the stream has them ([`timeline::lv_cells::LV_NAMES`]).
     pub lv: model::Thermal,
 }
@@ -146,6 +155,8 @@ struct CarLive {
     time_to_full: Option<(f64, u64)>,
     /// What the stream says the car does and when it changed to it (frame time, ms).
     doing: Option<(u8, u64)>,
+    /// The odometer as it did, or the first one after it (km).
+    doing_odometer_km: Option<f64>,
     newest_us: u64,
     /// The newest frame's time when the stream last came again after a pause ([`RESUME_GAP_MS`], µs).
     resumed_us: u64,
@@ -154,6 +165,8 @@ struct CarLive {
     began_us: u64,
     arrived_ms: u64,
     frames: u64,
+    /// Frames in a row far older than the newest one ([`SET_BACK_FRAMES`]).
+    old_frames: u32,
     /// Every signal of the frames read, by name, while named signals are kept ([`Engine::set_live_can_named`]).
     named: HashMap<&'static str, NamedNow>,
     /// The newest frame of each message and page, by bus ([`CarLive::newer`]): its time (µs) and its first 8 bytes.
@@ -196,11 +209,13 @@ impl CarLive {
             charging_held: None,
             time_to_full: None,
             doing: None,
+            doing_odometer_km: None,
             newest_us: 0,
             resumed_us: 0,
             began_us: 0,
             arrived_ms: now,
             frames: 0,
+            old_frames: 0,
         }
     }
 
@@ -240,6 +255,8 @@ struct State {
     open: HashMap<CarId, (dbc::Profile, u64)>,
     /// Each car's live view, behind a lock of its own: a car's frames are read without holding up the others'.
     cars: HashMap<CarId, Arc<Mutex<CarLive>>>,
+    /// The cars whose Screenmate is in another car, and when a log last said so ([`Engine::live_can_other_car`]).
+    other: HashMap<CarId, u64>,
     /// When idle cars were last let go.
     swept_ms: u64,
     /// The cars whose every signal is kept by name too ([`Engine::set_live_can_named`]): only these pay for it.
@@ -270,6 +287,10 @@ impl Engine {
         if crate::query::fleet::is_sold(self, car) {
             return None;
         }
+        // (what is known of the car, read here: the frames' way reads no db)
+        if let Err(e) = self.guard_begun(car) {
+            tracing::debug!(car, "the car's gate not begun: {e}");
+        }
         let profile = dbc::Profile::from_name(c.profile().dbc_name());
         let now = crate::now_ms();
         let mut st = lock(&self.inner.live_can.state);
@@ -293,6 +314,10 @@ impl Engine {
                 st.open.remove(&car);
                 return false;
             }
+            // (the stream stays open: it is read again once the logs are this car's)
+            if st.other.get(&car).is_some_and(|at| now.saturating_sub(*at) < OTHER_CAR_MS) {
+                return true;
+            }
             // (cars idle for long let go now and then, so the map holds only cars that stream; one being read is not)
             if now.saturating_sub(st.swept_ms) >= SWEEP_MS {
                 st.swept_ms = now;
@@ -310,6 +335,7 @@ impl Engine {
             let live = st.cars.entry(car).or_insert_with(|| Arc::new(Mutex::new(CarLive::new(profile, now)))).clone();
             (live, named, watch)
         };
+        let guard = self.guard(car);
         {
             // (the car's own lock alone, never with the view's: the frames of other cars go on meanwhile)
             let mut c = lock(&car_live);
@@ -331,8 +357,14 @@ impl Engine {
                 // (one read already, or older than its message's newest, is as if it had not come; frames of other
                 // messages and buses can come a little out of order: the view's time stays the newest frame's)
                 if !c.newer(f) {
+                    let set_back = f.time_us.saturating_add(SET_BACK_US) < c.newest_us;
+                    c.old_frames = if set_back { c.old_frames + 1 } else { 0 };
+                    if c.old_frames >= SET_BACK_FRAMES {
+                        *c = CarLive { frames: c.frames, ..CarLive::new(c.profile, now) };
+                    }
                     continue;
                 }
+                c.old_frames = 0;
                 c.builder.feed(&mut c.decoder, f);
                 if !watch.is_empty() {
                     let ts_ms = f.time_us / 1000;
@@ -375,7 +407,19 @@ impl Engine {
             }
             c.frames += read;
             c.arrived_ms = now;
-            let sample = c.builder.sample_now(c.newest_us);
+            let mut sample = c.builder.sample_now(c.newest_us);
+            // (a value that can't be right is as if the stream had not given it: the Now's own stands, with its time.
+            // A speed held back is one frame's: the one before it stands)
+            let mut held_back = 0;
+            let judged = lock(&guard).live(&sample);
+            if !judged.clean() {
+                let (said, speed) = (crate::query::now::live_seen(&sample), sample.speed_kmh);
+                judged.strip(&mut sample);
+                if speed.is_some() && sample.speed_kmh.is_none() {
+                    sample.speed_kmh = c.now.as_ref().and_then(|n| n.speed_kmh);
+                }
+                held_back = said & !crate::query::now::live_seen(&sample);
+            }
             let gap_us = if before_us > 0 { c.newest_us.saturating_sub(before_us) } else { 0 };
             let resumed = gap_us > RESUME_GAP_MS.saturating_mul(1000);
             if resumed {
@@ -399,7 +443,7 @@ impl Engine {
             }
             // (the Overview's first Now of a stream that starts or comes again goes at once, and its next as the gap
             // after the one before ends: the tick is woken by each batch of frames of a car it shows, crate::live_tick)
-            c.seen |= crate::query::now::live_seen(&sample);
+            c.seen = (c.seen | crate::query::now::live_seen(&sample)) & !held_back;
             c.gear_held = sample.gear.or(c.gear_held);
             c.charging_held = sample.charging.or(c.charging_held);
             c.time_to_full = match (sample.extra.time_to_full_min, c.time_to_full) {
@@ -408,10 +452,11 @@ impl Engine {
                 (Some(m), _) => Some((m, sample.t_ms)),
             };
             let doing = crate::query::now::live_doing(&sample, c.gear_held, c.charging_held);
-            c.doing = match c.doing {
-                Some((held, since)) if held == doing => Some((held, since)),
-                _ => Some((doing, sample.t_ms)),
-            };
+            if c.doing.is_none_or(|(held, _)| held != doing) {
+                c.doing = Some((doing, sample.t_ms));
+                c.doing_odometer_km = None;
+            }
+            c.doing_odometer_km = c.doing_odometer_km.or(sample.odometer_km);
             c.now = Some(sample);
         }
         let _ = self.inner.live_can.tx.send(car);
@@ -470,6 +515,7 @@ impl Engine {
             charging_held: c.charging_held,
             time_to_full_since_ms: c.time_to_full.map(|(_, since)| since),
             doing_since_ms: c.doing.map(|(_, since)| since),
+            doing_odometer_km: c.doing_odometer_km,
             lv: c.builder.lv_live(c.newest_us, c.resumed_us),
         })
     }
@@ -564,11 +610,28 @@ impl Engine {
             st.open.remove(&car);
             st.cars.remove(&car).is_some()
         };
+        self.live_can_gone(car, had);
+    }
+
+    /// A car's live view was let go (`had`: there was one): its listeners are told.
+    fn live_can_gone(&self, car: CarId, had: bool) {
         if had {
             let _ = self.inner.live_can.tx.send(car);
             // (the Overview shows the stored Now again at once, not at the next tick)
             self.live_tick_wake();
         }
+    }
+
+    /// A log just come from the car's Screenmate names another car's VIN (it was moved there with this car's upload
+    /// token): what its live stream says is that car's too, though the stream itself names no car. The view is let go and the
+    /// stream not read for [`OTHER_CAR_MS`]. Memory only; quick.
+    pub(crate) fn live_can_other_car(&self, car: CarId) {
+        let had = {
+            let mut st = lock(&self.inner.live_can.state);
+            st.other.insert(car, crate::now_ms());
+            st.cars.remove(&car).is_some()
+        };
+        self.live_can_gone(car, had);
     }
 
     /// Told the car each time its live values change (or its view is let go: [`Engine::live_can_close`]).
@@ -778,6 +841,44 @@ pub(crate) mod tests {
         assert_eq!(shown(), (Some(80.0), None));
     }
 
+    /// The battery % of a frame whose bits moved: the Overview keeps the % it had, never the wrong one for a moment.
+    #[test]
+    fn a_percent_the_car_can_t_have_come_to_never_shows() {
+        let (_dir, e, car) = kit();
+        let t = (crate::now_ms() - 30_000) * 1000;
+        e.live_can_open(car).unwrap();
+        // 0x292's SOCUI292: 80 %, and 3 % (the raw value in tenths from bit 10 on)
+        let soc = |at: u64, tenths: u16| {
+            let b = (tenths << 2).to_le_bytes();
+            frame(at, 0, 0x292, &[0, b[0], b[1], 0, 0, 0, 0, 0])
+        };
+        let shown = |at: u64, tenths: u16| {
+            assert!(e.live_can_frames(car, &[soc(at, tenths)]));
+            e.live_can_now(car).unwrap().sample.soc
+        };
+        assert_eq!(shown(t, 800), Some(80.0));
+        assert_eq!(shown(t + 1_000_000, 30), None, "held back");
+        assert_eq!(shown(t + 2_000_000, 800), Some(80.0));
+        // the same said again and again is the car's (its pack worked out again)
+        for s in 3..13 {
+            shown(t + s * 1_000_000, 400);
+        }
+        assert_eq!(shown(t + 14_000_000, 400), Some(40.0));
+    }
+
+    /// A sender whose clock was set back an hour: its view goes on by the new clock.
+    #[test]
+    fn a_clock_set_back_does_not_stop_the_view() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() * 1000;
+        e.live_can_open(car).unwrap();
+        assert!(e.live_can_frames(car, &[inlet(t, 0, 20.0)]));
+        let back = t - 3_600_000_000;
+        let late: Vec<logfmt::Frame> = (0..250u64).map(|i| inlet(back + i * 100_000, 0, 25.0)).collect();
+        assert!(e.live_can_frames(car, &late));
+        assert_eq!(e.live_can_now(car).unwrap().sample.extra.battery_inlet_c, Some(25.0));
+    }
+
     #[test]
     fn a_closed_cars_view_is_let_go_at_once_its_listeners_told_and_its_frames_not_read_until_opened_again() {
         let (_dir, e, car) = kit();
@@ -800,6 +901,22 @@ pub(crate) mod tests {
         assert!(e.live_can_open(car).is_some());
         assert!(e.live_can_frames(car, &[inlet(t + 2_000, 0, 21.0)]));
         assert_eq!(e.live_can_now(car).unwrap().frames, 1, "a view of its own again");
+    }
+
+    #[test]
+    fn a_stream_whose_logs_name_another_car_is_not_read() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() * 1000;
+        assert!(e.live_can_open(car).is_some());
+        assert!(e.live_can_frames(car, &[inlet(t, 0, 20.0)]));
+        e.live_can_other_car(car);
+        assert!(e.live_can_now(car).is_none(), "the other car's values gone");
+        assert!(e.live_can_frames(car, &[inlet(t + 1_000, 0, 21.0)]), "the stream stays open");
+        assert!(e.live_can_now(car).is_none());
+        // back in its own car: read again once no log said so for a while
+        lock(&e.inner.live_can.state).other.insert(car, crate::now_ms() - OTHER_CAR_MS);
+        assert!(e.live_can_frames(car, &[inlet(t + 2_000, 0, 21.0)]));
+        assert_eq!(e.live_can_now(car).unwrap().sample.extra.battery_inlet_c, Some(21.0));
     }
 
     /// 0x332 page 0 with made-up coolest and warmest pack temperatures (Sentry Mate's DBC reads the pack's

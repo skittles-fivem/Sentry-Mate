@@ -301,7 +301,7 @@ fn a_stop_waits_for_a_look_back_under_way_and_nothing_is_written_after_it() {
 }
 
 #[test]
-fn a_look_back_that_cannot_read_an_older_log_is_tried_again_at_the_next_build() {
+fn a_look_back_that_cannot_read_an_older_log_is_tried_again_once_the_log_is_another_file() {
     runtime().block_on(async {
         let k = kit();
         k.days(0..6, one_then_16).await;
@@ -326,12 +326,59 @@ fn a_look_back_that_cannot_read_an_older_log_is_tried_again_at_the_next_build() 
         assert_eq!(k.changed(&k.engine), None, "nothing found while the log cannot be read");
         k.engine.idle().await;
         assert!(k.look_back_to_do());
+        // the same damaged file: a build starts no look-back for it (one would take three days' pauses)
+        k.engine.wheel_look_back_day_pause_for_tests(2_000);
+        assert_eq!(k.changed(&k.engine), None);
+        let rests = tokio::time::timeout(std::time::Duration::from_secs(3), k.engine.idle()).await;
+        assert!(rests.is_ok(), "a build looks back again for a damaged log that is still the same file");
+        assert!(k.look_back_to_do());
+        k.engine.wheel_look_back_day_pause_for_tests(0);
         // the log is whole again: the next build's look-back finds the change
         std::fs::write(&file, &good).unwrap();
         k.changed(&k.engine);
         k.engine.idle().await;
         assert!(!k.look_back_to_do());
         assert_eq!(k.changed(&k.engine), Some((20_455, 1, 16)));
+    });
+}
+
+/// A damaged log costs a look-back its own readings only: the days before it are looked at all the same, and what
+/// they show is kept until the log is whole again.
+#[test]
+fn a_look_back_goes_on_past_a_damaged_log_and_is_put_right_once_the_log_is_whole() {
+    runtime().block_on(async {
+        let k = kit();
+        // code 1 on day 0, 16 on day 1, 37 on day 2 alone, 16 on the days read (3-5)
+        let wheel = |d: u64| match d {
+            0 => 1.0,
+            2 => 37.0,
+            _ => 16.0,
+        };
+        k.days(0..6, wheel).await;
+        let (name, _, _) = log_of(2, 37.0);
+        let file = k.file_of(&name);
+        let good = std::fs::read(&file).unwrap();
+        let mut bad = good.clone();
+        let mid = bad.len() / 2;
+        for b in &mut bad[mid..mid + 16] {
+            *b ^= 0xA5;
+        }
+        std::fs::write(&file, &bad).unwrap();
+        // (nothing of day 2 kept from when its log came)
+        let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
+        k.db.kv().delete("vehicle", &format!("car/{car}/day/20456")).unwrap();
+        k.engine.forget_stamped_for_tests();
+        k.changed(&k.engine);
+        k.engine.idle().await;
+        assert_eq!(k.changed(&k.engine), Some((20_455, 1, 16)), "the days before the damaged log's");
+        k.engine.idle().await;
+        assert!(k.look_back_to_do());
+        // whole again: the change day 2 shows is the one found
+        std::fs::write(&file, &good).unwrap();
+        k.changed(&k.engine);
+        k.engine.idle().await;
+        assert!(!k.look_back_to_do());
+        assert_eq!(k.changed(&k.engine), Some((20_457, 37, 16)));
     });
 }
 

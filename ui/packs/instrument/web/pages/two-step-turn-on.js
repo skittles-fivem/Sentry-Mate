@@ -49,9 +49,10 @@ export async function confirmTwoStep(ctx, me) {
   let setup;
   try { setup = await ctx.api.post('me/two-step', {}); } catch (e) {
     if (e.code === 'two_step_on') return { already: true };
-    flash(`Could not start: ${errText(e)}`, { kind: 'error' });
+    if (e?.name !== 'AbortError') flash(`Could not start: ${errText(e)}`, { kind: 'error' });
     return null;
   }
+  if (!ctx.alive()) return null; // (left before it began: nothing is turned on yet)
   const password = ownPassword(me);
   const code = ownCode('Code from your authenticator app');
   let codes = null;
@@ -87,5 +88,6 @@ export async function confirmTwoStep(ctx, me) {
   });
   password.input.focus({ preventScroll: true });
   await done;
+  await f.running; // (the page may be left while it is turned on: the codes still come)
   return codes ? { codes } : null;
 }

@@ -1419,7 +1419,8 @@ fn two_version_changes_in_one_update_give_one_rebuild() {
                 "docs/rebuilds.md#rules-10",
                 "docs/rebuilds.md#rules-11",
                 "docs/rebuilds.md#rules-12",
-                "docs/rebuilds.md#rules-13"
+                "docs/rebuilds.md#rules-13",
+                "docs/rebuilds.md#rules-14"
             ],
             "{:#?}",
             planned.causes

@@ -56,7 +56,11 @@ use serde::{Deserialize, Serialize};
 /// the sensors' wheels, temperatures and batteries are read where the car sends them (pages 0-3).
 /// 13: a Model 3/Y's GPS speed (0x3D9) is read only from the message the DBC set describes, not from the other figures
 /// newer software sends in it, and gives no speed to a car in P; both turn signals for under 2 s are no hazard lights.
-pub const RULES_VERSION: u32 = 13;
+/// 14: a charge's phases are the line's (`PCS_gridConfig`, else the line's own power), not the legs of the charger at
+/// work; a charge an API read runs up to the reading that sees it over; a reading of an API read more slowly than every
+/// 150 s counts for as long as its readings are apart ([`Params::api_max_hold_ms`]); and a figure the local TeslaMate
+/// repeated with a new time is no new reading ([`crate::sample::drop_repeated`]).
+pub const RULES_VERSION: u32 = 14;
 
 /// A drive's id: the car in the high 32 bits, its start (s since 1970) in the low ones. The same drive rebuilt keeps
 /// its id, and no two cars share one. (As a JSON number it is exact while car ids stay under 2^21; past that the API
@@ -98,8 +102,9 @@ pub struct Params {
     pub max_gps_kmh: f64,
     /// Where the samples come from an API alone (one every few seconds to two minutes): a drive ends once the car
     /// has been parked this long (ms). In sums, a second with values from an API counts across a gap this long at
-    /// most (ms): longer than the slowest pace an API is read at (a reading every two minutes), so no part of a
-    /// charge or drive read at that pace is left out.
+    /// most (ms): longer than the slowest pace an API is read at by itself (a reading every two minutes), so no part of
+    /// a charge or drive read at that pace is left out. A drive or charge whose readings are further apart, an API set
+    /// to be read more slowly, has them count half as long again as they are apart ([`API_HOLD_MOST_MS`] at most).
     #[serde(default = "api_park_ms")]
     pub api_park_ms: u64,
     #[serde(default = "api_max_hold_ms")]
@@ -151,6 +156,29 @@ impl Default for Params {
             api_max_hold_ms: api_max_hold_ms(),
         }
     }
+}
+
+/// An API's reading counts across a gap this long at most (ms), however slowly the API is read: half as long again as
+/// the slowest pace it can be set to while the car charges (half an hour).
+pub const API_HOLD_MOST_MS: u64 = 45 * 60_000;
+
+/// How long an API's readings count in the drive or charge of the seconds `run` (`api`: which of them came from an API
+/// alone): `usual`, or half as long again as those readings are apart where they are further apart than that. By the
+/// middle one of the gaps between two of them, so a gap in the readings (a lost connection) says nothing, and only from
+/// two gaps on.
+fn api_hold_ms(run: &[&Sample], api: &[bool], usual: u64) -> u64 {
+    let mut apart: Vec<u64> = run
+        .windows(2)
+        .zip(api.windows(2))
+        .filter(|(_, by)| by[0] && by[1])
+        .map(|(s, _)| s[1].t_ms.saturating_sub(s[0].t_ms))
+        .collect();
+    if apart.len() < 2 {
+        return usual;
+    }
+    apart.sort_unstable();
+    let pace = apart[(apart.len() - 1) / 2];
+    (pace + pace / 2).min(API_HOLD_MOST_MS).max(usual)
 }
 
 /// What a window's timeline is made from.
@@ -370,9 +398,17 @@ pub fn build(input: &Input<'_>, params: &Params) -> Timeline {
         } else {
             seg.iter().map(|s| !crate::fuse::inputs_at(marks, s.t_ms).contains(model::Input::Smo)).collect()
         };
-        // the thresholds of rows with seconds from the API alone, and the inputs of a row's seconds
-        let params_of = |i: usize, j: usize| if api[i..=j].contains(&true) { params.for_api() } else { *params };
-        let params_of = |i: usize, j: usize| if api.is_empty() { *params } else { params_of(i, j) };
+        // how long an API's readings count in the row of seconds `i` to `j`, the thresholds of a row with seconds from
+        // the API alone, and the inputs of a row's seconds
+        let usual = params.max_hold_ms.max(params.api_max_hold_ms);
+        let hold_in = |i: usize, j: usize| api_hold_ms(&seg[i..=j], &api[i..=j], usual);
+        let params_of = |i: usize, j: usize| {
+            if api.is_empty() || !api[i..=j].contains(&true) {
+                *params
+            } else {
+                Params { max_hold_ms: hold_in(i, j), ..params.for_api() }
+            }
+        };
         let inputs_of = |i: usize, j: usize| -> model::Inputs {
             if marks.is_empty() {
                 return model::Inputs::SMO;
@@ -381,11 +417,13 @@ pub fn build(input: &Input<'_>, params: &Params) -> Timeline {
         };
         // how long each second's values count across a gap: an API's readings are far apart, so a second with
         // values from one counts for longer than one of SMO's own
-        let holds: Vec<u64> = if marks.is_empty() {
-            Vec::new()
-        } else {
-            let api_hold = params.max_hold_ms.max(params.api_max_hold_ms);
-            seg.iter()
+        let holds_of = |i: usize, j: usize| -> Vec<u64> {
+            if marks.is_empty() {
+                return Vec::new();
+            }
+            let api_hold = hold_in(i, j);
+            seg[i..=j]
+                .iter()
                 .map(|s| {
                     if crate::fuse::inputs_at(marks, s.t_ms) == model::Inputs::SMO {
                         params.max_hold_ms
@@ -395,7 +433,6 @@ pub fn build(input: &Input<'_>, params: &Params) -> Timeline {
                 })
                 .collect()
         };
-        let holds_of = |i: usize, j: usize| if holds.is_empty() { &[][..] } else { &holds[i..=j] };
         let found = drives::find(seg, &api, params);
         let kept: Vec<(usize, usize)> = found
             .iter()
@@ -404,7 +441,7 @@ pub fn build(input: &Input<'_>, params: &Params) -> Timeline {
                 let prev = i.checked_sub(1).map(|k| seg[k]);
                 // where an API read the drive, its readings are far apart: the one after it says where it ended
                 let next = seg.get(j + 1).copied().filter(|_| !api.is_empty() && api[i..=(j + 1)].contains(&true));
-                match drives::make(car, &seg[i..=j], prev, next, &params_of(i, j), holds_of(i, j)) {
+                match drives::make(car, &seg[i..=j], prev, next, &params_of(i, j), &holds_of(i, j)) {
                     Some(mut d) => {
                         d.inputs = inputs_of(i, j);
                         t.drives.push(d);
@@ -417,7 +454,10 @@ pub fn build(input: &Input<'_>, params: &Params) -> Timeline {
         for (i, j) in charges::find(seg, &found, &carried, params) {
             // where the car is: samples since the last drive that ended before the charge
             let since = found.iter().filter(|&&(_, e)| e < i).map(|&(_, e)| e + 1).max().unwrap_or(0);
-            if let Some(mut c) = charges::make(car, &seg[i..=j], &seg[since..i], &params_of(i, j), holds_of(i, j)) {
+            // (as a drive's: where an API read the end, the reading after it says when the charge was over)
+            let next = seg.get(j + 1).copied().filter(|_| !api.is_empty() && (api[j] || api[j + 1]));
+            let (p, holds) = (params_of(i, j), holds_of(i, j));
+            if let Some(mut c) = charges::make(car, &seg[i..=j], &seg[since..i], next, &p, &holds) {
                 c.inputs = inputs_of(i, j);
                 t.charge_points.extend(charges::points(&seg[i..=j]).into_iter().map(|p| (c.id, p)));
                 t.charges.push(c);

@@ -3,7 +3,8 @@
 //   - an upload whose connection broke shows the file chooser at once, also when the import cannot be read, and
 //     choosing the file again finishes it;
 //   - a TeslaFi import of several files lists each with its rows read, used and skipped; one file gets no such list;
-//   - one wrong file among several is told from an upload with no TeslaFi data at all.
+//   - one wrong file among several is told from an upload with no TeslaFi data at all;
+//   - a TeslaFi import starts in any time zone the browser knows, also one its list has under another name.
 // Run: node --test ui/tools/import-upload.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -78,6 +79,17 @@ const offsets = (page) => {
   return out;
 };
 
+test('with no import yet the page names every kind of file it takes', { skip, timeout: 120000 }, async () => {
+  await withPage([], async ({ origin, page }) => {
+    // a server with no import made yet
+    await page.route((u) => u.pathname === '/api/v1/imports', (route) => route.fulfill({ json: { items: [], next: null } }));
+    await openImport(page, origin);
+    const text = await page.locator('main .panel', { hasText: 'No import yet' }).first().innerText();
+    for (const kind of [/TeslaMate backup/, /TeslaFi.s data download/, /CAN export/]) assert.match(text, kind);
+    assert.match(text, /CAN export.s import goes on by itself[\s\S]*TeslaFi import waits for you to start it again/);
+  });
+});
+
 test('Pause, then Go on, finishes an upload without the page loaded again', { skip, timeout: 120000 }, async () => {
   await withPage([], async ({ origin, page }) => {
     await openImport(page, origin);
@@ -123,6 +135,41 @@ test('an upload whose connection broke shows the file chooser, and the file chos
   });
 });
 
+test('a time zone the server knows by a name the list lacks is sent, and what is none is not', { skip, timeout: 120000 }, async () => {
+  await withPage([], async ({ origin, page }) => {
+    await openImport(page, origin);
+    const done = allSent(page);
+    await page.setInputFiles('.im-file-input', [month('TeslaFi12026.csv')]);
+    const { id } = await done;
+    const moved = await page.context().request.post(`${origin}/__dev/advance-clock`, { data: { ms: 7000 } });
+    assert.equal(moved.status(), 200, await moved.text());
+    const { body } = await api(page, 'GET', `imports/${id}/cars`);
+    const put = await api(page, 'PUT', `imports/${id}/cars`, { items: body.items.map((c) => ({ tm_car: c.tm_car, match: 'new' })) });
+    assert.equal(put.status, 200, JSON.stringify(put.body));
+    await openImport(page, origin, `?import=${id}`);
+    const started = [];
+    await page.route(/\/api\/v1\/imports\/[^/]+\/start$/, async (route) => {
+      started.push(route.request().postDataJSON());
+      await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { code: 'internal', message: 'Made up' } }) });
+    });
+    const go = page.locator('.im-actions .btn--primary'), zone = page.locator('#im-tf-zone');
+    await zone.fill('Nowhere/Made-up');
+    await go.click();
+    await page.locator('#im-tf-err:visible').waitFor({ timeout: 10000 });
+    assert.deepEqual(started, []);
+    // two names browsers leave out of their own list
+    for (const z of ['Asia/Kolkata', 'Etc/UTC']) {
+      await zone.fill(z);
+      const asked = page.waitForRequest((r) => /\/start$/.test(r.url()), { timeout: 10000 });
+      await go.click();
+      await asked;
+      await page.locator('.im-err:visible').waitFor({ timeout: 10000 });
+      assert.equal(started.at(-1).time_zone, z);
+      await page.waitForFunction(() => document.querySelector('.im-actions .btn--primary')?.disabled === false, null, { timeout: 10000 });
+    }
+  });
+});
+
 const FILES = 'table[aria-label="Rows read, used and skipped per uploaded file"]';
 test('a TeslaFi import of several files lists what each gave, and one wrong file among them is named as that', { skip, timeout: 120000 }, async () => {
   await withPage([], async ({ origin, page }) => {
@@ -150,12 +197,32 @@ test('a TeslaFi import of several files lists what each gave, and one wrong file
     const one = await checked([month('TeslaFi32026.csv')], 'ready');
     await page.locator('.im-report-panel', { hasText: 'Polls read' }).waitFor({ timeout: 10000 });
     assert.equal(await page.locator(FILES).isVisible(), false, 'one file: no list of files');
+    // checked, not imported: nothing is said to be in already, and a TeslaFi file is not called a backup
+    assert.doesNotMatch(await page.locator('.im-report-panel').innerText(), /every other (poll|row) is in/);
+    assert.equal(await page.locator('main th', { hasText: 'In the backup' }).count(), 0);
+    // the one shown is marked under its name, whatever stands above it on this window
+    const mark = page.locator('table[aria-label="Every import, newest first"] .tag', { hasText: 'chosen' });
+    assert.equal(await mark.count(), 1);
+    // (what a row has is looked for inside the row: a selector that begins at the table finds nothing there)
+    const name = page.locator('table[aria-label="Every import, newest first"] tr', { has: page.locator('.tag', { hasText: 'chosen' }) }).locator('.im-name');
+    assert.ok((await mark.boundingBox()).y > (await name.boundingBox()).y, 'on its own line');
     assert.equal((await api(page, 'DELETE', `imports/${one}`)).status, 200);
 
     // one of two files is not TeslaFi's
     const bad = await checked([month('TeslaFi42026.csv'), { name: 'notes.csv', mimeType: 'text/csv', buffer: Buffer.from('a,b\n1,2\n') }], 'failed');
     const why = page.locator('.im-fail');
     assert.match(await why.innerText(), /one of them is not a TeslaFi export[\s\S]*notes\.csv/);
+    // it says what the button beside it says
+    assert.match(await why.innerText(), /Remove it from the list/);
+    assert.doesNotMatch(await page.locator('.im-upload').innerText(), /discard/i);
+    assert.equal(await page.locator('.im-upload').getByRole('button', { name: 'Remove from list' }).count(), 1);
+    // and so does the question it asks
+    await page.locator('.im-upload').getByRole('button', { name: 'Remove from list' }).click();
+    const ask = page.locator('dialog[open]');
+    assert.match(await ask.innerText(), /from the list of imports\? Nothing from it was stored\./);
+    assert.doesNotMatch(await ask.innerText(), /discard/i);
+    await page.keyboard.press('Escape');
+    await ask.waitFor({ state: 'detached', timeout: 5000 });
     assert.doesNotMatch(await why.innerText(), /No TeslaFi data is in this upload/);
     // the same end of an upload of one file (rewritten on its way to the page): nothing of TeslaFi's is in it
     // (no live updates: they bring the dev server's own values over the ones put in here)

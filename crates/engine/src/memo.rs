@@ -1,6 +1,7 @@
 //! Answers' parts kept in memory while the data they were worked out from stays the same: each is kept with the
 //! car's [`db::Version`] it was made at (and a key of what else it rests on), and made again once that moved on. Lost
-//! at a restart (the versions start again too).
+//! at a restart (the versions start again too). One made past damaged files is kept only while these stay as they are
+//! ([`db::Db::damage_key`]): a good copy put back by hand moves no version on.
 
 use crate::Engine;
 use db::Version;
@@ -24,15 +25,18 @@ pub(crate) enum On {
     Charges,
 }
 
-fn key_of(v: Version, on: On) -> (u64, u64, u64) {
+/// When a value was made: the car's version, and what its damaged files were ([`db::Db::damage_key`]).
+type At = (u64, u64, u64, u64);
+
+fn key_of(v: Version, on: On, damage: u64) -> At {
     match on {
-        On::Imported => (0, v.imported, 0),
-        On::All => (v.live, v.imported, v.shared),
-        On::Charges => (v.charges, 0, v.shared),
+        On::Imported => (0, v.imported, 0, damage),
+        On::All => (v.live, v.imported, v.shared, damage),
+        On::Charges => (v.charges, 0, v.shared, damage),
     }
 }
 
-type Slot = ((u64, u64, u64), u64, Arc<dyn Any + Send + Sync>);
+type Slot = (At, u64, Arc<dyn Any + Send + Sync>);
 
 #[derive(Default)]
 pub(crate) struct Memo {
@@ -80,7 +84,7 @@ struct Grouped {
 /// An answer kept: the car's version (and `extra`) it was made at, the stamp of what it was made from, when it was
 /// last used, about how many bytes it takes, and the answer.
 struct Answer {
-    at: (u64, u64, u64),
+    at: At,
     stamp: u64,
     tick: u64,
     bytes: usize,
@@ -114,7 +118,8 @@ impl Engine {
     where
         T: Send + Sync + 'static,
     {
-        let at = key_of(self.inner.db.version(car), on);
+        let db = &self.inner.db;
+        let at = key_of(db.version(car), on, db.damage_key(car));
         let memo = &self.inner.memo;
         let k = (car, name, extra);
         if let Some((v, _, val)) = memo.lock().get(&k)
@@ -124,6 +129,10 @@ impl Engine {
             return Ok(t);
         }
         let t = Arc::new(make()?);
+        // (damage found just now, or a file mended meanwhile: not kept, it is made again next time)
+        if db.damage_key(car) != at.3 {
+            return Ok(t);
+        }
         let tick = memo.tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut m = memo.lock();
         if m.len() >= MAX {
@@ -150,7 +159,7 @@ impl Engine {
         let m = &self.inner.memo;
         let mut map = m.stamped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let slot = map.get_mut(&(car, name, key))?;
-        if slot.0 != (stamp, 0, 0) {
+        if slot.0 != (stamp, 0, 0, 0) {
             return None;
         }
         slot.1 = m.tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -210,7 +219,7 @@ impl Engine {
             let cut = ticks[ticks.len() / 2];
             map.retain(|_, s| s.1 > cut);
         }
-        map.insert((car, name, key), ((stamp, 0, 0), tick, v));
+        map.insert((car, name, key), ((stamp, 0, 0, 0), tick, v));
     }
 }
 
@@ -292,7 +301,8 @@ impl Engine {
     where
         T: Send + Sync + 'static,
     {
-        let at = key_of(self.inner.db.version(car), on);
+        let db = &self.inner.db;
+        let at = key_of(db.version(car), on, db.damage_key(car));
         let m = &self.inner.memo;
         let k = (car, name, extra);
         let lock = || m.answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -305,6 +315,8 @@ impl Engine {
             return Ok(t);
         }
         let (st, s) = stamp()?;
+        // (an answer made past damage serves only while the damaged files are as they were)
+        let st = if at.3 == 0 { st } else { key(&(st, at.3)) };
         if let Some(a) = lock().map.get_mut(&k)
             && a.stamp == st
             && let Ok(t) = a.value.clone().downcast::<T>()
@@ -314,6 +326,9 @@ impl Engine {
         }
         let (t, bytes) = make(s)?;
         let t = Arc::new(t);
+        if db.damage_key(car) != at.3 {
+            return Ok(t);
+        }
         let tick = tick();
         let mut guard = lock();
         let answers = &mut *guard;

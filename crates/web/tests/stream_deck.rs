@@ -432,12 +432,16 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
     assert_eq!(parked["stats"]["state"]["text"], "Parked", "{parked}");
     assert_not_charging_zeros(&parked["stats"]);
 
-    // the 12 V battery at 0.15 A rests (under 0.2 A): the Now keeps its current finer than a tenth, which would read 0.2
-    let mut resting = now_of(c1, d.s.app.now(), State::Online, 64.0, false);
-    resting.sample.extra.lv_battery_a = Some(0.15);
-    d.engine.db().set_now(resting).unwrap();
-    d.s.advance(3_500);
-    assert_eq!(d.read(&format!("{READ}/lv12State"), &token).await.text(), "Resting");
+    // the 12 V battery at 0.15 A (under 0.2 A: the Now keeps its current finer than a tenth, which would read 0.2) is
+    // kept charged while the DC-DC converter gives current, and rests once it gives none
+    for (dcdc_a, word) in [(21.5, "Kept charged"), (0.0, "Resting")] {
+        let mut held = now_of(c1, d.s.app.now(), State::Online, 64.0, false);
+        held.sample.extra.lv_battery_a = Some(0.15);
+        held.sample.extra.lv_dcdc_a = Some(dcdc_a);
+        d.engine.db().set_now(held).unwrap();
+        d.s.advance(3_500);
+        assert_eq!(d.read(&format!("{READ}/lv12State"), &token).await.text(), word);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1223,6 +1227,7 @@ fn live_view(age_ms: u64) -> Option<engine::live_can::LiveCanNow> {
         charging_held: None,
         time_to_full_since_ms: None,
         doing_since_ms: None,
+        doing_odometer_km: None,
         lv: Default::default(),
     })
 }

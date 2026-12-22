@@ -16,7 +16,8 @@ import { formatNumber, compareText } from '../shared/i18n.js';
 import { icon } from './icons.js';
 import { csvButton } from './page.js';
 import { errorWords } from './states.js';
-import { takeLeftList } from './first-reads.js';
+import { prefetchApi } from '../shared/prefetch.js';
+import { takeLeftList, tableRead } from './first-reads.js';
 import { windowList, dayJumpMs } from '../shared/vlist.js';
 
 /**
@@ -32,6 +33,9 @@ import { windowList, dayJumpMs } from '../shared/vlist.js';
  *   rowClass(row),                      more classes for a row (a string, or null)
  *   rowTitle(row),                      the row's hover title (e.g. where its data came from), or null
  *   empty(),                            what to show when there are no rows (say why)
+ *   isHidden(row), hiddenTotal(),       rows of an API list the page's style leaves out of sight, and how many of them
+ *                                       the list has in all as far as is known: neither count holds them (recount()
+ *                                       once either changed); allHidden(): the note shown when every row is one
  *   csv: true | false | { filename, columns: [{ label, value(row) }], all }   (true: the server's CSV;
  *                                       an object: CSV from the columns' csv specs, all: every page of an API list)
  *   side,                               more elements in the bar (filters, a note)
@@ -126,6 +130,7 @@ export function dataTable(ctx, opts) {
       return shownLocal > n && shownLocal < loaded.length + LOCAL_STEP;
     } : null,
   }) : null;
+  watchEdges(scroller, ctx, { below: false });
   const el = h('section', { class: ['panel', 'tbl-panel', opts.cls], 'aria-label': opts.label || opts.title || null },
     bar, noteEl, scroller, foot);
   if (opts.cover) cover(el, opts.cover);
@@ -166,9 +171,9 @@ export function dataTable(ctx, opts) {
     })));
     if (sortPick) {
       replace(sortPick, sort ? null : h('option', { value: '' }, 'Usual order'), sortable.flatMap((c) => {
-        const name = labelText(c);
-        return [h('option', { value: `${c.key}:desc` }, `${name}: ${c.num ? 'highest' : 'last'} first`),
-          h('option', { value: `${c.key}:asc` }, `${name}: ${c.num ? 'lowest' : 'first'} first`)];
+        // (a note in brackets after a heading, a unit or a zone, would push the order out of a phone's list)
+        const name = String(labelText(c)).replace(/\s*\([^()]*\)$/, ''), [desc, asc] = orderWords(c);
+        return [h('option', { value: `${c.key}:desc` }, `${name}: ${desc}`), h('option', { value: `${c.key}:asc` }, `${name}: ${asc}`)];
       }));
       sortPick.value = sort ? `${sort.key}:${sort.dir}` : '';
     }
@@ -267,10 +272,21 @@ export function dataTable(ctx, opts) {
       text(footText, `Showing ${formatNumber(shown)} of ${formatNumber(n)}`);
       return;
     }
-    const n = loaded.length;
-    text(count, total != null ? `${formatNumber(total)} in all` : done ? `${formatNumber(n)} ${n === 1 ? 'row' : 'rows'}` : `${formatNumber(n)} shown`);
-    hide(foot, done || !n);
-    text(footText, total != null ? `Showing ${formatNumber(n)} of ${formatNumber(total)}` : `Showing ${formatNumber(n)}. There are more.`);
+    const hidden = opts.isHidden ? loaded.filter((r) => opts.isHidden(r)).length : 0;
+    const n = loaded.length - hidden;
+    // (the server's total counts them: all of them known once the whole list is here)
+    const all = total == null ? null : !opts.isHidden ? total : done ? n : Math.max(n, total - Math.max(hidden, opts.hiddenTotal?.() || 0));
+    text(count, all != null ? `${formatNumber(all)} in all` : done ? `${formatNumber(n)} ${n === 1 ? 'row' : 'rows'}` : `${formatNumber(n)} shown`);
+    hide(foot, done || !loaded.length);
+    text(footText, all != null ? `Showing ${formatNumber(n)} of ${formatNumber(all)}` : `Showing ${formatNumber(n)}. There are more.`);
+    if (!opts.allHidden) return;
+    // every row is one of them: a blank table would say nothing
+    tbody.querySelector(':scope > .tbl-all-hidden')?.remove();
+    if (hidden && !n && done) {
+      const note = emptyRow(opts.allHidden());
+      note.classList.add('tbl-all-hidden');
+      tbody.append(note);
+    }
   }
 
   function setCsv() {
@@ -447,10 +463,36 @@ export function dataTable(ctx, opts) {
     setRows(rows) { opts.rows = rows; renderLocal(); },
     rows: () => loaded,
     done: () => done,
+    /** Which rows are out of sight changed (isHidden, hiddenTotal): the counts are written again. */
+    recount() { if (answered && !fresh && loaded.length) setCount(); },
   };
 }
 
+/**
+ * The first read of a table the page makes once other answers are in, sent now: the table takes it warm (asked for again
+ * after a `rows` event or a change). name, path, params and limit as the table gets them; sort: its first order in the
+ * API's words, { by, dir }. A read that fails is asked for again by the table, which says so.
+ */
+export function warmTable(ctx, name, path, params, limit, sort = null) {
+  const api = prefetchApi(ctx.api, { signal: ctx.api.signal, priority: 'auto' });
+  tableRead({ ...ctx, api }, name, path, params, limit, sort).catch(() => {});
+}
+
 // a column's name as text: the caption of its value when the row is a card on a phone
+/**
+ * What the two orders of a column are called: [descending, ascending]. By its key or the API's word for its order: times
+ * (start, last_visit, created_ms), numbers (num: true, or a figure in a text column: soc), and what has an order of its
+ * own, neither of time nor of letters (a state).
+ */
+const TIMES = /(^|_)(ms|at|start|end|first|last|date|day|period|created|seen|visit|activity)$/;
+const NUMBERS = /(^|_)(soc|visits|temp|cars|data)$/;
+const RANKS = /^(state|status|kind|order|preferred|enabled|two_step|shown|match|dir)$/;
+export function orderWords(c) {
+  const word = typeof c.sort === 'string' ? c.sort : c.key;
+  if (TIMES.test(word)) return ['newest first', 'oldest first'];
+  if (c.num || NUMBERS.test(word)) return ['highest first', 'lowest first'];
+  return RANKS.test(word) ? ['last to first', 'first to last'] : ['Z to A', 'A to Z'];
+}
 function labelText(c) {
   if (c.cardLabel != null) return c.cardLabel;
   if (typeof c.label === 'string') return c.label;
@@ -493,7 +535,15 @@ export function cardLabels(table) {
 export function windowTable(ctx, opts) {
   const { columns, rowHref = null } = opts;
   let params = { ...(opts.params || {}) };
-  let sort = firstSort(opts, columns);
+  // the table as it was left (Back, Forward), or as it is on the page a live refresh takes away: its order, and of a
+  // list from the API (path) the search and the place in the box too
+  const name = opts.title || opts.label || null;
+  const left = name ? ctx.leftLists?.[name] || null : null;
+  if (left) delete ctx.leftLists[name];
+  const kept = opts.path ? left?.keep || null : null;
+  if (kept?.q && opts.search) params.q = kept.q;
+  let sort = firstSort(opts, columns, left?.sort);
+  if (left?.sort) rememberSort(opts, sort);
   const base = opts.firstSort || opts.sort || null;
   let total = null;
 
@@ -514,6 +564,7 @@ export function windowTable(ctx, opts) {
   const table = h('table', { class: 'tbl tbl--keep vl-table', 'aria-label': opts.label || opts.title || null }, thead, tbody);
   const noteEl = opts.note ? h('p', { class: 'note tbl-note', cover: opts.noteCover || null }, opts.note) : null;
   const box = h('div', { class: ['tbl-scroll tbl-box vl-box', opts.rows && 'vl-box--rows'], vars: opts.rows ? { '--vl-rows': String(opts.rows) } : null, tabindex: '0', role: 'region', 'aria-label': opts.boxLabel || opts.label || opts.title || null }, table);
+  watchEdges(box, ctx);
   const emptyBox = h('div', { class: 'vl-empty', hidden: true });
   const el = h('section', { class: ['panel', 'tbl-panel', 'vl-panel', opts.cls], 'aria-label': opts.label || opts.title || null }, bar, noteEl, box, emptyBox);
   if (opts.cover) cover(el, opts.cover);
@@ -560,6 +611,13 @@ export function windowTable(ctx, opts) {
     onError: (e) => opts.onError?.(e),
   });
   ctx.onCleanup?.(() => list.destroy());
+  if (name) {
+    ctx.lists?.set(name, {
+      count: () => total ?? 0,
+      sort: () => (sort && opts.keepSort !== false ? { ...sort, by: sortParams().sort } : null),
+      keep: () => (opts.path ? { q: params.q || '', top: list.top() } : null),
+    });
+  }
 
   function paintCount() {
     const n = total ?? 0;
@@ -569,6 +627,7 @@ export function windowTable(ctx, opts) {
     // (set only when it changes: the whole-pixel snap takes every write of `hidden` for a box shown or hidden)
     if (emptyBox.hidden !== !!n) emptyBox.hidden = !!n;
     if (!n) replace(emptyBox, opts.empty ? opts.empty({ total: n }) : h('div', { class: 'empty' }, h('h3', null, 'Nothing to show')));
+    else if (emptyBox.firstChild) emptyBox.replaceChildren(); // (an error that is over does not stay behind the rows)
     if (jumpBox) {
       const can = !!n && sort && base && sort.key === base.key;
       jumpIn.disabled = !can; jumpBtn.disabled = !can;
@@ -579,10 +638,10 @@ export function windowTable(ctx, opts) {
     if (opts.csv) replace(csvSlot, csvButton({ href: opts.csv(query()), filename: csvFilename(ctx.car?.name || 'sentry-mate', opts.csvName || opts.title || 'table') }));
   }
 
-  async function restart() {
+  async function restart(at = 0) {
     total = null;
     paintCsv();
-    const pg = await list.start();
+    const pg = await list.start(at);
     if (pg) { total = pg.total; paintCount(); opts.onPage?.(pg); }
     return pg;
   }
@@ -622,7 +681,7 @@ export function windowTable(ctx, opts) {
   }
 
   head();
-  const ready = restart();
+  const ready = restart(kept?.top || 0);
 
   return {
     el,
@@ -637,6 +696,25 @@ export function windowTable(ctx, opts) {
     total: () => total ?? 0,
     params: () => query(),
   };
+}
+
+/**
+ * Marks a table's box while part of it is out of sight: data-right with columns past its right edge, and data-below with
+ * rows under its bottom edge (below: false where shared/scrollbox.js says that). app.css fades that edge, so a table cut
+ * there reads as one that scrolls.
+ */
+export function watchEdges(box, ctx, { below = true } = {}) {
+  const mark = (name, on) => { if (box.hasAttribute(name) !== on) box.toggleAttribute(name, on); };
+  const look = () => {
+    mark('data-right', box.scrollWidth - box.scrollLeft - box.clientWidth > 1);
+    if (below) mark('data-below', box.scrollHeight - box.scrollTop - box.clientHeight > 1);
+  };
+  box.addEventListener('scroll', look, { passive: true });
+  if (typeof ResizeObserver !== 'function') return;
+  const sized = new ResizeObserver(look);
+  sized.observe(box);
+  if (box.firstElementChild) sized.observe(box.firstElementChild);
+  ctx.onCleanup?.(() => sized.disconnect());
 }
 
 // the paging parameters vlist asks with (offset, after or at_ms)

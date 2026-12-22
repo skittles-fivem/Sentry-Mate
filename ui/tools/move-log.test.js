@@ -156,7 +156,7 @@ for (const pack of PACKS) {
         await waitLine(page, /^Done:/);
         const all = await lines(page);
         checkLines(all);
-        for (const step of [/^A move code was made/, /connected/, /^Sent \d+ %/, /^Last-round pause/, /copy matches/, /^Inputs stopped on this server:/, /^Done:/]) {
+        for (const step of [/^A move code was made/, /connected/, /^Sent \d+%/, /^Last-round pause/, /copy matches/, /^Inputs stopped on this server:/, /^Done:/]) {
           assert.ok(all.some((l) => step.test(l.text)), `no ${step} in ${JSON.stringify(all.map((l) => l.text))}`);
         }
         assert.ok(await atBottom(page), 'the newest line is in view');
@@ -171,6 +171,51 @@ for (const pack of PACKS) {
         await shot(page, `old-server-move-${w}x${hgt}.png`);
         assert.deepEqual(errors, []);
       }
+    } finally {
+      await browser.close();
+      await server.stop();
+    }
+  });
+}
+
+for (const pack of PACKS) {
+  test(`${pack}: a log at its 500 lines goes on without moving the line being read`, { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+    const server = await devServer(pack, []);
+    const browser = await playwright.chromium.launch();
+    try {
+      const page = await (await browser.newContext({ viewport: { width: 1000, height: 800 } })).newPage();
+      await page.goto(`${server.origin}/`);
+      const got = await page.evaluate(async () => {
+        const { moveLog } = await import('/pages/move-log.js');
+        const at = 1780000000000;
+        const all = Array.from({ length: 520 }, (_, i) => ({ at_ms: at + i * 1000, text: `Copying file ${i}` }));
+        const log = moveLog({ tz: 'UTC' });
+        document.body.replaceChildren(log.el);
+        const list = log.el.querySelector('.mlog-list');
+        Object.assign(list.style, { height: '200px', maxHeight: '200px', overflowY: 'auto' });
+        const top = (li) => Math.round(li.getBoundingClientRect().top);
+        const bottom = () => list.scrollHeight - list.scrollTop - list.clientHeight < 8;
+        log.update(all.slice(0, 500));
+        const out = { followed: bottom() };
+        // reading line 250 while 10 lines come and the 10 oldest go
+        const read = list.children[250];
+        list.scrollTop += read.getBoundingClientRect().top - list.getBoundingClientRect().top;
+        const before = top(read);
+        log.update(all.slice(10, 510));
+        out.kept = read.isConnected && Math.abs(top(read) - before) <= 1;
+        out.lines = list.children.length;
+        out.first = list.firstElementChild.querySelector('.mlog-text').textContent;
+        out.last = list.lastElementChild.querySelector('.mlog-text').textContent;
+        // at the end: it keeps to the end
+        list.scrollTop = list.scrollHeight;
+        log.update(all.slice(20, 520));
+        out.end = bottom();
+        // another log: drawn anew, from its end
+        log.update([{ at_ms: at + 9e6, text: 'A move code was made' }]);
+        out.other = list.children.length;
+        return out;
+      });
+      assert.deepEqual(got, { followed: true, kept: true, lines: 500, first: 'Copying file 10', last: 'Copying file 509', end: true, other: 1 });
     } finally {
       await browser.close();
       await server.stop();

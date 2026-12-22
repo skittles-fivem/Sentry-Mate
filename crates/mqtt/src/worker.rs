@@ -661,7 +661,8 @@ fn changed(layout: &Layout, car: CarId, n: &NowItem, sent: &mut Sent) -> Vec<Mes
 ///
 /// And the values of a route or a charge, unknown most of the time: their clear was lost for good when the link
 /// dropped before the broker confirmed it (builds before [`SentCache::unconfirmed`]), and never sent when the route or
-/// the charge ended while the server was stopped.
+/// the charge ended while the server was stopped. The schedule times too: one that had passed was published for as long
+/// as an input went on answering it, and is none now.
 fn clears_left_unknown(f: Field) -> bool {
     matches!(
         f,
@@ -676,6 +677,8 @@ fn clears_left_unknown(f: Field) -> bool {
             | Field::EnergyToCharge
             | Field::ChargerPhases
             | Field::ChargeCurrentLimit
+            | Field::ScheduledChargeStart
+            | Field::ScheduledDeparture
     )
 }
 
@@ -825,7 +828,8 @@ mod tests {
     }
 
     /// A route's and a charge's values an earlier run left on the broker (their clear lost with the link, or the
-    /// server stopped when they ended) are cleared while unknown, though this run never sent them.
+    /// server stopped when they ended), and a schedule time long past, are cleared while unknown, though this run never
+    /// sent them.
     #[test]
     fn a_route_and_a_charge_left_on_the_broker_by_an_earlier_run_are_cleared() {
         let l = layout(false, Units::default());
@@ -840,6 +844,8 @@ mod tests {
             "energy_to_charge",
             "charger_phases",
             "charge_current_limit",
+            "scheduled_charge_start",
+            "scheduled_departure",
         ] {
             assert_eq!(on(&msgs, &format!("sentry-mate/cars/c7/{key}")), clear, "{key}");
         }

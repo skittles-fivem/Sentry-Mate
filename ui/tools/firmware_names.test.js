@@ -117,6 +117,56 @@ test('an unnamed first segment says why, an inferred one says what it probably i
   }
 });
 
+test('drives beside an update that could not be read are said so and asked again, and a change right after a name is not missed', { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  try {
+    const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    let broken = true;
+    await page.route(/\/api\/v1\/cars\/c1\/drives\?/, (route) => (broken
+      ? route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { code: 'server_error', message: 'Made up.' } }) })
+      : route.continue()));
+    await openSoftware(page, server.origin, 'c1');
+    const cards = page.locator('#fingerprint-updates');
+    await cards.locator('.sw-fp-card').first().waitFor();
+    let text = await cards.innerText();
+    assert.match(text, /The drives before and after it could not be read/);
+    assert.ok(!/the start of the record|no drive since/.test(text), 'a failed read is not told as a fact');
+    broken = false;
+    await page.locator('.sw-head button', { hasText: 'Reload' }).click();
+    await page.waitForFunction(() => !/could not be read/.test(document.querySelector('#fingerprint-updates')?.textContent || 'could not be read'), null, { timeout: 15000 });
+    text = await cards.innerText();
+    assert.match(text, /Installed between/);
+    // the table gives such an update no length: its row is the window it was installed in
+    const found = page.locator('.sw-table tbody tr').filter({ has: page.locator('.sw-fp-jump') }).first();
+    assert.match(await found.innerText(), /not known\s*seen /);
+
+    // a name saved here (its answer made up, so no event of its own comes), then a change by somebody else at once
+    const patch = /\/api\/v1\/cars\/c1\/updates\/[^/?]+$/;
+    await page.route(patch, (route) => (route.request().method() === 'PATCH'
+      ? route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }) : route.continue()));
+    const card = cards.locator('.sw-fp-card').first();
+    const id = (await card.getAttribute('id')).slice(3);
+    await card.locator('.sw-fp-edit').click();
+    await card.locator('.sw-fp-input').fill('2026.38.7');
+    await card.locator('button[type="submit"]').click();
+    await page.waitForFunction(() => /Named: this update installed/.test(document.body.textContent), null, { timeout: 10000 });
+    await page.waitForLoadState('networkidle', { timeout: 20000 });
+    await page.unroute(patch);
+    const code = await page.evaluate(async (u) => (await fetch(`/api/v1/cars/c1/updates/${u}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json', 'X-Sentry-Mate': '1' }, body: JSON.stringify({ version: '2026.38.8' }),
+    })).status, id);
+    assert.equal(code, 200);
+    await page.waitForFunction(() => /2026\.38\.8/.test(document.querySelector('#fingerprint-updates')?.textContent || ''), null, { timeout: 10000 });
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
 test('a watch account sees the inference and no button to name it', { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer(['--role', 'watch']);

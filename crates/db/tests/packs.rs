@@ -602,6 +602,7 @@ fn a_damaged_pack_is_reported_with_its_name_and_nothing_is_removed_for_it() {
     let new = whole_day(&t.db, car, feb(7), 70);
     let again = whole_day(&t.db, car, feb(2), 9);
     let before = reads(&t.db, car);
+    let mut listed: Vec<String> = t.db.days::<Sample>(car, Source::Live).unwrap().into_iter().map(|d| d.date).collect();
     let pack = sdir.join("2024-02.pack");
     let good = std::fs::read(&pack).unwrap();
     for at in [20, good.len() / 2, good.len() - 3] {
@@ -643,12 +644,61 @@ fn a_damaged_pack_is_reported_with_its_name_and_nothing_is_removed_for_it() {
         damaged_in(t.db.compact_series(car, APR10, 1000).unwrap_err(), "samples.can/2024-02.pack");
         assert_eq!(names(&sdir, ".snap").len(), 2);
     }
+    // the days are not listed as if there were none in it, but for an answer that goes past the damage
+    damaged_in(t.db.days::<Sample>(car, Source::Live).unwrap_err(), "samples.can/2024-02.pack");
+    let past: Vec<String> =
+        t.db.days_past_damage::<Sample>(car, Source::Live).unwrap().into_iter().map(|d| d.date).collect();
+    let own = ["2024-02-02", "2024-02-07"].map(String::from);
+    listed.retain(|d| !d.starts_with("2024-02") || own.contains(d));
+    assert_eq!(past, listed);
     // put back: everything reads, and the pass finishes
     std::fs::write(&pack, &good).unwrap();
     t.reopen(quiet());
     assert_eq!(reads(&t.db, car), before);
     assert_eq!(compact(&t.db, car, APR10).days_packed, 2);
     assert_eq!(reads(&t.db, car), before);
+}
+
+#[test]
+fn reads_past_a_damaged_pack_have_the_other_days_and_all_of_them_once_it_is_put_back() {
+    let mut t = test_db(quiet());
+    let car = history(&t);
+    compact(&t.db, car, APR10);
+    let own = whole_day(&t.db, car, feb(7), 70);
+    let all = t.db.read_points::<Sample>(car, Source::Live, 0, u64::MAX).unwrap();
+    let stamps = t.db.day_stamps::<Sample>(car, Source::Live).unwrap();
+    assert_eq!(t.db.day_stamps_past_damage::<Sample>(car, Source::Live).unwrap(), stamps);
+    assert_eq!((t.db.damage_met(car), t.db.damage_key(car)), (0, 0));
+    let pack = seg(&t, car, "samples.can").join("2024-02.pack");
+    let good = std::fs::read(&pack).unwrap();
+    std::fs::write(&pack, b"not a pack").unwrap();
+    t.reopen(quiet());
+    // the month's days are gone but the one with a snapshot of its own
+    let reads = |t_ms: u64| !(FEB1..MAR1).contains(&t_ms) || (feb(7)..feb(8)).contains(&t_ms);
+    let left: Vec<Sample> = all.iter().filter(|p| reads(p.t_ms)).cloned().collect();
+    assert!(left.len() > own.len() && left.len() < all.len());
+    let past = |a: u64, b: u64| t.db.read_points_past_damage::<Sample>(car, Source::Live, a, b).unwrap();
+    assert_eq!(past(0, u64::MAX), left);
+    assert_eq!(past(feb(6), feb(9)), own);
+    assert!(past(feb(1), feb(2)).is_empty());
+    let f = t.db.read_fields_past_damage::<Sample>(car, Source::Live, 0, u64::MAX, &["soc"]).unwrap();
+    assert_eq!(f.t_ms, left.iter().map(|p| p.t_ms).collect::<Vec<_>>());
+    assert_eq!(f.values[0].1.len(), left.len());
+    damaged_in(t.db.day_stamps::<Sample>(car, Source::Live).unwrap_err(), "samples.can/2024-02.pack");
+    let kept: Vec<(u64, u64)> = stamps.iter().filter(|(d, _)| reads(*d)).copied().collect();
+    assert_eq!(t.db.day_stamps_past_damage::<Sample>(car, Source::Live).unwrap(), kept);
+    let (met, key) = (t.db.damage_met(car), t.db.damage_key(car));
+    assert!(met > 0 && key != 0);
+    // a list that goes past the pack is no read of it; and no other car is touched
+    t.db.days_past_damage::<Sample>(car, Source::Live).unwrap();
+    assert_eq!(t.db.damage_met(car), met);
+    assert_eq!((t.db.damage_met(car + 1), t.db.damage_key(car + 1)), (0, 0));
+    // put back while the db is open
+    std::fs::write(&pack, &good).unwrap();
+    assert_ne!(t.db.damage_key(car), key);
+    assert_eq!(past(0, u64::MAX), all);
+    assert_eq!(t.db.day_stamps::<Sample>(car, Source::Live).unwrap(), stamps);
+    assert_eq!(t.db.damage_met(car), met, "nothing damaged was read again");
 }
 
 #[test]

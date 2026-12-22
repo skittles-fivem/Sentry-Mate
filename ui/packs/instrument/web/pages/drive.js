@@ -12,11 +12,12 @@ import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { trackBounds } from '../shared/tracks.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, tag, csvButton } from '../core/page.js';
-import { createMap, mapAhead, routePin, boundsOf, padClear, mapFallback } from '../core/map.js';
+import { createMap, mapAhead, routeEnds, boundsOf, padClear, mapFallback } from '../core/map.js';
 import { loadUPlot, mountPlot, timeAxis, valueAxis, colors, areaFill, hexA } from '../core/chart.js';
 import { rpx } from '../core/display.js';
-import { TYRES, val, spotText } from '../core/fmt.js';
+import { TYRES, val, spotText, placeDetail } from '../core/fmt.js';
 import { srcMark, isImported, apiOnly } from '../core/source.js';
+import { tooShort } from './consumption.js';
 import { firstReads, driveRead, trackRead, seriesFields, seriesRead } from '../core/first-reads.js';
 
 export const id = 'drive';
@@ -89,7 +90,7 @@ export async function mount(ctx) {
   rest.catch(() => {}); // (awaited once the drive is in: a drive that is not there is what the page says first)
   try { d = await driveRead(ctx); } catch (e) {
     if (e.status === 404) e.message = 'There is no drive with this number for this car. It may have been rebuilt under a new number; find it on Drives.';
-    ctx.fail(e, { retry: null }); return;
+    ctx.fail(e, e.status === 404 ? { retry: null } : {}); return; // (one that is not there cannot be tried again)
   }
   if (!ctx.alive()) return;
   const live = !!d.flags?.in_progress;
@@ -141,18 +142,24 @@ export async function mount(ctx) {
   const colourSeg = h('div', { class: 'seg route-colour', role: 'group', 'aria-label': 'Colour the route by' },
     [['speed', 'Speed'], ['power', 'Power'], ['plain', 'Plain']].map(([v, l]) => h('button', { class: 'seg-btn', type: 'button', 'aria-pressed': String(v === 'speed'), dataset: { colour: v }, onclick: () => colourRoute(v) }, l)));
   const placeA = (p) => { const href = placeHref(p); return href ? h('a', { class: 'tl-place-link', href }, placeLabel(p)) : placeLabel(p); };
+  // the address under a name, unless it is the name (a drive under way whose end has no name keeps its address)
+  const under = (p, named = true) => { const a = named ? placeDetail(p) : p?.address?.short; return a ? h('span', null, a) : null; };
+  const endNamed = !live || !!d.end?.label;
   const legend = h('div', { class: 'glass-card route-legend' },
-    h('div', { class: 'route-end' }, h('span', { class: 'route-pin route-pin--a', 'aria-hidden': 'true' }, 'A'), h('div', null, h('b', null, placeA(d.start)), h('span', null, d.start?.address?.short || '')), h('time', null, formatTime(t0, tz))),
+    h('div', { class: 'route-end' }, h('span', { class: 'route-pin route-pin--a', 'aria-hidden': 'true' }, 'A'), h('div', null, h('b', null, placeA(d.start)), under(d.start)), h('time', null, formatTime(t0, tz))),
     h('div', { class: 'route-line', 'aria-hidden': 'true' }),
-    h('div', { class: 'route-end' }, h('span', { class: 'route-pin route-pin--b', 'aria-hidden': 'true' }, 'B'), h('div', null, h('b', null, d.end && !live ? placeA(d.end) : (d.end?.label || 'Driving now')), h('span', null, d.end?.address?.short || '')), h('time', null, live ? 'now' : formatTime(t1, tz))));
+    h('div', { class: 'route-end' }, h('span', { class: 'route-pin route-pin--b', 'aria-hidden': 'true' }, 'B'), h('div', null, h('b', null, d.end && !live ? placeA(d.end) : (d.end?.label || 'Driving now')), under(d.end, endNamed)), h('time', null, live ? 'now' : formatTime(t1, tz))));
   const mapPanel = h('section', { class: 'panel map-panel', 'aria-label': 'Route map', cover: 'dd.map.route' },
     mapEl, h('div', { class: 'map-overlay map-overlay--tl' }, legend), h('div', { class: 'map-overlay map-overlay--bl' }, readout), h('div', { class: 'map-overlay map-overlay--br' }, colourSeg));
 
   const why = live ? 'Still driving' : 'Not recorded';
   const est = d.energy_basis === 'estimated';
   const figuresEl = h('div', { class: 'drive-figures' });
+  const headKm = h('span'), headTime = h('span'); // the head's distance and time: a drive under way moves them too
   const paintFigures = () => {
     const dur = live ? ctx.api.now() - t0 : d.duration_ms;
+    headKm.textContent = format(d.distance_km, 'distance');
+    headTime.textContent = formatDuration(dur);
     const avg = live ? (dur > 0 ? d.distance_km / (dur / 3.6e6) : null) : d.speed_avg_kph;
     replace(figuresEl,
       metric('Distance', d.distance_km, 'distance', { cover: 'dd.stat.distance', explain: 'by odometer, 1 m steps' }),
@@ -160,11 +167,11 @@ export async function mount(ctx) {
       metric('Average speed', avg, 'speed', { cover: 'dd.stat.speed_avg', explain: `${AVG_HOW}; top ${format(d.speed_max_kph, 'speed')}` }),
       metric('Energy used', d.energy_kwh, 'energy', { cover: 'dd.stat.energy_net', explain: est ? (apiOnly(d) ? 'estimated: the Tesla API\'s power readings, summed' : 'estimated (imported)') : 'measured at the pack, regen taken off', why }),
       metric('Regen', d.regen_kwh, 'energy', { cover: 'dd.stat.energy_recovered', explain: 'won back braking', why: est ? (apiOnly(d) ? 'Not from the Tesla API' : 'Not in imported history') : why }),
-      metric('Consumption', d.wh_per_km, 'efficiency', { cover: 'dd.stat.consumption_net', explain: d.efficiency_pct != null ? `${format(d.efficiency_pct, 'percent')} of rated` : null, why: d.distance_km < 0.5 ? 'Too short to be reliable' : why }),
-      metric('Climb', d.climb_m, 'length', { cover: 'dd.stat.elevation_up', explain: "the car's own elevation", sign: true }),
+      metric('Consumption', d.wh_per_km, 'efficiency', { cover: 'dd.stat.consumption_net', explain: d.efficiency_pct != null ? `efficiency ${format(d.efficiency_pct, 'percent')} (100% = as rated)` : null, why: tooShort(d) ? 'Too short to be reliable' : why }),
+      metric('Climb', d.climb_m, 'length', { cover: 'dd.stat.elevation_up', explain: isImported(d) ? "the car's own elevation" : `the car's own elevation; changes under ${format(ELEV_STEP_M, 'length')} are left out`, sign: true }),
       metric('Descent', d.descent_m != null ? -d.descent_m : null, 'length', { cover: 'dd.stat.elevation_down' }),
       metric('Peak power', d.power_max_kw, 'power', { explain: d.power_min_kw != null ? `regen up to ${format(Math.abs(d.power_min_kw), 'power')}` : null }),
-      metric('Climate', d.hvac_kwh, 'energy', { explain: 'heating and cooling', why: 'Not sent by this car' }));
+      metric('Climate', d.hvac_kwh, 'energy', { explain: 'heating and cooling', why: 'Not worked out yet' }));
   };
   paintFigures();
   paintLive = () => { paintFigures(); repaintSel?.(); };
@@ -173,6 +180,8 @@ export async function mount(ctx) {
   const end = (idealKm, carKm) => (wantIdeal && idealKm != null ? [idealKm, 'ideal'] : [carKm, 'as the car shows']);
   const [r0, w0] = end(d.start_ideal_range_km, d.start_range_km);
   const [r1, w1] = end(d.end_ideal_range_km, d.end_range_km);
+  // the drive's own logs lost frames: null then (how many is not known), 0 when none; an import never says
+  const framesLost = !!d.flags && !isImported(d) && d.flags.lost_frames !== undefined && d.flags.lost_frames !== 0;
   const stats = panel({ title: 'Figures', icon: 'stats', cls: 'stats-panel', side: live ? h('span', { class: 'faint' }, 'so far') : null, cover: 'dd.empty_states' },
     figuresEl,
     h('div', { class: 'drive-soc' },
@@ -183,9 +192,9 @@ export async function mount(ctx) {
       h('dt', null, 'Odometer'), h('dd', null, `${format(d.start_odometer_km, 'odometer')} → ${format(d.end_odometer_km, 'odometer')}`),
       h('dt', null, 'Outside'), h('dd', null, format(d.outside_avg_c, 'temperature')),
       h('dt', null, 'Cabin'), h('dd', null, format(d.cabin_avg_c, 'temperature', { why: 'Not sent by this car' })),
-      d.flags?.gap_ms ? [h('dt', null, 'Missing'), h('dd', { class: 'warn' }, `${formatDuration(d.flags.gap_ms)} without data`)] : null,
+      d.flags?.gap_ms || framesLost ? [h('dt', null, 'Missing'), h('dd', { class: 'warn' }, d.flags.gap_ms ? `${formatDuration(d.flags.gap_ms)} without data${framesLost ? ', and frames were lost' : ''}` : 'Some frames were lost, but no long stretch')] : null,
       d.flags?.reduced_range ? [h('dt', null, 'Cold battery'), h('dd', { class: 'warn' }, 'part of the charge was locked')] : null,
-      [h('dt', null, 'Data from'), h('dd', { cover: null }, srcMark(d, { estimated: true }))]));
+      [h('dt', null, 'Source'), h('dd', { cover: null }, srcMark(d, { estimated: true }))]));
 
   // a set point column: LO and HI stay words, numbers go to the viewer's unit
   const setColumn = (label, key) => {
@@ -211,7 +220,7 @@ export async function mount(ctx) {
       eyebrow: `${live ? 'Drive in progress' : 'Drive'} · ${formatDate(t0, tz, { weekday: 'long', month: 'long' })}`,
       title: [placeLabel(d.start), ' → ', d.end ? placeLabel(d.end) : 'driving now'],
       titleExtra: live ? h('span', { class: 'pill pill--lg pill--live' }, icon('live'), 'Live') : null,
-      sub: [h('span', { cover: 'dd.context.drive' }, `${formatTime(t0, tz)} – ${live ? 'now' : formatTime(t1, tz)} ${zoneName(t0, tz)}`), format(d.distance_km, 'distance'), formatDuration(d.duration_ms), h('span', { cover: 'dd.filter.car' }, car.name), srcMark(d, { estimated: true })],
+      sub: [h('span', { cover: 'dd.context.drive' }, `${formatTime(t0, tz)} – ${live ? 'now' : formatTime(t1, tz)} ${zoneName(t0, tz)}`), headKm, headTime, h('span', { cover: 'dd.filter.car' }, car.name), srcMark(d, { estimated: true })],
       actions: [
         d.prev ? h('a', { class: 'btn btn--icon', href: state.buildUrl('drive', { car: cid, drive: d.prev }), 'aria-label': 'Previous drive', title: 'Previous drive' }, icon('chev-l')) : null,
         d.next ? h('a', { class: 'btn btn--icon', href: state.buildUrl('drive', { car: cid, drive: d.next }), 'aria-label': 'Next drive', title: 'Next drive' }, icon('chev-r')) : null,
@@ -224,7 +233,7 @@ export async function mount(ctx) {
     h('div', { class: 'drive-layout' }, mapPanel, stats),
     h('section', { class: 'panel charts-panel', 'aria-label': 'Through the drive', cover: ['dd.chart.drive', 'dd.chart.drive.tooltip'] },
       h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('signals'), 'Through the drive'),
-        h('span', { class: 'row' }, steady(timeEl, shapeTimes(series?.t_ms || [], tz).map((i) => formatTime(series.t_ms[i], tz, { seconds: true }))), srcMark(series, { short: true }), h('span', { class: 'faint' }, 'Drag across a chart to zoom; double-click for the whole drive'), resetBtn,
+        h('span', { class: 'row' }, steady(timeEl, shapeTimes(series?.t_ms || [], tz).map((i) => formatTime(series.t_ms[i], tz, { seconds: true }))), srcMark(series, { short: true }), h('span', { class: 'faint zoom-hint' }, 'Drag across a chart to zoom; double-click for the whole drive'), resetBtn,
           csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'drive', day), series.t_ms.map((t, i) => Object.fromEntries([['t', t], ...[...fields, 'range_shown_km', 'range_from', 'est_range_km'].map((f) => [f, series.values[f]?.[i] ?? null])])),
             [timeColumn('Time', 't', tz), column('Speed', 'speed_kph', 'speed'), column('Power', 'power_kw', 'power'), column('Battery', 'soc_pct', 'percent'), column('Usable', 'usable_soc_pct', 'percent'), column(rs.label, 'range_shown_km', 'range'), ...(wantIdeal ? [column('Range from', 'range_from')] : []), column('Estimated range (Sentry Mate)', 'est_range_km', 'range'), column('Energy left', 'energy_remaining_kwh', 'energy'), column('Elevation', 'elevation_m', 'length'), column('Outside', 'outside_c', 'temperature'), column('Cabin', 'cabin_c', 'temperature'), setColumn('Set left', 'setpoint_left_c'), setColumn('Set right', 'setpoint_right_c'), column('Climate', 'climate'), column('Fan step (0-10)', 'fan_level'), column('Battery heating', 'battery_heat_kw', 'power'), column('Odometer', 'odometer_km', 'odometer'), column('Latitude', 'lat'), column('Longitude', 'lon'), column('Accuracy', 'accuracy_m', 'length')]) }))),
       selBox, chartsHost),
@@ -289,9 +298,8 @@ export async function mount(ctx) {
       const line = { type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' } };
       m.addLayer({ ...line, id: 'route-casing', paint: { 'line-color': cssVar('--map-casing'), 'line-opacity': 0.85 } }, { 'line-width': () => rpx(8) });
       m.addLayer({ ...line, id: 'route-line', paint: { 'line-gradient': gradient(colour) } }, { 'line-width': () => rpx(4.2) });
-      routePin(m, coords[0], 'A');
-      routePin(m, coords[coords.length - 1], 'B');
-      m.frame(() => m.map.fitBounds(routeBounds, { padding: padClear(mapEl, legend, { left: 40, top: 24, right: 60, bottom: 50 }), maxZoom: 16, duration: 0 }));
+      routeEnds(m, coords[0], coords[coords.length - 1], routeBounds);
+      m.frame(() => m.fit(routeBounds, { padding: padClear(mapEl, legend, { left: 40, top: 24, right: 72, bottom: 50 }), ends: [coords[0], coords[coords.length - 1]], maxZoom: 16, duration: 0 }));
     } catch (e) { console.warn(e); replace(mapEl, mapFallback()); mapMade(); }
   })();
   function hoverAt(i) {
@@ -317,6 +325,9 @@ export async function mount(ctx) {
   const climSeen = [...new Set(clim.filter((v) => v != null))];
   const setLo = ['setpoint_left_c', 'setpoint_right_c'].some((f) => raw(f).some((v) => typeof v === 'string'));
   const tyreSeries = TYRES.map(([k, l]) => ({ label: l, data: V(`tyre_${k}_kpa`, 'pressure'), color: { fl: '--c-speed', fr: '--c-power', rl: '--c-soc', rr: '--warm' }[k] }));
+  const sameTyres = tyreSeries.some((a, i) => a.data.some((v) => v != null) && tyreSeries.slice(i + 1).some((b) => a.data.every((v, k) => v === b.data[k])));
+  // a chart of values this drive has none of (the climate's mode and fan, the pack's heating) is left out; the server
+  // keeps no set points with a drive yet
   const defs = [
     { key: 'speed', name: 'Speed', unit: unitLabel('speed'), cover: 'dd.chart.drive.speed', series: [{ label: 'Speed', data: V('speed_kph', 'speed'), color: '--c-speed', area: true }], kind: 'speed' },
     { key: 'power', name: 'Battery power', unit: 'kW', cover: 'dd.chart.drive.power', split: true, series: [{ label: 'Power', data: V('power_kw'), color: '--c-power' }], kind: 'power', key2: 'regen below 0' },
@@ -329,20 +340,21 @@ export async function mount(ctx) {
     { key: 'temps', name: 'Climate', unit: unitLabel('temperature'), cover: ['dd.chart.temps.air', 'dd.chart.temps.setpoints'], kind: 'temperature', digits: 1,
       series: [{ label: 'Outside', data: V('outside_c', 'temperature'), color: '--c-power' }, { label: 'Cabin', data: V('cabin_c', 'temperature'), color: '--warm' },
         { label: 'Set left', data: V('setpoint_left_c', 'temperature'), raw: raw('setpoint_left_c'), color: '--c-soc', dash: true }, { label: 'Set right', data: V('setpoint_right_c', 'temperature'), raw: raw('setpoint_right_c'), color: '--c-elev', dash: true }],
-      note: known('setpoint_left_c') ? `Set points are the driver's and passenger's choices${setLo ? '; LO and HI (full cooling, full heat) are named in the readout and the CSV and leave a gap in the line' : ''}.` : 'This car does not send its set points, only the air temperatures.' },
+      note: known('setpoint_left_c') ? `Set points are the driver's and passenger's choices${setLo ? '; LO and HI (full cooling, full heat) are named in the readout and the CSV and leave a gap in the line' : ''}.` : known('setpoint_right_c') ? null : 'Set points are not kept for past drives, only the air temperatures.' },
     { key: 'hvac', name: 'Climate system', unit: 'fan step 0–10', cover: 'dd.chart.temps.climate_state', kind: null, digits: 0, bands: clim,
       series: [{ label: 'Fan', data: V('fan_level'), color: '--live', step: true }],
       keys: Object.entries(CLIMATE).filter(([k, [, c]]) => c && climSeen.includes(k)).map(([k, [l]]) => h('span', { class: 'key key--band', dataset: { climate: k } }, h('i'), l)),
-      note: !known('climate') ? 'This car does not send the climate mode or fan step.'
+      note: !known('climate') ? 'The line is the fan step (0 is off).'
         : `Shaded while the climate system was on${climSeen.includes('precondition') ? ', warm while preconditioning' : ''}${climSeen.includes('overheat_protect') ? ', red for overheat protection' : ''}; the line is the fan step (0 is off).` },
     { key: 'heat', name: 'Battery heating', unit: 'kW', cover: 'dd.chart.drive.battery_heater', kind: 'power', digits: 1,
       series: [{ label: 'Heating', data: V('battery_heat_kw'), color: '--warm', area: true }],
-      note: !heatVals.length ? 'This car does not send battery heating power.'
-        : heatVals.some((v) => v > 0) ? `Power the pack spent warming itself: about ${format(heatKwh, 'energy')} on this drive, part of the energy used.`
-          : 'The pack did not heat itself on this drive (0 kW all the way).' },
+      note: heatVals.some((v) => v > 0) ? `Power the pack spent warming itself: about ${format(heatKwh, 'energy')} on this drive, part of the energy used.`
+        : 'The pack did not heat itself on this drive (0 kW all the way).' },
     { key: 'tyres', name: 'Tyres', unit: unitLabel('pressure'), cover: 'dd.chart.tire_pressure', kind: 'pressure', digits: 2, series: tyreSeries, showX: true,
-      note: TYRES.some(([k]) => known(`tyre_${k}_kpa`)) ? null : isImported(d) ? 'Not in imported history: these drives came without tyre pressures.' : apiOnly(d) ? 'Not read from the Tesla API for this drive.' : 'This car does not send tyre pressures.' },
-  ];
+      note: TYRES.some(([k]) => known(`tyre_${k}_kpa`)) ? (sameTyres ? 'Tyres with the same pressure all the way share one line.' : null) : isImported(d) ? 'Not in imported history: these drives came without tyre pressures.' : apiOnly(d) ? 'Not read from the Tesla API for this drive.' : 'This car does not send tyre pressures.' },
+  ].filter((df) => (df.key === 'hvac' ? known('climate') || known('fan_level') : df.key === 'heat' ? heatVals.length > 0 : true))
+    // (a line with no value at all is not named in the legend, unless the chart would have no line left)
+    .map((df) => { const lines = df.series.filter((s) => (s.raw || s.data).some((v) => v != null)); return lines.length ? { ...df, series: lines } : df; });
   const xMin = x[0], xMax = x[x.length - 1];
   const plots = [];
   let zoom = [xMin, xMax];
@@ -420,11 +432,12 @@ export async function mount(ctx) {
     const make = (width, height) => {
       const c = colors();
       return {
-        width, height, padding: [rpx(10), rpx(14), df.showX ? 0 : rpx(6), 0], legend: { show: false },
+        // (at the right: room for half of the last time under the chart)
+        width, height, padding: [rpx(10), rpx(26), df.showX ? 0 : rpx(6), 0], legend: { show: false },
         cursor: { sync: { key: `drive-${did}`, setSeries: false }, drag: { x: true, y: false, setScale: false }, points: { size: rpx(8), width: rpx(2), stroke: c.cursor } },
         select: { show: true },
         scales: { x: { time: true }, y: { auto: true, range: df.key === 'speed' ? (u, a, b) => [0, Math.max(10, (b || 0) * 1.15)] : df.key === 'hvac' ? () => [0, 10] : df.key === 'heat' ? (u, a, b) => [0, Math.max(1, (b || 0) * 1.15)] : undefined } },
-        axes: [timeAxis(tz, { show: !!df.showX }), valueAxis({ size: 56, digits: df.digits ?? 0 })],
+        axes: [timeAxis(tz, { show: !!df.showX }), valueAxis({ size: 56, digits: df.digits ?? 0, space: df.key === 'soc' || df.key === 'range' ? 20 : 30 })],
         series: [{}, ...df.series.map((s) => {
           const col = cssVar(s.color);
           if (df.split) return { label: s.label, stroke: (u) => splitGrad(u, col, cssVar('--c-regen'), 1), fill: (u) => splitGrad(u, col, cssVar('--c-regen'), 0.16), fillTo: () => 0, width: rpx(2), points: { show: false } };

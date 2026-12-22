@@ -42,7 +42,7 @@ export function takeLeftList(ctx, name, limit, most = 0) {
   return left;
 }
 // the first read of the table called `name`, as core/table.js asks for it (sort: the table's own first order)
-const tableRead = (ctx, name, path, params, limit, sort = null) => {
+export const tableRead = (ctx, name, path, params, limit, sort = null) => {
   const left = leftList(ctx, name, limit), by = left.sort || sort;
   return ctx.api.pager(path, { ...params, ...(by ? { sort: by.by, dir: by.dir } : {}) }, { limit, first: left.first }).more();
 };
@@ -87,7 +87,8 @@ export const todayRead = (ctx) => {
 // began days earlier may still reach into it
 const CHARGE_LOOKBACK_MS = 7 * DAY;
 // what the charging chart draws of a charge's curve, and of how many charges at most (the newest)
-const CHART_CURVE = { fields: 'power_kw,volts_v,amps_a,heater_kw,dc_volts_v,dc_amps_a', max_points: 400 };
+// (the supply's volts and amps: the line's of an AC charge, the charger's of a DC one)
+const CHART_CURVE = { fields: 'power_kw,heater_kw,ac_volts_v,ac_amps_a,dc_volts_v,dc_amps_a', max_points: 400 };
 export const CURVES_SHOWN = 10;
 export const chartCurveRead = (ctx, id) => ctx.api.get(`${carPath(ctx)}/charges/${enc(id)}/curve`, CHART_CURVE);
 // the period's figures, charts and strip: [statistics, series, activity, charges, the charges' curves in one answer]
@@ -111,7 +112,7 @@ export function windowReads(ctx, p = ctx.period) {
 const numberOf = (v) => { const n = v === '' || v == null ? NaN : Number(v); return Number.isFinite(n) && n >= 0 ? String(v) : ''; };
 export const driveFilters = (q) => ({
   places: q.places || '', place_side: q.place_side || 'any', q: q.q || '', min_distance: numberOf(q.min_distance), min_speed: numberOf(q.min_speed),
-  source: filterWord(q.source), flags: q.flags || '', efficiency: q.efficiency || 'plain', exclude: q.exclude || '',
+  source: filterWord(q.source), flags: q.flags || '', efficiency: 'plain', exclude: q.exclude || '', // (an old link's hill_corrected would show no figure at all)
 });
 export const drivesQuery = (ctx, f) => ({
   ...ctx.params,
@@ -140,18 +141,39 @@ export const seriesRead = (ctx, opts) => ctx.api.get(`${carPath(ctx)}/series`, {
 
 // The filters of the address, and the API queries they make: base (the period and the cars), the list's and
 // the statistics'.
+/** A lowest value typed or from an address: what is no number, or below 0 (the server refuses it), is none. */
+export const notNegative = numberOf;
+// the most the server takes for a lowest cost and a shortest charging time (minutes): more is sent as this much, which
+// no charge reaches either (the box and the address keep what was typed)
+const COST_MOST = 1e9, MINUTES_MOST = 1e6;
+const minutesOf = (f) => (f.min_dur ? Math.min(MINUTES_MOST, +f.min_dur) : null);
 export const chargeFilters = (q) => ({
-  places: q.places || '', place_kind: q.place_kind || '', kind: q.kind || '', q: q.q || '', min_cost: q.min_cost || '',
-  unpriced: q.unpriced === '1', min_dur: q.min_dur || '', source: filterWord(q.source), flags: q.flags || '',
+  places: q.places || '', place_kind: q.place_kind || '', kind: q.kind || '', q: q.q || '', min_cost: notNegative(q.min_cost),
+  unpriced: q.unpriced === '1', min_dur: notNegative(q.min_dur), source: filterWord(q.source), flags: q.flags || '',
 });
 export const chargesBase = (ctx, carsParam) => ({ ...ctx.params, cars: carsParam });
 export const chargesQuery = (ctx, f, carsParam) => ({
   ...chargesBase(ctx, carsParam), places: f.places || null, place_kind: f.place_kind || null, kind: f.kind || null, q: f.q || null,
-  min_cost: f.min_cost !== '' ? f.min_cost : null, include_unpriced: f.min_cost !== '' && f.unpriced ? 'true' : null,
-  min_duration_min: f.min_dur || null, source: f.source || null, flags: f.flags || null,
+  min_cost: f.min_cost !== '' ? Math.min(COST_MOST, +f.min_cost) : null, include_unpriced: f.min_cost !== '' && f.unpriced ? 'true' : null,
+  min_duration_min: minutesOf(f), source: f.source || null, flags: f.flags || null,
 });
-export const chargeStatsQuery = (ctx, f, carsParam) => ({ ...chargesBase(ctx, carsParam), places: f.places || null, min_duration_min: f.min_dur || null });
+export const chargeStatsQuery = (ctx, f, carsParam) => ({ ...chargesBase(ctx, carsParam), places: f.places || null, min_duration_min: minutesOf(f) });
 export const chargePlacesRead = (ctx) => ctx.api.page('places', { sort: 'visits' }, { limit: 200 });
+/** Which cars a page of several covers, by the address's `cars=`: `current` when it names none (every car not sold, or
+ * every one when all are), `all` (the sold ones too), or the ones it names that are there. `param` is the server's
+ * `cars=`. -> { chosen, ids, param } */
+export function carsInView(word, fleet) {
+  const chosen = !word || word === 'current' ? 'current' : word === 'all' ? 'all' : word.split(',').filter(Boolean);
+  const kept = chosen === 'current' ? fleet.filter((c) => !c.sold) : [];
+  const ids = typeof chosen === 'string' ? (kept.length ? kept : fleet).map((c) => c.id) : chosen.filter((id) => fleet.some((c) => c.id === id));
+  return { chosen, ids, param: typeof chosen === 'string' ? chosen : ids.join(',') };
+}
+/** The words for them in a heading ('' for no car yet). */
+export function carsWords({ chosen, ids }, fleet, count) {
+  if (ids.length === 1) return fleet.find((c) => c.id === ids[0]).name;
+  if (chosen === 'all' || (chosen === 'current' && ids.length === fleet.length)) return fleet.length ? `All ${count(fleet.length)} cars` : '';
+  return chosen === 'current' ? `${count(ids.length)} cars, sold ones left out` : `${count(ids.length)} cars`;
+}
 export const chargeFleetRead = (ctx) => ctx.api.page('cars', { sort: 'name' }, { limit: 200 });
 // the charging places' query, and the fast-charging curve of one car
 export const placesQuery = (sp, cars) => ({ cars, from_ms: sp.from_ms, to_ms: sp.to_ms, places: sp.places, min_duration_min: sp.min_duration_min });
@@ -243,7 +265,7 @@ export const CARS_AT_ONCE = 6;
 /* ------------------------------------------------------------------ Timeline */
 
 /** The kinds of entry, in the order the page shows them. */
-export const TIMELINE_KINDS = ['drive', 'charge', 'parked', 'gap', 'update', 'health_test'];
+export const TIMELINE_KINDS = ['drive', 'charge', 'parked', 'gap', 'update', 'update_offered', 'update_gone', 'health_test'];
 export const timelineFilters = (q) => ({
   kinds: [...new Set((q.kinds || TIMELINE_KINDS.join(',')).split(',').filter((k) => TIMELINE_KINDS.includes(k)))],
   place: q.place || '', text: q.q || '',
@@ -320,10 +342,9 @@ const READS = {
     const cid = ctx.car ? ctx.car.id : null;
     let carsParam = null;
     if (!cid) {
-      const fleet = ((await reads[1])?.items || []).map((c) => c.id), all = !ctx.query.cars || ctx.query.cars === 'all';
-      const ids = all ? fleet : ctx.query.cars.split(',').filter((c) => fleet.includes(c));
-      if (!ids.length) return;
-      carsParam = all ? 'all' : ids.join(',');
+      const cars = carsInView(ctx.query.cars, (await reads[1])?.items || []);
+      if (!cars.ids.length) return;
+      carsParam = cars.param;
     }
     const f = chargeFilters(ctx.query), sp = chargeStatsQuery(ctx, f, carsParam);
     const listPath = cid ? `cars/${enc(cid)}/charges` : 'charges';
@@ -355,11 +376,9 @@ const READS = {
       await Promise.all([fleetP, statsList(ctx, `cars/${enc(cid)}/statistics`, group, null).all(), ...perCar(cid)]);
       return;
     }
-    const fleet = ((await fleetP)?.items || []).map((c) => c.id);
-    const all = !ctx.query.cars || ctx.query.cars === 'all';
-    const ids = all ? fleet : ctx.query.cars.split(',').filter((c) => fleet.includes(c));
+    const { ids, param } = carsInView(ctx.query.cars, (await fleetP)?.items || []);
     if (!ids.length) return;
-    await Promise.all([statsList(ctx, 'statistics', group, all ? 'all' : ids.join(',')).all(), ...ids.slice(0, CARS_AT_ONCE).flatMap(perCar)]);
+    await Promise.all([statsList(ctx, 'statistics', group, param).all(), ...ids.slice(0, CARS_AT_ONCE).flatMap(perCar)]);
   },
   async timeline(ctx) {
     await Promise.all([timelineStatesRead(ctx), timelineActivityRead(ctx), timelineOverlapsRead(ctx), timelineList(ctx, timelineFilters(ctx.query)).more()]);

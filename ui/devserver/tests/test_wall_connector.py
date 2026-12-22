@@ -173,10 +173,23 @@ class WallConnector(ServerCase):
 class WallConnectorReport(ServerCase):
     REP = "/api/v1/wall-connector-report"
 
+    def last_days(self, n, more=""):
+        """The report of the last `n` days."""
+        to = self.c.get(self.REP + "?connector=wc3")["to_ms"]
+        return self.c.get(f"{self.REP}?from_ms={to - 1 - n * 86_400_000}{more}")
+
+    def test_0_without_a_start_it_is_all_time(self):
+        d = self.c.get(self.REP + "?connector=wc2")
+        self.assertEqual(d["from_ms"], min(x["start_ms"] for x in d["items"]))
+        self.assertGreater(d["to_ms"] - d["from_ms"], 35 * 86_400_000)
+        self.assertGreater(len(d["items"]), len(self.last_days(30, "&connector=wc2")["items"]))
+        # a connector nothing was ever read from: nothing to begin with
+        none = self.c.get(self.REP + "?connector=wc3")
+        self.assertEqual((none["from_ms"], none["items"], none["totals"]["cost"]), (none["to_ms"], [], None))
+
     def test_1_shape_and_totals(self):
-        d = self.c.get(self.REP)
+        d = self.last_days(30)
         self.assertEqual((d["group"], d["source"]), ("day", "Data from the Wall Connector"))
-        self.assertEqual(d["to_ms"] - d["from_ms"], 30 * 86_400_000 + 1)
         self.assertEqual({c["id"] for c in d["connectors"]}, {"wc1", "wc2", "wc3"})
         t = d["totals"]
         self.assertGreater(t["sessions"], 20)
@@ -184,6 +197,7 @@ class WallConnectorReport(ServerCase):
         self.assertAlmostEqual(t["energy_kwh"], sum(x["energy_kwh"] for x in d["items"]), delta=0.01)
         self.assertAlmostEqual(t["cost"], t["energy_kwh"] * 0.25, delta=0.1)
         self.assertEqual(t["currency"], "USD")
+        self.assertEqual(t["cost_by_currency"], [{"currency": "USD", "amount": t["cost"]}])
         self.assertTrue(0.85 < t["efficiency"] < 0.97)
         # three cars and one unknown-car session at the home connector, shares that add up to 100 %
         self.assertGreaterEqual(len(d["cars"]), 3)
@@ -192,7 +206,8 @@ class WallConnectorReport(ServerCase):
         share = sum(c["share_pct"] for c in d["cars"]) + d["unknown"]["share_pct"]
         self.assertAlmostEqual(share, 100.0, delta=0.5)
         for c in d["cars"]:
-            self.assertEqual(set(c), {"car", "name", "energy_kwh", "sessions", "share_pct", "cost", "currency", "pack_kwh", "efficiency"})
+            self.assertEqual(set(c), {"car", "name", "energy_kwh", "sessions", "share_pct", "cost", "currency", "cost_by_currency",
+                                      "pack_kwh", "efficiency"})
         # buckets: a bar per day of the period, by car, adding up
         self.assertGreaterEqual(len(d["buckets"]), 30)
         self.assertAlmostEqual(sum(b["energy_kwh"] for b in d["buckets"]), t["energy_kwh"], delta=0.05)
@@ -211,7 +226,7 @@ class WallConnectorReport(ServerCase):
         self.assertEqual(d["items"], sorted(d["items"], key=lambda x: -x["start_ms"]))
 
     def test_1b_the_hottest_of_each_day_and_the_temperatures_now(self):
-        d = self.c.get(self.REP)
+        d = self.last_days(30)
         for key in ("handle_temp_max_c", "pcba_temp_max_c"):
             days = [b[key] for b in d["buckets"] if b[key] is not None]
             self.assertGreater(len(days), 10)
@@ -242,10 +257,10 @@ class WallConnectorReport(ServerCase):
         self.assertTrue(all(x["connector"] == "wc2" for x in one["items"]))
         self.c.error("GET", self.REP + "?connector=wc9", 404, "no_such_wall_connector")
         self.c.error("GET", self.REP + "?group=month", 400, "bad_input")
-        wk = self.c.get(self.REP + "?group=week&connector=wc2")
+        wk = self.last_days(30, "&group=week&connector=wc2")
         self.assertTrue(4 <= len(wk["buckets"]) <= 6)
         self.assertTrue(all((b["start_ms"] // 86_400_000 + 3) % 7 == 0 for b in wk["buckets"]), "weeks start on Mondays")
-        d = self.c.get(self.REP)
+        d = self.last_days(30)
         a, b = d["from_ms"], d["to_ms"]
         half = self.c.get(f"{self.REP}?from_ms={(a + b) // 2}&to_ms={b}")
         self.assertLess(half["totals"]["sessions"], d["totals"]["sessions"])

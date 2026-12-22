@@ -253,6 +253,61 @@ async fn threads_reading_a_packed_day_at_once_open_its_pack_once() {
     assert_eq!(again.pack_opens(), 1, "one day read on {threads} threads at once: its pack unsealed once");
 }
 
+/// A page of logs reads each one's sidecar and whether it was trimmed: that reads a part of the day's pack, once, and
+/// never its logs. Damage in the logs between is no trouble to a sidecar, and is still found before a log is said to be
+/// here.
+#[tokio::test]
+async fn sidecars_are_read_without_the_logs_of_their_pack() {
+    let t = setup();
+    // an old day (a log may have been trimmed): no answer from the log's age alone
+    let old = |i: u64| name_on("2025-03-04", i);
+    for i in 0..6 {
+        put(&t.store, &old(i), &log_bytes(i, 100_000)).await;
+        put(&t.store, &side(&old(i)), &side_bytes(i)).await;
+    }
+    assert_eq!(t.store.pack_day(KEY, "2025-03-04").unwrap().files, 12);
+    let store = t.restarted();
+    for i in 0..6 {
+        assert_eq!(store.read_here(&side(&old(i))).unwrap().unwrap().as_slice(), side_bytes(i).as_slice());
+        assert_eq!(store.trimmed(&old(i)).unwrap(), None);
+        assert!(store.exists(&side(&old(i))));
+        assert_eq!(store.hash_here(&side(&old(i))).unwrap(), (sha(&side_bytes(i)), side_bytes(i).len() as u64));
+    }
+    assert!(store.read_here(&side(&old(9))).unwrap().is_none());
+    assert_eq!((store.pack_opens(), store.pack_part_reads()), (0, 2), "the sidecars once, the notes once");
+    // a log's own bytes: the pack whole, and its sidecars from it from then on
+    assert_eq!(store.read_here(&old(3)).unwrap().unwrap().as_slice(), log_bytes(3, 100_000).as_slice());
+    assert!(store.exists(&old(3)));
+    assert_eq!(store.read_here(&side(&old(3))).unwrap().unwrap().as_slice(), side_bytes(3).as_slice());
+    assert_eq!((store.pack_opens(), store.pack_part_reads()), (1, 2));
+
+    // a changed byte in the logs
+    let pack = t.car().join(PACKS).join("2025-03-04.pack");
+    let good = std::fs::read(&pack).unwrap();
+    let mut bad = good.clone();
+    bad[100_000] ^= 1;
+    std::fs::write(&pack, &bad).unwrap();
+    let store = t.restarted();
+    assert_eq!(store.read_here(&side(&old(1))).unwrap().unwrap().as_slice(), side_bytes(1).as_slice());
+    for i in 0..6 {
+        assert!(store.state_of(&old(i)).await.is_err(), "not said to be here");
+        assert!(store.hash_here(&old(i)).is_err() && store.read_here(&old(i)).is_err());
+        assert_eq!(store.look(&old(i)), ingest::store::Look::Unreadable);
+    }
+    // in the sidecars, and a file cut short: errors, never a sidecar that is not there
+    bad = good.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    for b in [&bad[..], &good[..good.len() - 100], &good[..22 + 3 * (65_536 + 16)]] {
+        std::fs::write(&pack, b).unwrap();
+        let store = t.restarted();
+        assert!(store.read_here(&side(&old(1))).is_err());
+        assert!(store.trimmed(&old(1)).is_err());
+    }
+    std::fs::write(&pack, &good).unwrap();
+    assert!(t.restarted().read_here(&side(&old(1))).unwrap().is_some());
+}
+
 #[tokio::test]
 async fn a_packed_name_uploaded_again_answers_as_a_stored_one() {
     let t = setup();
@@ -535,6 +590,195 @@ async fn a_day_larger_than_a_pack_may_be_keeps_the_rest_in_the_folder() {
     let r = t.store.pack_day(KEY, DAY1).unwrap();
     assert_eq!((r.days, r.files), (0, 0), "{r:?}");
     assert_eq!(t.store.log_count(KEY).await.unwrap(), 6);
+}
+
+fn day1_pack(t: &T) -> PathBuf {
+    t.car().join(PACKS).join(format!("{DAY1}.pack"))
+}
+
+/// The day's pack as a file: whether it was written again.
+fn written(t: &T) -> (u64, std::time::SystemTime) {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(day1_pack(t)).unwrap();
+    (m.ino(), m.modified().unwrap())
+}
+
+/// The logs that don't fit in their day's pack stay files of their own; their sidecars are in the pack all the same.
+#[tokio::test]
+async fn a_full_pack_still_takes_the_sidecars_of_the_logs_that_do_not_fit() {
+    let t = setup();
+    let mut files = Vec::new();
+    // four logs of 8 MiB fill the pack, a small fifth finds no room
+    for i in 0..5u64 {
+        files.push((name(i), log_bytes(i, if i < 4 { 8 << 20 } else { 3000 })));
+        files.push((side(&name(i)), side_bytes(i)));
+    }
+    files.push((side(&name(20)), side_bytes(20)));
+    for (n, b) in &files {
+        put(&t.store, n, b).await;
+    }
+    let r = t.store.pack_day(KEY, DAY1).unwrap();
+    assert_eq!((r.days, r.files), (1, 10), "{r:?}");
+    assert_eq!(loose(&t.car()), vec![name(4)]);
+    assert_all_readable(&t.store, &files).await;
+    let again = t.restarted();
+    assert_all_readable(&again, &files).await;
+    assert_eq!(again.log_count(KEY).await.unwrap(), 5);
+
+    // a late sidecar, and a log that would fit in nothing: not worth writing the pack again
+    let was = written(&t);
+    let late = (side(&name(21)), side_bytes(21));
+    put(&t.store, &late.0, &late.1).await;
+    files.push(late.clone());
+    for store in [&t.store, &t.restarted()] {
+        let r = store.pack_finished(AFTER, &|| false);
+        assert_eq!((r.days, r.files, r.failed), (0, 0, 0), "{r:?}");
+    }
+    assert_eq!(written(&t), was);
+    assert_eq!(loose(&t.car()), vec![name(4), late.0]);
+    assert_all_readable(&t.restarted(), &files).await;
+}
+
+/// A day packed when its logs and sidecars were counted together: full, with its other sidecars loose. It is written
+/// again for them once they are 100, and a pass cut short in that is finished however few files are left.
+#[tokio::test]
+async fn a_full_pack_from_before_takes_its_loose_sidecars_once_there_are_enough() {
+    let t = setup();
+    let mut files: Vec<(String, Vec<u8>)> = (0..4u64).map(|i| (name(i), log_bytes(i, 8 << 20))).collect();
+    for (n, b) in &files {
+        put(&t.store, n, b).await;
+    }
+    assert_eq!(t.store.pack_day(KEY, DAY1).unwrap().files, 4);
+    let was = written(&t);
+    for i in 0..99u64 {
+        files.push((side(&name(i)), side_bytes(i)));
+        put(&t.store, &files[files.len() - 1].0, &files[files.len() - 1].1).await;
+    }
+    let r = t.store.pack_day(KEY, DAY1).unwrap();
+    assert_eq!((r.days, r.files), (0, 0), "{r:?}");
+    assert_eq!((written(&t), loose(&t.car()).len()), (was, 99));
+
+    files.push((side(&name(99)), side_bytes(99)));
+    put(&t.store, &side(&name(99)), &side_bytes(99)).await;
+    // the server dies with 40 of them still to remove
+    t.store.pack_stop_at(Some(PackStop::Removed(60)));
+    assert!(matches!(t.store.pack_day(KEY, DAY1), Err(PackError::TestStop)));
+    let packed = written(&t);
+    assert_ne!(packed, was);
+    assert_eq!(loose(&t.car()).len(), 40);
+    let again = t.restarted();
+    assert_all_readable(&again, &files).await;
+    let r = again.pack_finished(AFTER, &|| false);
+    assert_eq!((r.days, r.files, r.failed), (1, 40, 0), "{r:?}");
+    assert_eq!(written(&t), packed, "the pack is the one written before");
+    assert_eq!(loose(&t.car()), Vec::<String>::new());
+    assert_all_readable(&t.restarted(), &files).await;
+}
+
+/// A day is packed while there is room for its new pack and 64 MiB, also under the 2 GiB an upload leaves; without that
+/// it stays as it is, and what a pass cut short left is finished with no room at all.
+#[tokio::test]
+async fn a_day_is_packed_when_little_room_is_left_and_left_alone_with_less() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mut t = setup();
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let f = free.clone();
+    let can = t.dir.path().join("data/can");
+    t.store = Store::with_limits(can, t.vault.clone(), 2 << 30, 200_000, move |_| f.load(Ordering::SeqCst));
+    let files = fill(&t).await;
+    let all = loose(&t.car());
+    for bytes in [0, 64 << 20, (64 << 20) + 50_000] {
+        free.store(bytes, Ordering::SeqCst);
+        assert!(matches!(t.store.pack_day(KEY, DAY1), Err(PackError::Io(_))), "{bytes}");
+        assert_eq!((loose(&t.car()), pack_files(&t.car())), (all.clone(), Vec::new()), "{bytes}");
+    }
+    let r = t.store.pack_finished(AFTER_DAY1, &|| false);
+    assert_eq!((r.days, r.files, r.failed), (0, 0, 1), "{r:?}");
+
+    free.store(65 << 20, Ordering::SeqCst);
+    t.store.pack_stop_at(Some(PackStop::Renamed));
+    assert!(matches!(t.store.pack_day(KEY, DAY1), Err(PackError::TestStop)));
+    t.store.pack_stop_at(None);
+    assert_eq!(loose(&t.car()), all);
+    free.store(0, Ordering::SeqCst);
+    assert!(t.store.pack_day(KEY, DAY1).unwrap().files > 10);
+    assert_eq!(loose(&t.car()).len(), all.len() - (files.len() - 6));
+    assert_all_readable(&t.restarted(), &files).await;
+}
+
+/// A pack that can't be written, or not put in its place, leaves nothing half made behind and every file where it was.
+#[tokio::test]
+async fn a_pack_that_can_not_be_written_leaves_no_temporary_file() {
+    use vault::disk::{Op, hold_syncs, watch};
+    let t = setup();
+    let files = fill(&t).await;
+    let all = loose(&t.car());
+    let failing = || std::io::Error::other("failing");
+    // written whole, its rename refused
+    let w = watch(&t.car());
+    w.stop_at(move |o| matches!(o, Op::Rename(..)).then(failing));
+    assert!(matches!(t.store.pack_day(KEY, DAY1), Err(PackError::Io(_))));
+    w.end();
+    assert_eq!((loose(&t.car()), pack_files(&t.car())), (all.clone(), Vec::new()));
+    // written, its way to the disk failing (a watch sees that step of a file whose sync is held)
+    let held = hold_syncs(&t.car());
+    let w = watch(&t.car());
+    w.stop_at(move |o| matches!(o, Op::Copy(_)).then(failing));
+    assert!(matches!(t.store.pack_day(KEY, DAY1), Err(PackError::Io(_))));
+    w.end();
+    drop(held);
+    assert_eq!((loose(&t.car()), pack_files(&t.car())), (all, Vec::new()));
+    // the same with a pack there already: it stays
+    assert!(t.store.pack_day(KEY, DAY1).unwrap().files > 10);
+    let was = written(&t);
+    let late = (name(30), log_bytes(30, 4000));
+    put(&t.store, &late.0, &late.1).await;
+    let w = watch(&t.car());
+    w.stop_at(move |o| matches!(o, Op::Rename(..)).then(failing));
+    assert!(matches!(t.store.pack_day(KEY, DAY1), Err(PackError::Io(_))));
+    w.end();
+    assert_eq!((written(&t), pack_files(&t.car())), (was, vec![format!("{DAY1}.pack")]));
+    assert_all_readable(&t.restarted(), &files).await;
+    assert_eq!(t.store.pack_day(KEY, DAY1).unwrap().files, 1);
+    assert_eq!(t.store.read(&late.0).await.unwrap().unwrap().as_slice(), late.1.as_slice());
+}
+
+/// A day with files left over that don't fit in its pack comes back in every pass: its pack is looked at once, not each
+/// time, however many days were read since; and it is looked at again once another file is there.
+#[tokio::test]
+async fn a_pack_nothing_more_fits_in_is_not_read_in_every_pass() {
+    let t = setup();
+    put(&t.store, &name(0), &log_bytes(0, 3000)).await;
+    put(&t.store, &name(9), &log_bytes(9, 9 << 20)).await; // larger than a packed file may be
+    // more days than lists are kept of
+    let others: Vec<String> =
+        (0..66).map(|i| side(&name_on(&format!("2025-{:02}-{:02}", 1 + i / 22, 1 + i % 22), i))).collect();
+    for (i, n) in others.iter().enumerate() {
+        put(&t.store, n, &side_bytes(i as u64)).await;
+    }
+    let r = t.store.pack_finished(AFTER, &|| false);
+    assert_eq!((r.days, r.files, r.failed), (67, 67, 0), "{r:?}");
+
+    let store = t.restarted();
+    let pass = |files: usize| {
+        let r = store.pack_finished(AFTER, &|| false);
+        assert_eq!((r.files, r.failed), (files, 0), "{r:?}");
+        (store.pack_opens(), store.pack_part_reads())
+    };
+    assert_eq!(pass(0), (0, 1), "its list, once");
+    for n in &others {
+        assert!(store.read_here(n).unwrap().is_some());
+    }
+    assert_eq!(pass(0), (0, 67), "nothing read for it again");
+    assert_eq!(loose(&t.car()), vec![name(9)]);
+
+    put(&store, &name(1), &log_bytes(1, 3000)).await;
+    let (opens, _) = pass(1);
+    assert!(opens > 0);
+    assert_eq!(loose(&t.car()), vec![name(9)]);
+    let after = pass(0);
+    assert_eq!(pass(0), after, "remembered of the new pack too");
+    assert_eq!(store.read(&name(1)).await.unwrap().unwrap().as_slice(), log_bytes(1, 3000).as_slice());
 }
 
 // Through the API, with the judge: a log that failed its check, packed, then sent again.

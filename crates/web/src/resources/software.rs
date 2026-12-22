@@ -117,7 +117,7 @@ async fn firmware_history(State(app): State<AppState>, CarParam(car): CarParam, 
 async fn versions(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<Response> {
     let (search, access) = (text(&p, "search")?, v.cars().clone());
     list_answer(&app, &p, "versions", move |e, pg| {
-        q::software::versions(e, &cars_of(e, &access, &CarsParam(None))?, search.as_deref(), pg)
+        q::software::versions(e, &cars_of(e, &access, &CarsParam::All)?, search.as_deref(), pg)
     })
     .await
 }

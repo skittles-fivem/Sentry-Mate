@@ -183,7 +183,12 @@ impl Params {
 
     /// `limit` (1 to 500, default 50) and whether an `after` was sent.
     pub fn paging(&self) -> ApiResult<Paging> {
-        let limit = self.uint("limit", 1, MAX_LIMIT as u64)?.map_or(DEFAULT_LIMIT, |n| n as usize);
+        self.paging_up_to(MAX_LIMIT)
+    }
+
+    /// [`Params::paging`] of a list whose pages hold up to `most` rows.
+    pub fn paging_up_to(&self, most: usize) -> ApiResult<Paging> {
+        let limit = self.uint("limit", 1, most as u64)?.map_or(DEFAULT_LIMIT, |n| n as usize);
         Ok(Paging { limit, after: self.get("after").map(str::to_string) })
     }
 
@@ -374,6 +379,10 @@ mod tests {
     fn getters_answer_400_with_the_field() {
         let q = p("limit=0&a=x%20y&b=1&c=yes&cars=c1,,c2&from_ms=10&to_ms=5");
         assert_eq!(q.paging().unwrap_err().fields.unwrap().keys().next().unwrap(), "limit");
+        assert_eq!(p("limit=501").paging().unwrap_err().code, "bad_input");
+        assert_eq!(p("limit=5000").paging_up_to(5000).unwrap().limit, 5000);
+        assert_eq!(p("limit=5001").paging_up_to(5000).unwrap_err().code, "bad_input");
+        assert_eq!(p("").paging_up_to(5000).unwrap().limit, DEFAULT_LIMIT);
         assert_eq!(q.get("a"), Some("x y"));
         assert_eq!(q.uint("b", 0, 9).unwrap(), Some(1));
         assert_eq!(q.bool("c").unwrap_err().code, "bad_input");

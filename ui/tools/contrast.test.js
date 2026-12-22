@@ -297,7 +297,7 @@ for (const pack of packs) {
           }
           const el = page.locator(selector).filter({ visible: true }).first();
           await el.waitFor({ timeout: 15000 });
-          await el.scrollIntoViewIfNeeded();
+          await el.evaluate((e) => e.scrollIntoView({ block: 'center' }));   // (clear of the top bar, which stays over what is scrolled under it)
           if (how === 'hover') await el.hover(); else await page.mouse.move(0, 0);
           await page.waitForTimeout(300);
           const got = await lowTexts(page, selector);

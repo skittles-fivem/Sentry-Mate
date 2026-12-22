@@ -93,7 +93,10 @@ fn the_script_keeps_to_its_rules() {
         "const w = underway.get(key);",
         "req.headers.has('if-none-match') || underway.has(key) ? null : { joiners: [] };",
         "for (const j of mine?.joiners || []) j.resolve(res.clone());",
-        "if (/no-store/i.test(res.headers.get('cache-control') || '')) return;",
+        // an answer that is not to be kept is never cloned (nobody would read the copy, held to its last byte)
+        "if (mayKeep(res)) event.waitUntil(remember(key, res.clone(), gen,",
+        "&& !/no-store/i.test(res.headers.get('cache-control') || '')",
+        "&& !(Number(res.headers.get('content-length')) > MEMORY_BYTES);",
         // who is signed in
         "if (res.status === 401) {",
         // signing out: the browser's own request, so that it acts on the answer's Clear-Site-Data

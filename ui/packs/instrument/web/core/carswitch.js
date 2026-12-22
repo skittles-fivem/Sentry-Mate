@@ -12,6 +12,8 @@ import { icon } from './icons.js';
 import { ago, stateLabel, carMeta, batteryNow } from './fmt.js';
 
 let dlg = null, input = null, list = null, foot = null, active = -1, rows = [], timer = 0, seq = 0, showSold = false, lastPage = null;
+let waiting = false; // the list for what is typed is still to come: `rows` is empty until then
+let enter = false;   // Enter was pressed while it was: the first car of the list is opened once it is there
 let asking = null;   // the list of cars asked last: cancelled once a newer search asks or the switcher closes (the server stops it)
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
 export const SWITCH_KEYS = IS_MAC ? ['⌘', 'K'] : ['Ctrl', 'K'];
@@ -43,6 +45,14 @@ function option(c, q, current) {
   return o;
 }
 
+/** The cars listed are not those of what is typed (any more): none can be chosen by key until load() has painted. */
+function outdated() {
+  waiting = true;
+  enter = false;
+  rows = [];
+  setActive(-1);
+}
+
 async function load() {
   const my = ++seq;
   asking?.abort();
@@ -56,9 +66,14 @@ async function load() {
       q ? null : api.get('fleet/summary', null, { maxAgeMs: 30000 }).catch(() => null)]);
     if (my !== seq) return;
     lastPage = { page, q, soldAll: Number.isInteger(summary?.sold) ? summary.sold : null };
+    waiting = false;
     paint();
+    const first = enter && dlg.open ? rows[0] : null;
+    enter = false;
+    if (first) choose(first);
   } catch (e) {
     if (my !== seq || api.isAbort(e)) return;
+    waiting = enter = false;
     replace(list, h('p', { class: 'sw-more' }, 'Could not load the cars. ', e.message));
   }
 }
@@ -84,13 +99,16 @@ function paint() {
     main.length ? main.map((c) => option(c, q, current)) : h('p', { class: 'sw-more' }, q ? `No car matches "${q}". Search by name, model or VIN prefix.` : soldOther.length ? 'Every car is sold.' : 'No cars yet. A car appears when its CAN Bridge first uploads.'),
     soldBtn, showSold ? soldOther.map((c) => option(c, q, current)) : null, soldMore,
     page.next ? h('p', { class: 'sw-more' }, 'More cars match. Type more of the name, or ', h('a', { href: state.buildUrl('fleet', { query: q ? { search: q } : null }), onclick: () => dlg.close() }, 'see them all on Fleet'), '.') : null);
+  if (waiting) rows = []; // (drawn again for the sold cars while another search is on its way)
   setActive(rows.length ? 0 : -1);
 }
 
 function setActive(i) {
   const opts = [...list.querySelectorAll('.sw-opt')];
   opts.forEach((o) => o.setAttribute('aria-selected', 'false'));
+  if (!rows.length) i = -1;
   active = i;
+  if (i < 0) input.removeAttribute('aria-activedescendant');
   if (i >= 0 && opts[i]) {
     opts[i].setAttribute('aria-selected', 'true');
     opts[i].scrollIntoView({ block: 'nearest' });
@@ -107,11 +125,12 @@ function choose(car) {
 
 function build() {
   input = h('input', { type: 'search', placeholder: 'Find a car by name, model or VIN prefix', 'aria-label': 'Find a car', autocomplete: 'off', spellcheck: 'false', role: 'combobox', 'aria-controls': 'sw-list', 'aria-expanded': 'true' });
-  input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(load, 160); });
+  input.addEventListener('input', () => { outdated(); clearTimeout(timer); timer = setTimeout(load, 160); });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown') { e.preventDefault(); setActive(Math.min(rows.length - 1, active + 1)); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); setActive(Math.max(0, active - 1)); }
     else if (e.key === 'Enter' && rows[active]) { e.preventDefault(); choose(rows[active]); }
+    else if (e.key === 'Enter' && waiting) { e.preventDefault(); enter = true; }
   });
   list = h('div', { class: 'sw-list', id: 'sw-list', role: 'listbox', 'aria-label': 'Cars' });
   foot = h('div', { class: 'sw-foot' },
@@ -119,7 +138,7 @@ function build() {
     h('a', { class: 'sw-all', href: '/', onclick: () => dlg.close() }, icon('fleet', 'ico--sm'), 'All cars'));
   dlg = h('dialog', { class: 'switcher', 'aria-label': 'Switch car' }, h('div', { class: 'sw-search' }, icon('car'), input), list, foot);
   dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
-  dlg.addEventListener('close', () => { clearTimeout(timer); asking?.abort(); });
+  dlg.addEventListener('close', () => { clearTimeout(timer); asking?.abort(); enter = false; });
   document.body.append(dlg);
 }
 
@@ -151,6 +170,7 @@ export function openCarSwitcher() {
   wanted = null;
   input.value = '';
   showSold = false;
+  outdated();
   replace(list, h('p', { class: 'sw-more' }, 'Loading the cars …'));
   if (!dlg.open) dlg.showModal();
   input.focus();

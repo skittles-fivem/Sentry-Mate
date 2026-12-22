@@ -15,6 +15,8 @@ from ..live import last_sample, now_object
 from ..rows import in_progress
 from ..util import HOUR
 
+SIGNALS_MAX = 5000  # the most rows of a page of /signals/latest: the pages read the list in one
+
 # Decoded signals: our series name, message id, bus, unit, what it is, and the series field it feeds.
 SIGNALS = [
     ("vehicle_speed", "0x257", "chassis", "km/h", "Speed the car shows", "speed_kph"),
@@ -128,7 +130,7 @@ def signals_latest(req):
         if search:
             rows = [x for x in rows if search in x["series"] or search in x["comment"].lower()
                     or search in x["message_id"].lower()]
-    items, nxt = page(req, rows, key=lambda x: (x["series"],))
+    items, nxt = page(req, rows, key=lambda x: (x["series"],), limit=None if req.csv else req.limit(SIGNALS_MAX))
     return {"car": req.car, "time_zone": req.tz(), "items": items, "next": nxt}
 
 

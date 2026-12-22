@@ -275,6 +275,9 @@ async fn upload_check_match_import_and_discard() {
     assert!(costs.iter().all(|c| c["currency"] == "EUR"), "{costs:?}");
     assert!(costs.iter().all(|c| c["source"] == "teslamate" || c["source"] == "tariff"), "{costs:?}");
     assert!(costs.iter().any(|c| c["source"] == "teslamate"), "{costs:?}");
+    // TeslaMate's consumption factor (0.153 kWh/km) is the car's here too, which was there before its import
+    let factor = || k.engine.db().car(k.car).unwrap().unwrap().efficiency_wh_km;
+    assert!(factor().is_some_and(|f| (f - 153.0).abs() < 1e-6), "{:?}", factor());
     // the history is there: the car here has imported drives, and a new car was made
     let drives = admin.get(&format!("/api/v1/cars/{here}/drives?source=teslamate")).await;
     assert_eq!(drives.status, 200, "{}", drives.text());
@@ -609,6 +612,155 @@ async fn here_and_new(k: &Kit, admin: &mut Client, id: &str) -> (Value, Value) {
     (pick(&here), pick("new"))
 }
 
+/// TeslaMate's consumption factor, which an older server gave only to a car its import made, is put with the car that
+/// was here at the start, once, from the kept backup; one the car has already is never written over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_factor_an_older_server_left_out_is_taken_at_the_start() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let id = ready_to_start(&mut admin).await;
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    wait_for(&mut admin, &id, "done").await;
+    let db = k.engine.db();
+    let factor = || db.car(k.car).unwrap().unwrap().efficiency_wh_km;
+    let set = |v: Option<f64>| {
+        let mut c = db.car(k.car).unwrap().unwrap();
+        c.efficiency_wh_km = v;
+        db.update_car(c).unwrap();
+        db.kv().delete("engine", &format!("rehome/{}", engine::importer::TESLAMATE_FACTORS)).unwrap();
+    };
+    set(None);
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    assert!(factor().is_some_and(|f| (f - 153.0).abs() < 1e-6), "{:?}", factor());
+    assert!(engine::rehome::done_once(db, engine::importer::TESLAMATE_FACTORS).unwrap());
+    // a car whose owner had typed a figure before that import: it stays, and TeslaMate's comes back once it is taken
+    // away
+    set(None);
+    let path = format!("/api/v1/cars/c{}/settings", k.car);
+    for (typed, pass) in [(json!(170.0), true), (Value::Null, false)] {
+        let version = admin.get(&path).await.json()["version"].clone();
+        let r = admin.patch(&path, json!({ "version": version, "efficiency_wh_per_km_override": typed })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        if pass {
+            web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+            assert_eq!(factor(), Some(170.0));
+        }
+    }
+    assert!(factor().is_some_and(|f| (f - 153.0).abs() < 1e-6), "{:?}", factor());
+    // the car's own is left as it is, by the pass and by another import of the backup
+    set(Some(170.0));
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    assert_eq!(factor(), Some(170.0));
+    let id = ready_to_start(&mut admin).await;
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    wait_for(&mut admin, &id, "done").await;
+    assert_eq!(factor(), Some(170.0));
+}
+
+/// The costs of every car's imported charges that are their import's own, as `(amount, currency)`.
+async fn own_costs(k: &Kit, c: &mut Client) -> Vec<(f64, String)> {
+    let mut out = Vec::new();
+    for car in engine::query::all_cars(&k.engine).unwrap() {
+        let j = c.get(&format!("/api/v1/cars/c{car}/charges?from_ms=0&limit=100")).await.json();
+        let own = j["items"].as_array().unwrap().iter().map(|x| &x["cost"]).filter(|x| x["source"] == "teslamate");
+        out.extend(own.map(|x| (x["amount"].as_f64().unwrap(), x["currency"].as_str().unwrap().to_string())));
+    }
+    out
+}
+
+/// A backup imported without its currency (as every import from the app was) brings no cost and no place price. Told
+/// it afterwards, once, the charges get the costs TeslaMate had and its places their prices, without another upload:
+/// at once, or at the next start when the server stopped in between; what was saved here meanwhile stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_done_import_told_its_currency_gets_its_costs_and_place_prices() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let mut watch = k.s.watch(&mut admin, &[k.car]).await;
+    let id = ready_to_start(&mut admin).await;
+    let at = format!("/api/v1/imports/{id}/currency");
+    let r = admin.post(&at, json!({ "currency": "EUR" })).await;
+    assert_eq!((r.status, r.code()), (409, Some("not_ready".into())), "{}", r.text());
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    wait_for(&mut admin, &id, "done").await;
+    let said = admin.get(&at).await.json();
+    assert_eq!(said, json!({ "import": id, "currency": null, "charges": 1, "working": false }));
+    assert!(own_costs(&k, &mut admin).await.is_empty());
+    let priced = |places: &Value, name: &str| {
+        places["items"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap()["price"].clone()
+    };
+    let places = admin.get("/api/v1/places?sort=name").await.json();
+    assert!(priced(&places, "Home").is_null() && priced(&places, "Testville Supercharger").is_null(), "{places}");
+
+    for bad in [json!({ "currency": "euro" }), json!({ "currency": "E1R" })] {
+        assert_eq!(admin.post(&at, bad).await.status, 422);
+    }
+    assert_eq!(admin.post(&at, json!({})).await.status, 400);
+    assert_eq!(watch.get(&at).await.status, 403);
+    assert_eq!(watch.post(&at, json!({ "currency": "EUR" })).await.status, 403);
+    let r = admin.post(&at, json!({ "currency": "eur" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!((r.json()["currency"].clone(), r.json()["working"].clone()), (json!("EUR"), json!(true)));
+    let mut said = Value::Null;
+    for _ in 0..400 {
+        said = admin.get(&at).await.json();
+        if said["working"] == json!(false) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(said, json!({ "import": id, "currency": "EUR", "charges": 0, "working": false }));
+    k.engine.idle().await;
+    // another one is refused once it is told: the costs put in are not written over
+    let r = admin.post(&at, json!({ "currency": "CHF" })).await;
+    assert_eq!((r.status, r.code()), (409, Some("not_ready".into())), "{}", r.text());
+    assert_eq!(own_costs(&k, &mut admin).await, vec![(12.34, "EUR".to_string())]);
+    assert_eq!(admin.get(&format!("/api/v1/imports/{id}")).await.json()["currency"], "EUR");
+    let places = admin.get("/api/v1/places?sort=name").await.json();
+    let (home, fast) = (priced(&places, "Home"), priced(&places, "Testville Supercharger"));
+    assert_eq!((home["currency"].clone(), home["per_kwh"].clone()), (json!("EUR"), json!(0.25)), "{places}");
+    assert_eq!((fast["per_minute"].clone(), fast["session_fee"].clone()), (json!(0.1), json!(1.5)), "{places}");
+    let audit = admin.get("/api/v1/audit").await.json();
+    let told = audit["items"].as_array().unwrap().iter().find(|r| r["action"] == "import-currency").unwrap();
+    assert!(told["summary"].as_str().unwrap().contains("are in EUR"), "{audit}");
+}
+
+/// A place the owner saved without a price stays without one when an import's currency is told, and a stop before the
+/// costs were put in leaves them to the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_imports_currency_cut_off_by_a_stop_is_put_in_at_the_next_start() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let id = ready_to_start(&mut admin).await;
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    wait_for(&mut admin, &id, "done").await;
+    let db = k.engine.db();
+    let home = db.places().unwrap().into_iter().find(|p| p.name == "Home").unwrap();
+    let mut extra = engine::placing::extra(db, home.id).unwrap().unwrap();
+    extra.version = 1;
+    engine::placing::set_extra(db, home.id, Some(&extra)).unwrap();
+    // as a stop leaves the job: its currency said, its costs not in yet
+    let (job, name) = (k.s.app.dir.join("imports").join(&id).join("job"), format!("web/imports/{id}/job"));
+    let mut j: Value = serde_json::from_slice(&k.s.app.vault.read_file(&job, &name).unwrap().unwrap()).unwrap();
+    assert!(j.get("currency").is_none() && j.get("currency_due").is_none(), "a job as an older server's: {j}");
+    j["currency"] = json!("EUR");
+    j["currency_due"] = json!(true);
+    k.s.app.vault.write_file(&job, &name, &serde_json::to_vec(&j).unwrap()).unwrap();
+    k.imports.forget_jobs();
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    k.engine.idle().await;
+    let said = admin.get(&format!("/api/v1/imports/{id}/currency")).await.json();
+    assert_eq!(said, json!({ "import": id, "currency": "EUR", "charges": 0, "working": false }));
+    assert_eq!(own_costs(&k, &mut admin).await, vec![(12.34, "EUR".to_string())]);
+    let places = db.places().unwrap();
+    let price = |n: &str| places.iter().find(|p| p.name == n).unwrap().price.clone();
+    assert!(price("Home").is_none(), "saved here without a price");
+    assert_eq!(price("Testville Supercharger").unwrap().currency, "EUR");
+}
+
 /// A run cut by a stop after it made the car of the backup's car matched `new`: that car is the one its next run
 /// goes on, so no other car of the backup may be matched to it (two backup cars never land on one car).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -774,4 +926,95 @@ async fn the_car_a_cut_run_made_is_not_named_to_an_admin_who_cannot_see_it() {
     let r = admin.put(&path, items).await;
     assert_eq!((r.status, r.code()), (422, Some("invalid".into())), "{}", r.text());
     assert!(r.text().contains(&format!("car c{made}")), "{}", r.text());
+}
+
+/// Waits for the import to fail: what it says.
+async fn failed(c: &mut Client, id: &str) -> Value {
+    for _ in 0..400 {
+        let j = c.get(&format!("/api/v1/imports/{id}")).await.json();
+        if j["status"] == "failed" {
+            return j["error"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{id} never failed");
+}
+
+/// A fault in a check or an import (a panic) fails that import and nothing else: it no longer counts as running, also
+/// when it was discarded meanwhile, so a restart or a move does not wait for it for good, and the next import runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fault_in_an_import_fails_it_and_holds_nothing_back() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    // in the check
+    k.imports.panic_next_for_tests();
+    let id = upload(&mut admin, BACKUP, 200_000).await;
+    assert_eq!(failed(&mut admin, &id).await["code"], "internal_error");
+    assert_eq!(k.imports.running(), 0);
+    // in the import
+    let id = ready_to_start(&mut admin).await;
+    k.imports.panic_next_for_tests();
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(failed(&mut admin, &id).await["code"], "internal_error");
+    assert_eq!(k.imports.running(), 0);
+    // in one discarded while it ran
+    let id = upload(&mut admin, BACKUP, 200_000).await;
+    wait_for(&mut admin, &id, "ready").await;
+    let before = k.imports.held_runs();
+    let hold = Hold::on(&k.imports);
+    k.imports.panic_next_for_tests();
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    held(&k.imports, before + 1).await;
+    assert_eq!(admin.delete(&format!("/api/v1/imports/{id}"), json!({})).await.status, 200);
+    assert_eq!(k.imports.running(), 1);
+    drop(hold);
+    for _ in 0..200 {
+        if k.imports.running() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(k.imports.running(), 0, "the thread that ended still counts as running");
+    // and an import goes on
+    let id = upload(&mut admin, BACKUP, 200_000).await;
+    wait_for(&mut admin, &id, "ready").await;
+}
+
+/// A discard waits for the chunk of any of the import's files, and none after it puts its folder back; a folder left
+/// behind without its job (by an older server) goes when the jobs are read at the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_discarded_import_leaves_no_folder_behind() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let imports = k.s.app.dir.join("imports");
+    let bytes = vec![b'a'; 200_000];
+    for _ in 0..12 {
+        let files = json!([{ "name": "a.csv", "bytes_total": 400_000 }, { "name": "b.csv", "bytes_total": 400_000 }]);
+        let r = admin.post("/api/v1/imports", json!({ "files": files })).await;
+        assert_eq!(r.status, 201, "{}", r.text());
+        let id = r.json()["id"].as_str().unwrap().to_string();
+        let (mut c, url, part) = (admin.clone(), format!("/api/v1/imports/{id}/files/1"), bytes.clone());
+        let sending = tokio::spawn(async move {
+            let sha = hex::encode(Sha256::digest(&part));
+            let headers = [("Upload-Offset", "0"), ("Upload-Length", "400000"), ("Upload-SHA256", sha.as_str())];
+            c.request("PATCH", &url, Some(&part), &headers).await.status
+        });
+        assert_eq!(admin.delete(&format!("/api/v1/imports/{id}"), json!({})).await.status, 200);
+        let sent = sending.await.unwrap();
+        assert!(sent == 200 || sent == 404, "{sent}");
+        assert!(!imports.join(&id).exists(), "the discarded import's folder is back");
+    }
+    // as an older server left one
+    let left = imports.join("made-up-left-behind");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("backup.1"), b"made-up").unwrap();
+    let kept = upload(&mut admin, BACKUP, 200_000).await;
+    wait_for(&mut admin, &kept, "ready").await;
+    k.imports.forget_jobs();
+    let list = admin.get("/api/v1/imports").await.json();
+    assert_eq!(list["items"].as_array().unwrap().len(), 1, "{list}");
+    assert!(!left.exists(), "the folder of an import that is gone stays");
+    assert!(imports.join(&kept).join("backup").exists());
 }

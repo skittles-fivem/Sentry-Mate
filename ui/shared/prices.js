@@ -121,15 +121,16 @@ export function invoiceNote(place, now = Date.now()) {
 export const fromWord = (from) => (from ? `From ${from}` : 'From the start');
 
 // the server's own limits (price.rs)
-const MAX = [['per_kwh', 10], ['per_minute', 100]];
+const MAX = [['per_kwh', 100000], ['per_minute', 100]];
+const NO_DAY = 'Give the first day, or tick From the start.';
 /** Field errors of the typed entries before they are sent (keys as the server names them: prices.N.…). */
 export function checkPrices(list) {
   const e = {};
   const seen = new Set();
   list.forEach((x, i) => {
     const k = `prices.${i}`;
-    if (x.from != null && !isDay(x.from)) e[`${k}.from`] = 'A date as YYYY-MM-DD.';
-    if (seen.has(x.from ?? '')) e[`${k}.from`] = x.from ? `Another price starts on ${x.from}.` : 'Only one price can be from the start.';
+    if (x.from != null && !isDay(x.from)) e[`${k}.from`] = x.from === '' ? NO_DAY : 'A date as YYYY-MM-DD.';
+    else if (seen.has(x.from ?? '')) e[`${k}.from`] = x.from ? `Another price starts on ${x.from}.` : 'Only one price can be from the start.';
     seen.add(x.from ?? '');
     const p = x.price || {};
     if (!/^[A-Z]{3}$/.test(p.currency || '')) e[`${k}.price.currency`] = 'A currency code such as USD.';
@@ -231,8 +232,9 @@ export function openPriceEditor({ client, place, admin = true, cls = {}, currenc
       };
       const startBox = h('input', { type: 'checkbox', checked: d.from == null });
       const dateIn = h('input', { class: C.input, type: 'date', value: d.from || today, disabled: d.from == null, 'aria-label': 'First day' });
-      startBox.addEventListener('change', () => { dateIn.disabled = startBox.checked; d.from = startBox.checked ? null : dateIn.value || today; });
-      dateIn.addEventListener('input', () => { d.from = dateIn.value || null; });
+      startBox.addEventListener('change', () => { dateIn.disabled = startBox.checked; if (!startBox.checked) dateIn.value ||= today; d.from = startBox.checked ? null : dateIn.value; });
+      // (emptied or typed in part it is '', which keepEntry refuses: only the tick means from the start, null)
+      dateIn.addEventListener('input', () => { d.from = dateIn.value; });
       const cur = h('select', { class: C.select, 'aria-label': 'Currency' },
         [...new Set([d.price.currency, ...CURRENCIES].filter(Boolean))].map((c) => h('option', { value: c, selected: c === d.price.currency }, c)));
       cur.addEventListener('change', () => { d.price.currency = cur.value; });
@@ -293,13 +295,13 @@ export function openPriceEditor({ client, place, admin = true, cls = {}, currenc
       } catch (e) {
         say(e?.fields ? Object.values(e.fields).join(' ') : e?.message || 'The prices were not saved.');
       } finally { busy(false); }
-      // (its page was left meanwhile, which ended the request: there is nothing to put right in it any more)
-      if (saved || dlg.hasAttribute('data-page-left')) dlg.close();
+      if (saved) dlg.close();
       else if (dlg.open && !dlg.contains(document.activeElement)) saveBtn.focus(); // (a disabled button loses the focus)
     }
 
     // While the prices are being saved the dialog stays and takes no press, or the answer would be lost with it: not
-    // whether they were saved, nor why they were not.
+    // whether they were saved, nor why they were not. When its page is left it goes all the same (data-left): the save
+    // goes on, and the page's client says when it was refused.
     const isBusy = () => dlg.hasAttribute('data-busy');
     function busy(on) {
       dlg.toggleAttribute('data-busy', on);
@@ -313,10 +315,10 @@ export function openPriceEditor({ client, place, admin = true, cls = {}, currenc
     // a dialog closed all the same opens again)
     dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isBusy()) e.preventDefault(); });
     dlg.addEventListener('close', () => {
-      if (isBusy() && dlg.isConnected) { dlg.showModal(); return; }
-      dlg.remove();
       // (the page was left: the next one has the focus already)
-      const left = dlg.hasAttribute('data-left') || dlg.hasAttribute('data-page-left');
+      const left = dlg.hasAttribute('data-left');
+      if (isBusy() && !left && dlg.isConnected) { dlg.showModal(); return; }
+      dlg.remove();
       if (!left && back && typeof back.focus === 'function' && back.isConnected) back.focus();
       resolve(saved);
     });
@@ -336,6 +338,8 @@ export async function setPrice({ client, placeId = null, spot = null, cls, curre
   if (placeId) place = await client.get(`places/${encodeURIComponent(placeId)}`);
   else if (spot) place = await client.post('places', newPlaceBody(spot));
   else return null;
+  // (the page is off the screen, left while the place was saved: no editor opens over the next one)
+  if (client.left) return null;
   const out = await openPriceEditor({ client, place, cls, currency, admin: true });
   return out || (placeId ? null : place);
 }

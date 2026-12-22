@@ -2,8 +2,8 @@
 //! so a page's first call on a long history finds them done instead of making them: after the engine started (once
 //! the logs waiting are decoded) for every car, most recently active first, and after an import for the cars it
 //! brought rows to. It runs the answers themselves (a year of the series, the battery level, the projected range, the
-//! temperatures, the statistics by month), so what it keeps is exactly what a request would keep; their per-day work
-//! goes a few days at a time, after any page's ([`crate::query::workers`]).
+//! temperatures, the statistics by month, the drives' statistics), so what it keeps is exactly what a request would
+//! keep; their per-day work goes a few days at a time, after any page's ([`crate::query::workers`]).
 //!
 //! The statistics come first: the first opening of that page after a restart waits the longest. After a start they
 //! are worked out for the cars most recently active before the logs waiting are decoded, without decoding a log for
@@ -16,7 +16,7 @@
 //! itself.
 
 use crate::query::pack_logs::{light, panic_words};
-use crate::query::{Period, QResult, battery, charges, dayparts, reports, series};
+use crate::query::{Period, QResult, battery, charges, dayparts, drives, reports, series};
 use crate::{Engine, lock, now_ms};
 use model::CarId;
 use std::collections::BTreeSet;
@@ -217,6 +217,7 @@ fn warm_car(e: &Engine, car: CarId) -> QResult<()> {
     let go = || !e.is_stopping();
     // (first; should it fail, the others are still worked out)
     let rows = if go() { statistics(e, car) } else { Ok(()) };
+    let bands = if go() { drives::drive_stats(e, car, &year, None, now).map(drop) } else { Ok(()) };
     let again = if go() { make_again(e, car) } else { Ok(()) };
     if go() {
         series::series(e, car, &q, now)?;
@@ -232,7 +233,7 @@ fn warm_car(e: &Engine, car: CarId) -> QResult<()> {
     if go() {
         battery::temperatures(e, car, &year, now)?;
     }
-    rows.and(again)
+    rows.and(bands).and(again)
 }
 
 #[cfg(test)]
@@ -478,6 +479,40 @@ mod tests {
             pass.join().unwrap();
         });
         assert!(series_kept(&e, cars[0]) > 0);
+    }
+
+    /// A pass keeps the drives' speed bands of the finished days, and a later one makes none of them again.
+    #[test]
+    fn a_pass_keeps_the_speed_bands_of_finished_days() {
+        let (_dir, e, cars) = engine_with_days(1, 8, 30);
+        let car = cars[0];
+        let day0 = (now_ms() / DAY - 30) * DAY;
+        // (the import's samples end on its eighth day: the first day is finished, the last is not)
+        let drives: Vec<model::Drive> = [day0 + DAY / 2, day0 + 7 * DAY + DAY / 2]
+            .iter()
+            .map(|&start_ms| {
+                serde_json::from_value(serde_json::json!({
+                    "id": timeline::drive_id(car, start_ms),
+                    "car": car,
+                    "start_ms": start_ms,
+                    "end_ms": start_ms + 1_800_000,
+                    "source": "teslamate",
+                    "rules_version": 0,
+                }))
+                .unwrap()
+            })
+            .collect();
+        e.db().upsert(car, &drives).unwrap();
+        let _ = warm_car(&e, car);
+        let kept: Vec<String> = e.db().kv().keys(dayparts::NS).unwrap();
+        let kept: Vec<&String> = kept.iter().filter(|k| k.contains("/drive-bands-day/")).collect();
+        assert_eq!(kept, [&format!("car/{car}/drive-bands-day/{day0}")]);
+        // (as after a restart)
+        e.forget_stamped();
+        let year = Period::new(Some(day0 - DAY), Some(now_ms()));
+        let made = dayparts::made(&e);
+        drives::drive_stats(&e, car, &year, None, now_ms()).unwrap();
+        assert_eq!(dayparts::made(&e), made);
     }
 
     /// A pass over a car with parts kept makes those of an earlier version again, and notes it.

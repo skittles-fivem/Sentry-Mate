@@ -167,6 +167,13 @@ pub const BUMPS: &[Bump] = &[
         proof_file: "crates/timeline/tests/extra.rs",
     },
     Bump {
+        part: Part::Rules,
+        version: 14,
+        what: "a charge on one phase no longer counts as three where the car's charger runs several of its own legs, a charge an API saw runs up to the reading that sees it over and has all its energy however slowly the API is read, and an odometer or range the local TeslaMate only repeated no longer stands over a newer one, and readings that can not be right (a scrambled record, an empty first reading) are left out of the history",
+        proof: "a_charge_read_every_ten_minutes_has_all_its_energy",
+        proof_file: "crates/timeline/tests/energy.rs",
+    },
+    Bump {
         part: Part::Trust,
         version: 2,
         what: "a break in a log chain fails only the log that breaks it",

@@ -14,8 +14,12 @@ fn probe() -> Router<AppState> {
     async fn car(v: Viewer, CarParam(car): CarParam) -> Json<Value> {
         Json(json!({ "car": ids::car(car), "who": v.name() }))
     }
-    async fn cars(CarsParam(cars): CarsParam) -> Json<Value> {
-        Json(json!({ "cars": cars.map(|l| l.into_iter().map(ids::car).collect::<Vec<_>>()) }))
+    async fn cars(cars: CarsParam) -> Json<Value> {
+        Json(match cars {
+            CarsParam::Named(l) => json!({ "cars": l.into_iter().map(ids::car).collect::<Vec<_>>() }),
+            CarsParam::Current => json!({ "cars": "current" }),
+            CarsParam::All => json!({ "cars": null }),
+        })
     }
     async fn change(v: Viewer) -> Json<Value> {
         Json(json!({ "who": v.name() }))
@@ -221,6 +225,9 @@ async fn roles_and_hidden_cars() {
     assert_eq!(watch.get("/api/v1/probe?car=c2").await.code().as_deref(), Some("no_such_car"));
     assert_eq!(watch.get("/api/v1/probe?cars=c1").await.json(), json!({ "cars": ["c1"] }));
     assert_eq!(watch.get("/api/v1/probe?cars=all").await.json(), json!({ "cars": null }));
+    assert_eq!(watch.get("/api/v1/probe?cars=current").await.json(), json!({ "cars": "current" }));
+    assert_eq!(watch.get("/api/v1/probe?cars=current&car=c1").await.json(), json!({ "cars": ["c1"] }));
+    assert_eq!(watch.get("/api/v1/probe?car=current").await.code().as_deref(), Some("no_such_car"));
     // preferences never take or show a hidden car
     let r = watch.patch("/api/v1/me/preferences", json!({ "pinned_cars": ["c2"] })).await;
     assert_eq!((r.status, r.json()["error"]["fields"]["pinned_cars"].is_string()), (422, true));

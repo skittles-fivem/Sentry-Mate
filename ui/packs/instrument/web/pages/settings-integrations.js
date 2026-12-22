@@ -41,7 +41,7 @@
 // page of those inputs. (The cars' live stream switches are in each car's CAN Bridge settings, Settings: Cars,
 // #live-stream; the Live feed tab that held them, ?tab=live, and a link to #live-links are sent there.)
 
-import { h, replace, builtWith } from '../shared/dom.js';
+import { h, replace, keepFocus, builtWith, settled } from '../shared/dom.js';
 import { buildUrl, lastCar, preferredCar, rememberCar, isSold } from '../shared/state.js';
 import { downloadCsv, csvFilename } from '../shared/csv.js';
 import { icon } from '../core/icons.js';
@@ -52,6 +52,7 @@ import { scrollBox } from '../shared/scrollbox.js';
 import { field, form, showApiError } from '../core/form.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
+import { saveQueue } from '../core/saves.js';
 import { confirmDialog } from '../core/dialog.js';
 import { askPassword } from './settings-server-move.js';
 import { dateTime, ago, num } from '../core/fmt.js';
@@ -125,7 +126,7 @@ const VALUES = [
   ['mqtt.display-name', null, 'Car name', null, 'device', 'Typed in Settings: Cars', 'The Home Assistant device name. Topics use the car id, so a rename never moves them.'],
   ['mqtt.state', 'state', 'State', null, 'published', 'The timeline', 'driving, charging, online, asleep or unknown. Unknown (no log, recording paused) is never called asleep.'],
   ['mqtt.since', 'since', 'State since', 'ISO time, UTC', 'published', 'The start of the timeline span', 'Exact to the CAN frame, not to a poll.'],
-  ['mqtt.healthy', 'healthy', 'Logger healthy', 'true / false', 'published', 'The Data health rule', 'False when no log came while the car was awake, the newest log failed its check, logs wait to be checked, are missing or can’t be read, a rebuild is due, or GPS inputs disagree. See Data health.'],
+  ['mqtt.healthy', 'healthy', 'Logger healthy', 'true / false', 'published', 'The Data health rule', 'False when nothing new came from any input for a day (parked or not), the newest checked log failed its check, logs wait to be checked, are missing or can’t be read, a rebuild is due, or an input’s GPS disagreed in the last 30 days. See Data health.'],
   ['mqtt.version', 'version', 'Software version', null, 'api', 'The version the car reports to the Tesla API / TeslaFi', 'No version text on CAN. A software_changed event also comes when module build ids change.'],
   ['mqtt.update-available', 'update_available', 'Update waiting', 'true / false', 'api', 'The update status the Tesla API / TeslaFi reads', 'Only Tesla’s servers know; not on CAN.'],
   ['mqtt.update-version', 'update_version', 'Waiting update version', null, 'api', 'The waiting update, as the Tesla API / TeslaFi reads it', 'Not sent while none waits; the software_changed event tells you afterwards.'],
@@ -238,8 +239,10 @@ const EVENTS = [
   ['drive_ended', 'A drive ends', 'the whole drive: distance, duration, energy, efficiency, top speed, power, end place, battery and range at the end, temperatures, climb'],
   ['charge_started', 'A charge starts', 'charge id, kind (ac or dc), place, battery at the start'],
   ['charge_ended', 'A charge ends', 'energy added, battery at the end, battery temperature, cost when the place has a price'],
-  ['software_changed', 'Module builds changed', 'the update id and, when known, the version you typed or a matching build'],
+  ['software_changed', 'New software in the car', 'the update id and, when known, the version you typed or a matching build'],
   ['user_present', 'Someone is seen in the car', 'the time and place'],
+  ['update_offered', 'An update waits', 'when it was first seen, its version and the version the car runs'],
+  ['update_gone', 'An update that waited is gone', 'its version, when it was last seen waiting and first seen gone, and whether the car was in service mode then'],
 ];
 const EVENT_TYPES = EVENTS.map((e) => e[0]);
 
@@ -247,6 +250,7 @@ const EVENT_TYPES = EVENTS.map((e) => e[0]);
 const PROBE_HELP = {
   no_host: ['no broker host set', 'Type the broker’s host name or address in Host, and save the connection.'],
   invalid_settings: ['the saved settings do not go together', 'Check the port, the TLS switch and the pin: a pin or a password needs TLS on.'],
+  settings_unreadable: ['the saved settings could not be read', 'The server tries again by itself. If it stays, check the data disk.'],
   connection_refused: ['the broker refused the connection', 'Check the host and the port, and that the broker listens there (8883 with TLS, 1883 without).'],
   auth_failed: ['user name or password refused', 'Check the user name and password of Sentry Mate’s broker user (on Mosquitto, the one in its password file). The broker’s ACL never refuses the connection.'],
   tls_failed: ['TLS failed', 'The broker needs TLS 1.3 and a certificate valid for the host; for its own (self-signed) certificate, paste its SHA-256 as the pin.'],
@@ -270,11 +274,12 @@ function copyButton(textFn, label = 'Copy') {
     onclick: async () => {
       try { await navigator.clipboard.writeText(textFn()); flash('Copied.'); } catch { flash('This browser did not allow copying; select the text instead.', { kind: 'info' }); }
     },
-  }, icon('book', 'ico--sm'), label);
+  }, icon('copy', 'ico--sm'), label);
 }
 
 function sw(idText, checked, labelText, onChange, disabled = false) {
-  const input = h('input', { type: 'checkbox', id: idText, role: 'switch', checked: !!checked, disabled, onchange: () => onChange(input.checked, input) });
+  // (once onChange is done the switch shows what is saved, not something the reader still has to save)
+  const input = h('input', { type: 'checkbox', id: idText, role: 'switch', checked: !!checked, disabled, onchange: async () => { await onChange(input.checked, input); settled(input); } });
   return { el: h('div', { class: 'switch-row si-switch' }, h('span', { class: 'switch' }, input, h('i', { 'aria-hidden': 'true' })), h('label', { for: idText }, labelText)), input };
 }
 
@@ -392,26 +397,23 @@ export async function mount(ctx) {
       },
     });
     if (refused) throw refused;
+    // (the question went with the page: nobody chose not to save it)
+    if (!r && !ctx.alive()) flash('Your change of MQTT publishing was not saved: it needs your password, and the page was left.', { kind: 'error' });
     if (!r) throw NOT_SAVED;
     return r;
   }
-  // one at a time, so each save sends the version the one before it got back (two quick changes never clash); the page
-  // is drawn again once the last one waiting is answered, so a change still on its way stays on screen
-  let lastSave = Promise.resolve(), saving = 0;
+  // one at a time, also once the page is left (core/saves.js); the page is drawn again once the last one waiting is
+  // answered, so a change still on its way stays on screen
+  const saves = saveQueue(ctx);
   // drawOwed: the settings changed since the page was drawn; drawConnection: what is typed in the connection form gives
   // way to what is saved now (it was saved); drawForms: all typed text does (someone else changed the settings)
   let drawOwed = false, drawConnection = false, drawForms = false;
-  function serial(fn) {
-    saving++;
-    const run = lastSave.then(async () => {
-      try { return await fn(); } finally {
-        // (the page left while it is read again: nothing to draw, and the save's own answer stands)
-        try { if (drawOwed && saving === 1 && ctx.alive()) await refreshAll(); } catch (e) { if (e?.name !== 'AbortError') throw e; } finally { saving--; }
-      }
-    });
-    lastSave = run.catch(() => {});
-    return run;
-  }
+  const serial = (fn) => saves.run(async () => {
+    try { return await fn(); } finally {
+      // (the page left while it is read again: nothing to draw, and the save's own answer stands)
+      try { if (drawOwed && saves.waiting === 1 && ctx.alive()) await refreshAll(); } catch (e) { if (e?.name !== 'AbortError') throw e; }
+    }
+  });
   // a save was refused because the settings changed meanwhile: this page shows the newest
   async function takeTheirs() {
     cfg = await ctx.api.get('settings/mqtt');
@@ -447,11 +449,12 @@ export async function mount(ctx) {
     ]);
     await loadPreview();
     // (a change made while these were read: its save draws the page)
-    if (!ctx.alive() || saving > 1) return;
+    if (!ctx.alive() || saves.waiting > 1) return;
     const forms = drawForms, conn = forms || drawConnection;
     drawOwed = false; drawConnection = false; drawForms = false;
+    statusSoon();
     paintHead(); paintStatus(); paintCarsPub(); paintValues(); paintSetup(); paintEntities(); paintNetwork(); paintEventTopic(); paintEvents();
-    if (conn || !connectionEdited()) paintBroker(); else enabledIn.checked = cfg.enabled;
+    if (conn || !connectionEdited()) paintBroker(); else settled(enabledIn, cfg.enabled);
     if (forms || !typedIn(topicsSlot)) paintTopics();
     if (forms || !typedIn(haSlot)) paintHa();
   }
@@ -462,8 +465,32 @@ export async function mount(ctx) {
     if (!status) { replace(headSlot, pill('Status not known', { lg: true })); return; }
     replace(headSlot,
       !status.enabled ? pill('Publishing off', { lg: true })
-        : status.connected ? pill(status.broker ? `Connected to ${status.broker}` : 'Connected', { tone: 'live', lg: true }) : pill('Not connected', { tone: 'warm', lg: true }));
+        : status.connected ? pill(status.broker ? h('span', { class: 'name-cut', title: `Connected to ${status.broker}` }, `Connected to ${status.broker}`) : 'Connected', { tone: 'live', lg: true }) : pill('Not connected', { tone: 'warm', lg: true }));
   }
+  /* The status follows the broker while it is on screen: read every few seconds, and every second or two for a while
+     after a save or a test (the server connects after it has answered the save). Only what changed is painted; the
+     Home Assistant steps only when one of theirs did. */
+  const STATUS_MS = 10_000, STATUS_SOON_MS = 1500, SOON_FOR_MS = 20_000;
+  let soonUntil = 0, statusAt = performance.now(), statusReading = false;
+  function statusSoon() { soonUntil = performance.now() + SOON_FOR_MS; }
+  const stepsOf = (s) => JSON.stringify(s && [s.enabled, s.connected, s.broker]);
+  async function followStatus() {
+    const at = performance.now();
+    if (statusReading || document.hidden || saves.waiting || (at >= soonUntil && at - statusAt < STATUS_MS)) return;
+    if (!headSlot.offsetParent && !statusSlot.offsetParent) return;
+    statusReading = true;
+    const was = status;
+    try {
+      const got = await ctx.api.get('settings/mqtt/status', null, { fresh: true });
+      // (a save or a press of Refresh meanwhile: its own read is the newer)
+      if (!ctx.alive() || saves.waiting || status !== was || JSON.stringify(got) === JSON.stringify(was)) return;
+      status = got;
+      keepFocus(statusSlot, paintStatus);
+      paintHead();
+      if (stepsOf(got) !== stepsOf(was)) keepFocus(setupSlot, paintSetup);
+    } catch { /* the next one tries again: what is shown stays */ } finally { statusReading = false; statusAt = performance.now(); }
+  }
+  ctx.every(STATUS_SOON_MS, followStatus);
   // the whole sections: for an admin of some cars and a non-admin (an admin who sees every car has each on its
   // connection's page, made when it is opened)
   const tesla = pages ? null : teslaSection(ctx, { cars: carList });
@@ -471,6 +498,9 @@ export async function mount(ctx) {
   const teslamate = pages ? null : teslamateSection(ctx, { cars: carList });
   const wallConnector = pages ? null : wallConnectorSection(ctx, { cars: carList });
   const deck = streamDeckSection(ctx, { cars: carList });
+  // (on a connection's page its own view keeps its section up to date: conn-detail.js)
+  const SECTIONS_MS = 15_000;
+  if (!pages) ctx.every(SECTIONS_MS, () => { if (!document.hidden) for (const s of [tesla, teslafi, teslamate, wallConnector]) if (s.el.offsetParent) s.refresh(); });
 
   /* ---------- MQTT broker */
   const brokerSlot = h('div', { class: 'si-broker-form' });
@@ -507,7 +537,7 @@ export async function mount(ctx) {
         testBtn.disabled = true;
         replace(testOut, h('p', { class: 'note' }, 'Connecting…'));
         try {
-          const r = await ctx.api.post('settings/mqtt/test');
+          const r = await ctx.api.untilLeft.post('settings/mqtt/test');
           if (!ctx.alive()) return;
           lastTest = r;
           replace(testOut, h('p', { class: ['si-test-line', r.ok ? 'ok' : 'warn'] }, icon(r.ok ? 'check' : 'warn', 'ico--sm'), ' ', r.message,
@@ -516,6 +546,7 @@ export async function mount(ctx) {
           !r.ok && PROBE_HELP[r.error] ? h('p', { class: 'setting-note si-test-fix' }, PROBE_HELP[r.error][1]) : null);
           status = await ctx.api.get('settings/mqtt/status').catch(() => status);
           paintStatus(); paintHead(); paintLog(); paintSetup();
+          statusSoon();
         } catch (e) { if (e.name !== 'AbortError') replace(testOut, h('p', { class: 'si-test-line warn' }, icon('warn', 'ico--sm'), ' ', errText(e))); } finally { testBtn.disabled = false; }
       },
     }, icon('pulse', 'ico--sm'), 'Test the saved settings');
@@ -719,7 +750,12 @@ export async function mount(ctx) {
     const n = ns();
     const cid = carId || 'c1';
     const noPlace = field({ label: 'Text when the car is at no saved place', name: 'no_place', path: 'no_place_text', value: cfg?.no_place_text ?? '', hint: 'Published as the place, up to 40 characters. Empty publishes an empty place.', attrs: { maxlength: '40', disabled: !cfg } });
-    if (cfg) noPlace.input.addEventListener('change', async () => { const e = await save({ no_place_text: noPlace.input.value.trim() }, 'No-place text'); if (e?.fields) noPlace.setError(e.fields.no_place_text || null); });
+    if (cfg) noPlace.input.addEventListener('change', async () => {
+      const text = noPlace.input.value;
+      const e = await save({ no_place_text: text.trim() }, 'No-place text');
+      if (e?.fields) noPlace.setError(e.fields.no_place_text || null);
+      if (!e && noPlace.input.value === text) settled(noPlace.input);
+    });
     replace(topicsSlot,
       h('div', { class: 'si-tree', cover: 'mqtt.topic-scheme', role: 'list', 'aria-label': 'Topic layout' },
         treeRow(`${n}/status`, 'online or offline. Retained; the broker sets offline by itself if the server goes away (last will).'),
@@ -976,12 +1012,14 @@ export async function mount(ctx) {
         if (!v || /[+#]/.test(v) || v.startsWith('$') || v.split('/').some((p) => !p)) { prefixF.setError('No + or #, not starting with $, and no empty level.'); return; }
         const e = await save({ ha_discovery: { prefix: v } }, 'Discovery prefix');
         if (e?.fields) prefixF.setError(e.fields['ha_discovery.prefix'] || null);
+        if (!e && prefixF.input.value.trim() === v) settled(prefixF.input);
       });
       urlF.input.addEventListener('change', async () => {
         const v = urlF.input.value.trim();
         if (v && !deviceOriginOk(v)) { urlF.setError('An https:// address of a host name, with a port from 1 to 65535 if any, or empty.'); return; }
         const e = await save({ ha_discovery: { url: v || null } }, 'Device link');
         if (e?.fields) urlF.setError(e.fields['ha_discovery.url'] || null);
+        if (!e && urlF.input.value.trim() === v) settled(urlF.input);
       });
     }
     // "Send to Home Assistant again": every car's device and values once more on the running connection (an admin
@@ -1372,7 +1410,9 @@ export async function mount(ctx) {
       let d = null;
       try {
         d = await ctx.api.get('integrations/overview', null, { fresh: true }).catch((e) => (e?.name === 'AbortError' ? Promise.reject(e) : null));
-        if (!d && ctx.alive()) d = await connsFromKinds(ctx);
+        // (a list with its states that the live stream keeps up to date stays when only this read failed)
+        const kept = connsAt && conns && !conns.fallback && overview?.live;
+        if (!d && !kept && ctx.alive()) d = await connsFromKinds(ctx);
       } finally {
         // a live event that came during the read is newer than the read's start: it is kept, and the read is never
         // put over it (as follow() does); it is taken too when the read failed

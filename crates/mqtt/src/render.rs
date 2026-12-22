@@ -759,17 +759,20 @@ fn age_kind(field: Field) -> Option<Kind> {
     })
 }
 
-/// When the next of `now`'s values turns stale, after `at_ms` (`None`: none will). A stale value is published empty,
-/// but only when its car is published, and an input that stopped answering brings no new Now: the publisher publishes
-/// the car again then.
+/// When the next of `now`'s values turns stale, after `at_ms`, or a schedule time passes, which is then none (`None`:
+/// none will). A stale value is published empty, but only when its car is published, and an input that stopped
+/// answering brings no new Now: the publisher publishes the car again then.
 pub fn next_stale_ms(now: &Now, at_ms: u64) -> Option<u64> {
+    let o = &now.off_can;
+    let schedule = [&o.scheduled_charge_start_ms, &o.scheduled_departure_ms];
+    let passes = schedule.into_iter().flatten().filter(|s| !s.stale).map(|s| s.value).filter(|t| *t > at_ms);
     let turns = |f: Field| {
         let (_, read_ms, stale) = field_source(f, now)?;
         // (stale once older than the limit, not at it)
         let t = read_ms.saturating_add(max_age_ms(age_kind(f)?)).saturating_add(1);
         (!stale && t > at_ms).then_some(t)
     };
-    Field::ALL.into_iter().filter_map(turns).min()
+    Field::ALL.into_iter().filter_map(turns).chain(passes).min()
 }
 
 /// What the screen shows: `off`, else `sentry` in Sentry mode, else `dog` or `camp` (keep climate), else `on`; `None`
@@ -848,24 +851,83 @@ pub fn clear_messages(layout: &Layout, car: CarId) -> Vec<Message> {
         .collect()
 }
 
-/// A drive or a charge starting or ending. Place names are the saved places' names (the caller looks them up);
-/// positions and addresses go out only with location publishing on.
+/// A drive or a charge starting or ending, a new software version, or someone seen in the car. Place names are the
+/// saved places' names (the caller looks them up); positions and addresses go out only with location publishing on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    DriveStarted { drive: Box<Drive>, start_place: Option<String> },
-    DriveEnded { drive: Box<Drive>, start_place: Option<String>, end_place: Option<String> },
-    ChargeStarted { charge: Box<Charge>, place: Option<String> },
-    ChargeEnded { charge: Box<Charge>, place: Option<String> },
+    DriveStarted {
+        drive: Box<Drive>,
+        start_place: Option<String>,
+    },
+    DriveEnded {
+        drive: Box<Drive>,
+        start_place: Option<String>,
+        end_place: Option<String>,
+    },
+    ChargeStarted {
+        charge: Box<Charge>,
+        place: Option<String>,
+    },
+    ChargeEnded {
+        charge: Box<Charge>,
+        place: Option<String>,
+    },
+    /// The car runs other software than before: the update's id, when, and the version with where it came from, when
+    /// known.
+    SoftwareChanged {
+        car: CarId,
+        update: String,
+        at_ms: u64,
+        version: Option<String>,
+        source: Option<String>,
+    },
+    /// Someone is in the car, nobody was before.
+    UserPresent {
+        car: CarId,
+        at_ms: u64,
+        place: Option<String>,
+        position: Option<Box<Position>>,
+    },
+    /// An update waits to be installed: when it was first seen, and the version the car runs.
+    UpdateOffered {
+        car: CarId,
+        at_ms: u64,
+        version: Option<String>,
+        installed: Option<String>,
+    },
+    /// An update that waited is gone without having installed: last seen waiting, first seen gone, and when that was
+    /// sure (`at_ms`).
+    UpdateGone {
+        car: CarId,
+        at_ms: u64,
+        version: Option<String>,
+        installed: Option<String>,
+        last_waiting_ms: u64,
+        first_gone_ms: u64,
+        /// The car said it was in service mode in that time.
+        service_mode: bool,
+    },
 }
 
 impl Event {
     /// Home Assistant's event types, as its event entity lists them.
-    pub const TYPES: [&'static str; 4] = ["drive_started", "drive_ended", "charge_started", "charge_ended"];
+    pub const TYPES: [&'static str; 8] = [
+        "drive_started",
+        "drive_ended",
+        "charge_started",
+        "charge_ended",
+        "software_changed",
+        "user_present",
+        "update_offered",
+        "update_gone",
+    ];
 
     pub fn car(&self) -> CarId {
         match self {
             Event::DriveStarted { drive, .. } | Event::DriveEnded { drive, .. } => drive.car,
             Event::ChargeStarted { charge, .. } | Event::ChargeEnded { charge, .. } => charge.car,
+            Event::SoftwareChanged { car, .. } | Event::UserPresent { car, .. } => *car,
+            Event::UpdateOffered { car, .. } | Event::UpdateGone { car, .. } => *car,
         }
     }
 
@@ -875,6 +937,10 @@ impl Event {
             Event::DriveEnded { .. } => "drive_ended",
             Event::ChargeStarted { .. } => "charge_started",
             Event::ChargeEnded { .. } => "charge_ended",
+            Event::SoftwareChanged { .. } => "software_changed",
+            Event::UserPresent { .. } => "user_present",
+            Event::UpdateOffered { .. } => "update_offered",
+            Event::UpdateGone { .. } => "update_gone",
         }
     }
 }
@@ -913,6 +979,7 @@ pub fn event_message(layout: &Layout, event: &Event) -> Message {
     let dist = |v: Option<f64>| num(v.map(|v| u.distance(v)), 1);
     let temp = |v: Option<f64>| num(v.map(|v| u.temperature(v)), 1);
     let place = |p: &Option<String>| p.as_deref().map_or(Value::Null, |s| clip(s, MAX_NAME).into());
+    let text = |t: &Option<String>| t.as_deref().map_or(Value::Null, |s| clip(s, MAX_NAME).into());
     let mut o = Map::new();
     put(&mut o, "event_type", event.event_type().into());
     put(&mut o, "car", event.car().into());
@@ -969,18 +1036,46 @@ pub fn event_message(layout: &Layout, event: &Event) -> Message {
                 put(&mut o, "cost", num(c.cost, 2));
             }
         }
+        // (as the API's events list has it)
+        Event::SoftwareChanged { update, at_ms, version, source, .. } => {
+            put(&mut o, "update", update.as_str().into());
+            put(&mut o, "at", iso_utc(*at_ms).into());
+            put(&mut o, "version", text(version));
+            put(&mut o, "version_source", text(source));
+        }
+        Event::UserPresent { at_ms, place: at, position, .. } => {
+            put(&mut o, "at", iso_utc(*at_ms).into());
+            put(&mut o, "place", place(at));
+            put_position(&mut o, layout, "", position.as_deref(), None);
+        }
+        Event::UpdateOffered { at_ms, version, installed, .. } => {
+            put(&mut o, "at", iso_utc(*at_ms).into());
+            put(&mut o, "version", text(version));
+            put(&mut o, "installed_version", text(installed));
+        }
+        Event::UpdateGone { at_ms, version, installed, last_waiting_ms, first_gone_ms, service_mode, .. } => {
+            put(&mut o, "at", iso_utc(*at_ms).into());
+            put(&mut o, "version", text(version));
+            put(&mut o, "installed_version", text(installed));
+            put(&mut o, "last_waiting", iso_utc(*last_waiting_ms).into());
+            put(&mut o, "first_gone", iso_utc(*first_gone_ms).into());
+            put(&mut o, "service_mode", (*service_mode).into());
+        }
     }
-    put(
-        &mut o,
-        "units",
-        json!({
-            "distance": u.distance_unit(),
-            "speed": u.speed_unit(),
-            "temperature": u.temperature_unit(),
-            "efficiency": u.efficiency_unit(),
-            "elevation": u.elevation_unit(),
-        }),
-    );
+    // (only a drive's and a charge's carry values that have a unit)
+    if event.event_type().starts_with("drive_") || event.event_type().starts_with("charge_") {
+        put(
+            &mut o,
+            "units",
+            json!({
+                "distance": u.distance_unit(),
+                "speed": u.speed_unit(),
+                "temperature": u.temperature_unit(),
+                "efficiency": u.efficiency_unit(),
+                "elevation": u.elevation_unit(),
+            }),
+        );
+    }
     Message {
         topic: layout.topics.event(event.car()),
         payload: Value::Object(o).to_string(),
@@ -1549,6 +1644,72 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn software_and_someone_in_the_car_are_events_too() {
+        let l = layout(false, Units::default());
+        let new = Event::SoftwareChanged {
+            car: 5,
+            update: "13835061355494956640".into(),
+            at_ms: 1_794_150_000_000,
+            version: Some("2026.44.1".into()),
+            source: None,
+        };
+        let m = event_message(&l, &new);
+        assert_eq!((m.topic.as_str(), m.retain), ("sentry-mate/cars/c5/event", false));
+        // what the API's events list gives for the same update, nothing more
+        assert_eq!(
+            serde_json::from_str::<Value>(&m.payload).unwrap(),
+            json!({ "event_type": "software_changed", "car": 5, "update": "13835061355494956640",
+                    "at": iso_utc(1_794_150_000_000), "version": "2026.44.1", "version_source": null })
+        );
+        let seen = Event::UserPresent {
+            car: 5,
+            at_ms: 1_794_150_000_000,
+            place: Some("Work".into()),
+            position: Some(Box::new(Position { lat: 1.25, lon: 2.5, ..Position::default() })),
+        };
+        let v: Value = serde_json::from_str(&event_message(&l, &seen).payload).unwrap();
+        assert_eq!(
+            v,
+            json!({ "event_type": "user_present", "car": 5, "at": iso_utc(1_794_150_000_000), "place": "Work" })
+        );
+        // the position only with location publishing on
+        let v: Value = serde_json::from_str(&event_message(&layout(true, Units::default()), &seen).payload).unwrap();
+        assert_eq!((v["latitude"].as_f64(), v["longitude"].as_f64()), (Some(1.25), Some(2.5)));
+        assert!(Event::TYPES.contains(&new.event_type()) && Event::TYPES.contains(&seen.event_type()));
+    }
+
+    #[test]
+    fn an_update_offered_and_one_gone_are_events_too() {
+        let l = layout(false, Units::default());
+        let (a, b, c) = (1_794_150_000_000, 1_794_151_000_000, 1_794_151_300_000);
+        let (version, installed) = (Some("2026.44.5".to_string()), Some("2026.38.4".to_string()));
+        let offered = Event::UpdateOffered { car: 5, at_ms: a, version: version.clone(), installed: installed.clone() };
+        let v: Value = serde_json::from_str(&event_message(&l, &offered).payload).unwrap();
+        assert_eq!(
+            v,
+            json!({ "event_type": "update_offered", "car": 5, "at": iso_utc(a), "version": "2026.44.5",
+                    "installed_version": "2026.38.4" })
+        );
+        let gone = Event::UpdateGone {
+            car: 5,
+            at_ms: c,
+            version,
+            installed,
+            last_waiting_ms: a,
+            first_gone_ms: b,
+            service_mode: false,
+        };
+        let v: Value = serde_json::from_str(&event_message(&l, &gone).payload).unwrap();
+        assert_eq!(
+            v,
+            json!({ "event_type": "update_gone", "car": 5, "at": iso_utc(c), "version": "2026.44.5",
+                    "installed_version": "2026.38.4", "last_waiting": iso_utc(a), "first_gone": iso_utc(b),
+                    "service_mode": false })
+        );
+        assert!(Event::TYPES.contains(&offered.event_type()) && Event::TYPES.contains(&gone.event_type()));
+    }
+
+    #[test]
     fn charge_events() {
         let charge = Charge {
             id: 9,
@@ -1757,8 +1918,9 @@ pub(crate) mod tests {
             windows_open: None,
             sunroof_state: Some("closed".into()),
             sunroof_pct: Some(0.0),
-            scheduled_charge_start_ms: Some(1_800_000_000_000),
-            scheduled_departure_ms: Some(1_800_000_000_000),
+            // (after the last of the age limits: a schedule time that has passed is none)
+            scheduled_charge_start_ms: Some(1_800_000_000_000 + 40 * 86_400_000),
+            scheduled_departure_ms: Some(1_800_000_000_000 + 40 * 86_400_000),
             route_destination: Some("Somewhere".into()),
             route_km: Some(10.0),
             route_min: Some(12.0),
@@ -1802,6 +1964,14 @@ pub(crate) mod tests {
         }
         assert_eq!(next_stale_ms(&now_at(at, &one), at), None, "all stale");
         assert_eq!(next_stale_ms(&parked(7), read), None, "no API value");
+
+        // a schedule time passes before its reading is old: the car is published again then, and has none
+        let soon = OffCan { scheduled_departure_ms: Some(read + 3_600_000), ..OffCan::default() };
+        let soon = [Reading { input: Input::TeslaApi, at_ms: read, values: &soon }];
+        assert_eq!(next_stale_ms(&now_at(read, &soon), read), Some(read + 3_600_000));
+        let after = now_at(read + 3_600_000, &soon);
+        assert_eq!(field_source(Field::ScheduledDeparture, &after), None);
+        assert_eq!(next_stale_ms(&after, read + 3_600_000), None);
 
         // two inputs: the first one's lock state until it is stale, then the other's, read a minute later
         let locked = OffCan { locked: Some(true), ..OffCan::default() };

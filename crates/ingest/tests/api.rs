@@ -495,6 +495,19 @@ async fn no_room_and_too_many_logs_are_refused() {
     put(&t, LOG, b"abc", 0, b"abc").await;
     let (s, b) = put(&t, "abcdef123456_20261108T143100Z_2.log.xz", b"abc", 0, b"abc").await;
     assert_eq!((s, b["code"].as_str()), (StatusCode::INSUFFICIENT_STORAGE, Some("car_full")));
+    // (nothing here deletes logs, so the answer does not ask for it)
+    assert!(!b.to_string().contains("delete"), "{b}");
+}
+
+/// A car that records every day of the year (about 1,250 logs a day) reaches neither limit within years.
+#[test]
+fn the_log_limits_leave_room_for_years_of_full_days() {
+    let years = |n: usize| n / 1_250 / 365;
+    assert_eq!(
+        (years(ingest::store::MAX_LOGS_PER_CAR), years(ingest::judge::MIRRORED_RECORDS)),
+        (10, 2),
+        "200,000 logs were full after 160 days"
+    );
 }
 
 fn signed(key: &SigningKey, name: &str, log: &[u8], index: u64, prev: (&str, &str)) -> Vec<u8> {

@@ -39,6 +39,10 @@ pub trait Sink: Send + Sync + 'static {
     fn new_car_done(&self, _ask: &str) {}
     /// Samples (by time) and what TeslaMate said about the car's state, from MQTT.
     fn points(&self, car: CarId, samples: &[Sample], facts: &[ApiFact]) -> Result<(), SinkError>;
+    /// A sample all of the broker's kept copies ([`Sample::is_kept_copy`]), as after a start or a connection made
+    /// again: what TeslaMate said last, not known when. It fills in what is not known of the car, and is no reading of
+    /// it now.
+    fn kept_copy(&self, _car: CarId, _sample: &Sample) {}
     /// A catch-up dump (pg_dump-style `COPY ... FROM stdin;` blocks, sealed: [`catchup::open_dump`] reads it) to store
     /// as a TeslaMate import, for the matched cars (`(TeslaMate car id, car here)`).
     fn catch_up(&self, dump: &std::path::Path, cars: &[(i64, CarId)]) -> Result<catchup::Counts, SinkError>;
@@ -1401,7 +1405,7 @@ impl<S: Sink> Live<S> {
             if let Some(m) = acc.take_meta(now_ms) {
                 self.sink.meta(car, &m);
             }
-            let samples: Vec<Sample> = acc.take(now_ms, self.every_ms).into_iter().collect();
+            let mut samples: Vec<Sample> = acc.take(now_ms, self.every_ms).into_iter().collect();
             let (last_ms, last_state) = self.sent.get(&k.teslamate_car).cloned().unwrap_or((0, None));
             let state = acc.state().map(str::to_string);
             // a state fact when the state changes, with a sample, and once a minute
@@ -1410,6 +1414,9 @@ impl<S: Sink> Live<S> {
                 if due { acc.fact(now_ms, self.fresh_ms).into_iter().collect() } else { Vec::new() };
             if !facts.is_empty() {
                 self.sent.insert(k.teslamate_car.clone(), (now_ms, state));
+            }
+            if let Some(s) = samples.pop_if(|s| s.is_kept_copy()) {
+                self.sink.kept_copy(car, &s);
             }
             if (!samples.is_empty() || !facts.is_empty())
                 && let Err(e) = self.sink.points(car, &samples, &facts)
@@ -1465,6 +1472,18 @@ fn merge_cars(store: &Store, seen: &[catchup::DbCar]) -> bool {
             let full = cfg.cars.len() >= MAX_CARS;
             match cfg.cars.iter_mut().find(|k| k.teslamate_car == id) {
                 Some(k) => {
+                    if let (Some(old), Some(new)) = (&k.vin_prefix, &prefix)
+                        && old.len().min(new.len()) >= 10
+                        && !same_prefix(old, new)
+                        && k.matched.is_some()
+                    {
+                        // (TeslaMate set up anew gives its numbers again: this one is another car now)
+                        tracing::warn!(
+                            car = %id,
+                            "local TeslaMate's car has another VIN: an admin says which car it is"
+                        );
+                        k.matched = None;
+                    }
                     if prefix.is_some() {
                         k.vin_prefix = prefix;
                     }

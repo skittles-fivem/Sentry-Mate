@@ -16,9 +16,11 @@
 //     onPage(page),            after each chunk (the first one holds the page's totals)
 //     onRange({ first, last, total }), after each draw: the rows in view (0 based, last excluded)
 //   })
-//   await list.start()        the first chunk (or list.jump(atMs) for the chunk at a date), then drawn
+//   await list.start(index)   the first chunk (the one of row `index`, a place the list was left at, see top(); or
+//                             list.jump(atMs) for the chunk at a date), then drawn
 //   list.refresh()            load the rows in view again, quietly (the old rows stay until the new ones are in)
 //   list.jump(atMs)           the first row on the far side of that time (the API's at_ms), scrolled to the top
+//   list.top()                the row at the top of the box, with how far it is scrolled (12.5)
 //   list.scrollTo(index), list.total(), list.item(index), list.range(), list.destroy()
 //
 // dayJumpMs(key, tz, newestFirst): the at_ms of "jump to this day" (a date input's YYYY-MM-DD in the car's zone).
@@ -56,6 +58,7 @@ export function windowList(opts) {
   let dead = false;
   let printing = false;      // the page is being printed: every row is drawn
   let savedTop = 0;          // where the box was scrolled to before it printed
+  let goTo = null;           // the row to start at, until the box is on the page and can be scrolled
 
   const topGap = spacer();
   const bottomGap = spacer();
@@ -73,7 +76,7 @@ export function windowList(opts) {
     if (total == null) return { first: 0, last: 0 };
     if (printing) return { first: 0, last: total };
     // row i sits at head + i * rowH; the sticky head covers the top of the box
-    const top = box.scrollTop;
+    const top = goTo != null ? goTo * rowH : box.scrollTop;
     const tall = (box.clientHeight || rowH * 10) - headH();
     const first = Math.max(0, Math.min(total, Math.floor(top / rowH) - overscan));
     const last = Math.max(first, Math.min(total, Math.ceil((top + tall) / rowH) + overscan));
@@ -121,6 +124,7 @@ export function windowList(opts) {
     // browser paints (the next frame can be long in coming on a page still settling: the rows too many or too few
     // for the box would be on screen until then, and go or come after)
     if (!measured && measure()) { draw(); return; }
+    if (goTo != null && box.clientHeight) { box.scrollTop = goTo * rowH; goTo = null; }
     for (let i = first; i < last; i++) if (!items.has(i)) fetchAt(Math.floor(i / limit) * limit);
     opts.onRange?.({ first, last, total: total ?? 0 });
   }
@@ -260,15 +264,16 @@ export function windowList(opts) {
   }
 
   return {
-    /** The first chunk, then drawn from the top. Rejects when it fails (the page shows its error); null when a newer load took its place. */
-    async start() {
+    /** The first chunk, then drawn from row `index`. Rejects when it fails (the page shows its error); null when a newer load took its place. */
+    async start(index = 0) {
       fresh();
       const my = gen;
-      const pg = await ask({ offset: 0 }, my);
+      const pg = await ask({ offset: Math.floor(index / limit) * limit }, my);
       if (!pg) return null;
       items = new Map(); cursors = new Map(); clear(); total = null;
       keep(pg);
       box.scrollTop = 0;
+      goTo = index > 0 ? Math.min(index, Math.max(0, total - 1)) : null; // (it may have fewer rows by now)
       draw();
       return pg;
     },
@@ -312,7 +317,8 @@ export function windowList(opts) {
       return pg;
     },
     /** Row `index` just under the head. */
-    scrollTo(index) { box.scrollTop = Math.max(0, index) * rowH; schedule(); },
+    scrollTo(index) { goTo = null; box.scrollTop = Math.max(0, index) * rowH; schedule(); },
+    top: () => goTo ?? box.scrollTop / rowH,
     total: () => total ?? 0,
     item: (i) => items.get(i),
     range: () => ({ ...view }),

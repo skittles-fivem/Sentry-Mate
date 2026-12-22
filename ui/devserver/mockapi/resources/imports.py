@@ -388,6 +388,7 @@ def view(j):
     out = {k: copy.deepcopy(v) for k, v in j.items() if not k.startswith("_") and k != "cars"}
     out.setdefault("kind", None)
     out.setdefault("resumes", 0)
+    out.setdefault("currency", None)
     for k in RUN_FIELDS:
         out.setdefault(k, None)
     out["files"] = _file_views(j)
@@ -712,6 +713,12 @@ def put_cars(req):
     return get_cars(req)
 
 
+def _currency_code(cur):
+    """A currency as the server keeps it (three letters, in capitals), or None when it is not one."""
+    ok = isinstance(cur, str) and re.fullmatch(r"[A-Za-z]{3}", cur.strip())
+    return cur.strip().upper() if ok else None
+
+
 def _start_body(req, j):
     """`{ currency?, time_zone?, distance_unit?, temperature_unit? }` (the last three for TeslaFi only)."""
     body = req.json(required=False) or {}
@@ -720,7 +727,7 @@ def _start_body(req, j):
         raise bad_input(bad)
     rule = {}
     cur = body.get("currency")
-    if cur is not None and not (isinstance(cur, str) and re.fullmatch(r"[A-Za-z]{3}", cur.strip())):
+    if cur is not None and _currency_code(cur) is None:
         rule["currency"] = "A currency code such as EUR."
     tz = body.get("time_zone")
     if isinstance(tz, str):
@@ -743,7 +750,7 @@ def _start_body(req, j):
                 rule[k] = "Only for a TeslaFi import."
     if rule:
         raise invalid(rule)
-    return {"time_zone": tz, "distance_unit": du, "temperature_unit": tu}
+    return {"time_zone": tz, "distance_unit": du, "temperature_unit": tu}, _currency_code(cur)
 
 
 def start(req):
@@ -751,12 +758,13 @@ def start(req):
     j = _job(req)
     if j["status"] != "ready":
         raise conflict("not_ready", f"This import is {j['status']}; it can start once the whole file is checked.")
-    settings = _start_body(req, j)
+    settings, currency = _start_body(req, j)
     if j.get("kind") == KIND_TF:
         j["teslafi"] = settings
     if j.get("kind") != KIND_CAN and any(c["match"] is None or _hidden(req, c["match"]) for c in j["cars"]):
         raise conflict("cars_unmatched", "Match every imported car first (a car, new, or leave out).")
     with st.lock:
+        j["currency"] = currency
         j["status"] = "importing"
         j["pass"] = 2
         j["bytes_read"] = 0
@@ -764,6 +772,49 @@ def start(req):
         j["_import_done_ms"] = req.now + IMPORT_MS
     st.record(req.account, "import-started", f"import:{j['id']}", f"Started importing {j['name']}.")
     return shown(req, j)
+
+
+def _takes_currency(j):
+    return j["status"] == "done" and j.get("kind") not in (KIND_CAN, KIND_TF)
+
+
+def _currency_view(j):
+    """What a TeslaMate import's costs are in, and how many of its charges have none for want of it (made up: each it
+    brought)."""
+    charges = 0
+    if _takes_currency(j) and not j.get("currency"):
+        charges = j["report"]["tables"]["charging_processes"]["imported"] or 0
+    return {"import": j["id"], "currency": j.get("currency"), "charges": charges, "working": False}
+
+
+def get_currency(req):
+    return _currency_view(_job(req))
+
+
+def set_currency(req):
+    """`POST /imports/{import}/currency` `{ currency }`, for a done TeslaMate import that was told none."""
+    st = req.store
+    body = req.json()
+    bad = {k: "Unknown field." for k in body if k != "currency"}
+    if body.get("currency") is None:
+        bad["currency"] = "A currency code such as EUR."
+    if bad:
+        raise bad_input(bad)
+    cur = _currency_code(body["currency"])
+    if cur is None:
+        raise invalid({"currency": "A currency code such as EUR."})
+    j = _job(req)
+    if not _takes_currency(j):
+        raise conflict("not_ready", "Only a TeslaMate import that is done takes its currency.")
+    if j.get("currency") not in (None, cur):
+        raise conflict("not_ready", "This import has its currency already.")
+    if any(_hidden(req, c["match"]) for c in j["cars"]):
+        raise ApiError(403, "not_allowed", "Only an admin who sees every car of this import can say its currency.")
+    with st.lock:
+        j["currency"] = cur
+    st.record(req.account, "import-currency", f"import:{j['id']}",
+              f"Costs and place prices of the import {j['name']} are in {cur}.")
+    return _currency_view(j)
 
 
 HOLD_WORDS = ("new", "ignore", "wait")
@@ -970,5 +1021,6 @@ def register(router):
     router.add("/api/v1/imports/{import}/files/{index}", PATCH=patch_file, admin=("PATCH",))
     router.add("/api/v1/imports/{import}/cars", GET=get_cars, PUT=put_cars, admin=("GET", "PUT"))
     router.add("/api/v1/imports/{import}/start", POST=start, admin=("POST",))
+    router.add("/api/v1/imports/{import}/currency", GET=get_currency, POST=set_currency, admin=("GET", "POST"))
     router.add("/api/v1/import-holds", GET=list_holds, POST=assign_holds, admin=("GET", "POST"))
     router.add("/api/v1/import-holds/{hold}", POST=assign_hold, admin=("POST",))

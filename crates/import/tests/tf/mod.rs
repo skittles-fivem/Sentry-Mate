@@ -260,6 +260,8 @@ pub struct Store {
     pub handed: BTreeMap<&'static str, u64>,
     pub reports: Vec<CarReport>,
     pub asked: Vec<TmCar>,
+    /// The updates the last import's rows said waited.
+    pub offers: Vec<(CarId, import::UpdateOffered)>,
 }
 
 impl Store {
@@ -271,6 +273,7 @@ impl Store {
         self.handed.clear();
         self.reports.clear();
         self.asked.clear();
+        self.offers.clear();
     }
 
     pub fn handed(&self) -> u64 {
@@ -387,6 +390,11 @@ impl Sink for Store {
             self.states.insert(car, serde_json::from_str(&j).unwrap());
         }
         self.reports.push(report);
+        Ok(())
+    }
+
+    fn updates_offered(&mut self, car: CarId, offers: Vec<import::UpdateOffered>) -> Result<(), SinkError> {
+        self.offers.extend(offers.into_iter().map(|o| (car, o)));
         Ok(())
     }
 

@@ -25,6 +25,7 @@
 
 mod csv;
 pub mod feed;
+mod offered;
 mod poll;
 mod seg;
 
@@ -224,7 +225,7 @@ impl Default for State {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Units {
     pub distance: Distance,
-    /// `setting`, `detected` (from the file) or `default`.
+    /// `setting`, `detected` (from the file) or `default` (of a live poll also `known`: from the polls before it).
     pub distance_from: String,
     pub temperature: Temperature,
     pub temperature_from: String,
@@ -649,6 +650,10 @@ struct Slot {
     base: ImportState,
     pieces: Vec<Piece>,
     old_updates: Vec<i64>,
+    /// The updates between the pieces it came with, as they are stored ([`updates_between`]).
+    had_updates: BTreeMap<i64, UpdateRow>,
+    /// The stretches whose rows were taken away to be read again.
+    cleared: Vec<(u64, u64)>,
     run: Option<Run>,
     /// The units of the file being read (kept with each piece).
     units: Option<(Distance, Temperature)>,
@@ -665,6 +670,8 @@ struct Slot {
     warnings: Vec<String>,
     /// The odometer readings so far ([`crate::odo`]).
     odo: crate::odo::OdoCheck,
+    /// The updates its rows said waited.
+    offers: offered::Offers,
 }
 
 /// A row that waits ([`Slot::held`]).
@@ -1267,8 +1274,10 @@ impl Importer<'_> {
             tz,
             tz_from,
             base,
+            had_updates: updates_between(&tf.pieces),
             pieces: tf.pieces,
             old_updates: tf.updates,
+            cleared: Vec::new(),
             run: None,
             units: None,
             other_zones,
@@ -1280,6 +1289,7 @@ impl Importer<'_> {
             last_ms: None,
             warnings: Vec::new(),
             odo: crate::odo::OdoCheck::default(),
+            offers: offered::Offers::default(),
         });
         self.groups.push((group, i));
         let none = (id.is_none() && name.is_none() && vin_key.is_none()).then(String::new);
@@ -1404,6 +1414,11 @@ impl Importer<'_> {
         // are read again (else they would be passed over, or land beside the earlier ones at other times)
         self.read_again(i, local, t, units);
         let s = &mut self.slots[i];
+        // (of a row imported before too: an older server did not read what it says of a waiting update)
+        if let (Some(status), version, pct) = row.update() {
+            let own = row.text(Col::CarVersion);
+            s.offers.note(t, Some(&status), version.as_deref(), pct, own.as_deref());
+        }
         // already in from an earlier file or import
         let k = s.pieces.partition_point(|p| p.last_ms < t);
         if s.pieces.get(k).is_some_and(|p| p.first_ms <= t) {
@@ -1515,6 +1530,7 @@ impl Importer<'_> {
             }
             let p = s.pieces.remove(k);
             s.pending.cleared.push((p.first_ms, p.last_ms));
+            s.cleared.push((p.first_ms, p.last_ms));
             self.report.read_again += 1;
             let how = match &p.zone {
                 Some(z) if z != tz.name() => format!("in {z}"),
@@ -1685,6 +1701,10 @@ impl Importer<'_> {
                 self.join(i);
             }
             self.flush(i)?;
+            let offers = self.slots[i].offers.take();
+            if let Some(car) = self.slots[i].car.filter(|_| !offers.is_empty()) {
+                self.sink.updates_offered(car, offers).map_err(sink_err)?;
+            }
         }
         let disorder = self.report.rows_skipped.get("out_of_order").copied().unwrap_or(0);
         if disorder >= 10 && disorder.saturating_mul(100) >= self.report.rows_read {
@@ -1797,41 +1817,21 @@ impl Importer<'_> {
         for a in &emit {
             self.put(i, a);
         }
-        // updates between pieces: the version at one piece's end against the next one's start
-        let mut want: BTreeMap<i64, UpdateRow> = BTreeMap::new();
-        let mut prev: Option<&(u64, String)> = None;
-        for p in &pieces {
-            if let (Some(a), Some(b)) = (prev, &p.first_version)
-                && a.1 != b.1
-            {
-                let id = i64::try_from(b.0 / 1000).unwrap_or(0);
-                want.insert(
-                    id,
-                    UpdateRow {
-                        tm_id: id,
-                        update: Update {
-                            car: 0,
-                            start_ms: a.0,
-                            end_ms: Some(b.0),
-                            version: b.1.clone(),
-                            source: model::Source::Live,
-                            inputs: Default::default(),
-                        },
-                    },
-                );
-            }
-            if p.last_version.is_some() {
-                prev = p.last_version.as_ref();
-            }
-        }
+        let want = updates_between(&pieces);
         let s = &mut self.slots[i];
         let old: BTreeSet<i64> = s.old_updates.iter().copied().collect();
-        for id in old.iter().filter(|id| !want.contains_key(id)) {
+        // taken away with a stretch read again (it starts at that stretch's last poll)
+        let cleared = |u: &UpdateRow| s.cleared.iter().any(|c| (c.0..=c.1).contains(&u.update.start_ms));
+        // (one between months no longer remembered, more than the most kept, stays: only one the pieces told of goes)
+        let told = |id: &i64| s.had_updates.get(id).is_some_and(|u| !cleared(u));
+        for id in old.iter().filter(|id| !want.contains_key(id) && told(id)) {
             s.pending.removed.push((Table::Updates, *id));
             self.report.removed += 1;
         }
+        // one that is new, one whose start or version is another now (a piece came or went before it), and one that
+        // went with its stretch
         for (id, u) in &want {
-            if !old.contains(id) {
+            if !old.contains(id) || s.had_updates.get(id) != Some(u) || cleared(u) {
                 s.pending.updates.push(u.clone());
                 s.tally[ix(Table::Updates)].imported += 1;
                 self.report.updates += 1;
@@ -1859,6 +1859,33 @@ impl Importer<'_> {
         }
         s.pieces = pieces;
     }
+}
+
+/// The updates between a car's pieces (in time order), by their id: the version at one piece's end against the next
+/// one's start, from the last poll that showed the one to the first that showed the other.
+pub fn updates_between(pieces: &[Piece]) -> BTreeMap<i64, UpdateRow> {
+    let mut out: BTreeMap<i64, UpdateRow> = BTreeMap::new();
+    let mut prev: Option<&(u64, String)> = None;
+    for p in pieces {
+        if let (Some(a), Some(b)) = (prev, &p.first_version)
+            && a.1 != b.1
+        {
+            let id = i64::try_from(b.0 / 1000).unwrap_or(0);
+            let update = Update {
+                car: 0,
+                start_ms: a.0,
+                end_ms: Some(b.0),
+                version: b.1.clone(),
+                source: model::Source::Live,
+                inputs: Default::default(),
+            };
+            out.insert(id, UpdateRow { tm_id: id, update });
+        }
+        if p.last_version.is_some() {
+            prev = p.last_version.as_ref();
+        }
+    }
+    out
 }
 
 fn chunks<T>(v: Vec<T>, n: usize) -> Vec<Vec<T>> {

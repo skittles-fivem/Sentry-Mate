@@ -1,6 +1,6 @@
 // Pages at the Interface sizes a person can pick for a device (80 to 125), in Chromium on the dev API server:
 // on a phone at 110 and 125 the export file's steps and its card's lines stay inside the card and off one another,
-// at 80 the Travel map's legend stays inside the map, and on a phone of any width at any size nothing on the car
+// at 80 the Travel map's legend stands whole under the map, and on a phone of any width at any size nothing on the car
 // overview's map lies over the car's marker.
 // Each test names the packs it runs on; `PACKS=a,b` runs only those.
 // Run: node --test ui/tools/interface-size.test.js. Skipped when Playwright is not installed.
@@ -101,7 +101,7 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
 }
 
 for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
-  test(`${pack}: on a phone at Interface size 80 the Travel map's legend stays inside the map`, { skip: SKIP, timeout: 180000 }, async () => {
+  test(`${pack}: on a phone at Interface size 80 the Travel map's legend stands whole under the map`, { skip: SKIP, timeout: 180000 }, async () => {
     await withPack(pack, async ({ origin, browser }) => {
       for (const size of [80, 100]) {
         const { page, context } = await openAt(browser, origin, '/travel', 'travel', PHONE, size);
@@ -110,11 +110,13 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
         const got = await legend.evaluate((l) => {
           const box = l.closest('.tv-map-box').getBoundingClientRect(), b = l.getBoundingClientRect();
           const help = document.querySelector('.tv-map-help').getBoundingClientRect();
-          return { below: b.bottom - box.bottom, overHelp: b.bottom - help.top, cars: l.querySelectorAll('.tv-line').length };
+          const map = document.querySelector('.tv-map-box .tv-map').getBoundingClientRect();
+          return { below: b.bottom - box.bottom, overHelp: b.bottom - help.top, overMap: map.bottom - b.top, map: map.height, cut: l.scrollHeight - l.clientHeight, cars: l.querySelectorAll('.tv-line').length };
         });
         assert.ok(got.cars >= 2, 'the legend lists the cars');
         assert.ok(got.below <= 0 && got.overHelp <= 0, `size ${size}: the legend ends ${got.below} px below the map and ${got.overHelp} px into the note under it`);
-        // every control of the legend can still be reached: the switch between cities and places scrolls into view
+        assert.ok(got.map > 200 && got.overMap <= 1 && got.cut <= 1, `size ${size}: a map of ${got.map} px, the legend ${got.overMap} px over it and ${got.cut} px cut`);
+        // every control of the legend can be reached: the switch between cities and places
         const places = legend.locator('.seg-btn', { hasText: 'Places' });
         await places.scrollIntoViewIfNeeded();
         await places.click();
@@ -191,6 +193,8 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
     await withPack(pack, async ({ origin, browser }) => {
       let o = await openAt(browser, origin, '/settings/server', 'settings-server', PHONE, 80);
       await o.page.locator('.fr-line dt').first().waitFor({ timeout: 15000 });
+      // every line, as during a run (without one only State is shown)
+      await o.page.evaluate(() => { for (const x of document.querySelectorAll('.fr-line[hidden]')) x.hidden = false; });
       // (a label is one line, cut with an ellipsis when too long: only its height is checked)
       const cut = await o.page.evaluate(() => [...document.querySelectorAll('.fr-line dt')].filter((e) => e.scrollHeight > e.clientHeight + 0.5).map((e) => `${e.textContent}: ${e.scrollHeight} px of text in ${e.clientHeight} px`));
       assert.deepEqual(cut, [], 'no label of the panel is cut at the top or bottom');

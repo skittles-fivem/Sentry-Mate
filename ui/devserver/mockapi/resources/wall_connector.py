@@ -808,7 +808,9 @@ def report(req):
         raise not_found("no_such_wall_connector", "There is no such Wall Connector.")
     shown = [w for w in conns if want in (None, w["id"])]
     group = req.enum("group", ("day", "week"), "day")
-    a, b = req.period(window_ms=30 * DAY)
+    # (without a start: all time, from the first session the account sees)
+    all_time = req.q("from_ms") is None
+    a, b = req.period()
     a, b = a, min(b, now + 1)
     featured = [c for c in app.ds.car_ids_featured()]
     full = all(st.sees(req.account, c) for c in featured)
@@ -844,12 +846,19 @@ def report(req):
         return x["car"] is not None and st.sees(req.account, x["car"])
 
     def tot(rows):
-        e = sum(x["energy_kwh"] for x in rows)
-        return e, len(rows), r(sum(x["cost"] for x in rows), 2)
+        return sum(x["energy_kwh"] for x in rows), len(rows)
+
+    def paid(rows):
+        """What a sum's sessions cost, as the server gives it (one currency here)."""
+        cost = r(sum(x["cost"] for x in rows), 2)
+        return {"cost": cost if rows else None, "currency": "USD" if rows else None,
+                "cost_by_currency": [{"currency": "USD", "amount": cost}] if rows else []}
 
     # as the server: another car's session (and an unknown car's, for an account that does not see every car) is
     # left out whole: no total, share, efficiency, day or item is made from it
     items = [x for x in items if mine(x) or (full and x["car"] is None)]
+    if all_time:
+        a = min((x["start_ms"] for x in items), default=b)
     all_e = sum(x["energy_kwh"] for x in items)
     cars = []
     for c in featured:
@@ -858,14 +867,14 @@ def report(req):
         rows = [x for x in items if x["car"] == c]
         if not rows:
             continue
-        e, n, cost = tot(rows)
+        e, n = tot(rows)
         pack = sum(x["_pack"] for x in rows)
         cars.append({"car": c, "name": names[c], "energy_kwh": r(e, 3), "sessions": n, "share_pct": _share(e, all_e),
-                     "cost": cost, "currency": "USD", "pack_kwh": r(pack, 3), "efficiency": _eff(pack, e)})
+                     **paid(rows), "pack_kwh": r(pack, 3), "efficiency": _eff(pack, e)})
 
     def bucket(rows):
-        e, n, cost = tot(rows)
-        return {"energy_kwh": r(e, 3), "sessions": n, "share_pct": _share(e, all_e), "cost": cost, "currency": "USD"}
+        e, n = tot(rows)
+        return {"energy_kwh": r(e, 3), "sessions": n, "share_pct": _share(e, all_e), **paid(rows)}
 
     unknown_rows = [x for x in items if x["car"] is None and not x["guest"]]
     unknown = bucket(unknown_rows) if unknown_rows else None
@@ -873,9 +882,9 @@ def report(req):
     guest = bucket(guest_rows) if guest_rows else None
     tot_pack = sum(x["_pack"] for x in items if mine(x))
     tot_wall_cars = sum(x["energy_kwh"] for x in items if mine(x))
-    e_all, n_all, cost_all = tot(items)
-    totals = {"energy_kwh": r(e_all, 3), "sessions": n_all, "share_pct": 100.0 if items else 0.0, "cost": cost_all,
-              "currency": "USD", "efficiency": _eff(tot_pack, tot_wall_cars)}
+    e_all, n_all = tot(items)
+    totals = {"energy_kwh": r(e_all, 3), "sessions": n_all, "share_pct": 100.0 if items else 0.0, **paid(items),
+              "efficiency": _eff(tot_pack, tot_wall_cars)}
     # the buckets
     import datetime as _dt
     from zoneinfo import ZoneInfo
@@ -883,6 +892,8 @@ def report(req):
     # default_time_zone otherwise, the dev server UTC)
     zone = req.viewer_zone() or "UTC"
     ztz = ZoneInfo(zone)
+    if all_time and group == "day" and (b - a) // DAY > MAX_BUCKETS - 2:
+        group = "week"  # as the server: all time with more days than a report has bars
     span = 1 if group == "day" else 7
 
     def midnight(d):

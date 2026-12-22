@@ -93,7 +93,55 @@ impl Default for TeslaSettings {
 
 /// The saved settings (the defaults when none are saved or they don't read).
 pub fn load_settings(e: &Engine) -> TeslaSettings {
-    e.db().setting(SETTING).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+    saved_settings(e).unwrap_or_default()
+}
+
+/// The saved settings: the defaults when none are saved, an error when the database can't be read (never the
+/// defaults then: a change would write them over what was saved).
+fn saved_settings(e: &Engine) -> ApiResult<TeslaSettings> {
+    let saved =
+        e.db().setting(SETTING).map_err(|err| ApiError::server(format!("reading the Tesla settings: {err}")))?;
+    Ok(saved.map_or_else(TeslaSettings::default, |v| {
+        serde_json::from_value(v).unwrap_or_else(|err| {
+            tracing::error!("the Tesla settings can't be read ({err}); the defaults apply until they are saved again");
+            TeslaSettings::default()
+        })
+    }))
+}
+
+/// Gives an input what it is set to (`read`) with `apply`: now, or, when the database can't be read as the server
+/// starts, once it can. Until then the input runs with its defaults; without this it did until the next save.
+pub(crate) fn follow_saved<T: 'static>(
+    e: &Engine,
+    input: &'static str,
+    read: fn(&Engine) -> ApiResult<T>,
+    apply: impl Fn(T) + Send + Sync + 'static,
+) {
+    if let Ok(set) = read(e) {
+        return apply(set);
+    }
+    tracing::error!("the {input} settings can't be read: the defaults apply until they can");
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    let (e, apply) = (e.clone(), Arc::new(apply));
+    runtime.spawn(async move {
+        let mut wait = std::time::Duration::from_secs(5);
+        loop {
+            tokio::time::sleep(wait).await;
+            let (e, apply) = (e.clone(), apply.clone());
+            let done = tokio::task::spawn_blocking(move || {
+                // (with no save in between: it would be undone by what was read before it)
+                let _one = super::settings::CHANGES.lock().unwrap_or_else(|p| p.into_inner());
+                let Ok(set) = read(&e) else { return false };
+                (*apply)(set);
+                true
+            });
+            if done.await.unwrap_or(true) {
+                tracing::info!("the {input} settings were read");
+                return;
+            }
+            wait = (wait * 2).min(std::time::Duration::from_secs(60));
+        }
+    });
 }
 
 /// A time in words, UTC to the minute: `2026-11-24 14:05 UTC`.
@@ -175,6 +223,12 @@ pub fn options(e: &Engine) -> tesla::Options {
     o
 }
 
+/// The owner's proxy and the pollers' cadence as saved, for [`follow_saved`].
+fn saved_options(e: &Engine) -> ApiResult<(Option<tesla::Proxy>, tesla::Cadence)> {
+    let server = super::settings::load(e, &[])?;
+    Ok((server.outbound.proxy.as_deref().and_then(tesla::Proxy::parse), saved_settings(e)?.cadence()))
+}
+
 /// The Tesla API input of a server over `engine`, keeping its accounts sealed with `vault` in `data/tesla`. Builds
 /// nothing that talks to the network; start its pollers with [`TeslaService::start`] (none without an account).
 /// When an account's state changes for the worse (a new sign-in is needed, Tesla refuses it), an audit entry is
@@ -229,7 +283,16 @@ pub fn service(
         on_rate_limit: Some(limited),
         on_auto_match: Some(auto_match_hook(&engine3, audit3, writes3)),
     };
-    tesla::Service::new(data, vault, Arc::new(sink), options(engine))
+    let svc = tesla::Service::new(data, vault, Arc::new(sink), options(engine));
+    let s = svc.clone();
+    follow_saved(engine, "Tesla", saved_options, move |(proxy, cadence)| s.reconfigure(proxy, cadence));
+    svc
+}
+
+/// When an account last answered: as saved (every few minutes at most), or as its running poller says, whichever is
+/// later.
+fn last_ok(a: &Account, st: Option<&AccountStatus>) -> Option<u64> {
+    a.last_ok_ms.max(st.and_then(|s| s.last_ok_ms))
 }
 
 /// What a vehicle first seen and matched to its car by its whole VIN leaves: a `tesla-car-matched` audit entry in the
@@ -384,7 +447,8 @@ pub fn network_rows(app: &AppState) -> Vec<Value> {
         ];
     }
     let reading = accounts.iter().any(|a| !a.paused && svc.running(&a.id));
-    let last = accounts.iter().filter_map(|a| a.last_ok_ms).max();
+    let status = svc.status();
+    let last = accounts.iter().filter_map(|a| last_ok(a, status.iter().find(|s| s.account == a.id))).max();
     svc.hosts()
         .into_iter()
         .map(|h| json!({ "purpose": "tesla", "host": h, "enabled": reading, "last_used_ms": last }))
@@ -423,6 +487,11 @@ fn failed(svc: &TeslaService, id: Option<&str>, e: ServiceError) -> ApiError {
         "account_exists" => ApiError::conflict(
             "account_exists",
             "The cars of this Tesla account are already on another one here: give that account its token instead.",
+        ),
+        "other_account" => ApiError::conflict(
+            "other_account",
+            "This token is of another Tesla account: none of its cars are on this one. Add it as an account of its own, \
+             with a new token.",
         ),
         "car_taken" => ApiError::conflict("car_taken", "That car is already matched to another Tesla vehicle."),
         "not_reading" => ApiError::conflict(
@@ -578,7 +647,7 @@ fn account_json(app: &AppState, day: &Today, e: &Engine, svc: &TeslaService, a: 
         "paused": a.paused,
         "location": word(&a.location),
         "running": svc.running(&a.id),
-        "last_ok_ms": a.last_ok_ms,
+        "last_ok_ms": last_ok(a, st.as_ref()),
         "last_error": a.last_error.as_ref().map(|e| json!({ "code": e.code, "message": e.message, "at_ms": e.at_ms })),
         "polls_today": day.count(app, &format!("tesla:{}", a.id), st.as_ref().map_or(0, |s| s.polls_today)),
         "polls_today_zone": day.zone(),
@@ -654,7 +723,7 @@ async fn overview(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Jso
     let e = app.service::<Engine>()?;
     let day = Today::of(&app, &v);
     app.blocking(move |app| {
-        let settings = load_settings(&e);
+        let settings = saved_settings(&e)?;
         let c = s.cadence();
         if !v.sees_every_car() {
             let accounts = seen_accounts(&s, &v);
@@ -734,7 +803,7 @@ async fn change_settings(
     let (old, new) = app
         .blocking(move |_| {
             let _one = super::settings::CHANGES.lock().unwrap_or_else(|p| p.into_inner());
-            let old = load_settings(&e);
+            let old = saved_settings(&e)?;
             if old.version != version {
                 return Err(ApiError::stale_version(old.version));
             }
@@ -840,10 +909,17 @@ async fn to_the_end<T: Send + 'static>(work: impl Future<Output = ApiResult<T>> 
     tokio::spawn(work).await.unwrap_or_else(|e| Err(ApiError::server(format!("tesla: {e}"))))
 }
 
-async fn added(app: &AppState, v: &Viewer, a: &Account, how: &str) -> ApiResult<Response> {
+/// The answer to an account added at `now_ms`, with its audit entry. One that was here before (Tesla refused its
+/// sign-in: it got the new one) is not said to be added.
+async fn added(app: &AppState, v: &Viewer, a: &Account, now_ms: u64, how: &str) -> ApiResult<Response> {
     let n = a.cars.len();
-    let summary = format!("Added the Tesla account {} {how} ({n} car{}).", a.label, if n == 1 { "" } else { "s" });
-    v.audit(app, "tesla-account-added", Some(&target("tesla", None, &a.id)), &summary).await?;
+    let cars = format!("({n} car{})", if n == 1 { "" } else { "s" });
+    let (what, summary) = if a.added_ms == now_ms {
+        ("tesla-account-added", format!("Added the Tesla account {} {how} {cars}.", a.label))
+    } else {
+        ("tesla-token-replaced", format!("Renewed the sign-in of the Tesla account {} {how} {cars}.", a.label))
+    };
+    v.audit(app, what, Some(&target("tesla", None, &a.id)), &summary).await?;
     Ok(created(account_answer(app, a.id.clone(), v).await?))
 }
 
@@ -858,8 +934,9 @@ async fn add(State(app): State<AppState>, Admin(v): Admin, headers: HeaderMap, b
     reconfirm(&app, &v, &body, &headers).await?;
     let s = svc(&app)?;
     to_the_end(async move {
-        let a = s.add_with_refresh_token(&label, region, token, app.now()).await.map_err(|e| failed(&s, None, e))?;
-        added(&app, &v, &a, "with a refresh token").await
+        let now = app.now();
+        let a = s.add_with_refresh_token(&label, region, token, now).await.map_err(|e| failed(&s, None, e))?;
+        added(&app, &v, &a, now, "with a refresh token").await
     })
     .await
 }
@@ -901,8 +978,9 @@ async fn sign_in_finish(
     let s = svc(&app)?;
     let pasted = zeroize::Zeroizing::new(pasted);
     to_the_end(async move {
-        let a = s.sign_in_finish(&id, &pasted, &label, app.now()).await.map_err(|e| failed(&s, None, e))?;
-        added(&app, &v, &a, "by signing in at Tesla").await
+        let now = app.now();
+        let a = s.sign_in_finish(&id, &pasted, &label, now).await.map_err(|e| failed(&s, None, e))?;
+        added(&app, &v, &a, now, "by signing in at Tesla").await
     })
     .await
 }
@@ -1263,9 +1341,27 @@ pub(crate) fn invoices_now(app: &AppState) -> Option<Value> {
 mod tests {
     use super::*;
 
+    /// When an account last answered moves with its poller, not only with what is saved now and then.
     #[test]
-    fn the_rate_limit_notice_says_the_next_try() {
-        let a = Account {
+    fn the_last_answer_is_the_later_of_the_saved_one_and_the_pollers() {
+        let a = |last_ok_ms| Account { last_ok_ms, ..family() };
+        let st = |last_ok_ms| AccountStatus {
+            account: "ta1".into(),
+            state: AccountState::Ok,
+            polls_today: 2,
+            rate_limited_until_ms: None,
+            last_ok_ms,
+            last_error: None,
+            cars: Vec::new(),
+        };
+        assert_eq!(last_ok(&a(Some(1_000)), Some(&st(Some(301_000)))), Some(301_000));
+        assert_eq!(last_ok(&a(Some(301_000)), Some(&st(Some(1_000)))), Some(301_000));
+        assert_eq!(last_ok(&a(Some(1_000)), Some(&st(None))), Some(1_000));
+        assert_eq!((last_ok(&a(Some(1_000)), None), last_ok(&a(None), None)), (Some(1_000), None));
+    }
+
+    fn family() -> Account {
+        Account {
             id: "ta1".into(),
             label: "Family".into(),
             region: Region::Global,
@@ -1278,7 +1374,12 @@ mod tests {
             last_ok_ms: None,
             last_error: None,
             cars: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn the_rate_limit_notice_says_the_next_try() {
+        let a = family();
         // 2027-01-15 14:05:30 UTC
         let until = 1_800_021_930_000;
         let n = rate_notice(&a, until, Some(5));

@@ -31,14 +31,15 @@ import { icon } from '../core/icons.js';
 import { pageHead, pageTabs, panel, metric, figures, pill, tag, kv, csvButton, panelLink } from '../core/page.js';
 import { dataTable, windowTable } from '../core/table.js';
 import { scrollBox } from '../shared/scrollbox.js';
-import { emptyState, errorWords } from '../core/states.js';
+import { emptyState, errorState, errorWords } from '../core/states.js';
+import { isPageFailed } from '../shared/build.js';
 import { openCarSwitcher } from '../core/carswitch.js';
 import { openPeriodPicker } from '../core/period.js';
 import { flash } from '../core/flash.js';
 import { isAdmin } from '../core/prefs.js';
 import { barChart } from '../core/chart.js';
 import { mountScrub } from '../core/scrub.js';
-import { signalLane, signalKind, unknownSignalLane, laneLoader, dataBounds, MAX_LANES } from '../core/signals.js';
+import { allSignals, signalLane, signalKind, unknownSignalLane, laneLoader, dataBounds, MAX_LANES } from '../core/signals.js';
 import { q, agoEl, statePill, stateLabel, DASH } from '../core/fmt.js';
 import { overviewCard } from './conn-overview.js';
 import { deviceText, renameKeyButton } from './can-key-name.js';
@@ -126,6 +127,22 @@ const TRUST = {
   verified: ['Verified', 'live', 'Signed by a trusted key and in the hash chain.'],
   unsigned: ['Unsigned', 'warm', 'The bridge sent it without a signature; its data is used but cannot be proven.'],
   failed: ['Failed', 'warm', 'Its signature or chain did not match; its data is not used.'],
+  could_not_sign: ['Could not sign', 'warm', 'The bridge sent it but could not sign it, and said so.'],
+};
+/** The words of a check result; one this page does not know is shown as the server says it, never as no log at all. */
+const trustWords = (result) => (result ? TRUST[result] || [String(result).replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()), 'warm', ''] : null);
+// an upload silence while logs came within the day, the newest data in them over a day old (whether the bridge has
+// more to send is not known here)
+const BACKLOG = {
+  title: 'Only older data has arrived',
+  text: 'Logs came in within the last day, but the newest data in them is more than a day old. The CAN Bridge may still be sending what it kept; this clears by itself once newer data comes. A sleeping car records nothing, so this can be normal. If the car was driven since, check that the CAN Bridge is recording.',
+  fix: null, page: null,
+};
+// an upload silence while the bridge itself was in touch within the day, with no log in it
+const IN_TOUCH = {
+  title: 'No new data, though the CAN Bridge is in touch',
+  text: 'The CAN Bridge reached the server within the last day but has sent no new log. A sleeping car records nothing, and nothing is lost. If the car was driven since, check that the CAN Bridge is recording.',
+  fix: null, page: null,
 };
 const TRUST_REASONS = {
   signature_mismatch: 'the signature does not match the key',
@@ -155,7 +172,7 @@ const KIND_TEXT = {
   series: 'Values over time (1 per second while driving or charging), used by charts.',
   curves: 'Power, volts and amps of every charge, second by second.',
   rows: 'One row per drive, charge, state and visit.',
-  imported: 'History brought in from TeslaMate.',
+  imported: 'History brought in from TeslaMate or TeslaFi.',
   tesla_api: 'Values read from the Tesla API.',
   tiles: 'Map tiles kept on this server, so maps work offline.',
   places: 'Places, prices and settings.',
@@ -205,9 +222,54 @@ export async function mount(ctx) {
 
 const kvRow = (label, value, ic, opts = {}) => [label, value, { icon: ic, ...opts }];
 const when = (ctx, ms) => (ms == null ? DASH : formatDateTime(ms, ctx.tz, { now: ctx.api.now() }));
+// the inputs as the line of the readings left out names them
+const LEFT_OUT_FROM = { smo: 'SMO', tesla_api: 'the Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'local TeslaMate' };
 /** Data health and Import are two tabs (an admin's: nobody else can import). */
 const healthTabs = (ctx, here) => (ctx.admin ? pageTabs('Data', [{ label: 'Data health', href: here, on: true }, { label: 'Import', href: state.buildUrl('import') }]) : null);
 const timelineAt = (car, from, to) => state.buildUrl('timeline', { car, period: { from: from - HOUR, to: to + HOUR } });
+
+/** True on a phone, where a table's rows are cards and there is no heading to click. */
+const onPhone = () => !!document.documentElement.dataset.phone;
+/** Where a long list stands: a box that scrolls inside on a computer; on a phone the first ten, with "Show more" (a box in a scrolling page is hard to use by thumb). */
+const longList = (label) => (onPhone() ? { limit: 10 } : { box: label, autoMore: true });
+
+/**
+ * The first read of one part of a page: when it fails, that part says so (show(its error, with Try again)) and the rest
+ * of the page stands. A fault that passes (no answer, too many requests, a server that starts) is tried again by itself.
+ * Resolves to null, or to the first error. A page file that could not be loaded is the whole page's.
+ */
+function readPart(ctx, load, show) {
+  let timer = null, tries = 0;
+  ctx.onCleanup(() => clearTimeout(timer));
+  const passes = (e) => e?.status === 0 || e?.status === 429 || e?.status >= 500;
+  const failed = (e) => { if (ctx.alive()) ctx.fail(e); };
+  // after 5, 10, 20 ... at most 60 s; a tab nobody looks at waits
+  const later = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (!ctx.alive()) return;
+      if (document.hidden) later(); else run(false).catch(failed);
+    }, Math.min(60000, 5000 * 2 ** tries++));
+  };
+  // say: show the error (a try by itself that fails too leaves the words, and the button, as they are)
+  const run = (say) => {
+    clearTimeout(timer);
+    return load().then(() => null, (e) => {
+      if (isPageFailed(e)) throw e;
+      if (!ctx.alive()) return e;
+      if (say) {
+        show(errorState(e, { home: false, compact: true, retry: (ev) => {
+          const btn = ev.currentTarget;
+          btn.disabled = true;
+          run(true).catch(failed).finally(() => { btn.disabled = false; });
+        } }));
+      }
+      if (passes(e)) later();
+      return e;
+    });
+  };
+  return run(true);
+}
 
 function reloadButton(onclick, coverId = null) {
   return h('button', {
@@ -222,7 +284,7 @@ function kindsTable(ctx, kinds, total, { title, csvName, coverIds }) {
   const t = dataTable(ctx, {
     title, icon: 'server', rows, cls: 'hl-kinds', csvName, cover: coverIds,
     sort: { key: 'bytes', dir: 'desc' },
-    note: 'Sizes as stored on disk: compressed, and encrypted at rest. Largest first; click a heading to sort.',
+    note: `Sizes as stored on disk: compressed, and encrypted at rest. Largest first${onPhone() ? '' : '; click a heading to sort'}.`,
     columns: [
       {
         key: 'label', label: 'What', sort: true, cover: 'dbinfo.sizes.table', value: (r) => r.label,
@@ -231,7 +293,7 @@ function kindsTable(ctx, kinds, total, { title, csvName, coverIds }) {
       },
       {
         key: 'bytes', label: 'On disk', num: true, sort: true, cover: 'dbinfo.sizes.data', value: (r) => r.bytes,
-        render: (r) => h('span', { class: 'cell-text' }, bytes(r.bytes), h('span', { class: 'bar hl-bar', vars: { '--w': `${Math.max(1, r.share || 0)}%` } }, h('i'))),
+        render: (r) => h('span', { class: 'cell-text' }, bytes(r.bytes), h('span', { class: 'bar hl-bar', vars: { '--w': `${r.bytes ? Math.max(1, r.share || 0) : 0}%` } }, h('i'))),
         csv: { label: 'On disk (bytes)', value: (r) => r.bytes },
       },
       {
@@ -335,7 +397,7 @@ async function mountCar(ctx) {
     if (r) {
       rebuildVal.className = r.tone;
       const pct = frHeld(fs) || frCancelling(fs) ? null : frPercent(fs);
-      rebuildVal.textContent = pct == null ? r.text : `${r.text} · ${pct} %`;
+      rebuildVal.textContent = pct == null ? r.text : `${r.text} · ${pct}%`;
       // (a paused, waiting or cancelling run has no speed: the row is hidden then)
       runs = fs.phase === 'decoding' && !frHeld(fs) && !frCancelling(fs);
       speed = fs.speed;
@@ -403,7 +465,8 @@ async function mountCar(ctx) {
   ctx.onCleanup(() => spanBox?.destroy());
   function paintHealth(hl) {
     const trust = hl.last_log_trust || {};
-    const tw = TRUST[trust.result];
+    const tw = trustWords(trust.result);
+    const lately = (ms) => ms != null && ctx.api.now() - ms < 24 * HOUR;
     const spans = hl.unknown_spans || [];
     // the lists hold the newest 500; the totals count the whole period
     const spanCount = hl.unknown_spans_total ?? spans.length;
@@ -411,12 +474,15 @@ async function mountCar(ctx) {
     const status = h('div', { class: ['hl-status', hl.healthy ? 'is-ok' : 'is-warn'] },
       h('span', { class: 'hl-status-ic' }, icon(hl.healthy ? 'check' : 'warn')),
       h('div', null,
-        h('div', { class: 'hl-status-head' }, hl.healthy ? 'Data is arriving and checks out' : `${reasons.length === 1 ? 'One thing needs' : `${reasons.length} things need`} attention`),
+        h('div', { class: 'hl-status-head' }, hl.healthy ? (car.sold ? 'Sold: no new data is expected' : hl.newest_log_ms == null ? 'No logs are expected' : 'Data is arriving and checks out') : `${reasons.length === 1 ? 'One thing needs' : `${reasons.length} things need`} attention`),
         h('p', { class: 'explain' }, hl.healthy
-          ? 'Logs arrive, pass their signature and chain checks, and nothing waits. The same test sets “healthy” in MQTT.'
+          ? car.sold ? 'Its history stays, and nothing in it needs attention. The same test sets “healthy” in MQTT.'
+            : hl.newest_log_ms == null ? 'No CAN Bridge sends logs for this car: its history comes from elsewhere, and nothing in it needs attention. The same test sets “healthy” in MQTT.'
+              : 'Logs arrive, pass their signature and chain checks, and nothing waits. The same test sets “healthy” in MQTT.'
           : 'Each problem is listed with what causes it and how to fix it. The same test sets “healthy” in MQTT.')));
     const fixes = reasons.length ? h('ul', { class: 'hl-fixes' }, reasons.map((code) => {
-      const r = REASONS[code] || { title: code, text: '', fix: null };
+      const silence = code === 'upload_silence' ? (lately(hl.newest_log_ms) ? BACKLOG : lately(hl.last_upload_ms) ? IN_TOUCH : null) : null;
+      const r = silence || REASONS[code] || { title: code, text: '', fix: null };
       return h('li', { class: 'hl-fix' },
         h('span', { class: 'hl-fix-ic' }, icon('warn', 'ico--sm')),
         h('div', null, h('div', { class: 'hl-fix-head' }, r.title), h('p', { class: 'hl-fix-text' }, r.text),
@@ -434,7 +500,7 @@ async function mountCar(ctx) {
       }),
       metric('Logs waiting', hl.logs_waiting ?? null, 'count', { explain: hl.logs_waiting ? 'Arrived but not read: their key is not trusted yet.' : 'Every log that arrived has been read.' }),
       metric('Unknown time', hl.unknown_ms != null ? formatDuration(hl.unknown_ms) : null, null, {
-        why: 'Not known.', explain: `In the period: time with no usable data (not asleep, which is known). ${formatNumber(spanCount)} ${spanCount === 1 ? 'span' : 'spans'}.`,
+        why: 'Not known.', explain: `In the period: time with no usable data from any input or import (not asleep, which is known). ${formatNumber(spanCount)} ${spanCount === 1 ? 'span' : 'spans'} of a minute or more; shorter ones count in the total.`,
       }),
       metric('Chain gaps', hl.chain_gaps_total ?? (hl.chain_gaps || []).length, 'count', { explain: 'Logs missing from the hash chain in the period.' }),
       metric('Dropped frames', hl.dropped_frames_total ?? (hl.dropped_frames || []).length, 'count', { explain: 'Times in the period where the bridge could not keep up and lost CAN frames.' }),
@@ -462,7 +528,7 @@ async function mountCar(ctx) {
         : h('p', { class: 'note' }, 'No key is tied to this car yet. Pair a CAN Bridge on Settings: Cars.'));
 
     // unknown spans: the list is made again only when they changed (its scroll box keeps its place otherwise)
-    const sig = JSON.stringify(spans);
+    const sig = JSON.stringify([spans, !hl.unknown_ms]);
     if (sig !== spanSig || !spanEl) {
       spanBox?.destroy(); spanBox = null;
       spanSig = sig;
@@ -473,7 +539,7 @@ async function mountCar(ctx) {
           h('a', { class: 'link', href: timelineAt(cid, s.start_ms, s.end_ms ?? ctx.api.now()), title: 'Open the timeline at this time' }, when(ctx, s.start_ms)),
           h('span', { class: 'faint' }, s.end_ms == null ? ' · still unknown' : ` · ${formatDuration(s.end_ms - s.start_ms)}`),
           h('span', null, ` · ${SPAN_REASONS[s.reason] || s.reason}`)))))).el
-          : h('p', { class: 'note' }, 'None: every moment of the period is known (driving, charging, parked or asleep).'));
+          : h('p', { class: 'note' }, hl.unknown_ms ? 'None of a minute or more.' : 'None: every moment of the period is known (driving, charging, parked or asleep).'));
     }
     const spanList = keepEl(spanEl, `spans-${spanN}`);
 
@@ -481,9 +547,22 @@ async function mountCar(ctx) {
     lastSpeed = hl.rebuild_speed || null;
 
     // only the texts that changed are written; the full rebuild's buttons stay as they are
-    morphChildren(healthSlot, [status, fixes, figs, h('div', { class: 'hl-health-cols' }, h('div', null, keyList, flags, teslaBlock()), h('div', null, spanList, missingBlock(hl.missing_logs || {}), unsigned ? keepEl(unsigned.el, 'unsigned') : null)), hasCanData(car, hl) ? keepEl(gpsLayout.el, 'gps-layout') : null]);
+    morphChildren(healthSlot, [status, fixes, figs, leftOutLines(hl.left_out), h('div', { class: 'hl-health-cols' }, h('div', null, keyList, flags, teslaBlock()), h('div', null, spanList, missingBlock(hl.missing_logs || {}), unsigned ? keepEl(unsigned.el, 'unsigned') : null)), hasCanData(car, hl) ? keepEl(gpsLayout.el, 'gps-layout') : null]);
     // (after the rows are in place: the speed row is shown or hidden on the one in the page)
     paintRebuildRow();
+  }
+
+  // the readings the server held back because they could not be right: a quiet line per input that had any (what is
+  // shown is right without them, and nothing is to be done), nothing when there were none
+  function leftOutLines(list) {
+    const some = (list || []).filter((x) => x.readings > 0);
+    if (!some.length) return null;
+    return h('div', { class: 'hl-left-out' }, some.map((x) => {
+      const one = x.readings === 1;
+      const last = x.last_ms == null ? '' : `, last ${formatDateTime(x.last_ms, ctx.tz, { weekday: false, now: ctx.api.now() })}`;
+      return h('p', { class: 'note' },
+        `${formatNumber(x.readings)} ${one ? 'reading' : 'readings'} from ${LEFT_OUT_FROM[x.input] || x.input} ${one ? 'was left out because it' : 'were left out because they'} could not be right${last}`);
+    }));
   }
 
   // logs the server recorded but no longer has: how many, since when, whether the car was asked again, and the
@@ -500,10 +579,12 @@ async function mountCar(ctx) {
     const lost = gone ? h('p', { class: 'note hl-missing-line warn' }, icon('warn', 'ico--sm'),
       h('span', null, `The car no longer has ${formatNumber(gone)} ${n ? 'of these' : `${gone === 1 ? 'log' : 'logs'} the server lost`} either: lost for good, shown as unknown time. Oldest ${when(ctx, m.gone_oldest_ms)}.`)) : null;
     if (!n) {
+      // (before the server's first look nothing is known of them)
+      const looked = m.scanned_ms != null;
       return h('div', { class: 'hl-missing' },
-        head, kv([kvRow('Missing logs', gone ? 'None still asked for' : 'None', 'logs')]),
+        head, kv([kvRow('Missing logs', gone ? 'None still asked for' : looked ? 'None' : h('span', { class: 'faint' }, 'Not known yet'), 'logs')]),
         lost,
-        unreadable || lost ? unreadable : h('p', { class: 'note hl-missing-line' }, icon('check', 'ico--sm'), h('span', null, 'Every log the server recorded is here.')),
+        unreadable || lost || !looked ? unreadable : h('p', { class: 'note hl-missing-line' }, icon('check', 'ico--sm'), h('span', null, 'Every log the server recorded is here.')),
         h('p', { class: 'note' }, checked));
     }
     return h('div', { class: 'hl-missing' },
@@ -537,18 +618,18 @@ async function mountCar(ctx) {
 
   /* ---------- gaps */
   const gapsTable = dataTable(ctx, {
-    title: 'Gaps in the period', icon: 'timeline', path: `${base}/gaps`, params: ctx.params, cls: 'hl-gaps', box: 'Gaps', autoMore: true, csvName: `gaps ${period.preset || ''}`, csv: { all: true },
+    title: 'Gaps in the period', icon: 'timeline', path: `${base}/gaps`, params: ctx.params, cls: 'hl-gaps', ...longList('Gaps'), csvName: `gaps ${period.preset || ''}`, csv: { all: true },
     reuseRows: true, // reloads on every `rows` event (each second while a rebuild runs): unchanged rows stay as they are
-    note: 'Times with no usable data, newest first. A gap in which the odometer moved means a drive was not recorded. Open one on the timeline.',
+    note: 'Times of 10 minutes or more with no usable data, newest first. A gap in which the odometer moved means a drive was not recorded. Open one on the timeline.',
     columns: [
       { key: 'start', label: 'From', render: (g) => h('a', { class: 'main', href: timelineAt(cid, g.start_ms, g.end_ms ?? ctx.api.now()), title: 'Open the timeline at this gap' }, when(ctx, g.start_ms)), csv: { label: 'From (UTC)', value: (g) => iso(g.start_ms) } },
       { key: 'dur', label: 'Lasted', num: true, render: (g) => (g.end_ms == null ? pill('Still open', { tone: 'warm' }) : formatDuration(g.end_ms - g.start_ms)), csv: { label: 'Lasted (minutes)', value: (g) => (g.end_ms == null ? '' : Math.round((g.end_ms - g.start_ms) / 600) / 100) } },
-      { key: 'cause', label: 'Cause', render: (g) => { const c = GAP_CAUSES[g.cause] || [g.cause, '']; return h('span', { class: 'cell-text', title: c[1] }, h('span', null, c[0]), g.gap_reason ? h('span', { class: 'sub' }, SPAN_REASONS[g.gap_reason] || g.gap_reason) : null, c[1] ? h('span', { class: 'sub hl-phone-only' }, c[1]) : null); }, csv: { label: 'Cause', value: (g) => [(GAP_CAUSES[g.cause] || [g.cause])[0], g.gap_reason ? SPAN_REASONS[g.gap_reason] || g.gap_reason : null].filter(Boolean).join(': ') } },
+      { key: 'cause', label: 'Cause', render: (g) => { const c = GAP_CAUSES[g.cause] || [g.cause, '']; return h('span', { class: 'cell-text', title: c[1] }, h('span', null, c[0]), g.gap_reason && g.gap_reason !== g.cause ? h('span', { class: 'sub hl-cause' }, SPAN_REASONS[g.gap_reason] || g.gap_reason) : null, c[1] ? h('span', { class: 'sub hl-phone-only' }, c[1]) : null); }, csv: { label: 'Cause', value: (g) => [(GAP_CAUSES[g.cause] || [g.cause])[0], g.gap_reason ? SPAN_REASONS[g.gap_reason] || g.gap_reason : null].filter(Boolean).join(': ') } },
       { key: 'jump', label: 'Odometer moved', num: true, render: (g) => q(g.odometer_jump_km, 'distance', { why: 'not known' }), csv: column('Odometer moved', 'odometer_jump_km', 'distance') },
       { key: 'where', label: 'Where', render: (g) => h('span', { class: 'cell-text' }, g.from_place?.name || 'Unknown place', g.to_place && g.to_place.id !== g.from_place?.id ? h('span', { class: 'sub' }, `to ${g.to_place.name}`) : null), csv: { label: 'Where', value: (g) => g.from_place?.name || '' } },
       { key: 'source', label: 'Data from', render: (g) => srcMark(g, { short: true }) || DASH, csv: { label: 'Data from', value: (g) => srcText(g) } },
     ],
-    empty: () => emptyState({ icon: 'check', title: 'No gaps in this period', text: 'Every moment is accounted for. Choose a longer period to look further back.' }),
+    empty: () => emptyState({ icon: 'check', title: 'No gaps of 10 minutes or more', text: 'Shorter times without data, if there are any, count under Unknown time above. Choose a longer period to look further back.' }),
   });
 
   /* ---------- totals */
@@ -558,44 +639,52 @@ async function mountCar(ctx) {
 
   let totalsKey = null;
   async function loadTotals() {
-    const [all, can, api, tm, upd] = await Promise.all([
+    // (an input the car never had data from is not asked for)
+    const has = (kind) => (car.sources || []).some((x) => x.kind === kind);
+    const none = Promise.resolve(null);
+    const [all, can, api, tm, upd, fi, local] = await Promise.all([
       ctx.api.get(`${base}/totals`, { source: 'all' }),
       ctx.api.get(`${base}/totals`, { source: 'smo' }),
       ctx.api.get(`${base}/totals`, { source: 'tesla_api' }),
       ctx.api.get(`${base}/totals`, { source: 'import' }),
       ctx.api.get(`${base}/updates`, { limit: 1 }).catch(() => null),
+      has('teslafi_api') ? ctx.api.get(`${base}/totals`, { source: 'teslafi_api' }) : none,
+      has('teslamate_local') ? ctx.api.get(`${base}/totals`, { source: 'teslamate_local' }) : none,
     ]);
     if (!ctx.alive()) return;
     // read again on every `rows` event: drawn again only when a figure changed
-    const key = JSON.stringify([all, can, api, tm, upd?.summary || null]);
+    const key = JSON.stringify([all, can, api, tm, upd?.summary || null, fi, local]);
     if (key === totalsKey) return;
     totalsKey = key;
-    paintTotals(all, can, api, tm, upd?.summary || null);
+    paintTotals(all, can, api, tm, upd?.summary || null, fi, local);
   }
 
-  // by input: a row SMO and the Tesla API both saw counts under each, so the parts can add up to more than the whole
+  // by input: a row two live inputs saw counts under each, so the parts can add up to more than the whole
   // imported parts only for a car that has imported history at all
   let hasImport = false;
-  function split(a, api, b, kind, total = null, noun = '') {
-    const parts = [`${format(a ?? 0, kind)} with SMO data`, api ? `${format(api, kind)} with Tesla API data` : null, hasImport ? `${format(b ?? 0, kind)} imported` : null].filter(Boolean);
-    return `${parts.join(', ')}.${api ? ' A row both live inputs saw counts under each.' : hasImport ? overlapText(a, b, total, kind, noun) : ''}`;
+  function split(field, { all, can, api, tm, fi, local }, kind, noun = '') {
+    const extra = [[api, 'Tesla API'], [fi, 'TeslaFi'], [local, 'local TeslaMate']].filter(([t]) => t?.[field]);
+    const parts = [`${format(can[field] ?? 0, kind)} with SMO data`, ...extra.map(([t, name]) => `${format(t[field], kind)} with ${name} data`), hasImport ? `${format(tm[field] ?? 0, kind)} imported` : null].filter(Boolean);
+    return `${parts.join(', ')}.${extra.length ? ' A row more than one live input saw counts under each.' : hasImport ? overlapText(can[field], tm[field], all[field], kind, noun) : ''}`;
   }
 
   let counts = null;
-  let countsImport = null;
-  function paintTotals(all, can, apiT, tm, sm) {
+  let countsCols = null;
+  function paintTotals(all, can, apiT, tm, sm, fi, local) {
+    const t = { all, can, api: apiT, tm, fi, local };
     hasImport = ((tm?.drives || 0) + (tm?.charges || 0) + (tm?.updates || 0)) > 0;
     const vSrc = { teslamate: 'imported from TeslaMate', teslafi: 'imported from TeslaFi', teslamate_local: 'read live from local TeslaMate', teslafi_api: 'read live from TeslaFi',
       tesla_api: 'read from the Tesla API', owner: 'typed by the owner', build_match: 'same module builds as a named update' };
+    if (totalsSlot.querySelector(':scope > .empty')) replace(totalsSlot); // (the words of a read that failed)
     morphChildren(totalsSlot, figures([
-      metric('Logged distance', all.distance_km, 'distance', { size: 'lg', cover: 'dbinfo.stat.logged_distance', explain: `The sum of every recorded drive. ${split(can.distance_km, apiT.distance_km, tm.distance_km, 'distance', all.distance_km)}` }),
+      metric('Logged distance', all.distance_km, 'distance', { size: 'lg', cover: 'dbinfo.stat.logged_distance', explain: `The sum of every recorded drive. ${split('distance_km', t, 'distance')}` }),
       metric('Odometer', all.odometer_last_km, 'odometer', { size: 'lg', cover: 'dbinfo.stat.odometer', why: 'The car has not sent it yet.',
         explain: all.odometer_last_ms != null ? `Last read ${when(ctx, all.odometer_last_ms)}. The car sends it while driving.` : null }),
       metric('Not logged', all.not_logged_km, 'distance', { why: 'Needs two odometer readings.',
         explain: 'Odometer change since the first reading minus the logged distance: driving nobody recorded.' }),
-      metric('Drives', all.drives, 'count', { cover: 'dbinfo.stat.drive_count', explain: split(can.drives, apiT.drives, tm.drives, 'count', all.drives, 'drives') }),
-      metric('Charges', all.charges, 'count', { cover: 'dbinfo.stat.charge_count', explain: split(can.charges, apiT.charges, tm.charges, 'count', all.charges, 'charges') }),
-      metric('Software updates', all.updates, 'count', { cover: 'dbinfo.stat.update_count', explain: `${split(can.updates, apiT.updates, tm.updates, 'count', all.updates, 'updates')} The car’s own updates are seen by its update status and changed module builds.` }),
+      metric('Drives', all.drives, 'count', { cover: 'dbinfo.stat.drive_count', explain: split('drives', t, 'count', 'drives') }),
+      metric('Charges', all.charges, 'count', { cover: 'dbinfo.stat.charge_count', explain: split('charges', t, 'count', 'charges') }),
+      metric('Software updates', all.updates, 'count', { cover: 'dbinfo.stat.update_count', explain: `${split('updates', t, 'count', 'updates')} The car’s own updates are seen by its update status and changed module builds.` }),
       metric('Software version', sm?.current_version ? h('a', { class: 'link', href: state.buildUrl('software', { car: cid }) }, sm.current_version) : null, null, {
         cover: 'dbinfo.stat.current_version',
         why: 'Not known yet.',
@@ -606,21 +695,24 @@ async function mountCar(ctx) {
     ], 'hl-tot-figs'));
 
     const rows = [
-      { kind: 'Drives', what: 'One row per drive', can: can.drives, api: apiT.drives, teslamate: tm.drives, total: all.drives },
-      { kind: 'Charges', what: 'One row per charge', can: can.charges, api: apiT.charges, teslamate: tm.charges, total: all.charges },
-      { kind: 'Software updates', what: 'One row per update', can: can.updates, api: apiT.updates, teslamate: tm.updates, total: all.updates },
+      { kind: 'Drives', what: 'One row per drive', can: can.drives, api: apiT.drives, fi: fi?.drives, local: local?.drives, teslamate: tm.drives, total: all.drives },
+      { kind: 'Charges', what: 'One row per charge', can: can.charges, api: apiT.charges, fi: fi?.charges, local: local?.charges, teslamate: tm.charges, total: all.charges },
+      { kind: 'Software updates', what: 'One row per update', can: can.updates, api: apiT.updates, fi: fi?.updates, local: local?.updates, teslamate: tm.updates, total: all.updates },
     ];
     // the same columns as before: only the counts change, in the table already there
-    if (counts && countsImport === hasImport) { counts.setRows(rows); return; }
-    countsImport = hasImport;
+    const cols = JSON.stringify([hasImport, !!fi, !!local]);
+    if (counts && countsCols === cols) { counts.setRows(rows); return; }
+    countsCols = cols;
     counts = dataTable(ctx, {
       title: 'Rows kept', icon: 'book', rows, cls: 'hl-counts', csvName: 'rows kept', cover: 'dbinfo.table.row_counts',
       sort: { key: 'total', dir: 'desc' },
-      note: `Exact counts, kept up to date as rows change (nothing is counted again on load). A row SMO and the Tesla API both saw counts in both columns${hasImport ? '; where imported and live history overlap, both are counted, and Shown is what the other pages list (one side)' : ''}.`,
+      note: `Exact counts, kept up to date as rows change (nothing is counted again on load). A row more than one live input saw counts in each one’s column${hasImport ? '; where imported and live history overlap, both are counted, and Shown is what the other pages list (one side)' : ''}.`,
       columns: [
         { key: 'kind', label: 'Kind', sort: true, cover: 'dbinfo.rows.table_name', value: (r) => r.kind, render: (r) => h('span', { class: 'cell-text' }, h('span', { class: 'main' }, r.kind), h('span', { class: 'sub' }, r.what)), csv: { label: 'Kind', value: (r) => r.kind } },
         { key: 'can', label: 'SMO', num: true, sort: true, render: (r) => formatNumber(r.can ?? 0) },
         { key: 'api', label: 'Tesla API', num: true, sort: true, render: (r) => formatNumber(r.api ?? 0) },
+        fi ? { key: 'fi', label: 'TeslaFi', num: true, sort: true, render: (r) => formatNumber(r.fi ?? 0) } : null,
+        local ? { key: 'local', label: 'Local TeslaMate', num: true, sort: true, render: (r) => formatNumber(r.local ?? 0) } : null,
         hasImport ? { key: 'teslamate', label: 'Imported', num: true, sort: true, render: (r) => formatNumber(r.teslamate ?? 0) } : null,
         { key: 'total', label: 'Shown', num: true, sort: true, cover: 'dbinfo.rows.row_count', render: (r) => h('b', null, formatNumber(r.total)) },
       ].filter(Boolean),
@@ -636,10 +728,10 @@ async function mountCar(ctx) {
     const kt = kindsTable(ctx, st.kinds, st.total_bytes, { title: `What ${car.name}’s data takes`, csvName: 'storage by kind', coverIds: ['dbinfo.table.sizes'] });
     const labels = Object.fromEntries((st.kinds || []).map((k) => [k.kind, k.label]));
     const days = dataTable(ctx, {
-      title: 'By day', icon: 'calendar', path: `${base}/storage`, params: {}, limit: 40, cls: 'hl-days', box: 'Storage by day', autoMore: true, csvName: 'storage by day', csv: { all: true },
-      note: `Newest first, only days with data. The days are those of ${zoneOwner()}.`,
+      title: 'By day', icon: 'calendar', path: `${base}/storage`, params: {}, limit: 40, cls: 'hl-days', ...longList('Storage by day'), csvName: 'storage by day', csv: { all: true },
+      note: 'Newest first, only days with data. Days are UTC days, as the files are kept.',
       columns: [
-        { key: 'date', label: 'Day', render: (r) => h('a', { class: 'main', href: state.buildUrl('timeline', { car: cid, period: dayRange(r.date, r.date, tz) }), title: 'Open this day on the timeline' }, formatDayKey(r.date)), csv: { label: 'Day', value: (r) => r.date } },
+        { key: 'date', label: 'Day', render: (r) => h('a', { class: 'main', href: state.buildUrl('timeline', { car: cid, period: dayRange(r.date, r.date, 'UTC') }), title: 'Open this day (00:00 to 00:00 UTC) on the timeline' }, formatDayKey(r.date)), csv: { label: 'Day', value: (r) => r.date } },
         { key: 'series', label: 'What', render: (r) => labels[r.series] || r.series, csv: { label: 'What', value: (r) => labels[r.series] || r.series } },
         { key: 'source', label: 'Data from', render: (r) => srcMark(r, { short: true }) || DASH, csv: { label: 'Data from', value: (r) => srcText(r) } },
         { key: 'bytes', label: 'On disk', num: true, render: (r) => bytes(r.bytes), csv: { label: 'On disk (bytes)', value: (r) => r.bytes } },
@@ -652,9 +744,10 @@ async function mountCar(ctx) {
   }
 
   /* ---------- signals */
-  const sigSearch = h('input', { class: 'input', type: 'search', placeholder: 'Find a signal, message or value', 'aria-label': 'Find a signal' });
+  const sigSearch = h('input', { class: 'input', type: 'search', placeholder: 'Signal, message or value', 'aria-label': 'Find a signal' });
   const sigInfo = h('span', { class: 'faint hl-sig-info' });
   let signals = [];
+  let sigFailed = null; // what the table says when the signals could not be read (never "no signals")
   let chosen = []; // the signals on the chart below, in the order they were chosen
   // the signals: a box five rows high that scrolls inside itself under a header that stays (the owner's: a long list
   // need not take a big part of the page), with only the rows in view drawn (shared/vlist.js). The rows all have one
@@ -664,16 +757,17 @@ async function mountCar(ctx) {
     { key: 'name', label: 'Signal', sort: true, cover: 'nr.dash.state-table.parameter', value: (s) => s.comment || s.series,
       render: (s) => h('span', { class: 'cell-text' }, h('span', { class: 'main' }, s.comment || s.series), h('span', { class: 'sub mono' }, s.series)),
       csv: { label: 'Signal', value: (s) => s.series } },
-    { key: 'message', label: 'Message', sort: true, value: (s) => `${s.bus} ${s.message_id}`,
-      render: (s) => h('span', { class: 'cell-text' }, h('span', { class: 'mono' }, s.message_id), h('span', { class: 'sub' }, s.bus === 'chassis' ? 'Chassis bus' : s.bus === 'vehicle' ? 'Vehicle bus' : s.bus)),
-      csv: { label: 'Message', value: (s) => `${s.bus} ${s.message_id}` } },
+    // (beside the name: on a phone the table is wider than the screen, and the value is what it is read for)
     { key: 'value', label: 'Value', num: true, sort: true, cover: 'nr.dash.state-table.value', firstDir: 'desc',
       value: (s) => (s.value_name ? s.value_name : s.value == null ? null : (signalKind(s) ? convert(s.value, signalKind(s)) : s.value)),
       render: (s) => h('span', { class: 'cell-text' }, h('span', { class: 'hl-sig-val' }, signalText(s)), s.value_name ? h('span', { class: 'sub' }, `code ${s.value}`) : null),
       csv: { label: 'Value (shown)', value: (s) => signalText(s) } },
-    { key: 'raw', label: 'As sent', num: true, title: 'The value in the unit the car sends', render: (s) => h('span', { class: 'faint' }, s.value == null ? DASH : `${formatNumber(s.value, { maximumFractionDigits: 6 })}${s.unit ? ` ${s.unit}` : ''}`),
+    { key: 'message', label: 'Message', sort: true, value: (s) => `${s.bus} ${s.message_id}`,
+      render: (s) => h('span', { class: 'cell-text' }, h('span', { class: 'mono' }, s.message_id), h('span', { class: 'sub' }, s.bus === 'chassis' ? 'Chassis bus' : s.bus === 'vehicle' ? 'Vehicle bus' : s.bus)),
+      csv: { label: 'Message', value: (s) => `${s.bus} ${s.message_id}` } },
+    { key: 'raw', label: 'As sent', num: true, title: 'The value in the unit the car sends', render: (s) => h('span', { class: 'faint' }, s.value == null ? DASH : formatNumber(s.value, { maximumFractionDigits: 6 })),
       csv: { label: 'Value (as sent)', value: (s) => s.value } },
-    { key: 'unit', label: 'Unit', csv: { label: 'Unit (as sent)', value: (s) => s.unit || '' }, render: (s) => h('span', { class: 'faint' }, s.unit || 'named values') },
+    { key: 'unit', label: 'Unit', csv: { label: 'Unit (as sent)', value: (s) => s.unit || '' }, render: (s) => h('span', { class: 'faint' }, s.unit || (s.value_name ? 'named values' : DASH)) },
     { key: 'at', label: 'Read', num: true, sort: true, value: (s) => s.at_ms, render: (s) => (s.at_ms != null ? agoEl(s.at_ms, tz) : DASH), csv: { label: 'Read (UTC)', value: (s) => iso(s.at_ms) } },
     { key: 'plot', label: '', csv: false,
       render: (s) => h('button', { class: ['btn', 'btn--sm', chosen.includes(s.series) ? 'btn--primary' : 'btn--ghost'], type: 'button', dataset: { plot: s.series }, onclick: () => plot(s), 'aria-pressed': chosen.includes(s.series) ? 'true' : 'false', title: chosen.includes(s.series) ? 'Take this signal off the chart' : 'Show this signal on the chart below, over time' }, icon('stats', 'ico--sm'), 'Plot') },
@@ -695,7 +789,7 @@ async function mountCar(ctx) {
   const sigCsv = csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'signals'), sortedSignals(sigOrder), sigCols.filter((c) => c.csv).map((c) => c.csv)) });
   const sigTable = windowTable(ctx, {
     title: 'Signals from the newest log', icon: 'signals', cls: 'hl-signals', rows: 5, boxLabel: 'Signals', cover: ['nr.dash.state-table', 'nr.dash.state-table.sort-scroll'],
-    side: [h('label', { class: 'field field--search' }, icon('search', 'ico--sm'), sigSearch), sigCsv],
+    side: h('label', { class: 'field field--search' }, icon('search', 'ico--sm'), sigSearch),
     sort: { key: 'name', dir: 'asc' },
     note: 'Every signal decoded from the newest log, with its name, unit and value names. Sort by any heading (numbers sort as numbers); the list scrolls inside. Plot signals to see them over time, on one timeline you can drag and zoom.',
     columns: sigCols,
@@ -704,9 +798,12 @@ async function mountCar(ctx) {
       const rows = sortedSignals(sort);
       return { items: rows.slice(offset, offset + limit), offset, total: rows.length, next: null };
     },
-    empty: () => emptyState({ icon: 'search', title: signals.length ? 'No signal matches' : 'No signals yet',
+    empty: () => sigFailed || emptyState({ icon: 'search', title: signals.length ? 'No signal matches' : 'No signals yet',
       text: signals.length ? `Nothing holds “${sigSearch.value}”. Clear the search to see all ${signals.length}.` : 'Signals show once the first log of this car has been decoded.' }),
   });
+
+  const sigCount = sigTable.el.querySelector('.tbl-count');
+  replace(sigTable.el.querySelector('.tbl-csv'), sigCsv); // (at the end of the bar, as on every table)
 
   function filterSignals() {
     const words = sigSearch.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -714,8 +811,10 @@ async function mountCar(ctx) {
       const hay = [s.series, s.comment, s.message_id, s.bus, s.unit, s.value_name, signalText(s)].filter(Boolean).join(' ').toLowerCase();
       return words.every((w) => hay.includes(w));
     });
-    replace(sigInfo, words.length ? `${shown.length} of ${signals.length}` : `${signals.length} signals`);
-    return sigTable.setParams({});
+    replace(sigInfo, sigFailed ? null : words.length ? `${shown.length} of ${signals.length}` : `${signals.length} signals`);
+    sigCsv.disabled = !!sigFailed;
+    // (a count of rows nobody could read would be a false 0)
+    return sigTable.setParams({}).then(() => { if (sigFailed) sigCount.textContent = ''; });
   }
   // the chosen signal's Plot button, marked in place (the rows are not drawn again)
   function markChosen() {
@@ -731,8 +830,10 @@ async function mountCar(ctx) {
   ctx.onCleanup(() => clearTimeout(sigTimer));
 
   async function loadSignals() {
-    signals = await ctx.api.list(`${base}/signals/latest`, {}, { limit: 500 }).all({ max: 20000 });
+    const read = await allSignals(ctx, base);
     if (!ctx.alive()) return;
+    signals = read;
+    sigFailed = null;
     await filterSignals();
   }
 
@@ -839,7 +940,11 @@ async function mountCar(ctx) {
   });
 
   try {
-    await Promise.all([healthReady, loadTotals(), loadStorage(), loadSignals(), gapsTable.ready, connCard.load(), full?.ready]);
+    // the page is about the car's health; a side read that fails says so in its own place
+    await Promise.all([healthReady, gapsTable.ready, connCard.load(), full?.ready,
+      readPart(ctx, loadTotals, (el) => replace(totalsSlot, el)),
+      readPart(ctx, loadStorage, (el) => replace(storageSlot, panel({ title: `What ${car.name}’s data takes`, icon: 'server' }, el))),
+      readPart(ctx, loadSignals, (el) => { sigFailed = el; filterSignals(); })]);
   } catch (e) {
     if (ctx.alive()) ctx.fail(e);
     return;
@@ -912,12 +1017,12 @@ async function mountSystem(ctx) {
     const used = st.total_bytes;
     const disk = used != null && st.free_bytes != null ? used + st.free_bytes : null;
     const figs = figures([
-      metric('Data takes', bytes(used), null, { size: 'lg', cover: 'dbinfo.stat.total_size', explain: 'Every car’s data, imported history and offline maps together, as stored on disk.' }),
+      metric('Data takes', bytes(used), null, { size: 'lg', cover: 'dbinfo.stat.total_size', explain: 'Every car’s data, imported history and offline maps together, by the size of the files. Settings: Server and access counts the whole disk blocks they take, which is more.' }),
       metric('Free on the disk', st.free_bytes != null ? bytes(st.free_bytes) : null, null, { size: 'lg', why: 'Not known.',
-        explain: disk ? `${format((used / disk) * 100, 'percent', { digits: 1 })} of ${bytes(disk)} is Sentry Mate’s data.` : null }),
+        explain: disk ? `Sentry Mate’s data takes ${format((used / disk) * 100, 'percent', { digits: 1 })} of the ${bytes(disk)} it could have.` : null }),
       metric('Grows by', perDay != null ? `${bytes(perDay)} a day` : null, null, { size: 'lg', why: 'Needs a few days of history.', explain: perDay != null ? 'The mean of the last full days (at most 30), those without new data included.' : null }),
-      metric('Full in', st.full_in_days != null ? `${formatNumber(st.full_in_days)} days` : null, null, { size: 'lg', why: 'Not growing, or not known.',
-        explain: st.full_in_days != null ? (st.full_in_days > 3650 ? 'More than ten years at this rate: nothing to do.' : st.full_in_days < 60 ? 'Soon. Free space on the disk or move the data to a bigger one.' : 'Free space divided by the mean growth.') : null }),
+      metric('Full in', st.full_in_days == null ? null : st.full_in_days > 3650 ? 'Over 10 years' : `${formatNumber(st.full_in_days)} ${st.full_in_days === 1 ? 'day' : 'days'}`, null, { size: 'lg', why: 'Not growing, or not known.',
+        explain: st.full_in_days != null ? (st.full_in_days > 3650 ? 'At this rate: nothing to do.' : st.full_in_days < 60 ? 'Soon. Free space on the disk or move the data to a bigger one.' : 'Free space divided by the mean growth.') : null }),
     ], 'hl-tot-figs');
     // the same kinds and days: the figures and the sizes change in place, the chart stays
     const sig = JSON.stringify([(st.kinds || []).map((k) => k.kind), growth]);
@@ -940,7 +1045,7 @@ async function mountSystem(ctx) {
     if (growth.length) {
       const t = growth.map((g) => Date.parse(`${g.date}T12:00:00Z`));
       const mb = growth.map((g) => g.bytes / 1e6);
-      await barChart(chartBox, ctx, { t_ms: t, values: mb, color: '--live', tz: 'UTC', label: 'Data added per day in megabytes, for all cars together, as bars',
+      await barChart(chartBox, ctx, { t_ms: t, values: mb, color: '--live', tz: 'UTC', scale: true, label: 'Data added per day in megabytes, for all cars together, as bars',
         onCursor: (i) => replace(readout, i == null ? 'Point at a day.' : h('b', null, `${formatDayKey(growth[i].date)}: ${bytes(growth[i].bytes)}`)) });
     }
   }
@@ -987,7 +1092,7 @@ async function mountSystem(ctx) {
             kvRow('Last housekeeping', sh.housekeeping_last_ms != null ? agoEl(sh.housekeeping_last_ms, tz) : 'not yet', 'reset', { title: 'Checks, compaction and the daily storage figure.' }),
           ]),
           // (null for an account that does not see every car: the block counts every car the input reads)
-          sh.tesla === null ? null : h('h3', { class: 'hl-sub' }, 'Tesla API'),
+          sh.tesla === null ? null : h('h3', { class: 'hl-sub hl-sub-next' }, 'Tesla API'),
           sh.tesla === null ? null : kv([
             kvRow('Accounts', sh.tesla?.accounts ? h('a', { class: 'link', href: `${state.buildUrl('settings-integrations')}#tesla` }, `${formatNumber(sh.tesla.accounts)} reading ${formatNumber(sh.tesla.cars ?? 0)} ${sh.tesla.cars === 1 ? 'car' : 'cars'}`)
               : h('span', { class: 'faint' }, 'None: no connection to Tesla is made'), 'car'),
@@ -1018,8 +1123,8 @@ async function mountSystem(ctx) {
               { title: 'Saves made while one write runs go together in the next, so many saves per write means they were grouped under load.' }),
             kvRow('Address look-ups', [geo ? `${geo.mode === 'online' ? 'Online' : 'Offline'}, ${formatNumber(geo.cache_size ?? 0)} cached` : (sh.geocoder ? `${sh.geocoder.mode}, ${formatNumber(sh.geocoder.cache_size ?? 0)} cached` : DASH),
               // the hit rate is the row's title on a desktop; a phone has no hover, so it is written out there
-              sh.geocoder?.hits_pct != null ? h('span', { class: 'hl-phone-only' }, ` · ${formatNumber(sh.geocoder.hits_pct, { maximumFractionDigits: 1 })} % from the cache`) : null], 'globe',
-              { title: sh.geocoder?.hits_pct != null ? `${formatNumber(sh.geocoder.hits_pct, { maximumFractionDigits: 1 })} % answered from the cache` : null }),
+              sh.geocoder?.hits_pct != null ? h('span', { class: 'hl-phone-only' }, ` · ${formatNumber(sh.geocoder.hits_pct, { maximumFractionDigits: 1 })}% from the cache`) : null], 'globe',
+              { title: sh.geocoder?.hits_pct != null ? `${formatNumber(sh.geocoder.hits_pct, { maximumFractionDigits: 1 })}% answered from the cache` : null }),
           ]),
           mallocBlock(sh.malloc)),
         h('div', null,
@@ -1080,7 +1185,7 @@ async function mountSystem(ctx) {
     const cars = e.holds.cars || [];
     const working = e.holds.working || [];
     const live = e.live;
-    const none = h('span', { class: 'faint' }, 'none');
+    const none = () => h('span', { class: 'faint' }, 'none'); // (one each: an element stands in one place only)
     const liveText = !live ? null : [live.busy ? `Busy with ${name(live.busy.car)}: ${live.busy.stage === 'send' ? 'sending' : 'merging'} for ${lasted(live.busy.since_ms)}` : 'Keeping up',
       live.waiting ? ` · ${formatNumber(live.waiting)} waiting` : ''].join('');
     const items = [
@@ -1091,8 +1196,8 @@ async function mountSystem(ctx) {
     ];
     return [h('h3', { class: 'hl-sub hl-sub-next' }, 'Work now'),
       kv([
-        kvRow('Cars held', cars.length ? formatNumber(cars.length) : none, 'lock', { title: 'Cars whose stored data a piece of work holds now. While it does, the car’s live values can wait.' }),
-        kvRow('Work running', working.length ? formatNumber(working.length) : none, 'pulse'),
+        kvRow('Cars held', cars.length ? formatNumber(cars.length) : none(), 'lock', { title: 'Cars whose stored data a piece of work holds now. While it does, the car’s live values can wait.' }),
+        kvRow('Work running', working.length ? formatNumber(working.length) : none(), 'pulse'),
         liveText ? kvRow('Live values', liveText, 'gauge', { title: 'The quick path that sends each car’s newest values to the pages.' }) : null,
       ]),
       items.length ? h('ul', { class: 'hl-holds' }, items) : null];
@@ -1139,6 +1244,15 @@ async function mountSystem(ctx) {
 
   /* ---------- every car */
   const carSearch = h('input', { class: 'input', type: 'search', placeholder: 'Find a car', 'aria-label': 'Find a car' });
+  /** What the list says of a car's data: its problems, or that it arrives (something live came within a day), or neither. */
+  function dataState(c) {
+    // (logs that still come in with older data in them are not "no log has arrived")
+    const logsCome = c.now?.smo_received_ms != null && ctx.api.now() - c.now.smo_received_ms < 24 * HOUR;
+    const bad = c.sold ? [] : (c.attention || []).filter((a) => a === 'upload_silence' || a === 'trust_failed')
+      .map((a) => (a === 'upload_silence' && logsCome ? BACKLOG : REASONS[a]).title);
+    const arriving = !bad.length && !c.sold && c.now?.received_ms != null && ctx.api.now() - c.now.received_ms < 24 * HOUR;
+    return { bad, arriving, word: c.sold ? 'Sold' : arriving ? 'Arriving' : 'No uploads expected' };
+  }
   const carTable = dataTable(ctx, {
     title: 'Every car', icon: 'fleet', path: 'cars', params: {}, limit: 50, cls: 'hl-cars', csvName: 'cars data status', csv: { all: true }, cover: 'faq.stopped-recording',
     side: h('label', { class: 'field field--search' }, icon('search', 'ico--sm'), carSearch),
@@ -1147,13 +1261,13 @@ async function mountSystem(ctx) {
     columns: [
       { key: 'name', label: 'Car', sort: 'name', render: (c) => h('a', { class: 'cell-text', href: state.buildUrl('health', { car: c.id }), title: 'This car’s data health' },
         h('span', { class: 'main' }, c.name || c.id), h('span', { class: 'sub' }, [c.model, c.year].filter(Boolean).join(' · '))), csv: { label: 'Car', value: (c) => c.name || c.id } },
-      { key: 'state', label: 'Now', render: (c) => statePill(c.now?.state || 'unknown', { stale: c.now?.stale }), csv: { label: 'Now', value: (c) => stateLabel(c.now?.state || 'unknown') } },
-      { key: 'last', label: 'Last data', num: true, sort: 'last_activity', render: (c) => (c.now?.received_ms != null ? agoEl(c.now.received_ms, shownZone(c.time_zone)) : h('span', { class: 'faint' }, 'none yet')), csv: { label: 'Last data (UTC)', value: (c) => iso(c.now?.received_ms) } },
+      { key: 'state', label: 'Now', render: (c) => (state.isSold(c) ? pill('Sold') : statePill(c.now?.state || 'unknown', { stale: c.now?.stale })), csv: { label: 'Now', value: (c) => (state.isSold(c) ? 'Sold' : stateLabel(c.now?.state || 'unknown')) } },
+      { key: 'last', label: 'Last upload', num: true, sort: 'last_activity', render: (c) => (c.now?.received_ms != null ? agoEl(c.now.received_ms, shownZone(c.time_zone)) : h('span', { class: 'faint' }, 'none yet')), csv: { label: 'Last upload (UTC)', value: (c) => iso(c.now?.received_ms) } },
       { key: 'status', label: 'Data', render: (c) => {
-        const bad = (c.attention || []).filter((a) => a === 'upload_silence' || a === 'trust_failed');
-        return bad.length ? h('span', { class: 'hl-flags' }, bad.map((a) => pill(REASONS[a].title, { tone: 'warm', ic: 'warn' })))
-          : h('span', { class: 'ok with-icon' }, icon('check', 'ico--sm'), 'Arriving');
-      }, csv: { label: 'Data', value: (c) => (c.attention || []).filter((a) => a === 'upload_silence' || a === 'trust_failed').map((a) => REASONS[a].title).join('; ') || 'Arriving' } },
+        const s = dataState(c);
+        return s.bad.length ? h('span', { class: 'hl-flags' }, s.bad.map((t) => pill(t, { tone: 'warm', ic: 'warn' })))
+          : s.arriving ? h('span', { class: 'ok with-icon' }, icon('check', 'ico--sm'), s.word) : h('span', { class: 'faint' }, s.word);
+      }, csv: { label: 'Data', value: (c) => { const s = dataState(c); return s.bad.join('; ') || s.word; } } },
     ],
     empty: () => emptyState({ icon: 'car', title: carSearch.value ? 'No car matches' : 'No car yet', text: carSearch.value ? `No car name holds “${carSearch.value}”.` : 'Add a car on Settings: Cars.' }),
   });
@@ -1179,7 +1293,12 @@ async function mountSystem(ctx) {
   }
 
   try {
-    await Promise.all([loadStorage(), loadServer(), carTable.ready, connCard.load()]);
+    // storage or the server's health alone failing says so in its panel; both failing is the page's
+    const [storage, server] = await Promise.all([
+      readPart(ctx, loadStorage, (el) => { storeSig = null; figsEl = null; replace(storeSlot, el); }),
+      readPart(ctx, loadServer, (el) => replace(srvSlot, el, clockNote(), healthAddr())),
+      carTable.ready, connCard.load()]);
+    if (storage && server) throw storage;
   } catch (e) {
     if (ctx.alive()) ctx.fail(e);
     return;

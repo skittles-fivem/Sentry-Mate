@@ -49,7 +49,7 @@ test('a DC charge with no efficiency stays unknown, with the server\'s reason wh
   const none = { kind: 'dc', energy_added_kwh: 30.5, energy_grid_kwh: null, efficiency_pct: null, efficiency_basis: null, efficiency_note: null };
   assert.deepEqual(effWords(none), { pct: null, text: 'unknown (DC)', title: DC_UNKNOWN });
   assert.equal(effBasis(none), null);
-  const note = 'Energy added and from grid do not fit (102 %), so no efficiency is shown.';
+  const note = 'Energy added and from grid do not fit (102%), so no efficiency is shown.';
   assert.deepEqual(effWords({ ...none, energy_grid_kwh: 32.4, efficiency_note: note }), { pct: null, text: 'unknown (DC)', title: note });
   // not DC: a dash
   assert.equal(effWords({ kind: 'ac', efficiency_pct: null }).text, '—');

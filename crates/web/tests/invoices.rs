@@ -230,6 +230,49 @@ async fn invoices_are_opt_in_priced_on_the_charge_and_downloadable() {
     assert_eq!(d["invoices"][0]["applied"], json!(false));
 }
 
+/// The PDFs still to download are those a check asks for: not one Tesla refused each time it was asked, nor one of an
+/// account removed since, which are counted apart.
+#[tokio::test]
+async fn a_pdf_nothing_asks_for_is_not_still_to_download() {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    seed(&w);
+    let pdfs = |r: web::testkit::Res| {
+        let inv = &r.json()["invoices"];
+        (inv["pdfs"].clone(), inv["pdfs_waiting"].clone(), inv["pdfs_unavailable"].clone())
+    };
+    // (the sessions of an account that is not here)
+    let r = admin.get("/api/v1/integrations/tesla").await;
+    assert_eq!(pdfs(r), (json!(1), json!(0), json!(1)));
+
+    let account = tesla::Account {
+        id: String::new(),
+        label: "Made-up account".into(),
+        region: tesla::Region::Global,
+        redirect: tesla::Redirect::App,
+        added_ms: T0,
+        version: 0,
+        paused: false,
+        location: tesla::Location::default(),
+        state: tesla::AccountState::Ok,
+        last_ok_ms: None,
+        last_error: None,
+        cars: Vec::new(),
+    };
+    let creds =
+        tesla::Credentials { refresh: tesla::Secret::new("made-up-refresh-token"), access: None, access_expires_ms: 0 };
+    let a = w.svc.store().add(account, &creds).unwrap();
+    assert_eq!(a.id, "ta1");
+    let r = admin.get("/api/v1/integrations/tesla").await;
+    assert_eq!(pdfs(r), (json!(1), json!(1), json!(0)));
+
+    let mut p = w.svc.invoice_progress("ta1").unwrap();
+    p.pdf_failed.insert("tesla-2".into(), (T0, tesla::invoices::PDF_TRIES));
+    w.svc.store().set_invoice_progress("ta1", &p).unwrap();
+    let r = admin.get("/api/v1/integrations/tesla").await;
+    assert_eq!(pdfs(r), (json!(1), json!(0), json!(1)));
+}
+
 /// An admin limited to some cars sees only the Supercharger sessions of cars they see: one of another car, or of no
 /// car known, is not in the list, the totals, a PDF or the zip.
 #[tokio::test]

@@ -196,7 +196,7 @@ def check_price(price, bad, rule):
         bad["price.currency"] = "Required: a currency code such as USD."
     elif not re.fullmatch("[A-Z]{3}", cur):  # the real server takes any code of three letters
         rule["price.currency"] = "A currency code such as USD, CAD or EUR."
-    for k, top in (("per_kwh", 10), ("per_minute", 100)):  # the real server's limits
+    for k, top in (("per_kwh", 100000), ("per_minute", 100)):  # the real server's limits
         v = price.get(k)
         if v is not None and not _num(v):
             bad[f"price.{k}"] = "Must be a number or null."
@@ -223,7 +223,7 @@ def check_price(price, bad, rule):
                 bad[f"{p}.{k}"] = "Unknown field."
         if not isinstance(rt.get("name"), str) or not 1 <= len(rt.get("name", "").strip()) <= 40:
             rule[f"{p}.name"] = "1 to 40 characters."
-        for k, top in (("per_kwh", 10), ("per_minute", 100)):
+        for k, top in (("per_kwh", 100000), ("per_minute", 100)):
             v = rt.get(k)
             if v is not None and not _num(v):
                 bad[f"{p}.{k}"] = "Must be a number or null."
@@ -280,8 +280,8 @@ def check_tiers(t, bad, rule):
         if not _num(pk):
             bad[f"{p}.per_kwh"] = "Required: a price per kWh."
             pk = 0
-        elif not 0 <= pk <= 10:
-            rule[f"{p}.per_kwh"] = "Must be between 0 and 10."
+        elif not 0 <= pk <= 100000:
+            rule[f"{p}.per_kwh"] = "Must be between 0 and 100000."
         clean.append({"from_kwh": fk, "per_kwh": pk})
     day = t.get("cycle_day", 1)
     if day is None:
@@ -615,7 +615,8 @@ def preview(req):
             raise invalid({"place": "No such place."})
         tab = {k: v for k, v in st.places.items() if k != cur["id"]}
         summary, _ = effect(req, list(st.places.values()), list(tab.values()), [cur])
-        return dict(summary, place=cur["id"], delete=True)
+        named = sum(1 for cid in _cars(req) for x in st.rules.get(cid, []) if cur["id"] in (x["from_place"], x["to_place"]))
+        return dict(summary, place=cur["id"], delete=True, purpose_rules=named)
     base = seen(placing.place_obj(req.app, body.get("id"))) if body.get("id") else None
     if body.get("id") and base is None:
         raise invalid({"id": "No such place."})
@@ -624,7 +625,7 @@ def preview(req):
     tab = dict(st.places)
     tab[draft["id"]] = draft
     summary, _ = effect(req, list(st.places.values()), list(tab.values()), [base, draft])
-    return dict(summary, place=base["id"] if base else None, delete=False)
+    return dict(summary, place=base["id"] if base else None, delete=False, purpose_rules=0)
 
 
 def reprice(req):

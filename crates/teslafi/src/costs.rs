@@ -153,7 +153,8 @@ pub fn path(from_day: i64, to_day: i64) -> String {
 pub fn records(status: u16, retry_after_s: Option<u64>, body: &[u8]) -> Result<Vec<Value>, FeedError> {
     match status {
         200 => {}
-        401 | 403 => return Err(FeedError::Refused),
+        401 => return Err(FeedError::Refused),
+        403 => return Err(crate::api::forbidden(body)),
         404 | 410 => return Err(FeedError::NotEnabled),
         429 => return Err(FeedError::RateLimited { retry_after_s }),
         300..=399 => return Err(FeedError::Redirect),
@@ -305,6 +306,7 @@ mod tests {
         assert_eq!(records(200, None, br#"{"data": [1, 2]}"#).unwrap().len(), 2);
         assert_eq!(records(200, None, b"[]").unwrap().len(), 0);
         assert_eq!(records(401, None, b""), Err(FeedError::Refused));
+        assert_eq!(records(403, None, b""), Err(FeedError::Forbidden));
         assert_eq!(records(200, None, br#"{"response":{"result":"unauthorized"}}"#), Err(FeedError::Refused));
         assert_eq!(records(200, None, b"<html>"), Err(FeedError::NotData));
     }

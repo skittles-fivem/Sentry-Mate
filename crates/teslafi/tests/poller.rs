@@ -266,6 +266,51 @@ async fn errors_back_off_teslafis_wait_is_kept_and_a_refused_token_stops_it() {
     assert_eq!(script.asked.lock().unwrap().len(), asked + 1);
 }
 
+/// A 403 of whatever stands before TeslaFi says nothing about the token: waited out, and read again by itself.
+#[tokio::test]
+async fn a_403_in_passing_does_not_stop_the_account() {
+    let (_t, data, v) = vault();
+    let store = Store::new(&data, v);
+    let id = account(&store, true);
+    let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+    let mut p = poller(&store, &id, &script, &sink);
+    script.push(Err(FeedError::Forbidden));
+    let next = p.tick(NOW).await.unwrap();
+    assert_eq!(p.status().state, AccountState::Ok);
+    assert_eq!((p.status().mode, p.status().last_error.unwrap().code.as_str()), (Mode::Backoff, "forbidden"));
+    script.push(Ok(poll(1, "2027-01-15 08:00:00", "Idling", json!({}))));
+    p.tick(next).await.unwrap();
+    assert_eq!((p.status().state, p.status().last_error), (AccountState::Ok, None));
+}
+
+/// An account an older server stopped (perhaps for such a 403): its token is tried once more after the update. It
+/// goes on when TeslaFi takes it; it stays stopped, without being told again, when TeslaFi does not.
+#[tokio::test]
+async fn an_account_an_older_server_stopped_is_tried_once_more() {
+    for works in [true, false] {
+        let (_t, data, v) = vault();
+        let store = Store::new(&data, v);
+        let id = account(&store, true);
+        store.update(&id, None, None, |a| a.state = AccountState::Refused).unwrap();
+        let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+        let mut p = poller(&store, &id, &script, &sink);
+        let good = poll(1, "2027-01-15 08:00:00", "Idling", json!({}));
+        script.push(if works { Ok(good) } else { Err(FeedError::Refused) });
+        p.tick(NOW).await.unwrap();
+        assert_eq!(script.asked.lock().unwrap().len(), 1);
+        if works {
+            assert_eq!(p.status().state, AccountState::Ok);
+            continue;
+        }
+        assert_eq!((p.status().state, p.status().mode), (AccountState::Refused, Mode::Off));
+        assert!(sink.changed.lock().unwrap().is_empty(), "told when it was stopped");
+        // once: not at the next tick, nor after a restart
+        p.tick(NOW + 3_600_000).await.unwrap();
+        poller(&store, &id, &script, &sink).tick(NOW + 7_200_000).await.unwrap();
+        assert_eq!(script.asked.lock().unwrap().len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn no_daily_cap_only_a_gap_between_requests() {
     let (_t, data, v) = vault();
@@ -352,6 +397,82 @@ async fn a_car_not_matched_is_not_read_and_another_vin_waits_for_an_admin() {
     assert_eq!(a.cars[1].matched, None);
     assert!(sink.points.lock().unwrap().is_empty(), "another car's poll never goes to car 7");
     assert_eq!(p.status().vehicle.as_deref(), Some("fv2"));
+}
+
+#[tokio::test]
+async fn a_poll_that_names_no_car_goes_to_none_when_the_account_has_two() {
+    let (_t, data, v) = vault();
+    let store = Store::new(&data, v);
+    let id = account(&store, true);
+    let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+    let other = "7SAYGDEE0PF000099";
+    sink.vin_cars.lock().unwrap().push((other.into(), 8));
+    let mut p = poller(&store, &id, &script, &sink);
+    let mut v = poll(1, "2027-01-15 08:00:00", "Idling", json!({}));
+    v["vin"] = json!(other);
+    script.push(Ok(v));
+    let next = p.tick(NOW).await.unwrap();
+    assert_eq!(p.status().car, Some(8));
+    let told = sink.points.lock().unwrap().len();
+    // asleep, of one of the two: which one it does not say
+    script.push(Ok(json!({"data_id": "2", "Date": "2027-01-15 08:01:00", "carState": "Sleeping", "state": "asleep"})));
+    p.tick(next).await.unwrap();
+    assert_eq!(p.status().car, None);
+    assert_eq!(sink.points.lock().unwrap().len(), told, "neither is shown asleep");
+}
+
+#[tokio::test]
+async fn a_poll_dated_years_ahead_does_not_stop_those_after_it() {
+    let (_t, data, v) = vault();
+    let store = Store::new(&data, v);
+    let id = account(&store, true);
+    let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+    let mut p = poller(&store, &id, &script, &sink);
+    script.push(Ok(poll(1, "2036-01-15 08:00:00", "Idling", json!({}))));
+    let next = p.tick(NOW).await.unwrap();
+    assert!(sink.points.lock().unwrap().is_empty());
+    script.push(Ok(poll(2, "2027-01-15 08:01:00", "Idling", json!({}))));
+    p.tick(next).await.unwrap();
+    assert_eq!(sink.points.lock().unwrap().len(), 1, "the next true poll counts");
+}
+
+#[tokio::test]
+async fn a_poll_years_ahead_an_older_server_took_as_the_last_stops_no_true_poll() {
+    let (_t, data, v) = vault();
+    let store = Store::new(&data, v);
+    let id = account(&store, true);
+    let years = 9 * 365 * 86_400_000;
+    let old = teslafi::store::Pacing {
+        last_data_id: Some(1),
+        last_poll_ms: Some(NOW + years),
+        poll_zone: Some("UTC".into()),
+        ..teslafi::store::Pacing::default()
+    };
+    store.set_pacing(&id, &old).unwrap();
+    let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+    let mut p = poller(&store, &id, &script, &sink);
+    script.push(Ok(poll(2, "2027-01-15 08:00:00", "Idling", json!({}))));
+    p.tick(NOW).await.unwrap();
+    assert_eq!(sink.points.lock().unwrap().len(), 1, "the first true poll counts");
+    assert_eq!(store.pacing(&id).unwrap().last_poll_ms, Some(NOW));
+}
+
+/// The data moved here from a server whose clock was three days ahead: its last request is no reason to wait.
+#[tokio::test]
+async fn a_last_request_saved_by_a_clock_ahead_does_not_hold_the_first_read_back() {
+    let (_t, data, v) = vault();
+    let store = Store::new(&data, v);
+    let id = account(&store, true);
+    let old =
+        teslafi::store::Pacing { last_request_ms: Some(NOW + 3 * 86_400_000), ..teslafi::store::Pacing::default() };
+    store.set_pacing(&id, &old).unwrap();
+    let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+    let mut p = poller(&store, &id, &script, &sink);
+    script.push(Ok(poll(1, "2027-01-15 08:00:00", "Idling", json!({}))));
+    let next = p.tick(NOW).await.unwrap();
+    assert_eq!(next, NOW + 10_000, "only the gap between two requests");
+    p.tick(next).await.unwrap();
+    assert_eq!(sink.points.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -703,4 +824,89 @@ async fn a_car_whose_tag_was_left_behind_by_a_plain_restore_takes_a_new_tag_and_
     let pts = sink.points.lock().unwrap().clone();
     assert_eq!(pts.len(), 1);
     assert_eq!(pts[0].0, 7);
+}
+
+/// The poll that made the restored car wait for an admin is TeslaFi's newest for as long as the car sleeps: it lands
+/// once the admin said which car it is, and once only.
+#[tokio::test]
+async fn the_poll_read_before_its_car_was_matched_lands_once_it_is() {
+    let with_id = poll(1, "2027-01-15 07:50:00", "Idling", json!({}));
+    let mut without = with_id.clone();
+    without.as_object_mut().unwrap().remove("data_id");
+    for v1 in [with_id, without] {
+        let (_t, data, v) = vault();
+        let store = Store::new(&data, v);
+        let id = account(&store, true);
+        store.update(&id, None, None, |a| a.cars[0].vin_tag = None).unwrap();
+        let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+        let mut p = poller(&store, &id, &script, &sink);
+        script.push(Ok(v1.clone()));
+        p.tick(NOW).await.unwrap();
+        assert!(sink.points.lock().unwrap().is_empty(), "nothing lands before the admin says which car it is");
+        store.update(&id, None, None, |a| a.cars[0].matched = Some(Match::Car { car: 7 })).unwrap();
+        // (a new poller, as after a restart: what waits is kept)
+        let mut p = poller(&store, &id, &script, &sink);
+        let mut t = NOW + 60_000;
+        for _ in 0..3 {
+            script.push(Ok(v1.clone()));
+            t = p.tick(t).await.unwrap();
+            let pts = sink.points.lock().unwrap().clone();
+            assert_eq!(pts.len(), 1, "the same poll, once: {pts:?}");
+            assert_eq!((pts[0].0, pts[0].1[0].t_ms), (7, NOW - 600_000), "with its own time");
+        }
+        assert_eq!(store.pacing(&id).unwrap().last_new_ms, Some(NOW), "no new poll from TeslaFi");
+    }
+}
+
+/// An older server noted the poll as its last one without noting that it went to no car: after the update it lands
+/// too, when its car is the account's only one and when another one is read beside it.
+#[tokio::test]
+async fn a_poll_an_older_server_read_before_its_car_was_matched_lands_after_the_update() {
+    let other = "7SAYGDEE0PF000999";
+    for beside in [false, true] {
+        let (_t, data, v) = vault();
+        let store = Store::new(&data, v);
+        let id = account(&store, beside);
+        let mut last = poll(1, "2027-01-15 07:50:00", "Idling", json!({}));
+        if beside {
+            last["vin"] = json!(other);
+            let tag = store.vin_tag(&tesla::FullVin::new(other));
+            store
+                .update(&id, None, None, |a| {
+                    let second = teslafi::AccountCar {
+                        vehicle: "fv2".into(),
+                        vin_prefix: Some("7SAYGDEE0PF".into()),
+                        vin_tag: Some(tag),
+                        matched: None,
+                        ..a.cars[0].clone()
+                    };
+                    a.cars.push(second);
+                })
+                .unwrap();
+        }
+        let old = teslafi::store::Pacing {
+            last_data_id: Some(1),
+            last_poll_ms: Some(NOW - 600_000),
+            last_new_ms: Some(NOW - 300_000),
+            poll_zone: Some("UTC".into()),
+            ..teslafi::store::Pacing::default()
+        };
+        store.set_pacing(&id, &old).unwrap();
+        let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+        let mut p = poller(&store, &id, &script, &sink);
+        if beside {
+            script.push(Ok(last.clone()));
+        }
+        let mut t = p.tick(NOW).await.unwrap();
+        assert!(sink.points.lock().unwrap().is_empty(), "no car of it is matched");
+        store.update(&id, None, None, |a| a.cars.last_mut().unwrap().matched = Some(Match::Car { car: 8 })).unwrap();
+        for _ in 0..3 {
+            script.push(Ok(last.clone()));
+            t = p.tick(t).await.unwrap();
+            let pts = sink.points.lock().unwrap().clone();
+            assert_eq!(pts.len(), 1, "the same poll, once: {pts:?}");
+            assert_eq!((pts[0].0, pts[0].1[0].t_ms), (8, NOW - 600_000));
+        }
+        assert_eq!(store.pacing(&id).unwrap().last_new_ms, Some(NOW - 300_000), "no new poll from TeslaFi");
+    }
 }

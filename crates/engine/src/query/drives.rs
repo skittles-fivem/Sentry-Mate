@@ -7,6 +7,7 @@ use super::{
 };
 use crate::Engine;
 use crate::pipeline::all_rows;
+use crate::records::DAY_MS;
 use model::{Car, CarId, Drive, Sample, Source};
 use serde::Serialize;
 use std::collections::BinaryHeap;
@@ -46,18 +47,71 @@ fn api_second(marks: &[(u64, model::Inputs)], t: u64) -> bool {
     marks.binary_search_by_key(&t, |m| m.0).is_ok_and(|i| !marks[i].1.contains(model::Input::Smo))
 }
 
-/// The seconds a live drive has data in `[a, b)`, each with whether only an API read it: SMO's and those of the
-/// APIs that gave the drive's seconds, by time.
-fn data_seconds(e: &Engine, d: &Drive, a: u64, b: u64) -> QResult<Vec<(u64, bool)>> {
-    let read = |stream: model::Stream| -> QResult<Vec<u64>> {
-        let mut t = e.db().read_fields::<Sample>(d.car, stream, a, b, &["speed_kmh"])?.t_ms;
-        let out = e.stream_out(d.car, stream)?;
+/// The seconds of a car's streams read for one answer, a UTC day of a stream at a time: a list goes from drive to drive
+/// by time, and the drives of a day share its read. Never kept from one answer to the next.
+#[derive(Default)]
+pub(crate) struct Seconds {
+    /// The last few days read, the oldest read first.
+    days: Vec<((CarId, model::Stream, u64), Vec<u64>)>,
+    /// How many times samples were read.
+    #[cfg(test)]
+    reads: usize,
+}
+
+impl Seconds {
+    /// How many days are held: those of a drive over midnight, of every live stream.
+    const KEPT: usize = 8;
+
+    /// The seconds `stream` has samples of in `[a, b)`, without those left out of it ([`Engine::stream_out`]).
+    fn read(&mut self, e: &Engine, car: CarId, stream: model::Stream, a: u64, b: u64) -> QResult<Vec<u64>> {
+        if a >= b {
+            return Ok(Vec::new());
+        }
+        let (first, last) = (a / DAY_MS, (b - 1) / DAY_MS);
+        // (a drive over many days would put every other day out)
+        if last - first > 1 {
+            return self.stored(e, car, stream, a, b);
+        }
+        let mut out = Vec::new();
+        for day in first..=last {
+            let key = (car, stream, day);
+            let at = match self.days.iter().position(|(k, _)| *k == key) {
+                Some(i) => i,
+                None => {
+                    let t = self.stored(e, car, stream, day * DAY_MS, (day + 1).saturating_mul(DAY_MS))?;
+                    if self.days.len() >= Self::KEPT {
+                        self.days.remove(0);
+                    }
+                    self.days.push((key, t));
+                    self.days.len() - 1
+                }
+            };
+            let t = &self.days[at].1;
+            out.extend_from_slice(&t[t.partition_point(|&t| t < a)..t.partition_point(|&t| t < b)]);
+        }
+        Ok(out)
+    }
+
+    fn stored(&mut self, e: &Engine, car: CarId, stream: model::Stream, a: u64, b: u64) -> QResult<Vec<u64>> {
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        // the times alone: no field of the samples is needed
+        let mut t = e.db().read_fields::<Sample>(car, stream, a, b, &[])?.t_ms;
+        let out = e.stream_out(car, stream)?;
         t.retain(|t| !out.has(*t));
         Ok(t)
-    };
-    let mut t: Vec<(u64, bool)> = read(model::Stream::Smo)?.into_iter().map(|x| (x, false)).collect();
+    }
+}
+
+/// The seconds a live drive has data in `[a, b)`, each with whether only an API read it: SMO's and those of the
+/// APIs that gave the drive's seconds, by time.
+fn data_seconds(e: &Engine, d: &Drive, a: u64, b: u64, seconds: &mut Seconds) -> QResult<Vec<(u64, bool)>> {
+    let mut t: Vec<(u64, bool)> =
+        seconds.read(e, d.car, model::Stream::Smo, a, b)?.into_iter().map(|x| (x, false)).collect();
     for input in d.inputs.without_smo().iter() {
-        t.extend(read(model::Stream::from(input))?.into_iter().map(|x| (x, true)));
+        t.extend(seconds.read(e, d.car, model::Stream::from(input), a, b)?.into_iter().map(|x| (x, true)));
     }
     // (a second SMO has is SMO's)
     t.sort_unstable();
@@ -113,6 +167,9 @@ pub(crate) struct Ctx {
     /// The drive the car's newest values say is going on, but whose data stopped: no values for over
     /// [`super::now::STALE_MS`] (the bridge lost power or its connection mid-drive).
     pub stopped: Option<u64>,
+    /// What a drive's consumption is weighed against, and an imported drive's energy is estimated with
+    /// ([`energy_of`]): the car's stored factor alone, or Statistics' figure where the answer shows either
+    /// ([`ctx_rated`]).
     pub rated_wh_per_km: Option<f64>,
     pub now_ms: u64,
     /// Names for ends at no saved place with no address of their own ([`super::towns`]).
@@ -152,14 +209,99 @@ pub(crate) fn ctx(e: &Engine, c: &Car) -> QResult<Ctx> {
     })
 }
 
+/// [`ctx`] with the rated consumption Statistics weighs the drives against ([`super::battery::rated_for_drives`]): for
+/// an answer that shows the drives' energy or efficiency. Worked out once for the answer, never per drive.
+pub(crate) fn ctx_rated(e: &Engine, c: &Car) -> QResult<Ctx> {
+    let mut x = ctx(e, c)?;
+    x.rated_wh_per_km = super::battery::rated_for_drives(e, c)?.0;
+    Ok(x)
+}
+
+/// The energy a drive used (kWh): its own, else, for an imported drive that has none but whose rated range at both ends
+/// is known, the range used times the car's rated consumption (`rated`, [`super::battery::rated_for_drives`]), as
+/// TeslaMate works out its own. That is an estimate, as every imported drive's energy is ([`estimated`]). None where
+/// the range did not fall.
+pub(crate) fn energy_of(d: &Drive, rated: Option<f64>) -> Option<f64> {
+    if d.energy_used_kwh.is_some() || !d.source.is_imported() {
+        return d.energy_used_kwh;
+    }
+    let used_km = d.start_range_km? - d.end_range_km?;
+    Some(used_km * rated? / 1000.0).filter(|k| k.is_finite() && *k > 0.0)
+}
+
+/// A drive's energy (kWh, [`energy_of`]) and distance (km) as its row shows them: what every page adds up, so a total
+/// of the same drives is the same figure on each, however many there are.
+pub(crate) fn listed(d: &Drive, rated: Option<f64>) -> (Option<f64>, Option<f64>) {
+    (r(energy_of(d, rated), 3), r(d.distance_km, 3))
+}
+
+/// [`energy_of`] over the drive's distance (Wh per km), as [`Drive::efficiency_wh_km`].
+fn wh_per_km_of(d: &Drive, rated: Option<f64>) -> Option<f64> {
+    energy_of(d, rated).zip(d.distance_km).filter(|(_, km)| *km > 0.1).map(|(kwh, km)| kwh * 1000.0 / km)
+}
+
+/// The shortest drive (km) whose own consumption is given: under it the pack's counter steps and the energy of standing
+/// still make the figure noise, so its row has none (its energy and distance stay, and count in every total).
+const CONSUMPTION_MIN_KM: f64 = 0.5;
+
+/// Whether a drive is long enough for a consumption of its own ([`CONSUMPTION_MIN_KM`]), by the distance its row shows.
+fn long_enough(d: &Drive) -> bool {
+    r(d.distance_km, 3).is_some_and(|km| km >= CONSUMPTION_MIN_KM)
+}
+
+/// Whether a drive's energy is an estimate: an imported drive's, and one the APIs alone gave (no SMO: their power, read
+/// every few seconds to a minute, summed).
+pub(crate) fn estimated(d: &Drive) -> bool {
+    d.source.is_imported() || !d.inputs.is_empty() && !d.inputs.contains(model::Input::Smo)
+}
+
+/// The figures of a drive that a list's summary adds up, rounded as its row shows them. They rest on the drive as
+/// stored, on the car's rated consumption and, for the one going on, on the time now: on no log, gap, place or purpose,
+/// and an import never fills one in ([`super::gapfill`]).
+struct Figures {
+    duration_ms: u64,
+    distance_km: Option<f64>,
+    energy_kwh: Option<f64>,
+    energy_basis: &'static str,
+    wh_per_km: Option<f64>,
+}
+
+impl Figures {
+    fn of(d: &Drive, x: &Ctx) -> Figures {
+        // a drive going on lasts up to now
+        let end_ms = if x.live == Some(d.id) { x.now_ms.max(d.end_ms) } else { d.end_ms };
+        let (energy_kwh, distance_km) = listed(d, x.rated_wh_per_km);
+        Figures {
+            duration_ms: end_ms.saturating_sub(d.start_ms),
+            distance_km,
+            energy_kwh,
+            energy_basis: if estimated(d) { "estimated" } else { "measured" },
+            wh_per_km: r(wh_per_km_of(d, x.rated_wh_per_km), 1),
+        }
+    }
+
+    /// Those of a row already made, with the drive's consumption on the basis the list asked for (a row of a very short
+    /// drive shows none: [`CONSUMPTION_MIN_KM`]).
+    fn shown(v: &DriveView, wh_per_km: Option<f64>) -> Figures {
+        Figures {
+            duration_ms: v.duration_ms,
+            distance_km: v.distance_km,
+            energy_kwh: v.energy_kwh,
+            energy_basis: v.energy_basis,
+            wh_per_km,
+        }
+    }
+}
+
 pub(crate) fn view(c: &Car, d: &Drive, x: &Ctx) -> DriveView {
     let live = x.live == Some(d.id);
-    let stopped = x.stopped == Some(d.id) || d.end.is_none();
-    // a drive going on lasts up to now
-    let duration = if live { x.now_ms.max(d.end_ms) } else { d.end_ms }.saturating_sub(d.start_ms);
-    let whkm = d.efficiency_wh_km();
+    // (a drive with no position at its end is not one whose data stopped: its end is unknown, and says so)
+    let stopped = x.stopped == Some(d.id);
+    let Figures { duration_ms: duration, distance_km, energy_kwh, energy_basis, wh_per_km } = Figures::of(d, x);
+    // (a very short drive has no consumption of its own to show)
+    let wh_per_km = wh_per_km.filter(|_| long_enough(d));
+    let whkm = wh_per_km_of(d, x.rated_wh_per_km).filter(|_| long_enough(d));
     let (sp, ep) = (d.start.as_ref(), d.end.as_ref());
-    let tm = d.source.is_imported();
     // an end at no saved place with no address of its own (TeslaFi's and the live drives keep none) is named by the
     // town it is in, worked out when read (never stored): a stored address or a saved place always wins; the end of a
     // drive still going (or whose data stopped) keeps saying so
@@ -192,20 +334,15 @@ pub(crate) fn view(c: &Car, d: &Drive, x: &Ctx) -> DriveView {
         ),
         start_odometer_km: r(d.start_odometer_km, 3),
         end_odometer_km: r(d.end_odometer_km, 3),
-        distance_km: r(d.distance_km, 3),
+        distance_km,
         speed_avg_kph: r(d.distance_km.filter(|_| duration > 0).map(|km| km / (duration as f64 / 3_600_000.0)), 1),
         speed_max_kph: r(d.speed_max_kmh, 1),
         power_max_kw: r(d.power_max_kw, 1),
         power_min_kw: r(d.power_min_kw, 1),
-        energy_kwh: r(d.energy_used_kwh, 3),
-        // the APIs alone (no SMO): their power, read every few seconds to a minute, summed
-        energy_basis: if tm || (!d.inputs.is_empty() && !d.inputs.contains(model::Input::Smo)) {
-            "estimated"
-        } else {
-            "measured"
-        },
+        energy_kwh,
+        energy_basis,
         regen_kwh: None,
-        wh_per_km: r(whkm, 1),
+        wh_per_km,
         efficiency_pct: r(x.rated_wh_per_km.zip(whkm).filter(|(_, w)| *w > 0.0).map(|(rated, w)| rated / w * 100.0), 1),
         start_soc_pct: r(d.start_soc, 1),
         end_soc_pct: r(d.end_soc, 1),
@@ -229,7 +366,8 @@ pub(crate) fn view(c: &Car, d: &Drive, x: &Ctx) -> DriveView {
 /// from. Nothing else is known yet, so every other figure is null (never a guess).
 pub(crate) fn provisional_view(c: &Car, p: &super::now::Provisional, x: &Ctx) -> DriveView {
     let a = &p.activity;
-    let distance = p.odometer_km.zip(a.start_odometer_km).map(|(now, start)| (now - start).max(0.0));
+    let ms = p.at_ms.saturating_sub(a.start_ms);
+    let distance = p.odometer_km.zip(a.start_odometer_km).and_then(|(b, a)| super::possible::driven(a, b, ms));
     DriveView {
         id: timeline::drive_id(c.id, a.start_ms).to_string(),
         car: CarRef(c.id),
@@ -367,6 +505,7 @@ pub(crate) fn place_list_named(
 /// What a car's records say about its data over a stretch: where decoded logs have data (merged when less than
 /// [`GAP_MS`] apart), where they say it is missing (logs left out, pauses in recording) and which logs lost frames.
 /// Read a day of records at a time; only the merged spans are kept.
+#[derive(Default)]
 pub(crate) struct Cover {
     data: Vec<(u64, u64)>,
     holes: Vec<(u64, u64)>,
@@ -396,12 +535,16 @@ fn meets(v: &[(u64, u64)], a: u64, b: u64) -> bool {
 impl Cover {
     /// The records of `car` for `[a, b)`.
     pub(crate) fn read(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Cover> {
-        let mut c = Cover { data: Vec::new(), holes: Vec::new(), dropped: Vec::new() };
+        Cover::read_of(e, car, &crate::records::meta(e.db(), car)?, a, b)
+    }
+
+    /// [`Cover::read`] with the car's `meta` record at hand (one for many drives).
+    fn read_of(e: &Engine, car: CarId, meta: &crate::records::CarMeta, a: u64, b: u64) -> QResult<Cover> {
+        let mut c = Cover::default();
         if a >= b {
             return Ok(c);
         }
-        let meta = crate::records::meta(e.db(), car)?;
-        for day in super::day_marks::over(e, car, &meta, a, b)? {
+        for day in super::day_marks::over(e, car, meta, a, b)? {
             c.data.extend(day.data(a, b).map(|(x, y)| (x, y.max(x + 1))));
             for w in day.whys(a, b) {
                 if w.reason == super::day_marks::DROPPED {
@@ -445,8 +588,15 @@ impl Cover {
 /// Marks a drive's gaps and lost frames on its row, and answers its gaps: the stretches between its samples longer
 /// than [`gap_limit`], looked for only where the records doubt its data (a drive its logs cover whole, with no pause
 /// and no lost frame, has none). The list and the detail mark a drive alike: both read the seconds of SMO and of the
-/// APIs the drive names. Imported history has no records: no gaps, lost frames null.
-pub(crate) fn mark_gaps(e: &Engine, d: &Drive, cover: &Cover, v: &mut DriveView) -> QResult<Vec<Gap>> {
+/// APIs the drive names (`seconds`: those read for the answer so far). Imported history has no records: no gaps, lost
+/// frames null.
+pub(crate) fn mark_gaps(
+    e: &Engine,
+    d: &Drive,
+    cover: &Cover,
+    seconds: &mut Seconds,
+    v: &mut DriveView,
+) -> QResult<Vec<Gap>> {
     if d.source != Source::Live {
         return Ok(Vec::new());
     }
@@ -458,7 +608,7 @@ pub(crate) fn mark_gaps(e: &Engine, d: &Drive, cover: &Cover, v: &mut DriveView)
         return Ok(Vec::new());
     }
     let (smo_limit, api_limit) = (gap_limit(e, false), gap_limit(e, true));
-    let gaps: Vec<Gap> = data_seconds(e, d, a, b)?
+    let gaps: Vec<Gap> = data_seconds(e, d, a, b, seconds)?
         .windows(2)
         .filter(|w| w[1].0.saturating_sub(w[0].0) > if w[0].1 || w[1].1 { api_limit } else { smo_limit })
         .map(|w| Gap {
@@ -484,6 +634,7 @@ pub(crate) fn rows(
     Ok(all
         .into_iter()
         .filter(|d| d.start_ms >= a && d.start_ms < b && shown.keep(d.source, d.inputs, d.start_ms))
+        .map(|d| e.row_read(d))
         .collect())
 }
 
@@ -499,12 +650,28 @@ pub(crate) fn each<T: db::Item>(
     source: Option<super::SourceFilter>,
     shown: &Shown,
     newest_first: bool,
+    f: impl FnMut(T) -> QResult<bool>,
+) -> QResult<()> {
+    each_by(e, car, a, b, source, shown, newest_first, 500, f)
+}
+
+/// [`each`], `page` rows of the db at a time (few for an answer that ends after a few).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn each_by<T: db::Item>(
+    e: &Engine,
+    car: CarId,
+    a: u64,
+    b: u64,
+    source: Option<super::SourceFilter>,
+    shown: &Shown,
+    newest_first: bool,
+    page: usize,
     mut f: impl FnMut(T) -> QResult<bool>,
 ) -> QResult<()> {
     if a >= b {
         return Ok(());
     }
-    let mut q = db::Query::between(a, b).limit(500);
+    let mut q = db::Query::between(a, b).limit(page);
     if !newest_first {
         q = q.oldest_first();
     }
@@ -513,7 +680,7 @@ pub(crate) fn each<T: db::Item>(
         let page = e.db().list::<T>(car, &q)?;
         for row in page.items {
             let (start, src) = (row.start_ms(), row.source());
-            if start >= a && start < b && shown.keep(src, row.inputs(), start) && !f(row)? {
+            if start >= a && start < b && shown.keep(src, row.inputs(), start) && !f(e.row_read(row))? {
                 return Ok(());
             }
         }
@@ -659,6 +826,16 @@ impl Filter {
         })
     }
 
+    /// Whether every row passes ([`Self::keeps`]): only the source and the period, which the db's reading settles, say
+    /// which drives the list has.
+    fn keeps_all(&self) -> bool {
+        self.flags.is_empty()
+            && self.places.is_none()
+            && self.needle.is_none()
+            && self.min_distance_km.is_none()
+            && self.min_avg_kph.is_none()
+    }
+
     /// Whether the row passes (after its efficiency basis is set).
     fn keeps(&self, v: &DriveView) -> bool {
         if let Some(ps) = &self.places {
@@ -718,27 +895,26 @@ fn mass_kg(_c: &Car) -> Option<f64> {
     None
 }
 
-/// Sets a row's `wh_per_km` and `efficiency_pct` on the hill-corrected basis: the potential energy of the net climb
-/// (ascent less descent: what a descent gives back by regen) taken off, with the car's own mass; null when the mass,
-/// the climb or the energy is not known, or the result is not above 0.
+/// A drive's `wh_per_km` on the hill-corrected basis: the potential energy of the net climb (ascent less descent: what
+/// a descent gives back by regen) taken off, with the car's own mass; null when the mass, the climb or the energy is
+/// not known, or the result is not above 0.
+fn hill_wh_per_km(d: &Drive, mass_kg: Option<f64>) -> Option<f64> {
+    let net_m = d.ascent_m? - d.descent_m?;
+    let km = d.distance_km.filter(|km| *km > 0.1)?;
+    let kwh = d.energy_used_kwh? - mass_kg? * 9.81 * net_m / 3.6e6;
+    r(Some(kwh * 1000.0 / km).filter(|w| *w > 0.0), 1)
+}
+
+/// Sets a row's `wh_per_km` and `efficiency_pct` on the hill-corrected basis ([`hill_wh_per_km`]).
 fn hill_corrected(v: &mut DriveView, d: &Drive, rated: Option<f64>, mass_kg: Option<f64>) {
-    let w = (|| {
-        let net_m = d.ascent_m? - d.descent_m?;
-        let km = d.distance_km.filter(|km| *km > 0.1)?;
-        let kwh = d.energy_used_kwh? - mass_kg? * 9.81 * net_m / 3.6e6;
-        Some(kwh * 1000.0 / km)
-    })();
-    v.wh_per_km = r(w.filter(|w| *w > 0.0), 1);
+    v.wh_per_km = hill_wh_per_km(d, mass_kg).filter(|_| long_enough(d));
     v.efficiency_pct = r(rated.zip(v.wh_per_km).map(|(rated, w)| rated / w * 100.0), 1);
 }
 
-/// Whether a drive has a consumption the pages show: not one still under way, under 1 km, or with a gap over 60 s in
-/// its data (the pages show "—" for those).
+/// Whether a drive has a consumption the pages show: not one still under way, under 0.5 km ([`CONSUMPTION_MIN_KM`]: its
+/// row has none), or with a gap over 60 s in its data (the pages show "—" for those).
 fn has_figure(v: &DriveView) -> bool {
-    v.wh_per_km.is_some()
-        && !v.flags.in_progress
-        && v.distance_km.is_some_and(|km| km >= 1.0)
-        && v.flags.gap_ms <= 60_000
+    v.wh_per_km.is_some() && !v.flags.in_progress && v.flags.gap_ms <= 60_000
 }
 
 /// The drives list's sort key. By consumption, a drive without a figure goes last in either direction (the lowest key
@@ -758,43 +934,101 @@ fn sort_key(sort: &str, v: &DriveView, desc: bool) -> (f64, String) {
     (k, v.id.clone())
 }
 
+/// What makes the rows of `/cars/{car}/drives` from the drives, read once for an answer.
+struct Maker<'a> {
+    e: &'a Engine,
+    c: &'a Car,
+    x: Ctx,
+    filter: Filter,
+    sort: &'a str,
+    desc: bool,
+    gaps: super::gapfill::Gaps<'a>,
+    purposes: super::logbook::Purposes,
+    seconds: Seconds,
+    mass: Option<f64>,
+}
+
+impl<'a> Maker<'a> {
+    fn new(e: &'a Engine, c: &'a Car, q: &'a DrivesQuery, desc: bool) -> QResult<Maker<'a>> {
+        let x = ctx_rated(e, c)?;
+        let filter = Filter::new(q, &x.places)?;
+        let sort = sort_of(q)?;
+        let gaps = super::gapfill::Gaps::new(e, c.id, filter.source)?;
+        let purposes = super::logbook::Purposes::new(e, c)?;
+        Ok(Maker { e, c, x, filter, sort, desc, gaps, purposes, seconds: Seconds::default(), mass: mass_kg(c) })
+    }
+
+    /// The consumption the summary counts a drive with, on the basis asked, whatever its length.
+    fn counted_wh_per_km(&self, d: &Drive) -> Option<f64> {
+        if self.filter.hill { hill_wh_per_km(d, self.mass) } else { r(wh_per_km_of(d, self.x.rated_wh_per_km), 1) }
+    }
+
+    /// The drive's row and its sort key, when it passes the filters (`cover`: the records of its time).
+    fn row(&mut self, d: &Drive, cover: &Cover) -> QResult<Option<((f64, String), DriveView)>> {
+        #[cfg(test)]
+        ROWS_MADE.with(|n| n.set(n.get() + 1));
+        let (mut v, filled) = view_filled(self.c, d, &self.x, &self.gaps)?;
+        mark_gaps(self.e, d, cover, &mut self.seconds, &mut v)?;
+        v.purpose = self.purposes.of(self.e, &filled, &v)?;
+        // (the consumption over the climb from the row's own climb: an imported one is never counted as measured)
+        if self.filter.hill {
+            hill_corrected(&mut v, d, self.x.rated_wh_per_km, self.mass);
+        }
+        if !self.filter.keeps(&v) {
+            return Ok(None);
+        }
+        Ok(Some((sort_key(self.sort, &v, self.desc), v)))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many rows this thread made ([`Maker::row`]).
+    static ROWS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One pass over the period's drives (a page of the db at a time) for `/cars/{car}/drives`: each row that passes the
 /// filters, with its sort key, goes to `take`; the summary is summed on the way.
 fn pass(
-    e: &Engine,
-    c: &Car,
+    maker: &mut Maker<'_>,
     q: &DrivesQuery,
-    desc: bool,
     mut take: impl FnMut((f64, String), DriveView),
 ) -> QResult<DrivesSummary> {
-    let car = c.id;
-    let x = ctx(e, c)?;
-    let f = Filter::new(q, &x.places)?;
-    let sort = sort_of(q)?;
+    let (e, car, desc) = (maker.e, maker.c.id, maker.desc);
     let (a, b) = q.period.bounds()?;
-    let shown = Shown::new(e, car, f.source)?;
-    let gaps = super::gapfill::Gaps::new(e, car, f.source)?;
-    let mut purposes = super::logbook::Purposes::new(e, c)?;
-    let mut sum = Summer::new(f.hill);
-    let mass = mass_kg(c);
+    let source = maker.filter.source;
+    let shown = Shown::new(e, car, source)?;
+    let mut sum = Summer::new(maker.filter.hill);
     // the records of the stretch the rows can cover (a drive that starts in the period may end after it)
-    let cover = if f.source.is_some_and(|s| s.family() == Source::Teslamate) {
-        Cover { data: Vec::new(), holes: Vec::new(), dropped: Vec::new() }
+    let cover = if source.is_some_and(|s| s.family() == Source::Teslamate) {
+        Cover::default()
     } else {
-        Cover::read(e, car, a.saturating_sub(GAP_MS), b.saturating_add(2 * 86_400_000))?
+        Cover::read(e, car, a.saturating_sub(GAP_MS), b.saturating_add(2 * DAY_MS))?
     };
-    each::<Drive>(e, car, a, b, f.source, &shown, desc, |d| {
-        let (mut v, filled) = view_filled(c, &d, &x, &gaps)?;
-        mark_gaps(e, &d, &cover, &mut v)?;
-        v.purpose = purposes.of(e, &filled, &v)?;
-        // (the consumption over the climb from the row's own climb: an imported one is never counted as measured)
-        if f.hill {
-            hill_corrected(&mut v, &d, x.rated_wh_per_km, mass);
+    each::<Drive>(e, car, a, b, source, &shown, desc, |d| {
+        if let Some((key, v)) = maker.row(&d, &cover)? {
+            sum.add(&Figures::shown(&v, maker.counted_wh_per_km(&d)));
+            take(key, v);
         }
-        if f.keeps(&v) {
-            sum.add(&v);
-            take(sort_key(sort, &v, desc), v);
+        Ok(true)
+    })?;
+    Ok(sum.done())
+}
+
+/// The summary [`pass`] sums, of a list whose filters keep every row ([`Filter::keeps_all`]): from the drives as they
+/// are stored, in the same order (so the sums are the same to the last bit), with no row made and no log or sample
+/// read. Nothing of it is kept, so nothing of it can be stale.
+fn summed(maker: &Maker<'_>, q: &DrivesQuery, shown: &Shown) -> QResult<DrivesSummary> {
+    let (a, b) = q.period.bounds()?;
+    let (source, hill) = (maker.filter.source, maker.filter.hill);
+    let mut sum = Summer::new(hill);
+    each::<Drive>(maker.e, maker.c.id, a, b, source, shown, maker.desc, |d| {
+        super::decoding::go_on()?;
+        let mut f = Figures::of(&d, &maker.x);
+        if hill {
+            f.wh_per_km = hill_wh_per_km(&d, maker.mass);
         }
+        sum.add(&f);
         Ok(true)
     })?;
     Ok(sum.done())
@@ -808,26 +1042,125 @@ fn sort_of(q: &DrivesQuery) -> QResult<&str> {
     Ok(sort)
 }
 
-/// `/cars/{car}/drives`: one pass over the period's drives that sums the summary and keeps only the page asked for.
+/// What a cursor of the list is bound to.
+fn list_sig(car: CarId, q: &DrivesQuery) -> String {
+    format!("drives|{car}|{}|{q:?}", q.period.sig())
+}
+
+/// `/cars/{car}/drives`. Sorted by start, with no filter that looks at a row, only the page's rows are made
+/// ([`page_by_start`]) and the summary is summed from the stored drives ([`summed`]); any other list is one pass over
+/// the period's drives that makes every row, sums the summary and keeps only the page asked for.
 pub fn drives(e: &Engine, car: CarId, q: &DrivesQuery, paging: &Paging) -> QResult<Scoped<DrivesPage>> {
+    answer(e, car, q, paging, false)
+}
+
+/// [`drives`]; always by the pass over every row where `every_row` says so (tests: what any other way must give).
+pub(super) fn answer(
+    e: &Engine,
+    car: CarId,
+    q: &DrivesQuery,
+    paging: &Paging,
+    every_row: bool,
+) -> QResult<Scoped<DrivesPage>> {
     let c = car_of(e, car)?;
-    sort_of(q)?;
+    let by_start = sort_of(q)? == "start";
     let desc = super::parse_dir(q.dir.as_deref(), true)?;
     let limit = paging.limit()?;
-    let sig = format!("drives|{car}|{}|{q:?}", q.period.sig());
+    let sig = list_sig(car, q);
     let after = super::read_after(paging, &sig)?;
-    let mut best = Best::new(limit + 1, desc, after);
-    let summary = pass(e, &c, q, desc, |key, v| best.offer(key, v))?;
+    let mut maker = Maker::new(e, &c, q, desc)?;
+    let (mut best, summary) = if by_start && maker.filter.keeps_all() && !every_row {
+        let shown = Shown::new(e, car, maker.filter.source)?;
+        let best = page_by_start(&mut maker, q, &shown, limit, after)?;
+        (best, summed(&maker, q, &shown)?)
+    } else {
+        let mut best = Best::new(limit + 1, desc, after);
+        let summary = pass(&mut maker, q, |key, v| best.offer(key, v))?;
+        (best, summary)
+    };
     // the drive under way the history has no row of yet, ranked as any row on the page its start falls on (oldest
     // first, that is the last page; the summary counts the history's rows alone). In a list sorted by start only:
     // its distance and time grow as it goes on, and a list sorted by one would show it on two pages or on none.
-    if sort_of(q)? == "start"
-        && let Some(v) = provisional_row(e, &c, q)?
-    {
+    if by_start && let Some(v) = provisional_row(e, &c, q)? {
         best.offer(sort_key("start", &v, desc), v);
     }
     let (items, next) = page_of(best, limit, &sig)?;
     Ok(scoped(&c, DrivesPage { items, next, summary }))
+}
+
+/// [`drives`] without the summary (`summary=0`), for a page that shows a few drives: only in a list sorted by start,
+/// whose rows are read in the list's order from where the page starts, and no further than its last. The items and the
+/// cursor are those of the whole answer, and a cursor of one goes on in the other.
+pub fn short_list(e: &Engine, car: CarId, q: &DrivesQuery, paging: &Paging) -> QResult<Scoped<super::List<DriveView>>> {
+    let c = car_of(e, car)?;
+    if sort_of(q)? != "start" {
+        return Err(QueryError::bad("summary", "0 only in a list sorted by start"));
+    }
+    let desc = super::parse_dir(q.dir.as_deref(), true)?;
+    let limit = paging.limit()?;
+    let sig = list_sig(car, q);
+    let after = super::read_after(paging, &sig)?;
+    let mut maker = Maker::new(e, &c, q, desc)?;
+    let shown = Shown::new(e, car, maker.filter.source)?;
+    let mut best = page_by_start(&mut maker, q, &shown, limit, after)?;
+    // (as in the whole answer)
+    if let Some(v) = provisional_row(e, &c, q)? {
+        best.offer(sort_key("start", &v, desc), v);
+    }
+    let (items, next) = page_of(best, limit, &sig)?;
+    Ok(scoped(&c, super::List { items, next, total: None }))
+}
+
+/// The page of `limit` rows after `after` of a list sorted by start (and the row after it, if any): the drives are read
+/// in the list's order from where the page starts, and no further than its last.
+fn page_by_start(
+    maker: &mut Maker<'_>,
+    q: &DrivesQuery,
+    shown: &Shown,
+    limit: usize,
+    after: Option<(f64, String)>,
+) -> QResult<Best<DriveView>> {
+    let (e, car, desc, source) = (maker.e, maker.c.id, maker.desc, maker.filter.source);
+    let (a, b) = q.period.bounds()?;
+    // from the row the page before ended with
+    let (from, to) = match &after {
+        Some((k, _)) if desc => (a, b.min((*k as u64).saturating_add(1))),
+        Some((k, _)) => (a.max(*k as u64), b),
+        None => (a, b),
+    };
+    let mut best = Best::new(limit + 1, desc, after.clone());
+    let (mut kept, mut last) = (0, 0);
+    // (the car's record of its days, read once for the page)
+    let mut meta: Option<crate::records::CarMeta> = None;
+    each_by::<Drive>(e, car, from, to, source, shown, desc, (limit + 20).min(500), |d| {
+        // (drives of one start are ranked by their ids: all of them are looked at)
+        if kept > limit && d.start_ms != last {
+            return Ok(false);
+        }
+        let key = (d.start_ms as f64, d.id.to_string());
+        if after.as_ref().is_some_and(|at| cmp_key(&key, at, desc) != std::cmp::Ordering::Greater) {
+            return Ok(true);
+        }
+        // the records round this drive: the logs of a day to either side, but none the whole answer does not read
+        let cover = if d.source == Source::Live {
+            let lo = d.start_ms.saturating_sub(DAY_MS).max(a.saturating_sub(GAP_MS));
+            let hi = d.end_ms.max(d.start_ms).saturating_add(DAY_MS).min(b.saturating_add(2 * DAY_MS));
+            let meta = match &mut meta {
+                Some(m) => m,
+                None => meta.insert(crate::records::meta(e.db(), car)?),
+            };
+            Cover::read_of(e, car, meta, lo, hi)?
+        } else {
+            Cover::default()
+        };
+        if let Some((key, v)) = maker.row(&d, &cover)? {
+            best.offer(key, v);
+            kept += 1;
+            last = d.start_ms;
+        }
+        Ok(true)
+    })?;
+    Ok(best)
 }
 
 /// Every row of `/cars/{car}/drives` that passes the filters, in the list's order, each given to `f` (a CSV carries
@@ -837,7 +1170,7 @@ pub fn each_drive(e: &Engine, car: CarId, q: &DrivesQuery, mut f: impl FnMut(Dri
     sort_of(q)?;
     let desc = super::parse_dir(q.dir.as_deref(), true)?;
     let mut rows: Vec<((f64, String), DriveView)> = Vec::new();
-    pass(e, &c, q, desc, |key, v| rows.push((key, v)))?;
+    pass(&mut Maker::new(e, &c, q, desc)?, q, |key, v| rows.push((key, v)))?;
     rows.sort_by(|p, o| cmp_key(&p.0, &o.0, desc));
     for (_, v) in rows {
         f(v)?;
@@ -872,7 +1205,7 @@ impl Summer {
         }
     }
 
-    fn add(&mut self, v: &DriveView) {
+    fn add(&mut self, v: &Figures) {
         let s = &mut self.s;
         s.count += 1;
         let km = v.distance_km.unwrap_or(0.0);
@@ -947,14 +1280,15 @@ fn samples_marked(e: &Engine, car: CarId, d: &Drive) -> QResult<crate::tesla_in:
         // SMO's and the APIs', made one as the drive was built from
         return Ok(e.live_fused(car, d.start_ms, to)?);
     }
-    let samples = e.db().read_points::<Sample>(car, d.source, d.start_ms, to)?;
+    let samples = e.points_read(car, d.source, d.start_ms, to)?;
     Ok(crate::tesla_in::LiveFused { samples, marks: Vec::new() })
 }
 
 /// The seconds of a live drive with their speed alone, and their marks, as [`samples_marked`] gives them: what its
 /// speed bands take, from the inputs' speed columns (a long period's drives read whole, every field of every input,
 /// would take minutes). Where SMO is not the car's first input, whether a second is an API's alone rests on the
-/// other fields too: the drive is read whole then.
+/// other fields too: the drive is read whole then. A damaged day around the drive costs what it would have filled; one
+/// of the drive itself fails ([`Engine::live_fused`]).
 fn speeds_marked(e: &Engine, car: CarId, d: &Drive) -> QResult<crate::tesla_in::LiveFused> {
     let order = e.source_order(car);
     if order.rank(model::Input::Smo) != 0 {
@@ -962,15 +1296,22 @@ fn speeds_marked(e: &Engine, car: CarId, d: &Drive) -> QResult<crate::tesla_in::
     }
     let p = &e.options().fuse;
     let (a, b) = (d.start_ms, d.end_ms.max(d.start_ms) + 1);
+    let met = e.db().damage_met(car);
     let mut read: Vec<(Vec<Sample>, model::Input)> = Vec::new();
     for (rank, input) in order.iter().enumerate() {
         let m = p.read_margin_ms(input, rank);
         let (lo, hi) = (a.saturating_sub(m), b.saturating_add(m));
-        let f = e.db().read_fields::<Sample>(car, model::Stream::from(input), lo, hi, &["speed_kmh"])?;
+        let stream = model::Stream::from(input);
+        let f = e.fields_read_past_damage(car, stream, lo, hi, &["speed_kmh"])?;
         let col = f.values.into_iter().next().map(|(_, col)| col).unwrap_or_default();
         let out = e.stream_out(car, model::Stream::from(input))?;
         let speeds = f.t_ms.into_iter().zip(col).filter(|(t, _)| !out.has(*t));
         read.push((speeds.map(|(t_ms, speed_kmh)| Sample { t_ms, speed_kmh, ..Sample::default() }).collect(), input));
+    }
+    if e.db().damage_met(car) != met {
+        for input in order.iter() {
+            e.db().read_fields::<Sample>(car, model::Stream::from(input), a, b, &["speed_kmh"])?;
+        }
     }
     let by: Vec<(&[Sample], model::Input)> = read.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
     let mut f = timeline::fuse_ordered(&by, &order, p);
@@ -980,7 +1321,7 @@ fn speeds_marked(e: &Engine, car: CarId, d: &Drive) -> QResult<crate::tesla_in::
 }
 
 /// The time (ms) a drive spent in each speed band, by the band's number.
-type Bands = std::collections::BTreeMap<u64, u64>;
+pub(super) type Bands = std::collections::BTreeMap<u64, u64>;
 
 /// Adds a step of a drive to its speed bands of `width` km/h: its first sample's `speed` held for the `dt` ms to the
 /// next one. A step longer than `limit` ([`gap_limit`]) has no data, and a car standing still is in no band. The
@@ -991,11 +1332,17 @@ fn band_step(bands: &mut Bands, width: f64, speed: Option<f64>, dt: u64, limit: 
     }
 }
 
+/// Whether an API read the car during a live drive, too or alone.
+pub(super) fn read_by_an_api(d: &Drive) -> bool {
+    d.source == Source::Live && !d.inputs.without_smo().is_empty()
+}
+
 /// The time a drive spent in each of `/drive-stats`' speed bands ([`Bands`]), as the drive's own page counts it.
-fn stat_bands(e: &Engine, car: CarId, d: &Drive) -> QResult<Vec<(u64, u64)>> {
-    let mut bands = Bands::new();
-    if d.source == Source::Live && !d.inputs.without_smo().is_empty() {
-        // an API read the car too, or alone: the speeds of the seconds the drive was built from
+/// (A change to how they are counted takes a new [`super::drive_bands::RULES`].)
+pub(super) fn stat_bands(e: &Engine, car: CarId, d: &Drive) -> QResult<Vec<(u64, u64)>> {
+    if read_by_an_api(d) {
+        let mut bands = Bands::new();
+        // the speeds of the seconds the drive was built from
         let crate::tesla_in::LiveFused { samples: s, marks } = speeds_marked(e, car, d)?;
         for w in s.windows(2) {
             let limit = gap_limit(e, api_second(&marks, w[0].t_ms) || api_second(&marks, w[1].t_ms));
@@ -1005,23 +1352,32 @@ fn stat_bands(e: &Engine, car: CarId, d: &Drive) -> QResult<Vec<(u64, u64)>> {
         return Ok(bands.into_iter().collect());
     }
     // SMO's or an import's alone: the speed column is all it takes
-    let f = e.db().read_fields::<Sample>(car, d.source, d.start_ms, d.end_ms.max(d.start_ms) + 1, &["speed_kmh"])?;
+    let f = e.fields_read(car, d.source, d.start_ms, d.end_ms.max(d.start_ms) + 1, &["speed_kmh"])?;
+    Ok(column_bands(e, d, &f))
+}
+
+/// [`stat_bands`] of a drive of SMO's or an import's alone, cut from its source's speed column `f` (of the drive's
+/// time, or more).
+pub(super) fn column_bands(e: &Engine, d: &Drive, f: &db::Fields) -> Vec<(u64, u64)> {
+    let mut bands = Bands::new();
     if let Some((_, col)) = f.values.first() {
         let limit = gap_limit(e, false);
-        for i in 1..f.t_ms.len() {
+        let from = f.t_ms.partition_point(|&t| t < d.start_ms);
+        let to = f.t_ms.partition_point(|&t| t <= d.end_ms.max(d.start_ms));
+        for i in from + 1..to {
             let dt = f.t_ms[i].saturating_sub(f.t_ms[i - 1]);
             band_step(&mut bands, STAT_BAND_KPH, col[i - 1], dt, limit);
         }
     }
-    Ok(bands.into_iter().collect())
+    bands.into_iter().collect()
 }
 
 /// The name the drives' [`stat_bands`] are kept under in memory.
 const STAT_BANDS: &str = "drive-bands";
 
 /// [`stat_bands`], kept in memory while what they are read from stays the same: a year has thousands of drives, and
-/// each reads its whole day of every input.
-fn stat_bands_kept(
+/// each reads its whole day of every input. Those read past a damaged day beside the drive are not kept.
+pub(super) fn stat_bands_kept(
     e: &Engine,
     car: CarId,
     d: &Drive,
@@ -1032,8 +1388,11 @@ fn stat_bands_kept(
     if let Some(b) = e.grouped::<Vec<(u64, u64)>>(car, STAT_BANDS, d.id, stamp) {
         return Ok(b);
     }
+    // (worked out ahead of any page asking: behind the pages' own work)
+    let _place = if super::workers::is_background() { Some(super::workers::here()?) } else { None };
+    let met = e.db().damage_met(car);
     let b = Arc::new(stat_bands(e, car, d)?);
-    if stamps.holds(e, car) {
+    if e.db().damage_met(car) == met && stamps.holds(e, car) {
         e.keep_grouped(car, STAT_BANDS, d.id, stamp, b.clone(), std::mem::size_of_val(b.as_slice()) + 64);
     }
     Ok(b)
@@ -1043,7 +1402,7 @@ fn stat_bands_kept(
 /// now while it is still going.
 pub fn span(e: &Engine, car: CarId, id: u64, now_ms: u64) -> QResult<(u64, u64)> {
     let c = car_of(e, car)?;
-    let d: Drive = e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_drive"))?;
+    let d: Drive = e.row_read(e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_drive"))?);
     let end = if ctx(e, &c)?.live == Some(d.id) { now_ms.max(d.end_ms) } else { d.end_ms };
     Ok((d.start_ms, end.max(d.start_ms).saturating_add(1000)))
 }
@@ -1055,8 +1414,8 @@ pub fn drive(e: &Engine, car: CarId, id: u64, speed_band_kph: Option<f64>) -> QR
     if !(1.0..=100.0).contains(&band) {
         return Err(QueryError::bad("speed_band_kph", "1 to 100"));
     }
-    let d: Drive = e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_drive"))?;
-    let x = ctx(e, &c)?;
+    let d: Drive = e.row_read(e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_drive"))?);
+    let x = ctx_rated(e, &c)?;
     let shown = Shown::new(e, car, None)?;
     // the neighbours, read from the db a page at a time from the drive outwards
     let prev = first::<Drive>(e, car, 0, d.start_ms, &shown, true, |o| o.id != d.id)?.map(|o| o.id.to_string());
@@ -1099,7 +1458,7 @@ pub fn drive(e: &Engine, car: CarId, id: u64, speed_band_kph: Option<f64>) -> QR
     // the consumption of the 30 days of drives before this one
     let (mut kwh, mut km) = (0.0, 0.0);
     each::<Drive>(e, car, d.start_ms.saturating_sub(30 * 86_400_000), d.start_ms, None, &shown, false, |o| {
-        if let (Some(a), Some(b)) = (o.energy_used_kwh, o.distance_km) {
+        if let (Some(a), Some(b)) = (energy_of(&o, x.rated_wh_per_km), o.distance_km) {
             kwh += a;
             km += b;
         }
@@ -1108,7 +1467,7 @@ pub fn drive(e: &Engine, car: CarId, id: u64, speed_band_kph: Option<f64>) -> QR
     let gaps = super::gapfill::Gaps::new(e, car, None)?;
     let (mut view, filled) = view_filled(&c, &d, &x, &gaps)?;
     let cover = Cover::read(e, car, d.start_ms.saturating_sub(GAP_MS), d.end_ms.saturating_add(GAP_MS + 1))?;
-    let gaps = mark_gaps(e, &d, &cover, &mut view)?;
+    let gaps = mark_gaps(e, &d, &cover, &mut Seconds::default(), &mut view)?;
     view.purpose = super::logbook::Purposes::new(e, &c)?.of(e, &filled, &view)?;
     if d.source == Source::Live && with_power {
         view.regen_kwh = r(Some(regen), 3);
@@ -1122,7 +1481,7 @@ pub fn drive(e: &Engine, car: CarId, id: u64, speed_band_kph: Option<f64>) -> QR
         speed_band_kph: band,
         speed_bands,
         gaps,
-        rated_wh_per_km: c.efficiency_wh_km,
+        rated_wh_per_km: r(x.rated_wh_per_km, 1),
         start_ideal_range_km: r(s.iter().find_map(|x| x.ideal_range_km), 1),
         end_ideal_range_km: r(s.iter().rev().find_map(|x| x.ideal_range_km), 1),
         est_wh_per_km: r((km > 1.0).then(|| kwh * 1000.0 / km), 1),
@@ -1174,7 +1533,7 @@ pub struct Track {
 
 pub fn track(e: &Engine, car: CarId, id: u64) -> QResult<Track> {
     let c = car_of(e, car)?;
-    let d: Drive = e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_drive"))?;
+    let d: Drive = e.row_read(e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_drive"))?);
     track_of(e, &c, &d, None)
 }
 
@@ -1458,6 +1817,8 @@ pub struct DriveStats {
     pub count: u64,
     pub distance_km: f64,
     pub energy_kwh: f64,
+    /// Drives whose energy nobody knows: `energy_kwh` is over the others.
+    pub without_energy: u64,
     pub median_distance_km: Option<f64>,
     pub per_day: Vec<DayCount>,
     pub days: u64,
@@ -1470,7 +1831,7 @@ pub struct DriveStats {
 /// Local days `per_day` holds at most (about 55 years).
 const MAX_DAYS: usize = 20_000;
 /// The width of `/drive-stats`' speed bands.
-const STAT_BAND_KPH: f64 = 10.0;
+pub(super) const STAT_BAND_KPH: f64 = 10.0;
 
 fn faster(best: &mut Option<MaxSpeed>, d: &Drive) {
     if let Some(s) = d.speed_max_kmh.filter(|s| s.is_finite())
@@ -1481,7 +1842,8 @@ fn faster(best: &mut Option<MaxSpeed>, d: &Drive) {
 }
 
 /// `/cars/{car}/drive-stats`: the period's drives (leaving out those that start or end at `exclude_places`), read a
-/// page of the db at a time; only sums, the distances (for the median) and a count per local day are kept.
+/// page of the db at a time; the sums, the distances (for the median), a count per local day and, for the speed bands
+/// (`drive_bands.rs`), the drives are held.
 pub fn drive_stats(
     e: &Engine,
     car: CarId,
@@ -1489,8 +1851,21 @@ pub fn drive_stats(
     exclude_places: Option<&str>,
     now_ms: u64,
 ) -> QResult<Scoped<DriveStats>> {
+    stats(e, car, period, exclude_places, now_ms, true)
+}
+
+/// [`drive_stats`]; the speed bands of finished days a day at a time (`by_day`), or each drive's by itself (tests: what
+/// the days must give).
+pub(super) fn stats(
+    e: &Engine,
+    car: CarId,
+    period: &Period,
+    exclude_places: Option<&str>,
+    now_ms: u64,
+    by_day: bool,
+) -> QResult<Scoped<DriveStats>> {
     let c = car_of(e, car)?;
-    let x = ctx(e, &c)?;
+    let x = ctx_rated(e, &c)?;
     let tz = e.day_zone(&c);
     let exclude = place_list_named(exclude_places, &x.places, "exclude_places")?.unwrap_or_default();
     let (a, b) = period.bounds()?;
@@ -1509,24 +1884,25 @@ pub fn drive_stats(
             day = n;
         }
     }
-    let (mut count, mut km, mut kwh) = (0u64, 0.0, 0.0);
+    let (mut count, mut km, mut kwh, mut without_energy) = (0u64, 0.0, 0.0, 0u64);
     let mut dist: Vec<f64> = Vec::new();
     let mut best: Option<MaxSpeed> = None;
     let mut dest: std::collections::BTreeMap<String, Destination> = Default::default();
-    let mut bands = Bands::new();
-    // (looked at once there is a drive to count)
-    let stamps = std::cell::OnceCell::new();
+    // every shown drive, and whether it counts
+    let mut rows: Vec<(Drive, bool)> = Vec::new();
     each::<Drive>(e, car, a, b, None, &shown, false, |d| {
         // (a drive at a time: a cancelled query ends here)
         super::decoding::go_on()?;
         let v = view(&c, &d, &x);
         let at = |w: &Where| w.place.as_ref().and_then(|p| parse_place(&p.id)).is_some_and(|id| exclude.contains(&id));
         if at(&v.start) || at(&v.end) {
+            rows.push((d, false));
             return Ok(true);
         }
         count += 1;
         km += v.distance_km.unwrap_or(0.0);
         kwh += v.energy_kwh.unwrap_or(0.0);
+        without_energy += u64::from(v.energy_kwh.is_none());
         dist.extend(v.distance_km);
         faster(&mut best, &d);
         let day = crate::tz::date_str(d.start_ms, tz);
@@ -1535,7 +1911,8 @@ pub fn drive_stats(
         p.distance_km += v.distance_km.unwrap_or(0.0);
         p.energy_kwh += v.energy_kwh.unwrap_or(0.0);
         // a drive still going, or whose data stopped, has no destination yet
-        if !v.flags.in_progress && d.end.is_some() && x.stopped != Some(d.id) {
+        // (one with no position at its end may still have the address its import kept)
+        if !v.flags.in_progress && x.stopped != Some(d.id) {
             let key = v.end.place.as_ref().map(|p| p.id.clone()).or_else(|| v.end.label.clone());
             if let Some(key) = key {
                 let place = v.end.place.as_ref().map(|p| p.id.clone());
@@ -1543,13 +1920,12 @@ pub fn drive_stats(
                 n.count += 1;
             }
         }
-        // the time spent in each band, as the drive's own page counts it
-        let stamps = stamps.get_or_init(|| super::dayparts::DriveStamps::of(e, car)).as_ref();
-        for &(band, ms) in stat_bands_kept(e, car, &d, stamps)?.iter() {
-            *bands.entry(band).or_default() += ms;
-        }
+        rows.push((d, true));
         Ok(true)
     })?;
+    // the time spent in each band, as each drive's own page counts it
+    let bands = super::drive_bands::of_period(e, car, (a, b), &shown, &rows, by_day)?;
+    drop(rows);
     dist.sort_by(f64::total_cmp);
     let median = match dist.len() {
         0 => None,
@@ -1597,6 +1973,7 @@ pub fn drive_stats(
             count,
             distance_km: r(Some(km), 3).unwrap_or(0.0),
             energy_kwh: r(Some(kwh), 3).unwrap_or(0.0),
+            without_energy,
             median_distance_km: r(median, 3),
             per_day,
             days,
@@ -1611,3 +1988,6 @@ pub fn drive_stats(
         },
     ))
 }
+
+#[cfg(test)]
+mod list_tests;

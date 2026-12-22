@@ -24,7 +24,6 @@ use super::{
 };
 use crate::Engine;
 use crate::tz;
-use db::StateRow;
 use model::{Car, CarId, Charge, Drive};
 use serde::Serialize;
 use std::cmp::Ordering;
@@ -225,16 +224,6 @@ impl Visit {
     }
 }
 
-/// When the history of a car with no CAN rows stops (its newest row's end); `None` for a car that has CAN history and
-/// so may still report.
-fn imported_history_end(e: &Engine, car: CarId) -> QResult<Option<u64>> {
-    let q = db::Query { source: Some(model::Source::Live), ..db::Query::default().limit(1) };
-    if !e.db().list::<StateRow>(car, &q)?.items.is_empty() || !e.db().list::<Drive>(car, &q)?.items.is_empty() {
-        return Ok(None);
-    }
-    Ok(e.db().entry(car)?.and_then(|x| x.summary.last_activity_ms))
-}
-
 impl<'a> Stops<'a> {
     fn new(e: &'a Engine, car: CarId) -> QResult<Stops<'a>> {
         // the car stays as it is (money is in its own zone); only the days follow the viewer's
@@ -242,7 +231,7 @@ impl<'a> Stops<'a> {
         let day_zone = e.day_zone_name(&c);
         let live = super::drives::ctx(e, &c)?.live;
         let still = still_unknown(e, car)?;
-        let history_end = imported_history_end(e, car)?;
+        let history_end = super::timeline::imported_history_end(e, car)?;
         let shown = Shown::new(e, car, None)?;
         let islands = far_island_drives(e, car, &shown)?;
         Ok(Stops {
@@ -800,7 +789,7 @@ pub fn visits_summary(e: &Engine, cars: &[CarId], q: &VisitsQuery) -> QResult<Vi
             Ok(true)
         })?;
         each::<Drive>(e, car, f.a, f.b, None, &st.shown, false, |d| {
-            km += d.distance_km.unwrap_or(0.0);
+            km += r(d.distance_km, 3).unwrap_or(0.0);
             Ok(true)
         })?;
         let cx = super::charges::ctx(e, &st.c)?;
@@ -974,8 +963,9 @@ pub fn visit_days(e: &Engine, cars: &[CarId], q: &VisitsQuery, paging: &Paging) 
 
 // ---------------------------------------------------------------- tracks
 
-/// Days of points each of them keeps decoded (its drives follow one another, so their days are read again).
-const TRACK_KEPT_DAYS: usize = 12;
+/// Bytes of decoded points each run of drives keeps, about (its drives follow one another, so the days of the last are
+/// read again): several days' driving, of every input. Only what is around its drives is decoded.
+const TRACK_KEPT_BYTES: usize = 48 << 20;
 
 /// A point of a drive's track, as the map is sent it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -995,7 +985,7 @@ const TRACKS_KEPT_BYTES: u64 = 64 << 20;
 
 /// The whole track of a drive (none for one gone meanwhile), kept in memory with a stamp of what it is read from
 /// (`stamps`, and the key of the car's gap filling beside it), so that a map opened again reads nothing: finished
-/// drives do not change.
+/// drives do not change. One read past a damaged day is not kept.
 fn map_track(
     e: &Engine,
     car: CarId,
@@ -1008,13 +998,14 @@ fn map_track(
         Err(QueryError::NotFound(_)) => return Ok(Arc::default()),
         Err(x) => return Err(x),
     };
-    let Some(d) = e.db().get::<Drive>(car, id)? else { return Ok(Arc::default()) };
+    let Some(d) = e.db().get::<Drive>(car, id)?.map(|d| e.row_read(d)) else { return Ok(Arc::default()) };
     let stamp = stamps.zip(gaps).map(|(s, (_, key))| s.stamp(&d, key));
     if let Some(st) = stamp
         && let Some(t) = e.grouped::<Vec<MapPoint>>(car, TRACKS, id, st)
     {
         return Ok(t);
     }
+    let met = e.db().damage_met(car);
     let track = super::drives::track_of(e, &c, &d, gaps.map(|(g, _)| g))?;
     let mut points: Vec<MapPoint> = Vec::with_capacity(track.stretches.iter().map(Vec::len).sum());
     for p in track.stretches.iter().flatten() {
@@ -1022,6 +1013,7 @@ fn map_track(
     }
     let points = Arc::new(points);
     if let Some(st) = stamp
+        && e.db().damage_met(car) == met
         && stamps.is_some_and(|s| s.holds(e, car))
     {
         e.keep_grouped(car, TRACKS, id, st, points.clone(), std::mem::size_of_val(points.as_slice()) + 64);
@@ -1042,16 +1034,21 @@ fn drive_tracks(e: &Engine, drives: &[(CarId, u64, u64, u64, model::Source)]) ->
             }
         }
     }
+    let fuse = &e.inner.opts.fuse;
+    let near = fuse.lower_margin_ms().max(fuse.margin_ms()) + crate::guarding::AROUND_MS;
     let run = |part: &[(CarId, u64, u64, u64, model::Source)]| -> QResult<Vec<Arc<Vec<MapPoint>>>> {
-        db::keeping_days(TRACK_KEPT_DAYS, || {
-            // each car's import gap filling and its key, for all its tracks (it keeps the import's days it read)
+        // each drive's time and as far around it as its samples are read (a read outside, as of a drive that changed
+        // meanwhile, is only slower)
+        let windows = part.iter().map(|d| (d.2.saturating_sub(near), d.3.max(d.2).saturating_add(near + 1))).collect();
+        db::keeping_days(windows, TRACK_KEPT_BYTES, || {
+            // each car's import gap filling and its key, for all its tracks
             let mut gaps: Vec<(CarId, super::gapfill::Gaps<'_>, u64)> = Vec::new();
             let mut out = Vec::with_capacity(part.len());
             for &(car, id, ..) in part {
                 super::dayparts::held(e);
                 super::decoding::go_on()?;
                 if !gaps.iter().any(|(c, ..)| *c == car) {
-                    let g = super::gapfill::Gaps::new(e, car, None)?;
+                    let g = super::gapfill::Gaps::new(e, car, None)?.for_kept_windows();
                     let key = g.key();
                     gaps.push((car, g, key));
                 }

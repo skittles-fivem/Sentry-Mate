@@ -518,6 +518,7 @@ pub fn begin<'a>(
         first_start_also: opts.first_start_also.iter().filter(|n| *n != "tls").cloned().collect(),
         aside: None,
         plain: Some(PlainState { add_again: file.add_again(), ..Default::default() }),
+        refused: None,
     };
     save_state(&vault, &made, &state)?;
     std::fs::rename(&made, data.join(STAGING))?;

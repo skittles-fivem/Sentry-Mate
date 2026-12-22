@@ -4,7 +4,7 @@
 // network. Made-up data only (a `dev seed` data folder).
 //
 //   node measure.js --base https://127.0.0.1:10101 --user owner --pass 'correct horse battery staple' \
-//     [--packs instrument,logbook,...] [--pages car,drives,charges,battery,settings] \
+//     [--packs instrument,logbook,...] [--pages car,drives,charges,battery,settings|all] \
 //     [--out results.json] [--md results.md] [--label baseline] [--timeout 90000] [--quiet 500]
 //     [--desktop] [--nav] [--back [2]]
 //
@@ -15,7 +15,7 @@
 //   --back     on drives, charges and timeline over all time, last: "Show more" pressed twice (--back N: N times), a row
 //              past the first page opened, then Back: when that row is where it was, the reads of the list, the rows and
 //              the long tasks (rows of their own: "backs" in the JSON, a table of their own in the markdown)
-//     [--device phone|laptop] [--scroll] [--no-return]
+//     [--device phone|laptop] [--scroll] [--no-return] [--query preset=all]
 //
 // After the cold and the warm load (and --nav) each page is loaded once more with the site's service worker stopped
 // just before (phase "return"): a person coming back after a while, when the browser has long stopped the idle worker,
@@ -51,6 +51,12 @@
 // page itself waited for. ttu_ms also counts what is loaded in the background afterwards (the other sections' modules
 // from 2 s on), so it says how long the line is busy, not when a person can use the page; after_ready is how many
 // resources of the page (not the service worker's own requests) that was. Compare runs on all of them.
+//
+// Whole-page snaps (core/snap.js snapAll(), its performance measures sm-snap; null or 0 for a pack or a build without them):
+// snaps is how many ran in the load, snap_ready_ms the last that began before <html data-ready> was seen (it runs in the
+// task that sets it, as the page is put in place), snap_max_ms the longest,
+// snap_total_ms all of them, snap_list each with when it started; fonts_at_ready is document.fonts.status when the view
+// was ready. --query is put behind the address of every page loaded (--query preset=all: over all time).
 'use strict';
 const { chromium } = require('playwright');
 const fs = require('fs');
@@ -74,7 +80,11 @@ const BASE = (args.base || 'https://127.0.0.1:10101').replace(/\/$/, '');
 const USER = args.user || 'owner';
 const PASS = args.pass || process.env.SM_PASS || 'correct horse battery staple';
 const PACKS = args.packs ? args.packs.split(',') : [...require('../builtin-packs').BUILTIN_PACKS];
-const PAGES = (args.pages || 'car,drives,drive,charges,battery,statistics,settings,settings-integrations').split(',');
+const { PATHS } = require('./pages');
+const PAGES = args.pages === 'all' ? Object.keys(PATHS)
+  : (args.pages || 'car,drives,drive,charges,battery,statistics,settings,settings-integrations').split(',');
+const UNKNOWN = PAGES.filter((p) => !Object.hasOwn(PATHS, p));
+if (UNKNOWN.length) { console.error(`no such page: ${UNKNOWN.join(', ')} (there are ${Object.keys(PATHS).join(', ')})`); process.exit(2); }
 const TIMEOUT = Number(args.timeout || 90000);
 const QUIET = Number(args.quiet || 500);
 const LABEL = args.label || 'run';
@@ -91,24 +101,6 @@ const DEVICE = DESKTOP || LAPTOP ? { viewport: { width: 1440, height: 900 }, dev
   : { viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true,
     userAgent: 'Mozilla/5.0 (Linux; Android 13; Phone) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36' };
 
-// every pack shares ui/packs/*/web/shared/state.js's ROUTES; "settings" is Settings: Display and units; "fleet" is All
-// cars, where the installed app starts. (car, drive, charge) => path
-const PATHS = {
-  fleet: () => '/',
-  car: (c) => `/cars/${c}`,
-  drives: (c) => `/cars/${c}/drives`,
-  charges: (c) => `/cars/${c}/charges`,
-  battery: (c) => `/cars/${c}/battery`,
-  drive: (c, d) => `/cars/${c}/drives/${d}`,
-  charge: (c, d, ch) => `/cars/${c}/charges/${ch}`,
-  thermal: (c) => `/cars/${c}/thermal`,
-  timeline: (c) => `/cars/${c}/timeline`,
-  statistics: (c) => `/cars/${c}/statistics`,
-  logbook: (c) => `/cars/${c}/logbook`,
-  settings: () => '/settings/display',
-  'settings-integrations': () => '/settings/integrations',
-};
-
 const ROW_SELECTOR = '[data-vl-row], tbody a[href*="/drives/"], .lb-row';
 const READY_SELECTOR_BLOCKERS = '[aria-busy="true"], .loading, .page--loading, .lb-loading, .loading-grid, .loading-head, .skeleton, [class*="skeleton"]';
 
@@ -116,7 +108,11 @@ const READY_SELECTOR_BLOCKERS = '[aria-busy="true"], .loading, .page--loading, .
 const INIT = `(() => {
   try { performance.setResourceTimingBufferSize(100000); } catch (e) {}
   const lt = { count: 0, total: 0, max: 0 };
-  window.__perf = { lt, readyAt: null, ready: false, blocker: 'no view' };
+  window.__perf = { lt, snaps: [], readyAt: null, ready: false, blocker: 'no view' };
+  try {
+    new PerformanceObserver((l) => { for (const e of l.getEntriesByName('sm-snap')) window.__perf.snaps.push([e.startTime, e.duration]); })
+      .observe({ type: 'measure', buffered: true });
+  } catch (e) {}
   try {
     new PerformanceObserver((l) => { for (const e of l.getEntries()) { lt.count++; lt.total += e.duration; if (e.duration > lt.max) lt.max = e.duration; } })
       .observe({ type: 'longtask', buffered: true });
@@ -137,8 +133,10 @@ const INIT = `(() => {
     else if (window.__perf.navTo && (location.pathname !== window.__perf.navTo || !document.documentElement.dataset.ready)) blocker = 'old view';
     else { const b = v.querySelector(BLOCK); if (b) blocker = 'placeholder: ' + (b.getAttribute('aria-busy') === 'true' ? '[aria-busy]' : '.' + String(b.className).split(' ').join('.')); }
     const ready = blocker === null;
-    if (ready && !window.__perf.ready) window.__perf.readyAt = performance.now();
+    if (ready && !window.__perf.ready) { window.__perf.readyAt = performance.now(); window.__perf.fonts = document.fonts ? document.fonts.status : null; }
     window.__perf.ready = ready; window.__perf.blocker = blocker;
+    // (the page's own mark: the task that sets it goes on to the snap, and this runs after it)
+    if (window.__perf.markedAt == null && document.documentElement.dataset.ready) window.__perf.markedAt = performance.now();
   }
   window.__perfCheck = check;
   const start = () => {
@@ -214,7 +212,7 @@ async function load(page, cdp, url) {
     const own = p.readyAt == null ? res : res.filter((e) => e.startTime <= p.readyAt);
     const lastOwn = Math.max(nav ? nav.responseEnd : 0, ...own.map((e) => e.responseEnd));
     const rowsIn = document.querySelectorAll('[data-vl-row], tbody tr:not(.vl-gap):not(.tbl-skel), .lb-row').length;
-    return { listAt: listReq ? listReq.startTime : null, rowsAt: p.rowsAt ?? null, rowsIn, nodes: document.getElementsByTagName('*').length, fcp: fcp ? fcp.startTime : null, readyAt: p.readyAt, ready: p.ready, blocker: p.blocker, lastRes, lastOwn, afterReady: res.length - own.length, lt: p.lt,
+    return { listAt: listReq ? listReq.startTime : null, rowsAt: p.rowsAt ?? null, rowsIn, nodes: document.getElementsByTagName('*').length, fcp: fcp ? fcp.startTime : null, readyAt: p.readyAt, markedAt: p.markedAt ?? null, ready: p.ready, blocker: p.blocker, lastRes, lastOwn, afterReady: res.length - own.length, lt: p.lt, snaps: p.snaps || [], fonts: p.fonts ?? null,
       dcl: nav ? nav.domContentLoadedEventEnd : null, load: nav ? nav.loadEventEnd : null, finalPath: location.pathname };
   }, listName).catch((e) => ({ error: String(e) }));
   const list = [...reqs.values()];
@@ -237,6 +235,10 @@ async function load(page, cdp, url) {
   const dups = Object.entries(gets).filter(([, n]) => n > 1).map(([u, n]) => ({ url: new URL(u).pathname + new URL(u).search, n }));
   const protos = {};
   for (const r of list) if (r.protocol) protos[r.protocol] = (protos[r.protocol] || 0) + 1;
+  const snaps = m.snaps || [];
+  // (by the page's own mark, not readyAt: the view can count as ready a moment before the page is put in place and snapped)
+  const snapReady = m.markedAt != null ? snaps.filter(([at]) => at <= m.markedAt).pop() : null;
+  const ms1 = (v) => Math.round(v * 10) / 10;
   const ttu = m.readyAt != null ? Math.round(Math.max(m.readyAt, m.lastRes || 0)) : null;
   return {
     url: new URL(url).pathname, final_path: m.finalPath, nav_error: navError, timed_out: timedOut, blocker: timedOut ? m.blocker : null,
@@ -255,6 +257,8 @@ async function load(page, cdp, url) {
     page_ms: m.readyAt != null ? Math.round(Math.max(m.readyAt, m.lastOwn || 0)) : null, after_ready: m.afterReady ?? null,
     dcl_ms: m.dcl != null ? Math.round(m.dcl) : null,
     long_tasks: m.lt ? m.lt.count : null, long_tasks_ms: m.lt ? Math.round(m.lt.total) : null, long_task_max_ms: m.lt ? Math.round(m.lt.max) : null,
+    snaps: snaps.length, snap_ready_ms: snapReady ? ms1(snapReady[1]) : null, snap_max_ms: snaps.length ? ms1(Math.max(...snaps.map(([, d]) => d))) : null,
+    snap_total_ms: ms1(snaps.reduce((a, [, d]) => a + d, 0)), snap_list: snaps.map(([at, d]) => [Math.round(at), ms1(d)]), fonts_at_ready: m.fonts ?? null,
     dup_api_gets: dups.reduce((s, d) => s + d.n - 1, 0), dup_api_list: dups, memory_api_gets: api.filter((r) => r.memory).length,
     all: args.verbose ? list.map((r) => [new URL(r.url).pathname, r.status, r.done ? r.bytes : r.received, r.type, r.at]) : undefined,
     biggest: list.map((r) => ({ path: new URL(r.url).pathname, status: r.status, bytes: r.done ? r.bytes : (r.received || 0) }))
@@ -499,7 +503,8 @@ async function main() {
     if (!pr.ok()) { console.error(`pack ${pack}: ${pr.status()} ${await pr.text()}`); continue; }
     const got = (await pr.json()).ui_pack;
     for (const pg of PAGES) {
-      const url = BASE + PATHS[pg](car, drive, charge);
+      const plain = BASE + PATHS[pg](car, drive, charge);
+      const url = args.query ? `${plain}${plain.includes('?') ? '&' : '?'}${args.query}` : plain;
       // a persistent profile in a new empty folder: an empty disk cache, like a phone's browser (an incognito
       // context's in-memory cache does not keep maplibre-gl.mjs, 1.1 MB, for the warm load)
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sm-perf-'));
@@ -528,7 +533,7 @@ async function main() {
         if (args.scroll) r.scroll = await scrollRun(page);
         const row = { pack, pack_served: got, page: pg, phase, ...r };
         results.runs.push(row);
-        console.log(`${pack.padEnd(10)} ${pg.padEnd(8)} ${phase} rows=${r.rows_ms}ms list=${r.list_ms}ms dom_rows=${r.dom_rows} nodes=${r.dom_nodes}${r.scroll ? ` fps=${r.scroll.fps} slow=${r.scroll.slow_frames} p95=${r.scroll.p95_ms}ms` : ''} ttu=${r.ttu_ms}ms ready=${r.view_ready_ms}ms page=${r.page_ms}ms after_ready=${r.after_ready} fcp=${r.fcp_ms}ms ${(r.bytes / 1024).toFixed(1)}KiB req=${r.requests_static}+${r.requests_api}api dup=${r.dup_api_gets} lt=${r.long_tasks}/${r.long_tasks_ms}ms ${JSON.stringify(r.protocols)}${r.timed_out ? ' TIMEOUT ' + r.blocker : ''}${stopped === false ? ' WORKER NOT STOPPED' : ''}`);
+        console.log(`${pack.padEnd(10)} ${pg.padEnd(8)} ${phase} rows=${r.rows_ms}ms list=${r.list_ms}ms dom_rows=${r.dom_rows} nodes=${r.dom_nodes}${r.scroll ? ` fps=${r.scroll.fps} slow=${r.scroll.slow_frames} p95=${r.scroll.p95_ms}ms` : ''} ttu=${r.ttu_ms}ms ready=${r.view_ready_ms}ms page=${r.page_ms}ms after_ready=${r.after_ready} fcp=${r.fcp_ms}ms ${(r.bytes / 1024).toFixed(1)}KiB req=${r.requests_static}+${r.requests_api}api dup=${r.dup_api_gets} lt=${r.long_tasks}/${r.long_tasks_ms}ms max=${r.long_task_max_ms}ms snaps=${r.snaps}/${r.snap_total_ms}ms at_ready=${r.snap_ready_ms}ms fonts=${r.fonts_at_ready} ${JSON.stringify(r.protocols)}${r.timed_out ? ' TIMEOUT ' + r.blocker : ''}${stopped === false ? ' WORKER NOT STOPPED' : ''}`);
       };
       await run('cold');
       await run('warm');
@@ -545,7 +550,7 @@ async function main() {
       if (!args['no-return']) await run('return');
       // (last: its period, all time, stays in the tab)
       if (args.back && LISTS[pg]) {
-        const r = await backRun(page, pg, `${url}?preset=all`).catch((e) => ({ error: String(e.message || e) }));
+        const r = await backRun(page, pg, `${plain}?preset=all`).catch((e) => ({ error: String(e.message || e) }));
         results.backs.push({ pack, page: pg, ...r });
         console.log(`${pack.padEnd(10)} ${pg.padEnd(8)} back ${r.error ? `ERROR ${r.error}` : `row=${r.row_back_ms}ms ready=${r.back_ready_ms}ms rows=${r.rows_left}->${r.rows_back} list_req=${r.list_requests} lt=${r.long_tasks}/${r.long_tasks_ms}ms`}`);
       }
@@ -586,6 +591,11 @@ function table(res) {
   if (res.backs?.length) {
     s += '\n## Back to a list loaded on\n\n| pack | page | the row back where it was ms | ready ms | rows left | rows back | reads of the list | long tasks (n / ms) |\n|---|---|---:|---:|---:|---:|---:|---:|\n';
     for (const r of res.backs) s += r.error ? `| ${r.pack} | ${r.page} | ${r.error} | | | | | |\n` : `| ${r.pack} | ${r.page} | ${r.row_back_ms ?? 'not in 10 s'} | ${r.back_ready_ms ?? '-'} | ${r.rows_left} | ${r.rows_back} | ${r.list_requests} | ${r.long_tasks} / ${r.long_tasks_ms} |\n`;
+  }
+  const loads = res.runs.filter((r) => r.snaps != null);
+  if (loads.length) {
+    s += '\n## Longest task and whole-page snaps\n\n| pack | page | phase | longest task ms | snaps | snap at ready ms | longest snap ms | all snaps ms | fonts at ready |\n|---|---|---|---:|---:|---:|---:|---:|---|\n';
+    for (const r of loads) s += `| ${r.pack} | ${r.page} | ${r.phase} | ${r.long_task_max_ms ?? '-'} | ${r.snaps} | ${r.snap_ready_ms ?? '-'} | ${r.snap_max_ms ?? '-'} | ${r.snap_total_ms} | ${r.fonts_at_ready ?? '-'} |\n`;
   }
   const dups = res.runs.filter((r) => r.dup_api_list.length);
   if (dups.length) {

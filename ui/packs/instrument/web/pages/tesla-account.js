@@ -20,9 +20,10 @@
 // API: GET/PATCH integrations/tesla, GET/POST integrations/tesla/accounts, POST integrations/tesla/sign-in,
 // POST integrations/tesla/sign-in/{sign_in}, PATCH/DELETE integrations/tesla/accounts/{id},
 // GET/PUT integrations/tesla/accounts/{id}/cars, POST integrations/tesla/accounts/{id}/pull,
-// GET integrations/tesla/status.
+// GET integrations/tesla/status. All of them but the changes are read again now and then while the section is on screen
+// (refresh(): the page asks for it).
 
-import { h, replace } from '../shared/dom.js';
+import { h, replace, keepFocus } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
 import { icon } from '../core/icons.js';
 import { soldParts, soldOptions } from '../core/carswitch.js';
@@ -33,7 +34,7 @@ import { flash } from '../core/flash.js';
 import { dateTime, ago, num, dur, time, tzName } from '../core/fmt.js';
 import { askPassword } from './settings-server-move.js';
 import { invoicesBlock, loadUnmatched } from './invoices-block.js';
-import { pullBlock } from './pull-now.js';
+import { pullBlock, quietly, inUse, redrawFacts, redrawTable } from './pull-now.js';
 
 // "since midnight" as the server counted the requests (`polls_today_zone`): UTC, or the account's own time zone
 const sinceWords = (z) => `Since midnight ${!z || z === 'UTC' ? 'UTC' : `in your own time zone (${String(z).replace(/_/g, ' ')})`}, for information: there is no cap on this side.`;
@@ -96,6 +97,7 @@ const ERROR_WORDS = {
   tesla_refused: 'Tesla said no to this sign-in or token: it may have run out, been used already, or the Tesla password changed since. Sign in at Tesla again, or paste a new refresh token.',
   tesla_unreachable: 'Tesla could not be reached, or answered with an error. Nothing was kept. Try again in a few minutes.',
   account_exists: 'The cars of this Tesla account are already read through another Tesla account here. Replace that account\'s token instead, or remove it first.',
+  other_account: 'This token is of another Tesla account: none of its cars are on this one. Add it as an account of its own, with a new token.',
   car_taken: 'One of these cars is already matched to a vehicle of another Tesla account here. Leave it out there first, or pick another car.',
   too_many_sign_ins: 'Five sign-ins are open already. Finish one, or wait up to ten minutes for them to run out.',
   no_such_sign_in: 'This sign-in ran out (it lasts ten minutes) or was used already. Close this and start a new one.',
@@ -146,7 +148,8 @@ const limitedNote = (until, tz, cls = 'setting-note') => h('p', { class: [cls, '
 
 /**
  * The Tesla account section. ctx: the page's; cars: Sentry Mate's cars ({ id, name, ... }) for the match picker.
- * Returns { el, load() } (load reads everything and paints; the page awaits it before ready()).
+ * Returns { el, load(), refresh() } (load reads everything and paints; the page awaits it before ready(). refresh reads
+ * it again quietly: the states, notes and figures are put in new, a form or a match being changed never).
  */
 // With `account` (an id): that account's own page (?conn=tesla:<id>, pages/conn-detail.js), { parts: { status, settings,
 // cars, shared, activity }, load(), fix(row) }: what its status card does not say already, Replace
@@ -171,32 +174,63 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
   let ov = null, accounts = [], status = [], carRows = {}, unmatched = [];
   const carName = (id) => cars.find((c) => c.id === id)?.name || id;
 
+  // everything the section shows. The accounts that cannot be read fail it (never "there is none"); a status or an
+  // account's cars that cannot be read are as they were read before
+  // `again`: read again quietly, the invoices not matched only when their counts moved (their block follows by itself)
+  const invCounts = (o) => JSON.stringify([o?.invoices?.sessions, o?.invoices?.matched, o?.invoices?.unmatched]);
+  async function read(again = false) {
+    const quiet = (p, was) => p.catch((e) => { if (e?.name === 'AbortError') throw e; return was; });
+    const [o, list, st, first] = await Promise.all([
+      ctx.api.get(BASE),
+      ctx.api.list(`${BASE}/accounts`).all(),
+      quiet(ctx.api.list(`${BASE}/status`).all(), status),
+      again ? null : loadUnmatched(ctx, 'tesla'),
+    ]);
+    const none = first || (invCounts(o) === invCounts(ov) ? unmatched : await loadUnmatched(ctx, 'tesla'));
+    const rows = await Promise.all(list.map((a) => quiet(ctx.api.get(`${BASE}/accounts/${enc(a.id)}/cars`), carRows[a.id] || null)));
+    return { o, list, st, none, rows: Object.fromEntries(list.map((a, i) => [a.id, rows[i] || { items: a.cars || [], version: a.version }])) };
+  }
+  const take = (r) => { ov = r.o; accounts = r.list; status = r.st; unmatched = r.none; carRows = r.rows; };
+  // loads begun, whether the last one failed, and what the settings and matches drawn now were drawn from
+  let loads = 0, failed = false, drawn = '';
+  const settingsOf = () => JSON.stringify([ov.version, ov.enabled, ov.poll, ov.hosts,
+    accounts.map((a) => [a.id, a.version, a.label, a.region, a.paused, a.location, a.status === 'sign_in_needed', carRows[a.id]?.version, (carRows[a.id]?.items || []).map((c) => [c.vehicle, c.match, c.suggested])])]);
+
   async function load() {
     if (!admin) {
       replace(headPill, pill('Admins only'));
       replace(body, h('div', { class: 'panel panel-pad' }, note(icon('lock', 'ico--sm'), ' Only an admin sees and changes the Tesla account: its status, its cars and how often Tesla is asked. Every page still says where its data came from (SMO, the Tesla API or an import).')), h('div', { hidden: true, cover: 'inv.settings.tesla' }));
       return;
     }
-    try {
-      [ov, accounts, status] = await Promise.all([
-        ctx.api.get(BASE),
-        ctx.api.list(`${BASE}/accounts`).all().catch(() => []),
-        ctx.api.list(`${BASE}/status`).all().catch(() => []),
-        loadUnmatched(ctx, 'tesla'),
-      ]).then(([a, b, c, d]) => { unmatched = d; return [a, b, c]; });
-      const rows = await Promise.all(accounts.map((a) => ctx.api.get(`${BASE}/accounts/${enc(a.id)}/cars`).catch(() => null)));
-      carRows = Object.fromEntries(accounts.map((a, i) => [a.id, rows[i] || { items: a.cars || [], version: a.version }]));
-    } catch (e) {
-      if (e?.name === 'AbortError') return;
+    loads++;
+    let got;
+    try { got = await read(); } catch (e) {
+      if (e?.name === 'AbortError' || !ctx.alive()) return;
+      // (what was read before stays on the page)
+      if (ov) { flash(`The Tesla account could not be read again: ${errorWords(e).text}`, { kind: 'error' }); return; }
+      failed = true;
       replace(headPill, pill('Not read', { tone: 'warm' }));
-      const why = h('p', { class: 'warn' }, icon('warn', 'ico--sm'), ' The Tesla account could not be read: ', errorWords(e).text);
+      const why = [h('p', { class: 'warn' }, icon('warn', 'ico--sm'), ' The Tesla account could not be read: ', errorWords(e).text),
+        h('button', { class: 'btn btn--sm', type: 'button', onclick: () => load() }, icon('reset', 'ico--sm'), 'Try again')];
       if (parts) { replace(parts.status, why); return; }
       replace(body, h('div', { class: 'panel panel-pad' }, why));
       return;
     }
     if (!ctx.alive()) return;
+    failed = false;
+    take(got);
     paint();
   }
+  const refresh = quietly(async () => {
+    if (!admin || add || !ctx.alive()) return;
+    if (!ov) { if (failed) await load(); return; }
+    const began = loads;
+    const got = await read(true);
+    // (a change saved meanwhile read the page itself)
+    if (!ctx.alive() || began !== loads) return;
+    take(got);
+    if (settingsOf() !== drawn && !inUse(...(parts ? Object.values(parts) : [body]))) keepFocus(document.body, paint); else paintNow();
+  });
   const reload = async (msg) => { if (msg) flash(msg); await load(); };
   /** After a dialog: nothing on cancel; the page read again with the right words when it was stale. */
   const after = async (r, msg) => {
@@ -220,18 +254,44 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
   }
   const cars_ = (n) => `${num(n)} ${n === 1 ? 'car' : 'cars'}`;
 
-  function paint() {
+  function paintHead() {
     const { matched, read } = carCounts();
     replace(headPill, !ov.enabled ? pill(every ? 'Off until an account is added' : 'No account reads a car you see', { lg: true })
       : read ? pill(`Reading ${cars_(read)}`, { tone: 'live', lg: true })
         : matched && accounts.every((a) => a.paused) ? pill('Paused: no car is read', { lg: true })
           : matched ? pill('No car is read now', { tone: 'warm', lg: true }) : pill('No car matched yet', { tone: 'warm', lg: true }));
+  }
+  function paint() {
+    drawn = settingsOf();
+    paintHead();
     if (parts) { paintParts(); return; }
     // (the whole section is only built for an admin of some cars, or a non-admin: no account is added from it)
     replace(body,
       h('div', { class: 'ta-grid' }, statusPanel()),
       invoicesBlock(ctx, { source: 'tesla', ov, base: BASE, unmatched, guarded, withPw, after }),
       accounts.length ? accounts.map(accountPanel) : null);
+  }
+
+  // the states, notes and figures put in new, in place; the matches too unless one is being changed. The forms, the
+  // buttons and a pull's outcome stay as they are
+  function paintNow() {
+    paintHead();
+    const panelNow = (parts ? parts.shared : body).querySelector('.ta-status .si-figs')?.closest('.ta-status');
+    if (panelNow) {
+      const next = statusPanel();
+      const top = (p) => p.querySelector(':scope > .ta-hosts');
+      redrawFacts(panelNow, [...next.children].slice(0, [...next.children].indexOf(top(next))), top(panelNow));
+    }
+    for (const a of accounts) {
+      if (scope && a.id !== scope) continue;
+      const box = (parts ? parts.cars : body).querySelector(`#${CSS.escape(`tesla-${a.id}`)}`);
+      if (parts) {
+        redrawFacts(parts.status, accountNotes(a));
+        redrawFacts(parts.activity, h('div', { class: 'cd-facts' }, accountKv(a, { page: true })));
+      } else if (box) redrawFacts(box, accountFacts(a), box.querySelector(':scope > .ta-loc'));
+      const table = box?.lastElementChild;
+      if (table && !inUse(table)) redrawTable(table, carsTable(a), settingsOf() !== drawn);
+    }
   }
 
   /* ---------- the input as a whole: state, hosts, how often */
@@ -269,7 +329,8 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
         every ? null : h('p', { class: 'setting-note ta-every-only' }, icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY)));
   }
   async function setPoll() {
-    const p = pollNow(), lim = limits();
+    // (the version of what the dialog shows: a change made elsewhere while it is open is never written over unseen)
+    const p = pollNow(), lim = limits(), version = ov.version;
     const fields = POLL.map(([k, l, what, step]) => field({
       label: `${l}: every … seconds`, name: k, path: `poll.${k}`, type: 'number', value: p[k] / 1000, required: true,
       hint: `Reads ${what}. The default and fastest: ${msWords(lim[k].min)}; at most ${msWords(lim[k].max)}.`,
@@ -282,7 +343,7 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
       run: guarded((cred) => {
         const v = Object.fromEntries(POLL.map(([k], i) => [k, Math.round(Number(fields[i].input.value) * 1000)]));
         const poll = Object.fromEntries(Object.entries(v).filter(([k, x]) => x !== p[k]));
-        return ctx.api.patch(BASE, withPw(cred, { version: ov.version, poll }));
+        return ctx.api.patch(BASE, withPw(cred, { version, poll }));
       }),
     });
     await after(r, 'How often Tesla is asked: saved.');
@@ -465,6 +526,7 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
             { label: 'Pull now', icon: 'pulse', body: { car: c.match, wake: false }, busy: 'Asking Tesla…', title: 'Reads the car now if it is awake. An asleep car is not woken.' },
             { label: 'Wake and read', icon: 'live', body: { car: c.match, wake: true }, busy: 'Waking the car (up to about 90 s)…', title: 'Wakes the car, then reads it. Waking uses a little battery.' },
           ],
+          onDone: () => refresh(),
           note: 'Pull now never wakes the car: an asleep car is left asleep and the answer says so. Wake and read wakes it first (it uses a little battery, and the car may take up to about 90 s to come online). Tesla\'s limits still hold: a car is read at most every 15 s, and nothing is asked while Tesla asks the server to wait.',
         }))));
   }
@@ -577,8 +639,9 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
       if (!ch.length || doubled().length) return;
       // the admin's session alone: no password asked again (a match stores and shows no token)
       saveBtn.disabled = true;
+      saveBtn.setAttribute('aria-busy', 'true');
       let r = null;
-      try { r = await guarded(() => ctx.api.put(`${BASE}/accounts/${enc(a.id)}/cars`, { version: data.version ?? a.version, items: ch.map((c) => ({ vehicle: c.vehicle, match: sels.get(c.vehicle).value || null })) }))(); } catch (e) { if (e?.name !== 'AbortError') flash(errorWords(e).text, { kind: 'error' }); } finally { saveBtn.disabled = false; sync(); }
+      try { r = await guarded(() => ctx.api.put(`${BASE}/accounts/${enc(a.id)}/cars`, { version: data.version ?? a.version, items: ch.map((c) => ({ vehicle: c.vehicle, match: sels.get(c.vehicle).value || null })) }))(); } catch (e) { if (e?.name !== 'AbortError') flash(errorWords(e).text, { kind: 'error' }); } finally { saveBtn.disabled = false; saveBtn.removeAttribute('aria-busy'); sync(); }
       await after(r, 'Matches saved.');
     });
     const rows = items.map((c) => {
@@ -619,7 +682,7 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
       h('p', { class: 'setting-note' }, `A car is read only once it is matched to a car here${every ? ' or to a new car' : ''}. A new vehicle whose whole VIN is that of exactly one car here (known from an import of its history, or from a Tesla or TeslaFi car already matched to it), a car no other Tesla vehicle is matched to or left out, is matched automatically by VIN and read at once. A suggestion only has the same VIN prefix as a car here; it is not saved until you press Save matches.`));
   }
 
-  return parts ? { parts, load, fix, gone: () => gone, titles: { shared: 'For every Tesla account: how often Tesla is asked, the hosts, the invoices', activity: 'Its requests today' } } : { el, load };
+  return parts ? { parts, load, refresh, fix, gone: () => gone, titles: { shared: 'For every Tesla account: how often Tesla is asked, the hosts, the invoices', activity: 'Its requests today' } } : { el, load, refresh };
 }
 
 /** Status rows for Data health: what the server does for one car (null when no Tesla vehicle reads it). */

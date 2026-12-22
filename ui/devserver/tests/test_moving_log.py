@@ -87,7 +87,7 @@ class OldServerLog(ServerCase):
         self.server.app.clock.advance(15 * SEC + 17 * SEC + 500)
         g = c.get("/api/v1/system/move")
         self.assertEqual(g["state"], "done")
-        _in_order(self, g["log"], ["A move code was made", "connected", "Sent 10 %", "Sent 100 %", "Last-round pause",
+        _in_order(self, g["log"], ["A move code was made", "connected", "Sent 10%", "Sent 100%", "Last-round pause",
                                    "copy matches", "Inputs stopped on this server:", "Done:"])
         _well_formed(self, g["log"], (d["move_code"],))
         g = c.json("POST", "/api/v1/system/move/undo", {"password": PW, "confirm": True})

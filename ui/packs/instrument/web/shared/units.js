@@ -31,17 +31,23 @@ const listeners = new Set();
  * missing or not allowed keep their current setting. Returns the units in use.
  */
 export function setUnits(prefs = {}) {
+  const next = unitsFrom(prefs);
+  const changed = !sameUnits(next, units);
+  units = next;
+  if (changed) for (const f of [...listeners]) { try { f({ ...units }); } catch (e) { console.error(e); } }
+  return { ...units };
+}
+/** The units setUnits(prefs) would put into use. */
+export function unitsFrom(prefs = {}) {
   const flat = { ...(prefs.units || {}), ...prefs };
   const next = { ...units };
   for (const k of Object.keys(ALLOWED)) {
     const word = ALIASES[k]?.[flat[k]] ?? flat[k];
     if (ALLOWED[k].includes(word)) next[k] = word;
   }
-  const changed = Object.keys(next).some((k) => next[k] !== units[k]);
-  units = next;
-  if (changed) for (const f of [...listeners]) { try { f({ ...units }); } catch (e) { console.error(e); } }
-  return { ...units };
+  return next;
 }
+export const sameUnits = (a, b) => Object.keys(ALLOWED).every((k) => a[k] === b[k]);
 /** The units in use: { distance, temperature, pressure, range }. */
 export const getUnits = () => ({ ...units });
 /** f(units) after the units changed; returns an unsubscribe function. */
@@ -115,6 +121,15 @@ export function toMetric(value, kind, opts) {
 /** The unit symbol for a kind in the person's units: 'mi', 'km/h', '°F', 'bar', 'Wh/mi', '%'. */
 export function unitLabel(kind, opts) {
   return kindOrThrow(kind).unit(cur(opts));
+}
+/**
+ * A reading of a car's Now (a number, or the API's `{ value, at_ms }`) if a car can have it, else null, which every page
+ * shows as not known. The server leaves such readings out before it stores or sends them: this is the last line, so a
+ * battery of 104 % or a range of -57 mi is never on a page. For readings only: a change (a range lost) may be negative.
+ */
+export function possible(reading, min, max = Infinity) {
+  const v = reading && typeof reading === 'object' ? reading.value : reading;
+  return v == null || (v >= min && v <= max) ? reading ?? null : null;
 }
 /** The default number of decimals for a value of this kind (already converted). */
 export function digitsFor(kind, displayValue, opts) {
@@ -232,6 +247,8 @@ export function parts(value, kind, opts = {}) {
   }
 
   if (value == null || typeof value !== 'number' || !Number.isFinite(value)) return missing(kind, opts, k.unit(u));
+  // (no car's odometer is below 0: the last line behind the server's own checks, as `possible` is for a car's Now)
+  if (kind === 'odometer' && value < 0) return missing(kind, opts, k.unit(u));
 
   if (kind === 'duration') {
     const text = formatDuration(value, { style: opts.style ?? 'short', seconds: opts.seconds ?? 'auto' });

@@ -26,14 +26,14 @@
 .bar--charge > i { left: var(--from, 0%); border-radius: 0 99px 99px 0; background: linear-gradient(90deg, var(--warm), var(--c-charge)); }
 .charge-soc-bar .charge-soc-added { text-align: center; color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); }
 .charge-soc-bar .charge-soc-added b { font-family: var(--font); font-size: max(0.875rem, var(--fs-floor)); font-weight: 600; color: var(--text); }
-.charge-figures-panel .note { margin-top: round(0.625rem, var(--e)); }
-.charge-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: round(0.375rem, var(--e)) round(1rem, var(--e)); margin: round(0.875rem, var(--e)) 0 0; padding-top: round(0.875rem, var(--e)); border-top: 1px solid var(--line); font-size: max(0.8125rem, var(--fs-floor)); }
+.charge-figures-panel .note { margin-top: round(0.75rem, var(--e)); }
+.charge-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: round(0.375rem, var(--e)) round(1rem, var(--e)); margin: round(0.875rem, var(--e)) 0 0; padding-top: round(0.875rem, var(--e)); border-top: 1px solid var(--line); font-size: max(0.8125rem, var(--fs-floor)); }
 .charge-facts dt { color: var(--text-3); }
 .charge-facts dd { margin: 0; text-align: right; }
 
 .charge-page .charts-panel { padding: round(1.125rem, var(--e)) round(1.25rem, var(--e)) round(0.875rem, var(--e)); margin-bottom: var(--gap); }
 .charge-page .charts-panel .panel-head .row { justify-content: flex-end; }
-.charge-page .selection { display: flex; flex-wrap: wrap; align-items: flex-end; gap: round(0.75rem, var(--e)) round(1.75rem, var(--e)); padding: round(0.25rem, var(--e)) 0 round(0.875rem, var(--e)); border-bottom: 1px solid var(--line); }
+.charge-page .selection { display: flex; flex-wrap: wrap; gap: round(0.75rem, var(--e)) round(1.75rem, var(--e)); padding: round(0.25rem, var(--e)) 0 round(0.875rem, var(--e)); border-bottom: 1px solid var(--line); }
 .charge-page .selection-title { flex-basis: 100%; font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); }
 .charge-charts .chart { height: round(8rem, var(--e)); }
 .charge-charts .chart-block[data-series="range"] .chart, .charge-charts .chart-block[data-series="heat"] .chart { height: round(6.5rem, var(--e)); }
@@ -46,6 +46,8 @@
 .charge-page .note.warn { display: flex; align-items: center; gap: round(0.375rem, var(--e)); color: var(--warm-ink); }
 .charge-lower { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--gap); margin-bottom: var(--gap); align-items: start; }
 .charge-lower .charts-panel { margin-bottom: 0; }
+/* (as a button on its own in a head: both titles stand at one height) */
+:root:not([data-phone]) .charge-lower .panel-head > .row > .btn--sm { margin-block: round(-0.375rem, var(--e)); }
 .curve-keys { padding-left: round(4rem, var(--e)); margin: round(0.25rem, var(--e)) 0 round(0.25rem, var(--e)); }
 .curve-chart { height: round(17rem, var(--e)); }
 
@@ -62,12 +64,16 @@
 .cost-invoice-what { font-weight: 600; }
 .cost-invoice-pdf { display: flex; flex-wrap: wrap; gap: round(0.5rem, var(--e)); }
 .cost-left .tbl-panel { background: transparent; border: 0; box-shadow: none; padding: 0; }
+.cost-left .tbl-panel > :is(.tbl-bar, .tbl-note) { padding-inline: 0; }
+.cost-left .cost-table :is(th, td):first-child { padding-left: 0; }
+.cost-left .cost-table :is(th, td):last-child { padding-right: 0; }
+:root[data-phone] .cost-left .cost-table .tbl > tbody > tr { padding-inline: 0; }
 .cost-edit { padding: round(1.125rem, var(--e)) round(1.25rem, var(--e)); border-radius: var(--radius); background: var(--surface-sunken); border: 1px solid var(--line); }
 .cost-edit-title { margin: 0 0 round(0.375rem, var(--e)); font-size: 1rem; font-weight: 600; }
 .cost-edit > .note { margin: 0 0 round(1rem, var(--e)); }
 .cost-fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .cost-fieldset[disabled] { opacity: 0.6; }
-.cost-preview { margin: 0; padding: round(0.625rem, var(--e)) round(0.75rem, var(--e)); border-radius: var(--radius-sm); background: var(--warm-soft); border: 1px solid var(--warm-line); font-size: max(0.875rem, var(--fs-floor)); }
+.cost-preview { margin: 0; padding: round(0.625rem, var(--e)) round(0.75rem, var(--e)); border-radius: var(--radius-sm); background: var(--glass); border: 1px solid var(--line); font-size: max(0.875rem, var(--fs-floor)); }
 .cost-form .form-actions { display: flex; flex-wrap: wrap; gap: round(0.625rem, var(--e)); align-items: center; }
 .cost-form .form-row[hidden] { display: none; }
 .charge-page .faint.block, .charge-page .block { display: block; font-weight: 400; }
@@ -98,8 +104,16 @@
 :root[data-phone] .charge-trail a { display: inline-flex; align-items: center; min-height: var(--tap); }
 :root[data-phone] .charge-page .chart-note, :root[data-phone] .curve-keys { margin-left: 0; padding-left: 0; }
 :root[data-phone] .charge-page .zoom-hint { display: none; }
-:root[data-phone] .charge-map { min-height: min(round(20rem, var(--e)), 60dvh); }
-:root[data-phone] .charge-place { max-width: min(round(19rem, var(--e)), calc(100% - var(--tap) - round(1rem, var(--e)))); }
-:root[data-phone] .charge-page .curve-chart { height: min(round(17rem, var(--e)), 60dvh); }
+:root[data-phone] .charge-page .selection { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: round(0.75rem, var(--e)) round(1.25rem, var(--e)); }
+:root[data-phone] .charge-page .selection-title { grid-column: 1 / -1; }
+/* (the kind of charger under its name, over the whole width: "Automatic: Supercharger" is not cut) */
+:root[data-phone] .charge-facts :is(dt:has(+ dd > .charger-pick), dd:has(> .charger-pick)) { grid-column: 1 / -1; }
+:root[data-phone] .charge-facts .charger-pick { width: 100%; max-width: none; }
+/* (the place stands above the map, as on the Overview: over a map this low it pushed the marker onto the map's foot) */
+:root[data-phone] .charge-map { display: flex; flex-direction: column; min-height: 0; }
+:root[data-phone] .charge-map > .map { position: relative; inset: auto; order: 2; height: min(round(20rem, var(--e)), round(down, 60svh, var(--e))); }
+:root[data-phone] .charge-map > .map-overlay--tl { position: static; order: 1; padding: round(0.75rem, var(--e)); }
+:root[data-phone] .charge-place { max-width: none; box-shadow: none; }
+:root[data-phone] .charge-page .curve-chart { height: min(round(17rem, var(--e)), round(down, 60dvh, var(--e))); }
 :root[data-phone] .cost-amount { font-size: 1.875rem; }
 :root[data-phone] .cost-form .form-actions > .btn { flex: 1 1 auto; }

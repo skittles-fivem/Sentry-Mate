@@ -6,60 +6,21 @@
 //! 2. what is known of the car at about that time from an input that names its values ([`Known`]);
 //! 3. for the records stored before they were checked as they came ([`bad_seconds`]): the samples around them.
 //!
-//! A reading is only ever bad when it is impossible, never when it is merely odd.
+//! A reading is only ever bad when it is impossible, never when it is merely odd. What is impossible, and which two
+//! readings can't both be the car's, is every input's one rule ([`crate::guard`]).
 
+use crate::guard::{self, Reading, Value, power_is_of};
 use model::Sample;
+
+pub use crate::guard::{MAX_ODOMETER_KM, MAX_RANGE_KM, drop_impossible};
 
 /// Samples at most this far apart in time are held against each other (ms).
 pub const NEAR_MS: u64 = 120_000;
-/// No pack gains or loses this many points of its battery % within [`NEAR_MS`].
-const SOC_STEP_PCT: f64 = 20.0;
-/// Nor its range this much (km).
-const RANGE_STEP_KM: f64 = 150.0;
-/// Two odometers of about the same moment may differ by this (km): another rounding, a lag.
-const ODOMETER_SLACK_KM: f64 = 5.0;
 /// A record with nothing of its own to judge it by goes with a bad one this near (ms).
 const BESIDE_MS: u64 = 10_000;
-/// A power this near (in degrees) to the car's latitude or longitude is one of them: about as far as a car goes within
-/// [`NEAR_MS`].
-const PLACE_DEG: f64 = 0.1;
 /// Records with no other input near are left out by their own neighbours only when at least this many are
 /// impossibly far from it, and at most a quarter as many agree with it.
 const OWN_MIN: usize = 4;
-
-/// The highest value a car's range can have (km), and its odometer (km): past them a value is no reading.
-pub const MAX_RANGE_KM: f64 = 1_610.0;
-pub const MAX_ODOMETER_KM: f64 = 2_000_000.0;
-
-/// Takes the values no car can have out of an input's sample: a battery % outside 0 to 100, a range below 0 or
-/// past [`MAX_RANGE_KM`], an odometer below 0 or past [`MAX_ODOMETER_KM`], and a position off the globe, 0,0 or a
-/// placeholder, with its accuracy. (Half a position alone stays: an input may send the two apart.)
-pub fn drop_impossible(s: &mut Sample) {
-    let out = |v: Option<f64>, max: f64| v.is_some_and(|v| !(0.0..=max).contains(&v));
-    if out(s.soc, 100.0) {
-        (s.soc, s.soc_basis) = (None, None);
-    }
-    if out(s.soc_bms, 100.0) {
-        s.soc_bms = None;
-    }
-    if out(s.extra.usable_soc, 100.0) {
-        s.extra.usable_soc = None;
-    }
-    if out(s.range_km, MAX_RANGE_KM) {
-        s.range_km = None;
-    }
-    if out(s.ideal_range_km, MAX_RANGE_KM) {
-        s.ideal_range_km = None;
-    }
-    if out(s.odometer_km, MAX_ODOMETER_KM) {
-        s.odometer_km = None;
-    }
-    let off =
-        s.lat.is_some_and(|v| !(-90.0..=90.0).contains(&v)) || s.lon.is_some_and(|v| !(-180.0..=180.0).contains(&v));
-    if off || s.lat.zip(s.lon).is_some_and(|(lat, lon)| !crate::real_fix(lat, lon)) {
-        (s.lat, s.lon, s.gps_accuracy_m) = (None, None, None);
-    }
-}
 
 /// Whether `s` has nothing but what a streaming record gives: a `vehicle_data` answer always has more (the charging
 /// state, temperatures, tyres), so none is ever taken for a record.
@@ -84,11 +45,11 @@ pub fn record_possible(s: &Sample) -> bool {
     let within = |v: Option<f64>, lo: f64, hi: f64| v.is_none_or(|v| (lo..=hi).contains(&v));
     // (before 2001: no time at all, another value in its place)
     s.t_ms >= 1_000_000_000_000
-        && within(s.speed_kmh, 0.0, 403.0)
+        && within(s.speed_kmh, 0.0, *guard::SPEED_KMH.end())
         && within(s.odometer_km, 0.0, MAX_ODOMETER_KM)
         && within(s.soc, 0.0, 100.0)
-        && within(s.elevation_m, -500.0, 9_000.0)
-        && within(s.battery_power_kw, -1_000.0, 1_500.0)
+        && s.elevation_m.is_none_or(|v| guard::ELEVATION_M.contains(&v))
+        && s.battery_power_kw.is_none_or(|v| guard::POWER_KW.contains(&v))
         && within(s.range_km, 0.0, MAX_RANGE_KM)
         && match (s.lat, s.lon) {
             (None, None) => true,
@@ -97,72 +58,22 @@ pub fn record_possible(s: &Sample) -> bool {
         }
 }
 
-/// The values two samples are held against each other by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Value {
-    Position,
-    Odometer,
-    Soc,
-    Range,
+/// Whether `s` has a reading of `v` that says something.
+fn says(v: Value, s: &Sample) -> bool {
+    v.read(s).is_some_and(|r| v.says(r))
 }
 
-impl Value {
-    const ALL: [Value; 4] = [Value::Position, Value::Odometer, Value::Soc, Value::Range];
-
-    fn word(self) -> &'static str {
-        match self {
-            Value::Position => "position",
-            Value::Odometer => "odometer",
-            Value::Soc => "soc",
-            Value::Range => "range",
-        }
-    }
-
-    /// Whether `s` has a value of it that says something (a 0 is often no reading).
-    fn of(self, s: &Sample) -> bool {
-        match self {
-            Value::Position => s.lat.zip(s.lon).is_some_and(|(lat, lon)| crate::real_fix(lat, lon)),
-            Value::Odometer => s.odometer_km.is_some_and(|v| v > 0.0),
-            Value::Soc => s.soc.is_some_and(|v| v > 0.0),
-            Value::Range => s.range_km.is_some_and(|v| v > 0.0),
-        }
-    }
-
-    /// Whether the record `s` has a value of it at all: a 0 is held against the others too, as [`Known::against`] does.
-    fn has(self, s: &Sample) -> bool {
-        match self {
-            Value::Position => s.lat.is_some() && s.lon.is_some(),
-            Value::Odometer => s.odometer_km.is_some(),
-            Value::Soc => s.soc.is_some(),
-            Value::Range => s.range_km.is_some(),
-        }
-    }
-
-    /// Whether `a` and `b` can't both be the car's: `false` when either lacks the value.
-    fn apart(self, a: &Sample, b: &Sample) -> bool {
-        let near = a.t_ms.abs_diff(b.t_ms) <= NEAR_MS;
-        match self {
-            Value::Position => {
-                let fix = |s: &Sample| Some((s.t_ms, s.lat?, s.lon?));
-                fix(a).zip(fix(b)).is_some_and(|(a, b)| crate::fixes_apart(a, b))
-            }
-            Value::Odometer => a.odometer_km.zip(b.odometer_km).is_some_and(|(x, y)| {
-                let (older, newer) = if a.t_ms <= b.t_ms { (x, y) } else { (y, x) };
-                let hours = a.t_ms.abs_diff(b.t_ms) as f64 / 3_600_000.0;
-                !(-ODOMETER_SLACK_KM..=ODOMETER_SLACK_KM + crate::MAX_FIX_KMH * hours).contains(&(newer - older))
-            }),
-            Value::Soc => near && a.soc.zip(b.soc).is_some_and(|(x, y)| (x - y).abs() > SOC_STEP_PCT),
-            Value::Range => near && a.range_km.zip(b.range_km).is_some_and(|(x, y)| (x - y).abs() > RANGE_STEP_KM),
-        }
-    }
+/// Whether `a` and `b` can't both be the car's by their `v`: `false` when either lacks it.
+fn apart(v: Value, a: &Sample, b: &Sample) -> bool {
+    v.read(a).zip(v.read(b)).is_some_and(|(a, b)| v.apart(a, b))
 }
 
 /// What a car's inputs that name their values last said of it: what a new streaming record is held against. Never
 /// taken from a record, so a bad one can't become the measure of the next.
 #[derive(Debug, Clone, Default)]
 pub struct Known {
-    /// Per [`Value::ALL`], the newest sample that has it.
-    last: [Option<Sample>; Value::ALL.len()],
+    /// Per value, the newest reading of it.
+    last: [Option<Reading>; Value::ALL.len()],
     /// The time of the newest sample.
     pub at_ms: Option<u64>,
 }
@@ -170,27 +81,24 @@ pub struct Known {
 impl Known {
     pub fn note(&mut self, s: &Sample) {
         self.at_ms = self.at_ms.max(Some(s.t_ms));
-        let mut s = Sample {
-            t_ms: s.t_ms,
-            lat: s.lat,
-            lon: s.lon,
-            odometer_km: s.odometer_km,
-            soc: s.soc,
-            range_km: s.range_km,
-            ..Sample::default()
-        };
+        let mut s = s.clone();
         drop_impossible(&mut s);
         for (v, last) in Value::ALL.into_iter().zip(&mut self.last) {
-            if v.of(&s) && last.as_ref().is_none_or(|l| l.t_ms <= s.t_ms) {
-                *last = Some(s.clone());
+            if let Some(r) = v.read(&s).filter(|r| v.says(*r))
+                && last.is_none_or(|l| l.t_ms <= r.t_ms)
+            {
+                *last = Some(r);
             }
         }
     }
 
     /// The value of the record `s` that can't be the car's, if one can't.
     pub fn against(&self, s: &Sample) -> Option<&'static str> {
-        let mut all = Value::ALL.into_iter().zip(&self.last);
-        all.find(|(v, last)| last.as_ref().is_some_and(|l| v.apart(l, s))).map(|(v, _)| v.word())
+        let mut all = Value::ALL.into_iter().zip(self.last);
+        let bad = all.find(|(v, last)| last.zip(v.read(s)).is_some_and(|(l, r)| v.apart(l, r)));
+        let place = self.last[Value::Position as usize];
+        let power = || odd_power(s).zip(place).is_some_and(|(p, at)| power_is_of(at, p)).then_some("power");
+        bad.map(|(v, _)| v.word()).or_else(power)
     }
 }
 
@@ -198,8 +106,8 @@ impl Known {
 fn around<'a>(by: &[&'a Sample], v: Value, t: u64) -> (Option<&'a Sample>, Option<&'a Sample>) {
     let i = by.partition_point(|s| s.t_ms <= t);
     let near = |s: &&&Sample| s.t_ms.abs_diff(t) <= NEAR_MS;
-    let before = by[..i].iter().rev().take_while(near).find(|s| v.of(s)).copied();
-    let after = by[i..].iter().take_while(near).find(|s| v.of(s)).copied();
+    let before = by[..i].iter().rev().take_while(near).find(|s| says(v, s)).copied();
+    let after = by[i..].iter().take_while(near).find(|s| says(v, s)).copied();
     (before, after)
 }
 
@@ -210,8 +118,8 @@ fn around<'a>(by: &[&'a Sample], v: Value, t: u64) -> (Option<&'a Sample>, Optio
 fn said(by: &[&Sample], v: Value, s: &Sample, one_side: bool) -> Option<bool> {
     match around(by, v, s.t_ms) {
         (None, None) => None,
-        (Some(a), Some(b)) => Some(v.apart(a, s) && v.apart(b, s)),
-        (Some(x), None) | (None, Some(x)) if v.apart(x, s) => {
+        (Some(a), Some(b)) => Some(apart(v, a, s) && apart(v, b, s)),
+        (Some(x), None) | (None, Some(x)) if apart(v, x, s) => {
             (one_side && matches!(v, Value::Position | Value::Odometer)).then_some(true)
         }
         _ => Some(false),
@@ -224,12 +132,12 @@ fn fits(by: &[&Sample], records: &[&Sample], v: Value, s: &Sample) -> bool {
     let (before, after) = around(by, v, s.t_ms);
     before.into_iter().chain(after).any(|w| {
         let from = records.partition_point(|r| r.t_ms.saturating_add(NEAR_MS) < w.t_ms);
-        records[from..].iter().take_while(|r| r.t_ms <= w.t_ms + NEAR_MS).any(|r| v.of(r) && !v.apart(w, r))
+        records[from..].iter().take_while(|r| r.t_ms <= w.t_ms + NEAR_MS).any(|r| says(v, r) && !apart(v, w, r))
     })
 }
 
 /// A record's power that may be a coordinate: Tesla's stream gives whole kW.
-fn odd_power(s: &Sample) -> Option<f64> {
+pub(crate) fn odd_power(s: &Sample) -> Option<f64> {
     s.battery_power_kw.filter(|p| p.fract() != 0.0)
 }
 
@@ -238,7 +146,7 @@ fn odd_power(s: &Sample) -> Option<f64> {
 /// latitude's place without a position: its longitude, in the power, is all that is wrong with it.)
 fn power_is_place(by: &[&Sample], s: &Sample, p: f64) -> Option<bool> {
     let (before, after) = around(by, Value::Position, s.t_ms);
-    let at = |w: &Sample| [w.lat, w.lon].into_iter().flatten().any(|v| (v - p).abs() <= PLACE_DEG);
+    let at = |w: &Sample| Value::Position.read(w).is_some_and(|at| power_is_of(at, p));
     before.or(after)?;
     Some(before.into_iter().chain(after).any(at))
 }
@@ -253,7 +161,7 @@ fn answers(tesla: &[Sample]) -> Vec<&Sample> {
 pub fn needs_others(tesla: &[Sample]) -> bool {
     let rest = answers(tesla);
     let open = |s: &Sample| {
-        Value::ALL.into_iter().any(|v| v.has(s) && said(&rest, v, s, true).is_none())
+        Value::ALL.into_iter().any(|v| v.read(s).is_some() && said(&rest, v, s, true).is_none())
             || odd_power(s).is_some_and(|p| power_is_place(&rest, s, p).is_none())
     };
     tesla.iter().any(|s| is_record(s) && record_possible(s) && open(s))
@@ -287,7 +195,7 @@ pub fn bad_seconds(tesla: &[Sample], others: &[&[Sample]]) -> Vec<u64> {
                 continue;
             }
         }
-        for v in Value::ALL.into_iter().filter(|v| v.has(s)) {
+        for v in Value::ALL.into_iter().filter(|v| v.read(s).is_some()) {
             let other = || others.iter().find_map(|o| said(o, v, s, false).filter(|is| !is || fits(o, &records, v, s)));
             match said(&rest, v, s, true).or_else(other) {
                 Some(is) => bad[i] |= is,
@@ -300,17 +208,17 @@ pub fn bad_seconds(tesla: &[Sample], others: &[&[Sample]]) -> Vec<u64> {
     for (i, v) in open.into_iter().filter(|(i, _)| !found[*i]) {
         let s = records[i];
         let count = |x: &mut dyn Iterator<Item = usize>| {
-            let (mut apart, mut agree) = (0, 0);
+            let (mut differ, mut agree) = (0, 0);
             for j in x.take_while(|&j| records[j].t_ms.abs_diff(s.t_ms) <= NEAR_MS) {
-                if !found[j] && v.of(records[j]) {
-                    if v.apart(records[j], s) {
-                        apart += 1;
+                if !found[j] && says(v, records[j]) {
+                    if apart(v, records[j], s) {
+                        differ += 1;
                     } else {
                         agree += 1;
                     }
                 }
             }
-            (apart, agree)
+            (differ, agree)
         };
         let before = count(&mut (0..i).rev());
         let after = count(&mut (i + 1..records.len()));
@@ -319,7 +227,7 @@ pub fn bad_seconds(tesla: &[Sample], others: &[&[Sample]]) -> Vec<u64> {
     }
     let sure: Vec<u64> = records.iter().zip(&bad).filter(|(_, b)| **b).map(|(s, _)| s.t_ms).collect();
     for (i, s) in records.iter().enumerate() {
-        if !bad[i] && !Value::ALL.into_iter().any(|v| v.has(s)) {
+        if !bad[i] && !Value::ALL.into_iter().any(|v| v.read(s).is_some()) {
             let at = sure.partition_point(|&t| t < s.t_ms);
             let near = |t: &u64| t.abs_diff(s.t_ms) <= BESIDE_MS;
             bad[i] = sure[..at].last().is_some_and(near) || sure.get(at).is_some_and(near);

@@ -525,6 +525,10 @@ impl Decoder {
     /// [`INTERNAL_SERIES`] count). Every frame of a log goes through here, in order: the car's own position frames
     /// are noted.
     pub fn message(&mut self, frame: &logfmt::Frame) -> Option<(&'static Message, bool)> {
+        // (an extended id is another message than the standard one of the same number)
+        if frame.extended && frame.id <= 0x7FF {
+            return None;
+        }
         let msg = match self.low.get(frame.id as usize) {
             Some(m) => (*m)?,
             None => self.dbc.messages.get(&frame.id)?,

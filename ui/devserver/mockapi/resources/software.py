@@ -24,6 +24,7 @@ from ..util import iso_utc, median, r
 from .battery import bms_full
 from .charges import cached_charge_row
 from .drives import cached_drive_row
+from .. import offers
 from .. import sources as S
 from . import firmware as FW
 
@@ -248,7 +249,8 @@ def fleet_versions(req):
 
 # ------------------------------------------------------------------ car events (as MQTT publishes them)
 
-EVENT_TYPES = ("drive_started", "drive_ended", "charge_started", "charge_ended", "software_changed", "user_present")
+EVENT_TYPES = ("drive_started", "drive_ended", "charge_started", "charge_ended", "software_changed", "user_present",
+               "update_offered", "update_gone")
 
 
 def _iso(ms):
@@ -333,6 +335,7 @@ def _car_events(req, h, types):
                     out.append((s0, "user_present", str(s0),
                                 {"event_type": "user_present", "car": car_no, "at": _iso(s0),
                                  "place": name(piece_pid(app, s))}))
+    out += [x for x in offers.events(h.car.id, req.now) if x[1] in types]
     return out
 
 
@@ -353,7 +356,12 @@ def car_events(req):
     return {"car": req.car, "time_zone": req.tz(), "items": items, "next": nxt}
 
 
+def list_offers(req):
+    return {"car": req.car, "time_zone": req.tz(), "items": offers.offers(req.car, req.now)}
+
+
 def register(router):
+    router.add("/api/v1/cars/{car}/update-offers", GET=list_offers)
     router.add("/api/v1/cars/{car}/updates", GET=list_updates)
     router.add("/api/v1/cars/{car}/updates/{update}", PATCH=patch_update, admin=("PATCH",))
     router.add("/api/v1/fleet/versions", GET=fleet_versions)

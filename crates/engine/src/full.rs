@@ -4391,6 +4391,8 @@ mod tests {
             "car/7/now_at",
             "car/7/teslafi_off_can",
             "car/7/input_versions",
+            "car/7/update_offers",
+            "car/7/update_offers_imported",
             "car/7/overlaps",
             "car/70/day/1",
             "car/70",

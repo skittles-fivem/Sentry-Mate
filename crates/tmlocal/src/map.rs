@@ -6,6 +6,7 @@
 //! the whole table: every topic, and where it goes (or that it is left out).
 
 use model::{Gear, Sample};
+use std::collections::BTreeMap;
 use tesla::{ApiFact, ApiMeta, ApiState};
 
 /// The longest TeslaMate car id taken (digits only).
@@ -288,10 +289,54 @@ pub fn api_state(word: &str) -> Option<ApiState> {
     }
 }
 
+/// The name a slow value goes by among the times its values were sent ([`model::SampleExtra::signal_ms`]): one that
+/// stays the same for minutes or hours, which another input may have read since. The rest go with each sample as they
+/// are (a power or a speed that stays the same is still the car's now).
+fn slow_name(f: SampleField) -> Option<&'static str> {
+    use SampleField as F;
+    Some(match f {
+        F::Odometer => "odometer_km",
+        F::RatedRange => "range_km",
+        F::IdealRange => "ideal_range_km",
+        F::InsideTemp => "inside_temp_c",
+        F::OutsideTemp => "outside_temp_c",
+        F::Tpms(_) => "tpms_bar",
+        F::ChargeLimit => "extra.charge_limit_pct",
+        F::PluggedIn => "extra.plugged_in",
+        F::Sentry => "extra.sentry_mode",
+        F::Trunk => "extra.trunk_open",
+        F::Frunk => "extra.frunk_open",
+        F::Climate => "extra.climate_on",
+        F::UserPresent => "extra.user_present",
+        _ => return None,
+    })
+}
+
+/// The fast values, by the bit [`Car::unsure`] notes them with: the position, the speed, the gear and the power.
+fn fast_bit(f: SampleField) -> u8 {
+    use SampleField as F;
+    match f {
+        F::Lat | F::Lon => 1,
+        F::Speed => 2,
+        F::Gear => 4,
+        F::Power => 8,
+        _ => 0,
+    }
+}
+
 /// One car's newest values.
 #[derive(Debug, Clone, Default)]
 pub struct Car {
     values: Sample,
+    /// When TeslaMate sent each slow value ([`slow_name`]), 0: not known (the broker's kept copy).
+    sent_ms: BTreeMap<&'static str, u64>,
+    /// The fast values ([`fast_bit`]) there are only the broker's kept copies of: how old they are is not known, and a
+    /// sample made for a newer value of another kind must not make them the car's now (a TeslaMate that stopped mid
+    /// drive leaves a speed for days).
+    unsure: u8,
+    /// A message that is new changed a value of the next sample; with none, all that changed since the last one came as
+    /// the broker's kept copies.
+    live_waits: bool,
     meta: ApiMeta,
     state: Option<String>,
     /// When the current state was first seen, and when last.
@@ -484,8 +529,13 @@ impl Car {
         if !retained {
             self.last_new_ms = now_ms;
         }
+        // (only what goes in a sample counts: a new word on the lock or the version makes no reading of the kept copies
+        // that come after it)
+        let waited = std::mem::take(&mut self.dirty);
         let a = self.apply_one(name, payload, now_ms);
         self.replaying = false;
+        self.live_waits |= self.dirty && !retained;
+        self.dirty |= waited;
         a
     }
 
@@ -511,8 +561,21 @@ impl Car {
                 return n.map_or(Applied::Nothing, Applied::Name);
             }
             Target::State => return self.set_state(p, now_ms),
-            Target::Location => self.location(p),
-            Target::Sample(f) => self.sample_value(f, p, now_ms),
+            Target::Location => {
+                let changed = self.location(p);
+                self.note_age(fast_bit(SampleField::Lat), changed);
+                changed
+            }
+            Target::Sample(f) => {
+                let changed = self.sample_value(f, p, now_ms);
+                if (changed || !self.replaying)
+                    && let Some(n) = slow_name(f)
+                {
+                    self.sent_ms.insert(n, if self.replaying { 0 } else { now_ms });
+                }
+                self.note_age(fast_bit(f), changed);
+                changed
+            }
             Target::Meta(f) => self.meta_value(f, p),
             Target::LeftOut => false,
         };
@@ -520,7 +583,9 @@ impl Car {
     }
 
     /// A sample of the newest values when one changed and the last sample is `every_ms` old (its time: the start of
-    /// the second). Charge values only while TeslaMate says the car charges.
+    /// the second). Charge values only while TeslaMate says the car charges. It says when each slow value was sent, and
+    /// whether all it has are the broker's kept copies ([`Sample::is_kept_copy`]): not with a battery % that is another
+    /// one than the last known, which the car was read for since.
     pub fn take(&mut self, now_ms: u64, every_ms: u64) -> Option<Sample> {
         // a lone half held back from its sample goes out (as a position) once it has waited out PAIR_GIVE_UP_MS
         let give_up = self.half != (false, false) && now_ms >= self.half_since_ms.saturating_add(PAIR_GIVE_UP_MS);
@@ -545,7 +610,10 @@ impl Car {
                 no_position = true;
             }
         }
+        // (a lone half given up on with nothing else new: as it was before, a reading)
+        let kept_copy = self.dirty && !self.live_waits && !self.soc_new && !self.usable_new;
         self.dirty = false;
+        self.live_waits = false;
         self.last_emit_ms = now_ms;
         let mut s = self.values.clone();
         s.t_ms = now_ms / 1000 * 1000;
@@ -582,7 +650,41 @@ impl Car {
         if !std::mem::take(&mut self.usable_new) {
             s.extra.usable_soc = None;
         }
+        let older = self.sent_ms.iter().filter(|(_, t)| **t < s.t_ms);
+        s.extra.signal_ms = older.map(|(n, t)| (n.to_string(), *t)).collect();
+        if kept_copy {
+            s.extra.signal_ms.insert(model::EVERY_VALUE.into(), 0);
+        } else {
+            self.leave_unsure_out(&mut s);
+        }
         any.then_some(s)
+    }
+
+    /// A message of a fast value ([`fast_bit`]) came: sent now, or the broker's kept copy.
+    fn note_age(&mut self, bit: u8, changed: bool) {
+        if !self.replaying {
+            self.unsure &= !bit;
+        } else if changed {
+            self.unsure |= bit;
+        }
+    }
+
+    /// Takes the fast values of an age not known out of a sample that is a reading. A speed left out is named with an
+    /// age not known (0): the sample does not say the car stands.
+    fn leave_unsure_out(&self, s: &mut Sample) {
+        let unsure = |f: SampleField| self.unsure & fast_bit(f) != 0;
+        if unsure(SampleField::Lat) {
+            (s.lat, s.lon) = (None, None);
+        }
+        if unsure(SampleField::Speed) && s.speed_kmh.take().is_some() {
+            s.extra.signal_ms.insert("speed_kmh".into(), 0);
+        }
+        if unsure(SampleField::Gear) {
+            s.gear = None;
+        }
+        if unsure(SampleField::Power) {
+            s.battery_power_kw = None;
+        }
     }
 
     /// When the burst of messages being taken is over: [`SETTLE_MS`] after its last message, at most
@@ -700,6 +802,70 @@ mod tests {
         // TeslaMate's next figure, sent now, is
         c.apply_as("battery_level", "99", false, now + 60_000);
         assert_eq!(c.take(now + 60_500, 1_000).unwrap().soc, Some(99.0));
+    }
+
+    #[test]
+    fn a_kept_speed_of_days_ago_does_not_make_a_parked_car_drive() {
+        // a TeslaMate that stopped mid drive: the broker still has its last speed, gear and place
+        let mut c = Car::default();
+        let t = 10 * 3_600_000;
+        for (topic, v) in [("speed", "97"), ("shift_state", "D"), ("latitude", "40.0"), ("longitude", "-20.0")] {
+            c.apply_as(topic, v, true, t);
+        }
+        c.apply_as("odometer", "100", true, t);
+        let s = c.take(t + 5_000, 1_000).unwrap();
+        assert!(s.is_kept_copy() && s.speed_kmh == Some(97.0), "{s:?}");
+        c.apply("outside_temp", "5", t + 60_000);
+        let s = c.take(t + 65_000, 1_000).unwrap();
+        assert!(!s.is_kept_copy());
+        assert_eq!((s.speed_kmh, s.gear, s.lat, s.lon, s.outside_temp_c), (None, None, None, None, Some(5.0)));
+        assert_eq!(s.extra.signal_ms.get("speed_kmh"), Some(&0), "nor does it say the car stands");
+        // sent anew, each counts again
+        c.apply("speed", "50", t + 120_000);
+        c.apply("shift_state", "D", t + 120_000);
+        let s = c.take(t + 125_000, 1_000).unwrap();
+        assert_eq!((s.speed_kmh, s.gear, s.lat), (Some(50.0), Some(Gear::D), None));
+        assert!(!s.extra.signal_ms.contains_key("speed_kmh"));
+    }
+
+    #[test]
+    fn a_sample_says_when_teslamate_sent_each_slow_value() {
+        let mut c = Car::default();
+        let t = 10 * 3_600_000;
+        c.apply("rated_battery_range_km", "300", t);
+        c.apply("odometer", "100", t);
+        let s = c.take(t + 500, 1_000).unwrap();
+        assert!(s.extra.signal_ms.is_empty() && !s.is_kept_copy(), "{:?}", s.extra.signal_ms);
+        // an hour on only the odometer is sent: the range goes with it, sent an hour before
+        c.apply("odometer", "101", t + 3_600_000);
+        let s = c.take(t + 3_600_500, 1_000).unwrap();
+        assert_eq!((s.range_km, s.odometer_km), (Some(300.0), Some(101.0)));
+        assert_eq!(s.extra.signal_ms, BTreeMap::from([("range_km".to_string(), t)]));
+
+        // after a start all there is are the broker's kept copies, of an age not known; the next message is new
+        let mut c = Car::default();
+        c.apply_as("rated_battery_range_km", "300", true, t);
+        c.apply_as("state", "asleep", true, t);
+        let s = c.take(t + 500, 1_000).unwrap();
+        assert!(s.is_kept_copy() && s.range_km == Some(300.0), "{s:?}");
+        c.apply("outside_temp", "12", t + 60_000);
+        let s = c.take(t + 60_500, 1_000).unwrap();
+        assert!(!s.is_kept_copy(), "{:?}", s.extra.signal_ms);
+        assert_eq!(s.extra.signal_ms, BTreeMap::from([("range_km".to_string(), 0)]));
+        // a new message in the middle of the kept copies of a connection made again: a reading
+        c.apply("odometer", "102", t + 120_000);
+        c.apply_as("inside_temp", "20", true, t + 120_010);
+        assert!(!c.take(t + 120_500, 1_000).unwrap().is_kept_copy());
+        // the kept copies after a new message of a value no sample has (the lock) are still no reading
+        c.apply("locked", "true", t + 180_000);
+        c.apply_as("inside_temp", "21", true, t + 240_000);
+        assert!(c.take(t + 240_500, 1_000).unwrap().is_kept_copy());
+        // a battery % that is another one than the last known is: the car was read while the connection was down
+        c.know_stored(Some(80.0), None);
+        c.apply_as("battery_level", "95", true, t + 300_000);
+        c.apply_as("inside_temp", "22", true, t + 300_000);
+        let s = c.take(t + 300_500, 1_000).unwrap();
+        assert!(s.soc == Some(95.0) && !s.is_kept_copy(), "{s:?}");
     }
 
     #[test]

@@ -196,12 +196,25 @@ async fn change(
     }
     let mut changed: Vec<String> = Vec::new();
     let mut kinds: BTreeMap<&'static str, u64> = BTreeMap::new();
+    // a key whose records can't be written ends it, told below: what was changed for the keys before it stays, so it
+    // is taken into the history and recorded first
+    let mut failed = None;
     for (key, p) in &parts {
-        let out = e.judge().use_unsigned(key, p, on, true).await.map_err(ApiError::server)?;
-        for (name, r) in out.changed {
-            *kinds.entry(r.unsigned_kind().unwrap_or("unknown")).or_default() += 1;
-            changed.push(name);
+        match e.judge().use_unsigned(key, p, on, true).await {
+            Ok(out) => {
+                for (name, r) in out.changed {
+                    *kinds.entry(r.unsigned_kind().unwrap_or("unknown")).or_default() += 1;
+                    changed.push(name);
+                }
+            }
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
         }
+    }
+    if let Some(e) = failed.take_if(|_| changed.is_empty()) {
+        return Err(ApiError::server(e));
     }
     if changed.is_empty() {
         // nothing was as asked to change: nothing to record
@@ -223,6 +236,9 @@ async fn change(
         };
         let code = if on { "can-logs-unsigned-used" } else { "can-logs-unsigned-stopped" };
         v.audit(&app, code, Some(&target("car", Some(car), "")), &summary).await?;
+    }
+    if let Some(e) = failed {
+        return Err(ApiError::server(e));
     }
     changed.sort();
     Ok(Json(json!({ "changed": changed.len(), "kinds": kinds, "names": changed })))

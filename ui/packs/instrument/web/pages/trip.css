@@ -13,11 +13,11 @@
 .trip-window-row { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)) round(0.75rem, var(--e)); min-width: 0; }
 .trip-window-row .grow { flex: 1 1 0; }
 .trip-shortcuts { display: inline-flex; flex-wrap: wrap; gap: round(0.375rem, var(--e)); }
-.trip-vs { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; }
+.trip-vs { display: inline-flex; min-width: 0; max-width: 100%; align-items: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; }
 .trip-vs .select { min-width: round(11rem, var(--e)); }
 .trip-vs .input--sm { width: round(9rem, var(--e)); }
-.trip-window-text { display: inline-flex; align-items: center; flex-wrap: wrap; gap: round(0.375rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); min-width: 0; }
-.trip-window-text .ico { color: var(--text-3); }
+.trip-window-text { display: inline-flex; align-items: flex-start; gap: round(0.375rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); min-width: 0; }
+.trip-window-text .ico { flex: none; height: var(--LH); color: var(--text-3); } /* (in the middle of the first line) */
 .trip-window .select { max-width: round(22rem, var(--e)); }
 
 /* the map beside the figures */
@@ -42,7 +42,7 @@
 .trip-fig-grid > .metric:first-child .metric-value { font-size: 2.25rem; }
 .trip-page .money-stack { display: inline-flex; flex-direction: column; }
 .trip-page .money-stack .cur { font-size: max(0.6875rem, var(--fs-floor)); color: var(--text-3); }
-.trip-figures .note { margin-top: round(1rem, var(--e)); }
+.trip-figures .note { margin-top: round(0.75rem, var(--e)); }
 
 /* time spent and energy */
 .trip-pair { display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
@@ -58,13 +58,12 @@
 .trip-split > i[data-tone="none"], .trip-split-legend i[data-tone="none"] { background: var(--nodata-fill); }
 .trip-split > i[data-tone="unknown"], .trip-split-legend i[data-tone="unknown"] { background: repeating-linear-gradient(45deg, var(--t-ac) 0 round(0.1875rem, var(--e)), var(--t-dc) round(0.1875rem, var(--e)) round(0.375rem, var(--e))); }
 /* two columns where each fits, else one (the panel is narrow beside the map on a laptop) */
-.trip-split-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(round(16rem, var(--e)), 1fr)); gap: round(0.5rem, var(--e)) round(1.5rem, var(--e)); margin: 0 0 round(0.75rem, var(--e)); padding: 0; list-style: none; }
+.trip-split-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(16rem, var(--e))), 1fr)); gap: round(0.5rem, var(--e)) round(1.5rem, var(--e)); margin: 0 0 round(0.75rem, var(--e)); padding: 0; list-style: none; }
 .trip-split-legend li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto round(3rem, var(--e)); align-items: center; gap: round(0.5rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); }
 .trip-split-legend li i { width: round(0.75rem, var(--e)); height: round(0.75rem, var(--e)); border-radius: round(0.1875rem, var(--e)); }
 .trip-split-legend li b { color: var(--text); font-weight: 600; white-space: nowrap; }
 .trip-split-legend li .faint { text-align: right; }
-.trip-energy { margin: round(0.25rem, var(--e)) 0 round(0.75rem, var(--e)); padding: 0; list-style: none; gap: round(0.75rem, var(--e)); }
-.trip-energy li { grid-template-columns: minmax(round(9rem, var(--e)), round(14rem, var(--e))) minmax(0, 1fr) auto; }
+.trip-energy { margin: round(0.25rem, var(--e)) 0 round(0.75rem, var(--e)); padding: 0; list-style: none; gap: round(0.75rem, var(--e)); grid-template-columns: minmax(round(9rem, var(--e)), round(14rem, var(--e))) minmax(0, 1fr) auto; }
 .trip-energy .hbar-label { display: flex; flex-direction: column; --LH: round(calc(1.3 * 1em), 2px); white-space: normal; }
 .trip-energy .hbar-label b { color: var(--text); font-weight: 600; }
 .trip-energy .hbar-label small { font-size: max(0.6875rem, var(--fs-floor)); color: var(--text-3); }
@@ -84,6 +83,8 @@
 /* battery and elevation */
 .trip-charts { padding: round(1.125rem, var(--e)) round(1.25rem, var(--e)) round(0.875rem, var(--e)); }
 .trip-charts .panel-head .row { justify-content: flex-end; flex-wrap: wrap; }
+.trip-charts .chart-time { text-align: right; } /* (beside the hint after it) */
+:root[data-phone] .trip-charts .chart-time { text-align: left; }
 .trip-chart--batt { height: round(12rem, var(--e)); }
 .trip-chart--elev { height: round(9.5rem, var(--e)); }
 .chart-empty { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; text-wrap: balance; margin: 0; font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-3); }
@@ -93,26 +94,24 @@
 .trip-page .cell-text > * { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .trip-page .cell-text .sub { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); }
 .trip-page .cell-num { align-items: flex-end; }
-/* places are capped so every column fits the panel at a laptop width (the charges table has ten) */
-.trip-table .col-place .cell-text { max-width: round(13rem, var(--e)); }
-.trip-table--charges .col-place .cell-text { max-width: round(9rem, var(--e)); }
-.trip-table { container: trip-list / inline-size; }
-@container trip-list (max-width: 66rem) { :root:not([data-phone]) .trip-table .col-place .cell-text { max-width: round(9rem, var(--e)); } }
+:root[data-phone] .trip-page .tbl:not(.tbl--keep) .cell-num { align-items: flex-start; } /* (a card's values stand under their names) */
+/* the places take the room the other columns leave (app.css, col-grow): From and To half of it each */
+.trip-table .col-place { --min: round(9rem, var(--e)); --share: 50%; }
+.trip-table--charges .col-place { --share: 100%; }
 .trip-table .tbl th { white-space: nowrap; }
 .trip-scroll-hint { display: flex; align-items: center; justify-content: flex-end; gap: round(0.25rem, var(--e)); margin: 0; padding: round(0.375rem, var(--e)) round(1.25rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); }
 .trip-scroll-hint[hidden] { display: none; }
 .trip-page .place-link:hover, .trip-page .cost-link:hover { color: var(--live-ink); }
 .trip-page .cell-text > .cost-link { display: flex; flex-direction: row; white-space: nowrap; flex-wrap: nowrap; justify-content: flex-end; align-items: center; gap: round(0.25rem, var(--e)); overflow: visible; }
+:root[data-phone] .trip-page .tbl:not(.tbl--keep) .cell-text > .cost-link { justify-content: flex-start; }
 .trip-page .cost-link .ico { color: var(--text-3); }
 .trip-page .cost-link.is-missing { color: var(--text-3); }
 .trip-table .cost-pen { opacity: 0; }
 .trip-table tr:hover .cost-pen, .trip-table .cost-link:focus-visible .cost-pen { opacity: 1; }
 :root[data-phone] .trip-table .cost-pen { opacity: 1; }
+:root:not([data-phone]) .trip-table .cost-pen { order: -1; } /* (before the price: prices end at one right edge) */
 @media (hover: none) { .trip-table .cost-pen { opacity: 1; } }
 
-@container page (min-width: 100rem) {
-  .trip-table--charges .col-place .cell-text { max-width: round(14rem, var(--e)); }
-}
 @container page (min-width: 140rem) {
   .trip-map { min-height: round(40rem, var(--e)); }
   .trip-chart--batt { height: round(14rem, var(--e)); }
@@ -129,10 +128,20 @@
 @container page (max-width: 50rem) {
   .trip-split-legend { grid-template-columns: minmax(0, 1fr); }
   .trip-fig-grid { grid-template-columns: minmax(0, 1fr); }
-  .trip-energy li { grid-template-columns: minmax(round(7rem, var(--e)), 1fr) minmax(0, 1fr) auto; }
+  .trip-energy { grid-template-columns: minmax(round(7rem, var(--e)), 1fr) minmax(0, 1fr) auto; }
   .trip-window .select { max-width: 100%; }
 }
 
 /* ------------------------------------------------------------ phone (<html data-phone>): the map fits the screen */
-:root[data-phone] .trip-map { min-height: round(22rem, var(--e)); }
-:root[data-phone="short"] .trip-map { min-height: max(60svh, round(15rem, var(--e))); }
+/* the legend stands above the map, as a drive's: over a map this low it covered the route */
+:root[data-phone] .trip-map { display: flex; flex-direction: column; min-height: 0; }
+:root[data-phone] .trip-map > .map { position: relative; inset: auto; order: 2; height: round(22rem, var(--e)); }
+:root[data-phone] .trip-map > .map-overlay--tl { position: static; order: 1; padding: round(0.75rem, var(--e)); }
+:root[data-phone] .trip-map-legend { flex-flow: row wrap; gap: round(0.375rem, var(--e)) round(1rem, var(--e)); box-shadow: none; }
+:root[data-phone] .trip-map-legend b { flex: 1 0 100%; }
+/* (a wrapped row begins at the left edge, not behind the spacer) */
+:root[data-phone] .trip-window-row .grow { display: none; }
+/* (no hover and no drag there: no hint for it; the length of the window on a line of its own, without the dot) */
+:root[data-phone] .trip-page .zoom-hint, :root[data-phone] .trip-window-dot { display: none; }
+:root[data-phone] .trip-window-how { display: block; }
+:root[data-phone="short"] .trip-map > .map { height: max(round(down, 60svh, var(--e)), round(15rem, var(--e))); }

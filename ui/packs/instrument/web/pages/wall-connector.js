@@ -13,7 +13,7 @@
 // API: GET/POST integrations/wall-connectors, POST integrations/wall-connectors/test, GET/PATCH/DELETE
 // integrations/wall-connectors/{id}, POST integrations/wall-connectors/{id}/pull ("Pull now", pull-now.js).
 
-import { h, replace } from '../shared/dom.js';
+import { h, replace, keepFocus } from '../shared/dom.js';
 import { WC_BASE, WC_NOTE, WC_STATE, WC_SOURCE, wcErrorText, wcHostProblem, wcHeadline, wcSignal, wcEvse, wcPaceText, wcCarsText, wcBody, wcChanges } from '../shared/wallconnector.js';
 import { format } from '../shared/units.js';
 import { buildUrl } from '../shared/state.js';
@@ -24,7 +24,7 @@ import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { dateTime, ago, num, dur, tzName } from '../core/fmt.js';
 import { askPassword } from './settings-server-move.js';
-import { pullBlock } from './pull-now.js';
+import { pullBlock, quietly, inUse, redrawFacts } from './pull-now.js';
 
 const enc = encodeURIComponent;
 const LOCAL = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -77,7 +77,8 @@ function carsField(cars, selected = []) {
 }
 
 /**
- * The Wall Connector section. Returns { el, load() } (load reads and paints; the page awaits it before ready()).
+ * The Wall Connector section. Returns { el, load(), refresh() } (load reads and paints; the page awaits it before
+ * ready(). refresh reads it again quietly: its state, readings and counters are put in new, a form being filled never).
  * With `id`: that connector's own page (?conn=wall_connector:<id>, pages/conn-detail.js), { parts: { status, settings,
  * shared, activity }, load(), fix(row) }: its state and readings now; Pause, Open report and Remove
  * in its row of actions; its name, address, cars and place in a form of their own with Test (the address typed) and
@@ -102,6 +103,9 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
     body);
 
   let ov = null, places = [];
+  // loads begun, whether the last one failed, and what the settings drawn now were drawn from
+  let loads = 0, failed = false, drawn = '';
+  const settingsOf = () => JSON.stringify([ov.max, (ov.items || []).map((c) => [c.id, c.version, c.name, c.host, c.paused, c.cars, c.place])]);
   const carName = (id) => cars.find((c) => c.id === id)?.name || id;
   const placeName = (id) => places.find((p) => p.id === id)?.name || id;
 
@@ -111,22 +115,40 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
       replace(body, h('div', { class: 'panel panel-pad' }, note(icon('lock', 'ico--sm'), ` Only an admin sees and changes the Wall Connector: its address, status and readings. The Charging now card and a charge's page still say where the figures came from, "${WC_SOURCE}" included.`)));
       return;
     }
+    loads++;
+    let got;
     try {
-      [ov, places] = await Promise.all([
+      got = await Promise.all([
         ctx.api.get(WC_BASE),
-        ctx.api.list('places', { sort: 'name' }, { max: 1000 }).all().catch(() => []),
+        ctx.api.list('places', { sort: 'name' }, { max: 1000 }).all().catch(() => places),
       ]);
     } catch (e) {
-      if (e?.name === 'AbortError') return;
+      if (e?.name === 'AbortError' || !ctx.alive()) return;
+      // (what was read before stays on the page)
+      if (ov) { flash(`The Wall Connectors could not be read again: ${errorWords(e).text}`, { kind: 'error' }); return; }
+      failed = true;
       replace(headPill, pill('Not read', { tone: 'warm' }));
-      const why = h('p', { class: 'warn' }, icon('warn', 'ico--sm'), ' The Wall Connectors could not be read: ', errorWords(e).text);
+      const why = [h('p', { class: 'warn' }, icon('warn', 'ico--sm'), ' The Wall Connectors could not be read: ', errorWords(e).text),
+        h('button', { class: 'btn btn--sm', type: 'button', onclick: () => load() }, icon('reset', 'ico--sm'), 'Try again')];
       if (parts) { replace(parts.status, why); return; }
       replace(body, h('div', { class: 'panel panel-pad' }, why));
       return;
     }
     if (!ctx.alive()) return;
+    failed = false;
+    [ov, places] = got;
     paint();
   }
+  const refresh = quietly(async () => {
+    if (!admin || add || !ctx.alive()) return;
+    if (!ov) { if (failed) await load(); return; }
+    const began = loads;
+    const got = await ctx.api.get(WC_BASE);
+    // (a change saved meanwhile read the page itself)
+    if (!ctx.alive() || began !== loads) return;
+    ov = got;
+    if (settingsOf() !== drawn && !inUse(...(parts ? Object.values(parts) : [body]))) keepFocus(document.body, paint); else paintNow();
+  });
   const after = async (r, msg) => {
     if (!r) return false;
     if (r.stale) { flash(r.stale, { kind: 'info' }); await load(); return false; }
@@ -136,10 +158,35 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
     return true;
   };
 
-  function paint() {
-    const items = ov.items || [];
+  function paintHead(items) {
     const [word, tone] = wcHeadline(items);
     replace(headPill, pill(word, { tone, lg: true }));
+  }
+  // the states, readings and counters put in new, in place: the form, the buttons and a pull's outcome stay as they are
+  function paintNow() {
+    const items = ov.items || [];
+    paintHead(items);
+    if (!parts) {
+      const now = body.querySelector('.ta-status');
+      if (now) redrawFacts(now, [...statusPanel(items).children]);
+      for (const c of items) {
+        const box = body.querySelector(`#${CSS.escape(`wall-connector-${c.id}`)}`);
+        if (!box) continue;
+        box.dataset.state = c.paused ? 'paused' : c.status?.state;
+        redrawFacts(box, [connectorFacts(c), lifetime(c)]);
+      }
+      return;
+    }
+    redrawFacts(parts.shared, statusPanel(items));
+    const c = items.find((x) => x.id === scope);
+    if (!c) return;
+    redrawFacts(parts.status, connectorFacts(c, { title: false }), parts.status.querySelector(':scope > .wc-pull, :scope > .wc-pull-off'));
+    redrawFacts(parts.activity, lifetime(c));
+  }
+  function paint() {
+    const items = ov.items || [];
+    drawn = settingsOf();
+    paintHead(items);
     if (parts) { paintParts(items); return; }
     // (the whole section is only built for an admin of some cars, or a non-admin: nothing is added or changed from it)
     replace(body, h('div', { class: 'ta-grid' }, statusPanel(items), h('div', { class: 'panel panel-pad' }, lockNote())), items.map(connectorPanel));
@@ -177,8 +224,9 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
       pullBlock(ctx, {
         path: `${WC_BASE}/${enc(c.id)}/pull`,
         what: 'the Wall Connector',
+        onDone: () => refresh(),
         buttons: [{ label: 'Pull now', icon: 'pulse', body: {}, busy: 'Reading the Wall Connector…', title: 'Reads its vitals now instead of at the next read.' }],
-        note: 'Reads its vitals now, with the same GET as always (nothing is changed on it). The page shows the new values when it is read again.',
+        note: 'Reads its vitals now, with the same GET as always (nothing is changed on it). The values above are then the ones just read.',
       }));
   }
   // its name, address, cars and place, in a form of their own: Test asks the address typed, Save asks the password
@@ -303,14 +351,15 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
     const host = set.host.value().trim();
     replace(testOut, h('p', { class: 'setting-note' }, `Testing: asking ${host} for its version once (GET /api/1/version). Nothing is saved.`));
     testBtn.disabled = true;
+    testBtn.setAttribute('aria-busy', 'true');
     try {
-      const r = await ctx.api.post(`${WC_BASE}/test`, { host });
+      const r = await ctx.api.untilLeft.post(`${WC_BASE}/test`, { host });
       replace(testOut, testLine(r));
     } catch (e) {
       words(e);
       if (e?.name === 'AbortError') return;
       if (e.fields?.host) { f.setErrors({ host: e.fields.host }); replace(testOut); } else replace(testOut, h('p', { class: 'si-test-line warn' }, icon('warn', 'ico--sm'), h('span', null, errorWords(e).text)));
-    } finally { testBtn.disabled = false; }
+    } finally { testBtn.disabled = false; testBtn.removeAttribute('aria-busy'); }
   }
 
   /** What a test said: the firmware and part number (and the serial, which only an admin sees), or the error. */
@@ -391,7 +440,8 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
       title ? h('div', { class: 'ta-acc-head' }, h('div', { class: 'ta-acc-title' }, h('h3', null, c.name), tl)) : h('div', { class: 'ta-acc-title' }, tl),
       st[2] ? h('p', { class: ['setting-note', bad && 'warn'] }, st[2]) : null,
       (c.alerts || []).length ? h('div', { class: 'wc-alerts' }, c.alerts.map((a) => h('p', { class: 'wc-alert', role: 'alert' }, icon('warn', 'ico--sm'), h('span', null, h('b', null, 'The Wall Connector reports an alert: '), a)))) : null,
-      v ? h('div', { class: 'wc-now' }, h('span', { class: 'metric-label' }, v.contactor_closed ? 'Charging now' : 'Now'),
+      // (paused, or it does not answer: these are its last answer, not now)
+      v ? h('div', { class: 'wc-now' }, h('span', { class: 'metric-label' }, c.paused || bad ? `Last read${v.at_ms ? ` ${ago(v.at_ms)}` : ''}` : v.contactor_closed ? 'Charging now' : 'Now'),
         figures([
           metric('State', wcEvse(v.evse_state) || (v.vehicle_connected ? 'Car plugged in' : 'No car plugged in'), null, { size: 'sm', explain: v.at_ms ? at(v.at_ms) : null }),
           metric('Current', v.current_a, 'current', { size: 'sm', explain: v.phases ? `${v.phases} ${v.phases === 1 ? 'phase' : 'phases'}` : null }),
@@ -403,7 +453,7 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
       kv([
         ['Firmware', c.firmware_version ? h('span', null, code(c.firmware_version), c.part_number ? [' · part ', code(c.part_number)] : '') : faint('not read yet'), { icon: 'chip' }],
         ['Serial number', c.serial_number ? code(c.serial_number) : faint('not read yet'), { icon: 'lock', title: 'Shown to admins only.' }],
-        ['Wi-Fi', w ? h('span', null, w.ssid ? `${w.ssid} · ` : '', sig ? h('span', { class: sig[1] === 'warm' ? 'warn' : null }, sig[0]) : '', w.signal_strength_pct != null ? ` (${num(w.signal_strength_pct)} %` : '', w.rssi_dbm != null ? `, ${num(w.rssi_dbm)} dBm` : '', w.signal_strength_pct != null ? ')' : '', w.internet === false ? ' · no internet' : '') : faint('not read'), { icon: 'globe' }],
+        ['Wi-Fi', w ? h('span', null, w.ssid ? `${w.ssid} · ` : '', sig ? h('span', { class: sig[1] === 'warm' ? 'warn' : null }, sig[0]) : '', w.signal_strength_pct != null ? ` (${num(w.signal_strength_pct)}%` : '', w.rssi_dbm != null ? `, ${num(w.rssi_dbm)} dBm` : '', w.signal_strength_pct != null ? ')' : '', w.internet === false ? ' · no internet' : '') : faint('not read'), { icon: 'globe' }],
         ['Last contact', s.last_contact_ms ? when(s.last_contact_ms) : faint('none yet'), { icon: 'check' }],
         ['How often', h('span', null, wcPaceText(s), ' · ', `${num(s.reads ?? 0)} reads, ${num(s.errors ?? 0)} failed`), { icon: 'pulse' }],
         // (its own page's status card says the last error already)
@@ -416,5 +466,5 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
     ];
   }
 
-  return parts ? { parts, load, fix, gone: () => gone, titles: { shared: 'For every Wall Connector: how it is read', activity: 'Lifetime' } } : { el, load };
+  return parts ? { parts, load, refresh, fix, gone: () => gone, titles: { shared: 'For every Wall Connector: how it is read', activity: 'Lifetime' } } : { el, load, refresh };
 }

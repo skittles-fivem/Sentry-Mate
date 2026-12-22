@@ -214,6 +214,21 @@ async fn drives_list_detail_track_and_stats() {
     let next = p1["next"].as_str().unwrap();
     assert_eq!(code(&mut admin, &format!("{base}?limit=1&sort=distance&after={next}")).await.0, 400);
 
+    // without the summary: the same rows and cursor, for a list sorted by start only
+    for q in ["limit=1", "limit=3&sort=start&dir=asc", "limit=2&min_distance_km=5", "limit=500"] {
+        let whole = ok(&mut admin, &format!("{base}?{q}")).await;
+        let short = ok(&mut admin, &format!("{base}?{q}&summary=0")).await;
+        assert!(whole["summary"].is_object() && short.get("summary").is_none(), "{short}");
+        for f in ["car", "time_zone", "items", "next"] {
+            assert_eq!(short[f], whole[f], "{q}: {f}");
+        }
+    }
+    assert_eq!(ids(&walk(&mut admin, &format!("{base}?summary=0"), 2).await), ids(&items));
+    assert_eq!(ok(&mut admin, &format!("{base}?limit=500&summary=1")).await, all);
+    for bad in ["summary=0&sort=distance", "summary=2"] {
+        assert_eq!(code(&mut admin, &format!("{base}?{bad}")).await, (400, Some("bad_input".into())), "{bad}");
+    }
+
     // CSV: every row, not one page
     let r = admin.get(&format!("{base}?format=csv&limit=1")).await;
     assert_eq!(r.status, 200);
@@ -305,6 +320,8 @@ async fn drives_list_detail_track_and_stats() {
     // a watch account: its car only; the other answers as an unknown one
     let mut watch = k.s.watch(&mut admin, &[car.trim_start_matches('c').parse().unwrap()]).await;
     assert_eq!(code(&mut watch, &format!("/api/v1/cars/{other}/drives")).await, (404, Some("no_such_car".into())));
+    let r = code(&mut watch, &format!("/api/v1/cars/{other}/drives?limit=3&summary=0")).await;
+    assert_eq!(r, (404, Some("no_such_car".into())));
     assert_eq!(code(&mut watch, "/api/v1/cars/c999/drives").await, (404, Some("no_such_car".into())));
     assert_eq!(code(&mut watch, &format!("/api/v1/cars/{other}/drive-stats")).await.0, 404);
     assert_eq!(code(&mut watch, &format!("/api/v1/cars/{other}/trip")).await.0, 404);

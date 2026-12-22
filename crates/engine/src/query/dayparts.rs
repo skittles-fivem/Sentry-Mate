@@ -16,6 +16,7 @@ use std::any::Any;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Condvar, Mutex};
 
 /// The key/value namespace the parts are kept in (`car/<id>/<name>/<key>`).
@@ -31,7 +32,8 @@ impl Stamps {
     pub(crate) fn of(e: &Engine, car: CarId) -> QResult<Stamps> {
         let mut v = Vec::with_capacity(Stream::ALL.len());
         for s in Stream::ALL {
-            v.push((s, e.db().day_stamps::<Sample>(car, s)?.into_iter().collect()));
+            // (the days only a damaged month's pack has are as days without samples, whose stamps are other ones)
+            v.push((s, e.db().day_stamps_past_damage::<Sample>(car, s)?.into_iter().collect()));
         }
         Ok(Stamps(v, e.stream_out(car, Stream::TeslaApi)?))
     }
@@ -57,6 +59,9 @@ impl Stamps {
                 d.hash(&mut h);
                 st.hash(&mut h);
             }
+            if s.is_imported() && m.range(from..=to).next().is_some() {
+                crate::guarding::IMPORTS_JUDGED.hash(&mut h);
+            }
         }
         // (nothing with none there: the parts kept stay)
         for run in self.1.within(from, to.saturating_add(DAY)) {
@@ -77,8 +82,8 @@ pub(crate) struct DriveStamps {
 }
 
 impl DriveStamps {
-    /// `None` when the files can't all be looked at (a damaged pack of days no drive asked for is in, say): nothing is
-    /// kept then, and each drive is read, or fails, as its own days do.
+    /// `None` when the files can't be looked at: nothing is kept then, and each drive is read, or fails, as its own
+    /// days do.
     pub(crate) fn of(e: &Engine, car: CarId) -> Option<DriveStamps> {
         let order = e.source_order(car);
         let fuse = &e.inner.opts.fuse;
@@ -100,10 +105,17 @@ impl DriveStamps {
         self.stamps.of_days(a.saturating_sub(self.near) / DAY * DAY, b.saturating_add(self.near), h.finish())
     }
 
-    /// Whether the car's inputs are still joined in the order they were when the stamps were taken: a part made
-    /// while that changed is not kept.
+    /// Whether what is read of a drive that ended by `end_ms` lies before the newest day with samples: as the car goes
+    /// on, its files are written no more.
+    pub(crate) fn finished(&self, end_ms: u64) -> bool {
+        let newest = self.stamps.0.iter().filter_map(|(_, days)| days.keys().next_back()).max();
+        newest.is_some_and(|&day| end_ms.saturating_add(self.near) < day)
+    }
+
+    /// Whether the car's inputs are still joined in the order they were when the stamps were taken, and the same
+    /// seconds of the Tesla API's left out: a part made while that changed is not kept.
     pub(crate) fn holds(&self, e: &Engine, car: CarId) -> bool {
-        e.source_order(car) == self.order
+        e.source_order(car) == self.order && e.stream_out(car, Stream::TeslaApi).is_ok_and(|out| out == self.stamps.1)
     }
 }
 
@@ -178,7 +190,9 @@ pub(crate) fn is_kept(e: &Engine, key: &str) -> bool {
 ///
 /// 1: a series' hours were kept without the order of the car's inputs and the days the local TeslaMate's battery % is
 /// judged by, and they and the charges' fills under a setting that changed while they were made.
-const AGAIN: u32 = 1;
+/// 2: a series' hours took in the pack voltage read with its contactors open, and they and the charges' fills values
+/// that can't be right.
+const AGAIN: u32 = 2;
 
 fn again_key(car: CarId) -> String {
     format!("car/{car}/made-again")
@@ -219,11 +233,17 @@ pub(crate) fn held_now(e: &Engine) -> usize {
     e.inner.parts_held.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// How many days' parts were made since the engine began (tests: one kept is not made again).
+pub(crate) fn made(e: &Engine) -> u64 {
+    e.inner.parts_making.1.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// The parts being made now, each by one thread ([`Making::claim`]): whoever else needs one meanwhile waits for it and
 /// takes it, rather than read the same day a second time. A part is known by its car, name, key and stamp, so one made
-/// from files that changed meanwhile never stands in for one of the files as they are now.
+/// from files that changed meanwhile never stands in for one of the files as they are now. And how many were made
+/// ([`made`]).
 #[derive(Default)]
-pub(crate) struct Making(Mutex<HashMap<PartKey, Arc<Flight>>>);
+pub(crate) struct Making(Mutex<HashMap<PartKey, Arc<Flight>>>, AtomicU64);
 
 type PartKey = (CarId, &'static str, u64, u64);
 
@@ -324,8 +344,8 @@ pub(crate) enum Keep<'a, T> {
         /// Whether the stamp still holds.
         holds: &'a (dyn Fn() -> bool + Sync),
         /// The stamp an earlier version kept the part of a key with: a page is given that part, kept no further,
-        /// until the background made it again ([`made_again`]).
-        old: &'a (dyn Fn(u64) -> u64 + Sync),
+        /// until the background made it again ([`made_again`]). None for parts no earlier version kept.
+        old: Option<&'a (dyn Fn(u64) -> u64 + Sync)>,
     },
     /// In memory alone, in the car's group of that name ([`Engine::grouped`]), each counted as the bytes the first
     /// says. One made while a setting its stamp stands for changed (it can change back, and the stamp with it) is not
@@ -336,7 +356,8 @@ pub(crate) enum Keep<'a, T> {
 /// The part of each of `want` (`(key, stamp)`, a key being a day's start, or that and more): kept in memory, else in
 /// the key/value store (where `keep` says so), else made by `make(state, key)` (in the process's few places,
 /// [`super::workers`]; each thread with its own `state` from `init`) and kept. A part another answer is making is
-/// waited for, and made here if that one gives it up. In the order of `want`.
+/// waited for, and made here if that one gives it up. A part made past a damaged file is given, and kept nowhere. In
+/// the order of `want`.
 pub(crate) fn parts<T, S>(
     e: &Engine,
     car: CarId,
@@ -366,7 +387,7 @@ where
     // (looked at only while a part is missing: the note is read from the store)
     let may = || out.iter().any(Option::is_none) && !super::workers::is_background() && !made_again(e, car);
     let old = match &keep {
-        Keep::StoredWhile { old, .. } if may() => Some(*old),
+        Keep::StoredWhile { old: Some(old), .. } if may() => Some(*old),
         _ => None,
     };
     // (the parts kept in the store are small and quick to read: here, so an answer whose days are all kept never waits
@@ -396,12 +417,19 @@ where
         }
         held(e);
         super::decoding::go_on()?;
+        let met = e.db().damage_met(car);
         let s = match state {
             Some(s) => s,
             None => state.insert(init()?),
         };
+        e.inner.parts_making.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let part = make(s, k)?;
         super::decoding::go_on()?;
+        // (it may lack what is in a damaged file, whose stamp may be the same once it is mended: whoever waits for the
+        // part makes it too, and so meets the damage)
+        if e.db().damage_met(car) != met {
+            return Ok(Got::Part(Arc::new(part)));
+        }
         let holds = match &keep {
             Keep::Stored => true,
             Keep::StoredWhile { holds, .. } | Keep::Memory(_, holds) => holds(),
@@ -830,7 +858,7 @@ pub(super) mod tests {
         let (_dir, e) = engine();
         let ask = |made: u64, holds: bool| {
             let (still, old) = (|| holds, |_: u64| 0u64);
-            let keep = Keep::StoredWhile { holds: &still, old: &old };
+            let keep = Keep::StoredWhile { holds: &still, old: Some(&old) };
             *parts(&e, CAR, "test-stored", keep, &[(DAY, 1)], || Ok(()), |(), _| Ok(made)).unwrap()[0]
         };
         assert_eq!(ask(1, false), 1);
@@ -849,7 +877,7 @@ pub(super) mod tests {
         let key = format!("car/{CAR}/test-stored/{DAY}");
         let ask = |made: u64| {
             let (still, old) = (|| true, |_: u64| 7u64);
-            let keep = Keep::StoredWhile { holds: &still, old: &old };
+            let keep = Keep::StoredWhile { holds: &still, old: Some(&old) };
             *parts(&e, CAR, "test-stored", keep, &[(DAY, 1)], || Ok(()), |(), _| Ok(made)).unwrap()[0]
         };
         write_kept(&e, &key, 7, &5u64);

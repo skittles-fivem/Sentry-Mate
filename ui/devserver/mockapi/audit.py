@@ -105,6 +105,8 @@ def seed(ds, now):
         (396 * DAY - 10 * MIN, "admin", "import-uploaded", "import:im1", None, "Uploaded every file of teslamate-backup-atlas.sql.xz; checking it."),
         (396 * DAY - 20 * MIN, "admin", "import-cars", "import:im1", None, "Matched the imported cars: Atlas to Atlas, Old Roadster left out."),
         (396 * DAY - 30 * MIN, "admin", "import-started", "import:im1", None, "Started importing teslamate-backup-atlas.sql.xz."),
+        (396 * DAY - 90 * MIN, "admin", "import-currency", "import:im1", None,
+         "Costs and place prices of the import teslamate-backup-atlas.sql.xz are in USD."),
         (395 * DAY + HOUR, S, "import-rows-moved", None, "c2",
          "Moved 1840 rows (11 drives, 3 charges), with the 1 cost and purpose entered on them, from Comet to Maple: "
          "the import TeslaFi-2025.zip matched them to the wrong car."),

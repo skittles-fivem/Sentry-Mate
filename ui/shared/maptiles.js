@@ -13,7 +13,8 @@
 //                              labels: the file has no fonts);
 //   noTilesNote(choice, o)     the note a map shows instead of a silent empty background: "No map tiles yet", and for
 //                              an admin a one-click OpenStreetMap switch (after a confirm that says what the tile
-//                              server sees) and a link to adding an offline map file; for others who to ask;
+//                              server sees) and a link to adding an offline map file; for others who to ask. When the
+//                              map settings could not be read it says that, with Try again;
 //   watchTileErrors(map, o)    a short message with the cause when tiles fail (403, 429, blocked, ...), not a grid of
 //                              empty squares.
 // Nothing here reaches outside the server by itself: online tiles are asked for only once an admin turned them on.
@@ -51,7 +52,7 @@ export function pickStyle(cfg, prefs) {
 
 /**
  * The tiles to draw: { kind: 'raster' | 'vector' | 'none', offline, template, attribution, minZoom, maxZoom, overlays,
- * imagery, styleId, why }. Offline tiles come from this server (template on this origin); online ones from the style
+ * imagery, styleId, why, unread (none: the map settings could not be read) }. Offline tiles come from this server (template on this origin); online ones from the style
  * the person picked among those an admin allows (prefs.map_style), else the admin's.
  */
 export function tileChoice(cfg, prefs = null) {
@@ -64,7 +65,7 @@ export function tileChoice(cfg, prefs = null) {
   const s = pickStyle(cfg, prefs);
   if (s) return { kind: 'raster', offline: false, template: s.template, attribution: s.attribution || attribution, minZoom: 0, maxZoom: s.max_zoom || 19, overlays: s.overlays || [], imagery: !!s.imagery, styleId: s.id, why: null };
   if (t.mode === 'online' && t.online_template) return { kind: 'raster', offline: false, template: t.online_template, attribution, minZoom: 0, maxZoom: t.max_zoom || 19, overlays: t.overlays || [], imagery: !!t.imagery, styleId: t.preset || null, why: null };
-  return { kind: 'none', offline: false, template: null, attribution: '', minZoom: 0, maxZoom: 18, overlays: [], imagery: false, styleId: null, why: why(cfg) };
+  return { kind: 'none', offline: false, template: null, attribution: '', minZoom: 0, maxZoom: 18, overlays: [], imagery: false, styleId: null, why: why(cfg), unread: !cfg?.tiles };
 }
 
 /** The person's map colours: 'dimmed' (default) or 'original'. */
@@ -306,9 +307,8 @@ export function watchTileErrors(map, container, choice, note) {
   return () => { stopped = true; map.off('data', onData); map.off('error', onError); el?.remove(); };
 }
 
-let meLoad = null;
-
-const role = () => { meLoad ??= api.get('me', null, { maxAgeMs: 60000 }).then((m) => m?.role || null, () => { meLoad = null; return null; }); return meLoad; };
+// (asked each time: another person may have signed in since, which drops the kept answer; so no request on most pages)
+const role = () => api.get('me', null, { maxAgeMs: 600000, keep: true }).then((m) => m?.role || null, () => null);
 
 /** The preset a no-tiles note offers: the server's default (the OpenStreetMap street map), else satellite. */
 const offeredPreset = (cfg) => {
@@ -326,12 +326,26 @@ export function presetHosts(p) {
   return out;
 }
 
-/** Turns the default online preset on (the street map; Settings: Display and units does the same); resolves when saved. */
-export async function useOnlineMap() {
-  const [cfg, server] = await Promise.all([api.get('maps/config'), api.get('settings')]);
+/**
+ * What turning the online map on would draw, from GET /maps/config and GET /settings: { source (its url and overlays),
+ * tiles (the settings to save), version }. The map an admin chose before stays the choice (its preset, or an address of
+ * their own); with none chosen it is the default preset (the street map). null: a map is drawn already.
+ */
+export function onlineOffer(cfg, server) {
+  if (tileChoice(cfg).kind !== 'none') return null;
+  const t = server?.tiles || {};
+  if (t.preset && t.online_url) {
+    return { source: (cfg?.tiles?.presets || []).find((x) => x.id === t.preset) || { url: t.online_url }, tiles: { mode: 'online' }, version: server.version };
+  }
   const p = offeredPreset(cfg);
   if (!p) throw new Error('This server offers no online map preset.');
-  await api.patch('settings', { version: server.version, tiles: { mode: 'online', preset: p.id } });
+  return { source: p, tiles: { mode: 'online', preset: p.id }, version: server?.version };
+}
+const readOffer = async () => onlineOffer(...await Promise.all([api.get('maps/config', null, { fresh: true, keep: true }), api.get('settings')]));
+
+/** Turns the online map on as offered (Settings: Maps does the same); resolves when saved. */
+async function useOnlineMap(offer) {
+  await api.patch('settings', { version: offer.version, tiles: offer.tiles });
   api.invalidate('maps/');
 }
 
@@ -342,11 +356,26 @@ export async function useOnlineMap() {
  */
 export function noTilesNote(choice, { classes = {}, compact = false, onDone = () => location.reload() } = {}) {
   const c = { box: 'map-empty', title: 'map-empty-title', text: 'map-empty-text', actions: 'map-empty-actions', primary: 'map-empty-btn', secondary: 'map-empty-btn', error: 'map-empty-error', ...classes };
-  const text = h('p', { class: c.text }, choice?.why || 'There is no map to draw under the routes yet.');
+  // (a part of its own: a phone's low map has room for the way out alone, app.css)
+  const why = (words) => h('span', { class: 'map-empty-why' }, words);
+  const text = h('p', { class: c.text }, why(choice?.why || 'There is no map to draw under the routes yet.'));
   const actions = h('div', { class: c.actions });
   const err = h('p', { class: c.error, role: 'alert', hidden: true });
-  const box = h('div', { class: [c.box, compact ? `${c.box}--compact` : null], role: 'note', dataset: { mapEmpty: 'none' } },
-    h('p', { class: c.title }, 'No map tiles yet'), text, actions, err);
+  const unread = !!choice?.unread;
+  const box = h('div', { class: [c.box, compact ? `${c.box}--compact` : null], role: 'note', dataset: { mapEmpty: unread ? 'unread' : 'none' } },
+    h('p', { class: c.title }, unread ? 'The map settings could not be read' : 'No map tiles yet'), text, actions, err);
+  if (unread) {
+    // (whether there are tiles is not known, so nothing is offered but to read again)
+    text.textContent = 'Routes and markers still show.';
+    const again = h('button', { class: c.primary, type: 'button', onclick: async () => {
+      again.disabled = true;
+      err.hidden = true;
+      try { await api.get('maps/config', null, { fresh: true, keep: true }); onDone(); } catch (e) { err.hidden = false; err.textContent = `Still not read: ${e?.message || e}`; }
+      again.disabled = false;
+    } }, 'Try again');
+    actions.append(again);
+    return box;
+  }
   const plain = () => {
     replace(actions,
       h('button', { class: c.primary, type: 'button', onclick: ask }, 'Use the online map'),
@@ -354,19 +383,21 @@ export function noTilesNote(choice, { classes = {}, compact = false, onDone = ()
   };
   const ask = async () => {
     err.hidden = true;
-    const cfg = await api.get('maps/config', null, { maxAgeMs: 60000 }).catch(() => null);
+    let offer;
+    try { offer = await readOffer(); } catch (e) { err.hidden = false; err.textContent = `The map settings could not be read: ${e?.message || e}`; return; }
+    if (!offer) { onDone(); return; } // (there is a map since)
     box.dataset.mapEmpty = 'confirm';
-    const hosts = presetHosts(offeredPreset(cfg) || { url: 'https://tile.openstreetmap.org/' }).join(' and ');
+    const hosts = presetHosts(offer.source).join(' and ') || 'the tile server';
     replace(text, `Turn on the online map for everyone? Each viewer’s browser then loads the map pictures from ${hosts}, which sees the viewer’s IP address, this server’s address and the map area shown (never a car or a page). You can turn it off or pick another map in Settings: Display and units.`);
     const yes = h('button', { class: c.primary, type: 'button', onclick: async () => {
       yes.disabled = true;
-      try { await useOnlineMap(); replace(text, 'The online map is on. Loading it…'); actions.replaceChildren(); onDone(); } catch (e) { yes.disabled = false; err.hidden = false; err.textContent = `Could not turn the online map on: ${e?.message || e}`; }
+      try { await useOnlineMap(offer); replace(text, 'The online map is on. Loading it…'); actions.replaceChildren(); onDone(); } catch (e) { yes.disabled = false; err.hidden = false; err.textContent = `Could not turn the online map on: ${e?.message || e}`; }
     } }, 'Turn on');
-    replace(actions, yes, h('button', { class: c.secondary, type: 'button', onclick: () => { box.dataset.mapEmpty = 'none'; replace(text, choice?.why || ''); plain(); } }, 'Cancel'));
+    replace(actions, yes, h('button', { class: c.secondary, type: 'button', onclick: () => { box.dataset.mapEmpty = 'none'; replace(text, why(choice?.why || '')); plain(); } }, 'Cancel'));
   };
   role().then((r) => {
     if (r === 'admin') plain();
-    else { actions.remove(); text.append(' Ask an admin to turn on the map.'); }
+    else { actions.remove(); text.append(' ', h('span', null, 'Ask an admin to turn on the map.')); }
   });
   return box;
 }

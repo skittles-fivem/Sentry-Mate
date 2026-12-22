@@ -9,7 +9,7 @@
 
 import { SVG_NS, svg as make } from '../shared/dom.js';
 import { setAttr, setText } from '../shared/live.js';
-import { DASH } from '../shared/units.js';
+import { DASH, NBSP } from '../shared/units.js';
 import { path } from './thermal-path.js';
 
 // moving fluid: each one has dashes of its own, so fluids and loops are told apart without their colours (lengths along
@@ -44,7 +44,7 @@ export function createDrawing(svg, scale) {
   /** A reading: of(readings) gives { number, unit, of }; without one the dash, with the unit it would have (`of`). */
   const value = (p, x, y, of, cls = 'th-num', anchor = 'start') => {
     const t = text(p, x, y, null, cls, anchor), a = el(t, 'tspan', {}, DASH), b = el(t, 'tspan', { class: 'th-unit' });
-    paint((r) => { const v = of(r); setText(a, v.number); setText(b, THIN + (v.unit || v.of)); setAttr(t, 'data-none', v.number === DASH ? '' : null); });
+    paint((r) => { const v = of(r); setText(a, v.number); setText(b, (v.number === DASH ? NBSP : THIN) + (v.unit || v.of)); setAttr(t, 'data-none', v.number === DASH ? '' : null); });
     return t;
   };
   /** Words that follow the readings: of(readings) gives them, '' for none. */

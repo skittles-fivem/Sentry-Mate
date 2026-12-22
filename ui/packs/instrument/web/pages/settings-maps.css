@@ -4,11 +4,9 @@
 .settings-col { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
 .settings-stack .panel .setting + .setting { margin-top: round(1.25rem, var(--e)); padding-top: round(1.25rem, var(--e)); border-top: 1px solid var(--line); }
 .settings-stack .setting-control .form-row { width: 100%; max-width: round(30rem, var(--e)); }
-.settings-stack .setting-note .ico { vertical-align: round(-0.125em, var(--e)); }
-.settings-stack .setting-note .panel-link { margin-left: round(0.25rem, var(--e)); }
+.settings-stack :is(.setting-note, .saving-note) .ico { vertical-align: round(-0.125em, var(--e)); }
 .switch-row--inline { justify-content: flex-start; margin: 0; padding: 0; }
-.saving-note { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.375rem, var(--e)); margin: 0; }
-.saving-note .panel-link { margin-left: round(0.25rem, var(--e)); }
+.saving-note { margin: 0; }
 .seg[aria-disabled="true"] { opacity: 0.6; }
 .seg[aria-disabled="true"] .seg-btn { cursor: default; }
 
@@ -19,6 +17,8 @@
 }
 /* the offline map file's steps: a long command may break anywhere on a phone */
 .offline-steps { margin: 0; padding-left: round(1.25rem, var(--e)); overflow-wrap: anywhere; }
+.offline-opt { white-space: nowrap; }
+.offline-cmd { display: block; margin: round(0.25rem, var(--e)) 0; padding: round(0.5rem, var(--e)) round(0.625rem, var(--e)); border: 1px solid var(--line); border-radius: round(0.5rem, var(--e)); background: var(--surface-sunken); color: var(--text-2); font-family: inherit; font-size: inherit; user-select: all; }
 .offline-steps li + li { margin-top: round(0.25rem, var(--e)); }
 /* the online map presets: one per line, with the hosts the pictures come from */
 .seg.seg--stack { display: flex; flex-direction: column; align-items: stretch; width: 100%; max-width: round(30rem, var(--e)); }

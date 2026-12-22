@@ -108,6 +108,29 @@ test('a date jump scrolls to the row the API names; refresh keeps the rows in vi
   list.destroy();
 });
 
+test('a list starts at the row it was left at, with that chunk alone, also when its box is not on the page yet', async () => {
+  const log = [];
+  const { b, body, list } = make(500, log);
+  await list.start(303.5);
+  assert.deepEqual(log, [{ offset: 300 }]);
+  assert.equal(b.scrollTop, 303.5 * 40);
+  assert.equal(list.top(), 303.5);
+  assert.deepEqual(rows(body).slice(0, 2), [302, 303]);
+  // not laid out yet: scrolled once it has a height
+  const later = make(500, []);
+  later.b.clientHeight = 0;
+  await later.list.start(303);
+  assert.deepEqual([later.b.scrollTop, later.list.top()], [0, 303]);
+  later.b.clientHeight = 400;
+  later.b.fire('scroll');
+  await tick();
+  assert.equal(later.b.scrollTop, 303 * 40);
+  // fewer rows than then: its end
+  const short = make(100, []);
+  await short.list.start(303);
+  assert.equal(short.b.scrollTop, 99 * 40);
+});
+
 test('an empty list draws nothing; a short one only its rows', async () => {
   const { body, list } = make(0, []);
   await list.start();

@@ -28,9 +28,10 @@ pub const PAGE_SIZE: u32 = 50;
 pub const CHECK_PAGES: u32 = 5;
 /// The most pages of one vehicle's history read in a backfill (a lifetime of Supercharging is well under this).
 pub const MAX_PAGES: u32 = 400;
-/// A PDF that failed is tried again this much later, and at most [`PDF_TRIES`] times.
+/// A PDF that failed is tried again this much later; after [`PDF_TRIES`] times only every [`PDF_RETRY_LATE_MS`].
 pub const PDF_RETRY_MS: u64 = 24 * 3_600_000;
 pub const PDF_TRIES: u32 = 5;
+pub const PDF_RETRY_LATE_MS: u64 = 30 * PDF_RETRY_MS;
 
 /// One fee of a session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,7 +86,8 @@ pub struct Progress {
     /// Each vehicle's backfill (by Tesla's id of it).
     #[serde(default)]
     pub backfill: BTreeMap<String, Backfill>,
-    /// Pages are numbered from this (Tesla does not say: 0 is tried first, and 1 when 0 is refused).
+    /// Pages are numbered from this (Tesla does not say: 0 is tried first, and 1 when 0 is refused). Every check asks
+    /// page 0 first again, so a 0 refused in passing does not leave the newest page out for good.
     #[serde(default)]
     pub first_page: Option<u32>,
     #[serde(default)]
@@ -108,7 +110,8 @@ pub struct Progress {
     pub day: u64,
     #[serde(default)]
     pub requests_today: u64,
-    /// PDFs that failed: when to try again and how often they failed.
+    /// PDFs that failed: when to try again and how often they failed (0: only the connection broke over them). A
+    /// time of `u64::MAX` is one an older server had given up: due.
     #[serde(default)]
     pub pdf_failed: BTreeMap<String, (u64, u32)>,
 }
@@ -181,6 +184,32 @@ impl Progress {
     pub fn note_ok(&mut self) {
         self.errors = 0;
         self.last_error = None;
+    }
+
+    /// Whether Tesla would not give the PDF of `key` [`PDF_TRIES`] times: asked for only once a month from then on.
+    pub fn pdf_given_up(&self, key: &str) -> bool {
+        self.pdf_failed.get(key).is_some_and(|(_, tries)| *tries >= PDF_TRIES)
+    }
+
+    /// The clock went back by `back_ms`: what is due moves back as far.
+    pub fn clock_back(&mut self, back_ms: u64) {
+        let earlier = |t: &mut u64| *t = t.saturating_sub(back_ms);
+        earlier(&mut self.next_check_ms);
+        earlier(&mut self.wait_until_ms);
+        if let Some(t) = &mut self.last_check_ms {
+            earlier(t);
+        }
+        // (a PDF given up by an older server is due, not to come)
+        self.pdf_failed.values_mut().filter(|(t, _)| *t != u64::MAX).for_each(|(t, _)| earlier(t));
+    }
+
+    /// Nothing is due later than it could have been set at `now_ms` (the saved times of a clock that ran ahead):
+    /// the check within `check_ms`, the wait within `wait_ms`; a PDF further off than its longest wait is due.
+    pub fn cap(&mut self, now_ms: u64, check_ms: u64, wait_ms: u64) {
+        self.next_check_ms = self.next_check_ms.min(now_ms.saturating_add(check_ms));
+        self.wait_until_ms = self.wait_until_ms.min(now_ms.saturating_add(wait_ms));
+        let late = now_ms.saturating_add(PDF_RETRY_LATE_MS);
+        self.pdf_failed.values_mut().filter(|(t, _)| *t > late).for_each(|(t, _)| *t = now_ms);
     }
 
     /// A DC charge ended at `now_ms`: look for its invoice `after_ms` later (Tesla makes it when the cable is
@@ -590,6 +619,28 @@ mod tests {
         p.soon(100, 50);
         assert_eq!(p.next_check_ms, 150);
         assert_eq!(p.backfill_word(&["1".into()]), "off");
+    }
+
+    #[test]
+    fn saved_times_follow_the_clock_and_a_pdf_given_up_is_due() {
+        const DAY: u64 = 86_400_000;
+        let now = 1_800_000_000_000;
+        let mut p = Progress { next_check_ms: now + DAY, wait_until_ms: now + 1000, ..Progress::default() };
+        p.last_check_ms = Some(now);
+        p.pdf_failed.insert("later".into(), (now + DAY, 1));
+        p.pdf_failed.insert("given-up".into(), (u64::MAX, PDF_TRIES));
+        assert!(p.pdf_given_up("given-up") && !p.pdf_given_up("later") && !p.pdf_given_up("none"));
+        p.clock_back(DAY);
+        assert_eq!((p.next_check_ms, p.wait_until_ms, p.last_check_ms), (now, now + 1000 - DAY, Some(now - DAY)));
+        assert_eq!(p.pdf_failed["later"], (now, 1));
+        // saved by a clock a year ahead: not later than they could be set now
+        p.next_check_ms = now + 365 * DAY;
+        p.wait_until_ms = now + 365 * DAY;
+        p.pdf_failed.insert("ahead".into(), (now + 365 * DAY, 2));
+        p.cap(now, DAY, 2 * DAY);
+        assert_eq!((p.next_check_ms, p.wait_until_ms), (now + DAY, now + 2 * DAY));
+        assert_eq!((p.pdf_failed["ahead"], p.pdf_failed["given-up"]), ((now, 2), (now, PDF_TRIES)));
+        assert_eq!(p.pdf_failed["later"], (now, 1), "what is due stays as it is");
     }
 
     #[test]

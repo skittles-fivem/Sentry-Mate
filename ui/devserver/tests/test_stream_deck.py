@@ -436,6 +436,8 @@ class StreamDeckStats(unittest.TestCase):
         mi = stats_of(n, dict(self.C, distance="mi", temperature="f"), 5_000_000)
         self.assertEqual((mi["speedLimit"]["text"], mi["rearMotorTemp"]["text"]), ("65 mph", "142 °F"))
         self.assertEqual(stats_of(self.now(lv_battery_a=w(0.1)), self.C, 5_000_000)["lv12State"]["text"], "Resting")
+        held = self.now(lv_battery_a=w(0.1), lv_dcdc_a=w(9.5))
+        self.assertEqual(stats_of(held, self.C, 5_000_000)["lv12State"]["text"], "Kept charged")
         # 12 V power: whole watts under 1000 W, from 1 kW up kilowatts to one place (value and unit with the text)
         for volts, amps, want in ((14.0, 71.0, ("994 W", 994.0, "W")), (14.0, 71.5, ("1.0 kW", 1.0, "kW")),
                                   (14.0, 104.6, ("1.5 kW", 1.5, "kW")), (14.0, -104.6, ("-1.5 kW", -1.5, "kW"))):

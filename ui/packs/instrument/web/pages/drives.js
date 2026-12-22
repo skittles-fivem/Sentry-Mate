@@ -1,5 +1,5 @@
 // Drives (/cars/{car}/drives): find and compare drives, and see driving patterns. One filter bar holds
-// both: the period feeds everything; place, text, distance, speed, source, flags and the efficiency basis
+// both: the period feeds everything; place, text, distance, speed, source and flags
 // feed the list (GET /cars/{car}/drives, sorted and paged by the server, CSV) and its summary; the places
 // left out feed only the patterns (GET /cars/{car}/drive-stats). Each change reloads only what it feeds.
 // The place pick lists hold this car's places, counted by this car (GET /places?car=), every page.
@@ -15,7 +15,7 @@ import { format, toMetric, unitLabel, convert } from '../shared/units.js';
 import { formatTime, formatDate, formatDuration, formatDayKey, isoWeek, getAccountZone } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
-import { spotText } from '../core/fmt.js';
+import { spotText, placeDetail } from '../core/fmt.js';
 import { pageHead, metric, tag, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
@@ -25,7 +25,8 @@ import { openCarSwitcher } from '../core/carswitch.js';
 import { placePopover } from '../core/popover.js';
 import { isAdmin } from '../core/prefs.js';
 import { flash } from '../core/flash.js';
-import { srcTitle, sourceOptions, FILTER_WORDS } from '../core/source.js';
+import { srcTitle, sourceOptions, isImported, FILTER_WORDS } from '../core/source.js';
+import { CONSUMPTION_MIN_KM, noConsumptionWhy } from './consumption.js';
 import { firstReads, driveFilters, drivesQuery, drivePlacesRead, patternsRead } from '../core/first-reads.js';
 
 export const id = 'drives';
@@ -40,6 +41,14 @@ const placeCell = (p, cover) => {
   const href = placeHref(p);
   return href ? h('a', { class: 'tl-place-link', href, title: p.place ? `Edit the place ${p.place.name}` : 'Make this spot a place' }, placeLabel(p)) : h('span', null, placeLabel(p));
 };
+
+/** One end of a drive: its place, with the address behind the name when it says something more. */
+const endLine = (p, arrow = null) => h('span', { class: 'route' }, arrow ? h('span', { class: 'tl-arrow' }, arrow) : null, placeCell(p),
+  placeDetail(p) ? h('span', { class: 'faint' }, ` · ${placeDetail(p)}`) : null);
+/** Both ends in full, for the cell's title. */
+const routeTitle = (d) => ['From', 'To'].map((w, i) => { const p = i ? d.end : d.start; return p && (!i || d.end_ms != null) ? `${w} ${[placeLabel(p), placeDetail(p)].filter(Boolean).join(', ')}` : null; }).filter(Boolean).join('\n');
+/** Whether the drive's own logs lost frames: null then (how many is not known), 0 when none; an import never says. */
+const framesLost = (d) => !!d.flags && !d.flags.provisional && !isImported(d) && d.flags.lost_frames !== undefined && d.flags.lost_frames !== 0;
 
 // the filters, their API query and the first reads are in core/first-reads.js
 export const prefetch = (ctx) => firstReads('drives', ctx);
@@ -81,23 +90,11 @@ export async function mount(ctx) {
   const speedIn = h('input', { class: 'input input--sm', type: 'number', min: '0', step: '1', value: f.min_speed, 'aria-label': `Lowest average speed (${unitLabel('speed')})` });
   const sourceSel = h('select', { class: 'select', 'aria-label': 'Source' }, sourceOptions(f.source).map(([v, l]) => h('option', { value: v, selected: f.source === v }, l)));
   const flagSel = h('select', { class: 'select', 'aria-label': 'Flags' }, [['', 'Every drive'], ['gap', 'With a gap'], ['in_progress', 'In progress'], ['reduced_range', 'Cold battery']].map(([v, l]) => h('option', { value: v, selected: f.flags === v }, l)));
-  const effSel = h('select', { class: 'select', 'aria-label': 'Basis for consumption and efficiency' },
-    [['plain', 'Efficiency: plain'], ['hill_corrected', 'Efficiency: hill corrected']].map(([v, l]) => h('option', { value: v, selected: f.efficiency === v }, l)));
-  const hill = () => f.efficiency === 'hill_corrected';
-  // the visible line under the filter bar: what the text box matches and what the basis means
-  const effHint = h('span');
-  const paintEffHint = () => replace(effHint, hill()
-    ? 'Consumption, efficiency and the summary are hill corrected: the energy for the climb (less what the descent gives back) is taken off, with a typical mass for the model.'
-    : 'Consumption, efficiency and the summary are plain: all the energy the drive took. Efficiency is the rated consumption against it (100 % = as rated).');
-  paintEffHint();
+  // the visible line under the filter bar: what the text box matches and what the figures count
+  const effHint = h('span', { cover: 'drives.setting.efficiency_method' }, 'Consumption, efficiency and the summary count all the energy the drive took, hills too. Efficiency is the rated consumption against it (100% = as rated).');
   const filterHint = h('p', { class: 'note filters-hint', cover: ['drives.filter.location.hint'] },
     h('span', null, 'The text box keeps drives whose start or destination contains the text, in the place name or the address. '), effHint,
     placesErr ? h('span', { class: 'warn', role: 'status' }, ` The places could not be loaded (${placesErr.message}), so the place filters are empty: load the page again to use them.`) : null);
-  // the basis named on the columns and the tile it changes
-  const basisTag = () => (hill() ? ' (hill corrected)' : '');
-  const whHead = h('span'); const effHead = h('span');
-  const paintHeads = () => { whHead.textContent = `Consumption${basisTag()}`; effHead.textContent = `Efficiency${basisTag()}`; };
-  paintHeads();
   // places to leave out of the patterns: a pick list of the known places (home, work, ...)
   const excluded = new Set(f.exclude ? f.exclude.split(',') : []);
   const exclText = h('span', { class: 'excl-text' });
@@ -133,17 +130,18 @@ export async function mount(ctx) {
   exclPop.addEventListener('toggle', (e) => exclBtn.setAttribute('aria-expanded', String(e.newState === 'open')));
   paintExcl();
 
-  const syncQuery = () => ctx.setQuery({ places: f.places || null, place_side: f.places && f.place_side !== 'any' ? f.place_side : null, q: f.q || null, min_distance: f.min_distance || null, min_speed: f.min_speed || null, source: f.source || null, flags: f.flags || null, efficiency: f.efficiency === 'plain' ? null : f.efficiency, exclude: f.exclude || null });
+  const syncQuery = () => ctx.setQuery({ places: f.places || null, place_side: f.places && f.place_side !== 'any' ? f.place_side : null, q: f.q || null, min_distance: f.min_distance || null, min_speed: f.min_speed || null, source: f.source || null, flags: f.flags || null, efficiency: null, exclude: f.exclude || null });
+  // a number a drive can have, or no filter (the server refuses one below 0)
+  const amount = (el) => (el.value !== '' && Number(el.value) >= 0 ? el.value : '');
   // the list filters reload the list and its summary (not the patterns); the picks are of the old list
   let timer = 0;
   const apply = (now = false) => {
     clearTimeout(timer);
     timer = setTimeout(() => {
-      const next = { places: placeSel.value, place_side: sideSel.value, q: textIn.value.trim(), min_distance: distIn.value, min_speed: speedIn.value, source: sourceSel.value, flags: flagSel.value, efficiency: effSel.value };
+      const next = { places: placeSel.value, place_side: sideSel.value, q: textIn.value.trim(), min_distance: amount(distIn), min_speed: amount(speedIn), source: sourceSel.value, flags: flagSel.value };
       if (Object.keys(next).every((k) => next[k] === f[k])) return;
       Object.assign(f, next);
       syncQuery(); paintMoreCount();
-      paintEffHint(); paintHeads();
       reloadList();
     }, now ? 0 : 350);
   };
@@ -163,7 +161,7 @@ export async function mount(ctx) {
     apply(true);
   }
   ctx.onCleanup(() => { clearTimeout(timer); if (exclPop.matches(':popover-open')) exclPop.hidePopover(); exclPop.remove(); });
-  for (const el of [placeSel, sideSel, sourceSel, flagSel, effSel]) el.addEventListener('change', () => apply(true));
+  for (const el of [placeSel, sideSel, sourceSel, flagSel]) el.addEventListener('change', () => apply(true));
   for (const el of [textIn, distIn, speedIn]) el.addEventListener('input', () => apply());
 
   // the filters used less often: in the bar on a wide screen, folded into "More filters" on a phone
@@ -171,7 +169,6 @@ export async function mount(ctx) {
     h('label', { class: 'filter filter--num', cover: 'drives.filter.min_distance' }, h('span', null, 'At least'), distIn, h('span', { class: 'faint' }, unitLabel('distance'))),
     h('label', { class: 'filter filter--num', cover: 'drives.filter.min_speed' }, h('span', null, 'Average at least'), speedIn, h('span', { class: 'faint' }, unitLabel('speed'))),
     sourceSel, flagSel,
-    h('span', { class: 'filter-eff', cover: 'drives.setting.efficiency_method' }, effSel),
     h('span', { class: 'filter filter-excl', cover: ['ds.filter.exclude_locations', 'ds.filter.exclude_locations.hint'] }, exclBtn),
   ];
   const moreCount = h('span', { class: 'drv-more-count' });
@@ -183,7 +180,7 @@ export async function mount(ctx) {
     moreFilters, filterHint);
   // how many of the folded filters are on, shown on the closed "More filters"
   const paintMoreCount = () => {
-    const n = [f.min_distance, f.min_speed, f.source, f.flags, hill(), f.exclude].filter(Boolean).length;
+    const n = [f.min_distance, f.min_speed, f.source, f.flags, f.exclude].filter(Boolean).length;
     moreCount.textContent = n ? `${formatNumber(n)} on` : '';
   };
   const layoutFilters = () => {
@@ -208,23 +205,23 @@ export async function mount(ctx) {
     const why = st === 'loading' ? 'Loading' : st === 'error' ? 'Could not be loaded' : 'No drive matches';
     const blank = st != null || none;
     const measured = (s.count ?? 0) - (s.without_energy ?? 0);
-    const hillS = s.efficiency ? s.efficiency === 'hill_corrected' : hill();
+    const noEnergy = !blank && measured <= 0;   // drives, and none knows its energy: unknown, not 0
     morphChildren(summary, [
       h('div', { class: 'drives-metrics' },
         metric('Drives', st ? null : s.count ?? 0, 'count', { why, explain: st === 'error' ? 'the list could not be loaded' : st ? 'loading the list' : none ? 'match the filters' : s.without_energy ? `${formatNumber(measured)} with energy, ${formatNumber(s.without_energy)} without` : 'all with energy' }),
         metric('Distance', blank ? null : s.distance_km, 'distance', { cover: 'drives.summary.distance', why, explain: 'sum of the listed drives' }),
         metric('Driving time', blank ? null : s.duration_ms, 'duration', { cover: 'drives.summary.duration', why, explain: 'from start to end of each drive' }),
-        metric('Energy', blank ? null : s.energy_kwh, 'energy', { cover: 'drives.summary.energy', why, explain: s.energy_estimated_kwh ? `${format(s.energy_measured_kwh, 'energy')} measured at the pack, ${format(s.energy_estimated_kwh, 'energy')} estimated (Tesla API alone or imported)` : 'measured at the pack, regen taken off' }),
-        metric(`Consumption${hillS ? ' (hill corrected)' : ''}`, blank ? null : s.wh_per_km, 'efficiency', { cover: 'drives.summary.consumption', why,
-          explain: `${hillS ? 'energy less the climb, over distance' : 'energy over distance'}${s.without_energy ? ', drives with energy only' : ''}; same basis as the list` }))]);
+        metric('Energy', blank || noEnergy ? null : s.energy_kwh, 'energy', { cover: 'drives.summary.energy', why: noEnergy ? 'No drive here recorded its energy' : why, explain: s.energy_estimated_kwh ? `${format(s.energy_measured_kwh, 'energy')} measured at the pack, ${format(s.energy_estimated_kwh, 'energy')} estimated (Tesla API alone or imported)` : 'measured at the pack, regen taken off' }),
+        metric('Consumption', blank ? null : s.wh_per_km, 'efficiency', { cover: 'drives.summary.consumption', why: noEnergy ? 'No drive here recorded its energy' : why,
+          explain: `energy over distance${s.without_energy ? ', drives with energy only' : ''}` }))]);
   };
 
   /* ---------- the list */
   const effBar = (d) => {
     const v = d.efficiency_pct;
-    if (v == null) return h('span', { class: 'faint' }, '—');
+    if (v == null) return h('span', { class: 'faint', title: d.wh_per_km == null ? noConsumptionWhy(d) : 'The car’s rated consumption is not known' }, '—');
     const bar = h('span', { class: ['eff-bar', v >= 90 && 'is-better'] }, h('i'));
-    setVars(bar, { '--w': `${Math.max(4, Math.min(100, v)).toFixed(1)}%` });
+    setVars(bar, { '--w': `${Math.max(4, Math.min(100, v / 2)).toFixed(1)}%` }); // (half the bar is as rated, the whole twice as good)
     return h('span', { class: 'eff' }, bar, h('span', { class: 'eff-val' }, format(v, 'percent')));
   };
   // pick drives to see them together as a trip (the period from the first start to the last end)
@@ -261,11 +258,11 @@ export async function mount(ctx) {
         : h('a', { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }) }, `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`),
       h('span', { class: 'sub start-sub' }, d.end_ms && !d.flags?.in_progress ? `to ${formatTime(d.end_ms, tz)}` : h('span', { class: 'tag tag--live' }, 'driving now'),
         d.flags?.reduced_range ? h('span', { class: 'flag-ico', title: 'Cold battery: part of the charge was locked, so range and consumption read high' }, icon('thermo', 'ico--sm')) : null,
-        d.flags?.gap_ms ? h('span', { class: 'flag-ico', title: `Data missing for ${formatDuration(d.flags.gap_ms)}` }, icon('warn', 'ico--sm')) : null)),
+        d.flags?.gap_ms || framesLost(d) ? h('span', { class: 'flag-ico', title: d.flags.gap_ms ? `Data missing for ${formatDuration(d.flags.gap_ms)}` : 'Some frames were lost, but no long stretch' }, icon('warn', 'ico--sm')) : null)),
       csv: (d) => new Date(d.start_ms).toISOString() },
-    { key: 'route', label: 'Route', cls: 'col-route', cover: ['drives.table.start', 'drives.table.destination', 'drives.table.link.geofence_start', 'drives.table.link.geofence_end'], render: (d) => h('span', { class: 'cell-text' },
-      h('span', { class: 'route' }, placeCell(d.start), h('span', { class: 'tl-arrow', 'aria-hidden': 'true' }, ' → '), d.end && d.end_ms != null ? placeCell(d.end) : h('span', null, d.end_ms == null ? 'driving now' : '…')),
-      h('span', { class: 'sub' }, [d.start?.address?.short, d.end?.address?.short].filter(Boolean).join(' → '))), csv: (d) => `${placeLabel(d.start)} → ${placeLabel(d.end)}` },
+    // the start, and the destination on a line of its own: a long start never hides it
+    { key: 'route', label: 'Route', cls: 'col-route col-grow', cover: ['drives.table.start', 'drives.table.destination', 'drives.table.link.geofence_start', 'drives.table.link.geofence_end'], render: (d) => h('span', { class: 'cell-text', title: routeTitle(d) },
+      endLine(d.start), d.end && d.end_ms != null ? endLine(d.end, '→ ') : h('span', { class: 'route' }, h('span', { class: 'tl-arrow' }, '→ '), d.end_ms == null ? 'driving now' : '…')), csv: (d) => `${placeLabel(d.start)} → ${placeLabel(d.end)}` },
     { key: 'duration', label: 'Time', cls: 'col-time', num: true, sort: 'duration', cover: 'drives.table.duration', render: (d) => formatDuration(d.duration_ms) },
     // a narrow table has no Time column: the time goes under the distance
     { key: 'distance', label: 'Distance', num: true, sort: 'distance', cover: 'drives.table.distance', render: (d) => h('span', { class: 'cell-text cell-num' },
@@ -275,18 +272,24 @@ export async function mount(ctx) {
     { key: 'speed_max', label: 'Speed', cls: 'col-speed', num: true, sort: 'speed_max', cover: ['drives.table.speed_avg', 'drives.table.speed_max'], title: 'Average speed, then the top speed (the order sorts by the top speed)', render: (d) => h('span', { class: 'cell-text cell-num' },
       h('span', { class: 'main' }, format(d.speed_avg_kph, 'speed')), h('span', { class: 'sub' }, d.speed_max_kph != null ? `top ${format(d.speed_max_kph, 'speed')}` : '')) },
     { key: 'energy', label: 'Energy', num: true, sort: 'energy', cover: ['drives.table.energy', 'drives.table.power_max'], title: 'Energy from the pack, regen taken off; the peak power in each value’s title', render: (d) => h('span', { class: 'nowrap', title: d.power_max_kw != null ? `Peak power ${format(d.power_max_kw, 'power')}` : null }, d.energy_basis === 'estimated' ? h('span', { class: 'est-mark', title: 'Estimated: from the Tesla API\'s power readings (or an import), not measured at the pack' }, '≈ ') : null, format(d.energy_kwh, 'energy')) },
-    { key: 'wh', label: whHead, num: true, sort: 'wh_per_km', cover: 'drives.table.consumption', render: (d) => format(d.wh_per_km, 'efficiency') },
-    { key: 'eff', label: effHead, cover: 'drives.table.efficiency', title: 'Rated consumption against this drive\'s consumption, on the basis chosen above (100 % = as rated)', render: effBar, csv: (d) => d.efficiency_pct },
+    { key: 'wh', label: 'Consumption', num: true, sort: 'wh_per_km', cover: 'drives.table.consumption', render: (d) => (d.wh_per_km == null ? h('span', { class: 'faint', title: noConsumptionWhy(d) }, '—') : format(d.wh_per_km, 'efficiency')) },
+    { key: 'eff', label: 'Efficiency', num: true, cover: 'drives.table.efficiency', title: 'Rated consumption against this drive\'s consumption (100% = as rated)', render: effBar, csv: (d) => d.efficiency_pct },
   ];
   const table = dataTable(ctx, {
     title: 'Drives', icon: 'route', path, params: apiParams(), limit: 25, columns, sort: { key: 'start', dir: 'desc' }, csvName: 'drives', cls: 'drives-table',
     cover: ['drives.table', 'drives.table.link.details', 'drives.empty_states'], side: pickBar,
     note: 'Energy is measured at the pack, regen taken off (≈ marks an estimate). Tick drives to open them together as a trip.',
-    noteMore: 'Drives whose energy is an estimate (Tesla API data alone, or imported) are marked ≈; hover a row to see where its data came from (SMO, the Tesla API, an import), and open it for the details. Efficiency is the rated consumption against the drive\'s own. A thermometer by the end time marks a cold battery (part of the charge was locked, so range and consumption read high), a warning sign missing data. The CSV has every figure.',
+    noteMore: `Drives whose energy is an estimate (Tesla API data alone, or imported) are marked ≈; hover a row to see where its data came from (SMO, the Tesla API, an import), and open it for the details. Efficiency is the rated consumption against the drive's own; a drive under ${format(CONSUMPTION_MIN_KM, 'distance')} is too short for either and shows "—". A thermometer by the end time marks a cold battery (part of the charge was locked, so range and consumption read high), a warning sign missing data. The CSV has every figure.`,
     rowTitle: srcTitle,
     rowHref: (d) => (d.flags?.provisional ? null : state.buildUrl('drive', { car: cid, drive: d.id })),
     reuseRows: true, // reloads every 2 s while a rebuild runs: a drive that did not change keeps its row
-    onPage: (pg) => { if (pg.summary) paintSummary(pg.summary); },
+    onPage: (pg) => {
+      if (pg.summary) paintSummary(pg.summary);
+      // a picked drive as it is now: one under way has gone on, or ended, since it was ticked
+      let seen = false;
+      for (const d of pg.items || []) if (picked.has(d.id)) { picked.set(d.id, d); seen = true; }
+      if (seen) paintPicks();
+    },
     onError: () => paintSummary(null, 'error'),
     empty: () => {
       const active = activeFilters();
@@ -316,37 +319,72 @@ export async function mount(ctx) {
     title: 'Drives with missing data', icon: 'warn', path, params: missingParams(), limit: 20, csvName: 'drives-missing-data', cls: 'missing-table',
     note: 'Drives that overlap a gap in the logs, or are still under way. Late logs fill them in by themselves; an admin can also rebuild the period from the stored logs. Nothing needs repairing by hand.',
     noteCover: 'drives.incomplete.note',
+    // (the start opens the drive; its number is in the CSV)
     cover: ['drives.incomplete.table', 'drives.incomplete.id', 'drives.incomplete.start', 'drives.incomplete.end', 'drives.incomplete.distance', 'drives.incomplete.duration'],
-    side: isAdmin() ? h('button', { class: 'btn btn--sm', type: 'button', onclick: rebuild, title: 'Read the stored logs again for this period and rebuild drives, charges, states and stops' }, icon('reset', 'ico--sm'), 'Rebuild the period') : null,
+    side: isAdmin() ? h('button', { class: 'btn btn--sm rebuild-btn', type: 'button', onclick: rebuild, title: 'Read the stored logs again for this period and rebuild drives, charges, states and stops' }, icon('reset', 'ico--sm'), 'Rebuild the period') : null,
     columns: [
-      { key: 'id', label: 'Drive', render: (d) => (d.flags?.provisional ? h('span', { class: 'main mono' }, d.id) : h('a', { class: 'main mono', href: state.buildUrl('drive', { car: cid, drive: d.id }) }, d.id)), csv: (d) => d.id },
-      { key: 'start', label: 'Start', render: (d) => `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`, csv: (d) => new Date(d.start_ms).toISOString() },
+      { key: 'start', label: 'Start', render: (d) => { const t = `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`; return d.flags?.provisional ? h('span', { class: 'main' }, t) : h('a', { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }), title: 'Open this drive' }, t); }, csv: (d) => new Date(d.start_ms).toISOString() },
       { key: 'end', label: 'Last recorded', render: (d) => (d.end_ms ? formatTime(d.end_ms, tz) : 'still going'), csv: (d) => (d.end_ms ? new Date(d.end_ms).toISOString() : '') },
-      { key: 'why', label: 'What is missing', render: (d) => (d.flags?.in_progress ? 'Under way; it ends when the next logs arrive' : `No data for ${formatDuration(d.flags?.gap_ms)} inside it${d.flags?.lost_frames ? ', frames lost' : ''}`) },
+      { key: 'why', label: 'What is missing', render: (d) => (d.flags?.in_progress ? 'Under way; it ends when the next logs arrive'
+        : d.flags?.gap_ms ? `No data for ${formatDuration(d.flags.gap_ms)} inside it${framesLost(d) ? ', and frames were lost' : ''}` : 'Some frames were lost, but no long stretch') },
       { key: 'distance', label: 'Distance', num: true, render: (d) => format(d.distance_km, 'distance') },
       { key: 'duration', label: 'Time', num: true, render: (d) => formatDuration(d.duration_ms) },
     ],
     reuseRows: true, // reloads with the list above on every `rows` event
     empty: () => emptyState({ icon: 'check', title: 'No drive is missing data', text: 'Every drive in this period has all its data.' }),
   });
-  async function rebuild() {
+  // a long rebuild goes on after its answer (status "running"), and after one that never came (a timeout): the page
+  // follows it by the car's health and loads the lists again when it is over
+  let rebuilding = false;
+  async function rebuild(e) {
+    if (rebuilding) return;
+    rebuilding = true;
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try {
-      const r = await ctx.api.post(`cars/${encodeURIComponent(cid)}/rebuild`, ctx.params);
-      flash(`Rebuilt from ${formatNumber(r.logs_read ?? 0)} stored logs.`);
-      ctx.reload();
-    } catch (e) { flash(`Could not rebuild: ${e.message}`, { kind: 'error' }); }
+      let r;
+      try { r = await ctx.api.post(`cars/${encodeURIComponent(cid)}/rebuild`, ctx.params); }
+      catch (err) { if (err.code !== 'timeout') throw err; r = { status: 'running' }; }
+      if (r?.status === 'running') {
+        flash('The rebuild takes a while and goes on by itself. This page loads the drives again when it is done.', { kind: 'info' });
+        if (!await rebuildOver()) return;
+        flash('The rebuild is over; the drives were loaded again.');
+      } else if (r?.status === 'cancelled') flash('The rebuild was cancelled before it was done.', { kind: 'info' });
+      else flash(`Rebuilt from ${formatNumber(r?.logs_read ?? 0)} stored logs.`);
+      if (ctx.alive()) ctx.reload();
+    } catch (err) { if (err.name !== 'AbortError') flash(`Could not rebuild: ${err.message}`, { kind: 'error' }); }
+    finally { rebuilding = false; btn.disabled = false; }
+  }
+  /** Waits until no rebuild of the car is left: true then, false when the page was left first. */
+  async function rebuildOver() {
+    for (;;) {
+      await new Promise((ok) => { setTimeout(ok, 3000); });
+      if (!ctx.alive()) return false;
+      // (a read that failed is asked again: the server may be busy with it)
+      const hl = await ctx.api.get(`cars/${encodeURIComponent(cid)}/health`, null, { fresh: true }).catch(() => null);
+      if (!ctx.alive()) return false;
+      if (hl && !hl.rebuild_pending) return true;
+    }
   }
 
   /* ---------- driving patterns */
   let now = null;
+  let patternsAsk = 0;   // the newest question: an older one's late answer is for other places left out
   const patterns = h('section', { class: 'panel panel-pad patterns', 'aria-label': 'Driving patterns', cover: 'ds.empty_states' });
   async function loadPatterns() {
+    const ask = ++patternsAsk;
+    const old = () => ask !== patternsAsk || !ctx.alive();
     let s;
-    try { s = await patternsRead(ctx, f); } catch (e) { replace(patterns, h('p', { class: 'note' }, `Patterns could not be loaded: ${e.message}`)); return; }
-    if (!ctx.alive()) return;
+    try { s = await patternsRead(ctx, f); } catch (e) { if (!old()) replace(patterns, h('p', { class: 'note' }, `Patterns could not be loaded: ${e.message}`)); return; }
+    if (old()) return;
     // per_day is every day of the car from the later of the period start and its first data to the end (or now)
     const days = s.per_day || [];
     const nDays = Math.max(1, s.days ?? days.length);
+    // the energy is over the drives that know theirs; unknown, not 0, when there are drives and none does
+    const without = s.without_energy ?? 0;
+    const noEnergy = s.count > 0 && without >= s.count;
+    const whyEnergy = noEnergy ? 'No drive here recorded its energy' : 'No drive';
+    const energyWhat = noEnergy ? 'no drive here recorded its energy' : without ? `; ${formatNumber(without)} ${without === 1 ? 'drive' : 'drives'} without energy` : '';
     // the small bars: per day up to 62 days, per ISO week up to 434 days, else per month
     const unit = days.length > 434 ? 'month' : days.length > 62 ? 'week' : 'day';
     const groups = [];
@@ -366,7 +404,7 @@ export async function mount(ctx) {
     const sparkWhat = (what) => (days.length ? `bars: ${what} per ${unit}, ${sparkSpan}` : 'no days in the period');
     const endMs = Math.min(ctx.params.to_ms ?? ctx.api.now(), ctx.api.now());
     const endDay = formatDate(endMs - 1, tz, { weekday: false });
-    const top = (x) => (x?.kph != null ? h('a', { class: 'link', href: state.buildUrl('drive', { car: cid, drive: x.drive }) }, format(x.kph, 'speed')) : null);
+    const top = (x) => (x?.kph != null ? h('a', { class: 'link', href: state.buildUrl('drive', { car: cid, drive: x.drive }) }, quantity(x.kph, 'speed')) : null);
     const bands = (s.speed_bands || []).filter((b) => b.to_kph > 0 && b.seconds > 0);
     const maxBand = Math.max(1e-9, ...bands.map((b) => b.share_pct || 0));
     // a drive still going has no destination: never a row here
@@ -377,7 +415,7 @@ export async function mount(ctx) {
       : `${formatNumber(convert(b.from_kph, 'speed'), { maximumFractionDigits: 0 })}–${format(b.to_kph, 'speed', { digits: 0 })}`);
     perDay = days;
     // the buttons read what the last drawing had, as a drawing again keeps the buttons that look the same
-    now = { s, nDays, bands, dests };
+    now = { s: noEnergy ? { ...s, energy_kwh: null } : s, nDays, bands, dests };
     const csvSmall = (name, rows, cols) => csvButton({ onClick: () => downloadCsv(csvFilename(car.name, name), rows(), cols) });
     // Drawn again on every `rows` event (every second while a rebuild runs): morphChildren changes only the texts and
     // attributes that differ (the figures of a drive still going), so the panel keeps its elements, its height and its
@@ -389,23 +427,23 @@ export async function mount(ctx) {
     morphChildren(patterns, [
       h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('stats'), 'Driving patterns'),
         h('span', { class: 'faint patterns-scope' }, left.length ? `${period.label}, without drives to or from ${left.join(', ')} (the 30 and 7 day top speeds count every drive; the list filters do not apply here)` : `${period.label}, every drive (the list filters do not apply here)`),
-        csvSmall('drive-patterns', () => [{ ...now.s, ...{ distance_per_day_km: now.s.count ? (now.s.distance_km || 0) / now.nDays : null, energy_per_day_kwh: now.s.count ? (now.s.energy_kwh || 0) / now.nDays : null } }], [
+        csvSmall('drive-patterns', () => [{ ...now.s, ...{ distance_per_day_km: now.s.count ? (now.s.distance_km || 0) / now.nDays : null, energy_per_day_kwh: now.s.count && now.s.energy_kwh != null ? now.s.energy_kwh / now.nDays : null } }], [
           column('Drives', 'count'), column('Distance', 'distance_km', 'distance'), column('Energy', 'energy_kwh', 'energy'), column('Median drive', 'median_distance_km', 'distance'),
           column('Distance per day', 'distance_per_day_km', 'distance'), column('Energy per day', 'energy_per_day_kwh', 'energy'),
           column('Top speed in the period', (r) => r.max_speed?.period?.kph, 'speed'), column('Top speed, last 30 days', (r) => r.max_speed?.last_30d?.kph, 'speed'), column('Top speed, last 7 days', (r) => r.max_speed?.last_7d?.kph, 'speed'),
-          column('Projected per month', (r) => r.projection?.per_month_km, 'distance'), column('Projected per year', (r) => r.projection?.per_year_km, 'distance'), column('Projection basis (days)', (r) => r.projection?.basis_days)])),
+          column('Projected per month', (r) => r.projection?.per_month_km, 'distance'), column('Projected per year', (r) => r.projection?.per_year_km, 'distance'), column('Projection basis (days)', (r) => r.projection?.basis_days), column('Drives without energy', 'without_energy')])),
       s.count ? null : h('p', { class: 'note warn patterns-empty' }, left.length ? `No drive in the chosen period (${period.label}) once ${left.join(', ')} ${left.length === 1 ? 'is' : 'are'} left out. Leave fewer places out to see patterns.` : `${car.name} did not drive in the chosen period (${period.label}), so there are no patterns. Pick a longer period.`,
         left.length ? [' ', h('button', { class: 'btn btn--sm', type: 'button', onclick: () => { excluded.clear(); paintExcl(); applyExclude(); } }, 'Leave nothing out')] : null),
       h('div', { class: 'pattern-grid' },
         h('div', { class: 'metric', cover: 'ds.stat.drive_count' }, h('span', { class: 'metric-label' }, 'Drives'), h('span', { class: 'metric-value' }, formatNumber(s.count || 0)), spark('count'), h('span', { class: 'explain' }, sparkWhat('drives'))),
         h('div', { class: 'metric', cover: 'ds.stat.distance_total' }, h('span', { class: 'metric-label' }, 'Distance'), h('span', { class: 'metric-value' }, s.count ? quantity(s.distance_km, 'distance') : '—'), spark('distance_km'), h('span', { class: 'explain' }, sparkWhat('distance'))),
-        h('div', { class: 'metric', cover: 'ds.stat.energy_total' }, h('span', { class: 'metric-label' }, 'Energy'), h('span', { class: 'metric-value' }, s.count ? quantity(s.energy_kwh, 'energy') : '—'), spark('energy_kwh'), h('span', { class: 'explain' }, sparkWhat('energy at the pack'))),
+        h('div', { class: 'metric', cover: 'ds.stat.energy_total' }, h('span', { class: 'metric-label' }, 'Energy'), h('span', { class: 'metric-value' }, s.count && !noEnergy ? quantity(s.energy_kwh, 'energy') : '—'), spark('energy_kwh'), h('span', { class: 'explain' }, noEnergy ? energyWhat : `${sparkWhat('energy at the pack')}${energyWhat}`)),
         metric('Typical drive', s.median_distance_km, 'distance', { cover: 'ds.stat.median_distance', explain: 'median: half are shorter', why: 'No drive' }),
         metric('Per day', s.count ? (s.distance_km || 0) / nDays : null, 'distance', { cover: 'ds.stat.distance_per_day', explain: days.length ? `over ${formatNumber(nDays)} ${nDays === 1 ? 'day' : 'days'} (from the period start or the first data); days without driving count as 0` : 'no recorded days in the period', why: 'No drive' }),
-        metric('Energy per day', s.count ? (s.energy_kwh || 0) / nDays : null, 'energy', { cover: 'ds.stat.energy_per_day', explain: 'driving energy over the same days', why: 'No drive' }),
+        metric('Energy per day', s.count && !noEnergy ? (s.energy_kwh || 0) / nDays : null, 'energy', { cover: 'ds.stat.energy_per_day', explain: 'driving energy over the same days', why: whyEnergy }),
         metric('Top speed', top(s.max_speed?.period), null, { cover: 'ds.stat.max_speed_period', explain: 'in the period; opens that drive', why: 'No drive' }),
-        metric('Last 30 days', top(s.max_speed?.last_30d), null, { cover: 'ds.stat.max_speed_30d', explain: `top speed in the 30 days to ${endDay}, whatever the period; every drive counts`, why: 'No drive in those days' }),
-        metric('Last 7 days', top(s.max_speed?.last_7d), null, { cover: 'ds.stat.max_speed_7d', explain: `top speed in the 7 days to ${endDay}, whatever the period; every drive counts`, why: 'No drive in those days' }),
+        metric('Top speed, 30 days', top(s.max_speed?.last_30d), null, { cover: 'ds.stat.max_speed_30d', explain: `in the 30 days to ${endDay}, whatever the period; every drive counts`, why: 'No drive in those days' }),
+        metric('Top speed, 7 days', top(s.max_speed?.last_7d), null, { cover: 'ds.stat.max_speed_7d', explain: `in the 7 days to ${endDay}, whatever the period; every drive counts`, why: 'No drive in those days' }),
         metric('Per month', s.projection?.per_month_km, 'distance', { cover: 'ds.stat.monthly_mileage', explain: s.projection?.basis_days ? `projected from the same ${formatNumber(Math.round(s.projection.basis_days))} days` : 'projected', why: 'Not enough driving to project' }),
         metric('Per year', s.projection?.per_year_km, 'distance', { cover: 'ds.stat.annual_mileage', explain: 'projected at the same rate', why: 'Not enough driving to project' })),
       h('div', { class: 'daily-chart' }, h('div', { class: 'daily-chart-head' }, h('span', null, getAccountZone() ? 'Distance per day, in your own days' : "Distance per day, in the car's days"), h('span', { class: 'daily-chart-side' }, keep(dailyRead, 'daily-read'), keep(dailyCsv, 'daily-csv'))), keep(dailyEl, 'daily-plot')),
@@ -423,7 +461,7 @@ export async function mount(ctx) {
             const bar = h('i'); setVars(bar, { '--w': `${(d.count / maxDest) * 100}%` });
             return h('li', null, d.place ? h('a', { class: 'hbar-label link', href: state.buildUrl('drives', { car: cid, period: state.current().period, query: { places: d.place, place_side: 'end' } }), title: 'Show the drives to this place' }, d.label) : h('span', { class: 'hbar-label' }, d.label),
               h('span', { class: 'hbar' }, bar), h('span', { class: 'hbar-val' }, `${formatNumber(d.count)} ${d.count === 1 ? 'drive' : 'drives'}`));
-          })) : h('p', { class: 'note' }, 'No destination in the period.'),
+          })) : h('p', { class: 'note' }, s.count > 0 ? 'No drive of the period ended at a place with a name.' : 'No destination in the period.'),
           h('p', { class: 'note' }, 'Where each drive ended. A saved place opens its drives; an address is not a place yet.')))]);
 
     // distance per day

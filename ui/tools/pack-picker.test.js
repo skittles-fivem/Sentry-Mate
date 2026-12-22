@@ -1,7 +1,7 @@
 // The "UI pack" choice of Settings: Display and units in every built-in pack (Instrument alone: the other designs
 // are archived in ui/archived), in Chromium on the dev API server:
-//   - it offers every pack the server lists (GET /api/v1/ui-packs), the one in use chosen, each with its short
-//     description;
+//   - it offers every pack the server lists (GET /api/v1/ui-packs), the one in use chosen, each by its name, and
+//     says under the picker what the chosen one is (in the picker a phone cut that off);
 //   - an archived pack can't be saved (422 on ui_pack), and the page and /about stay on the pack in use;
 //   - choosing the pack in use again saves it and shows no "Switch now".
 // Run: node --test ui/tools/pack-picker.test.js. Skipped when Playwright is not installed.
@@ -62,7 +62,11 @@ for (const pack of BUILTIN_PACKS) {
       const on = list.filter((c) => c.on);
       assert.equal(on.length, 1);
       assert.equal(on[0].v, pack);
-      assert.ok(list.every((c) => /: \S/.test(c.text)), 'each option has its short description');
+      const offered = (await page.evaluate(() => fetch('/api/v1/ui-packs').then((r) => r.json()))).items;
+      assert.deepEqual(list.map((c) => c.text), list.map((c) => offered.find((p) => p.id === c.v).name), 'each option is the name of its pack');
+      const note = (await page.locator('#set-pack-note').innerText()).trim();
+      const about1 = offered.find((p) => p.id === pack).description;
+      assert.ok(note.length > 5 && about1.startsWith(note.replace(/[.\u2026]$/, '')), `under it, what the chosen pack is: ${note}`);
       if (SHOTS) {
         fs.mkdirSync(SHOTS, { recursive: true });
         for (const [w, h, s] of [[1440, 900, 2], [390, 844, 2]]) {

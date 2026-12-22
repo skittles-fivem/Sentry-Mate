@@ -120,6 +120,14 @@ fn problem(code: &str, message: &str) -> Value {
     json!({ "code": code, "message": message, "retry_ms": null })
 }
 
+/// The problem of a restore that is checked, but whose switch the server refused (`why`): it waits, whole.
+fn switch_refused(why: &str) -> Value {
+    let said = format!(
+        "The file is checked, but this server could not switch to its data: {why}. It tries again by itself once that is out of the way; or give the restore up."
+    );
+    problem("switch_refused", &said)
+}
+
 /// The problem of a restore the file (or the disk) ended: `None` for a fault of this server.
 fn failure(e: &moving::Error) -> Option<Value> {
     let code = match e {
@@ -175,7 +183,10 @@ fn view_of(app: &AppState, s: &crate::moving::MoveSite, r: &Restore) -> Option<V
         match moving::import::pending(&s.data, &s.keys) {
             moving::Pending::Reading { .. } if r.received >= r.size => ("checking", None, None),
             moving::Pending::Reading { .. } => ("uploading", None, None),
-            moving::Pending::Ready { .. } => ("checking", None, None),
+            moving::Pending::Ready { .. } => match moving::import::staged(&s.data, &s.keys).and_then(|st| st.refused) {
+                Some(why) => ("stopped", Some(switch_refused(&why)), None),
+                None => ("checking", None, None),
+            },
             moving::Pending::Switching => ("switching", None, None),
             moving::Pending::Unreadable => {
                 ("failed", Some(problem("unreadable", "The restore's state on this server can't be read.")), None)
@@ -246,12 +257,15 @@ pub(crate) fn job(app: &AppState, s: &crate::moving::MoveSite) -> ApiResult<Opti
     if let Some(st) = moving::import::staged(&s.data, &s.keys) {
         let state = match st.phase {
             moving::import::Phase::Reading => "uploading",
+            moving::import::Phase::Ready if st.refused.is_some() => "stopped",
             moving::import::Phase::Ready => "checking",
             moving::import::Phase::Switching => "switching",
         };
+        let problem = st.refused.as_deref().map(switch_refused);
         let started = (st.started_ms > 0).then_some(st.started_ms);
         let files = (st.files_done, st.files);
-        let v = view(&st.export_id, state, started, &st.name, st.size, st.received, files, None, None, None, st.plain);
+        let v =
+            view(&st.export_id, state, started, &st.name, st.size, st.received, files, None, problem, None, st.plain);
         return Ok(Some(v));
     }
     let Some(n) = moving::import::imported_note(&s.data, &app.vault) else { return Ok(None) };

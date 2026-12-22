@@ -37,14 +37,16 @@
 //! nearly the same JSON over and over. So a day that is over is packed ([`Store::pack_finished`], [`Store::pack_day`]):
 //! its logs go into one file byte for byte (never compressed again: they are the signed originals), its sidecars
 //! compressed together (see [`crate::pack`] for the format), and every file read from a pack is exactly what was
-//! uploaded. Nothing is lost on the way: the pack is written under a temporary name and synced, read back from
+//! uploaded. The logs of a day that don't fit in its pack ([`MAX_PACK_BYTES`]) stay files of their own, their sidecars
+//! are in the pack. Nothing is lost on the way: the pack is written under a temporary name and synced, read back from
 //! storage and compared with every file it was made from, renamed into place, and only then are the files it holds
 //! removed. A crash at any point leaves each file in the folder, in the pack, or in both; the next pass finishes.
 //! A file in the car's folder always wins over a pack's entry of its name: a log sent again after it failed its check
 //! arrives beside the pack (the bad copy is taken out of the pack into `quarantine/`), and the next pass puts the new
 //! copy into the pack in place of the bad one. Reading, hashing, asking whether a name is here and its upload state
-//! all look in the folder first and then in the pack, so a packed file answers exactly as it did before. A pack that
-//! doesn't open (damaged, changed) is an error, never an empty day, and nothing is removed because of it. Packing
+//! all look in the folder first and then in the pack, so a packed file answers exactly as it did before. A sidecar and
+//! a trimmed log's note are read without the rest of the pack (its start and end, and the start of each log). A pack
+//! that doesn't open (damaged, changed) is an error, never an empty day, and nothing is removed because of it. Packing
 //! doesn't change a car's log count. A data folder with no packs works as it is.
 //!
 //! Each file's label (its path under the data folder) is bound into its sealing, so a file moved or copied under
@@ -58,10 +60,11 @@
 
 use crate::cache::{KeyLocks, Lru};
 use crate::error::ApiError;
-use crate::pack::{self, Pack};
+use crate::pack::{self, Pack, Sides};
 use crate::trimmed::{self, TrimNote};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,8 +78,10 @@ pub const MAX_FILE: u64 = 1 << 30;
 pub const MAX_SIDECAR: u64 = 1 << 20;
 /// Unfinished uploads at once per car (the bridge sends one at a time).
 pub const MAX_PARTIAL: usize = 16;
-/// Finished logs per car: a safety net against a stolen token making endless tiny files.
-pub const MAX_LOGS_PER_CAR: usize = 200_000;
+/// Finished logs per car: a safety net against a stolen token making endless tiny files ([`MIN_FREE`] guards the
+/// disk either way). Far above what a car makes: its bridge closes a log every minute or two, about 1,250 on a full
+/// day, so this is some 11 years of full days.
+pub const MAX_LOGS_PER_CAR: usize = 5_000_000;
 /// Free space always left for everything else.
 pub const MIN_FREE: u64 = 2 << 30;
 /// Unfinished uploads older than this are dropped.
@@ -89,8 +94,17 @@ pub const UPLOADING: &str = "uploading";
 pub const QUARANTINE: &str = "quarantine";
 /// A car's folder of day packs.
 pub const PACKS: &str = "packs";
-/// The most a day pack holds (bytes as uploaded): a pack is opened whole. Files of a day beyond it stay as they are.
+/// The most a day pack holds of logs (bytes as uploaded): a pack is opened whole. Logs of a day beyond it stay as they
+/// are.
 pub const MAX_PACK_BYTES: u64 = 32 << 20;
+/// The most a day pack holds of sidecars (bytes as uploaded), counted apart from its logs: a loose sidecar takes a whole
+/// storage block for its 2 KB, so a day's sidecars go into its pack also when not all its logs fit (about 4,500 of them;
+/// a day has 1,440 minutes and a log about one).
+pub const MAX_PACK_SIDES: u64 = 8 << 20;
+/// A full pack is only written again for at least this many loose sidecars: 33 MB for one would be no saving.
+const REPACK_SIDECARS: usize = 100;
+/// Free space a new day pack leaves, whatever [`MIN_FREE`] says: packing makes room, so it goes on when little is left.
+const PACK_LEAVES: u64 = 64 << 20;
 /// A file larger than this is not packed (one storage block is nothing to it, and a pack is opened whole).
 pub const MAX_PACKED_FILE: u64 = 8 << 20;
 /// Opened packs kept in memory (reading a day's logs in a row opens its pack once): a GPS layout fit's readers work
@@ -99,6 +113,12 @@ pub const MAX_PACKED_FILE: u64 = 8 << 20;
 const CACHED_PACKS: usize = 4;
 /// Packs whose list of names, lengths and SHA-256 is kept in memory (a few KB each).
 const CACHED_PACK_INDEXES: usize = 64;
+/// Packs whose sidecars are kept unpacked in memory without their logs (about 1.2 MB for a day of 700 logs): a page
+/// of logs reads the sidecar of each of its rows.
+const CACHED_SIDES: usize = 4;
+/// Packs remembered as holding all they can (about 100 bytes each): every day with files left over is looked at in every
+/// packing pass.
+const FULL_PACKS: usize = 16_384;
 const COUNTS: &str = "counts.json";
 /// What a day's pack with trimmed logs ends in while it is written (`<YYYY-MM-DD>.pack.trim.tmp`).
 const PACK_TRIMMING: &str = "pack.trim.tmp";
@@ -228,6 +248,24 @@ pub enum Look {
     Unreadable,
 }
 
+/// How much of a pack was read for the list kept of it: each holds what the ones before it do.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Known {
+    /// Its names, lengths and SHA-256: its start and its end were read, not the logs between them.
+    Names,
+    /// The trimmed logs' notes too: the start of each log was read.
+    Notes,
+    /// All of it was read and unsealed, so every log is there whole: what is asked before a log is said to be here.
+    Whole,
+}
+
+/// A pack's list as it is kept in memory.
+struct Listed {
+    stamp: Stamp,
+    known: Known,
+    index: pack::Index,
+}
+
 /// Where one day's pack is.
 struct PackFile {
     file: PathBuf,
@@ -268,6 +306,13 @@ fn sync_dir(dir: &Path) {
 
 fn pack_vault_err(e: vault::Error) -> PackError {
     if let vault::Error::Io(e) = e { PackError::Io(e) } else { PackError::Damaged(e.to_string()) }
+}
+
+fn pack_read_err(e: pack::ReadError) -> PackError {
+    match e {
+        pack::ReadError::Io(e) => PackError::Io(e),
+        pack::ReadError::Damaged(what) => PackError::Damaged(what),
+    }
 }
 
 fn pack_err(e: PackError) -> ApiError {
@@ -325,6 +370,9 @@ pub fn now_ms() -> u64 {
 
 type FreeBytes = Box<dyn Fn(&Path) -> u64 + Send + Sync>;
 
+/// A pack file opened to read parts of it: which version it is, its plaintext and how long that is.
+type PackParts = (Stamp, vault::OpenReader<std::fs::File>, u64);
+
 struct Inner {
     dir: PathBuf,
     vault: Arc<Vault>,
@@ -339,12 +387,19 @@ struct Inner {
     scans: AtomicU64,
     /// The packs opened last, by `<key>/<day>`, each good for the file version it was read from.
     packs: Mutex<Lru<(Stamp, Arc<Pack>)>>,
-    pack_indexes: Mutex<Lru<(Stamp, pack::Index)>>,
+    pack_indexes: Mutex<Lru<Listed>>,
+    /// The packs whose sidecars were read last without their logs.
+    pack_sides: Mutex<Lru<(Stamp, Arc<Sides>)>>,
+    /// The packs nothing more was put into, as they were then, each with the files left in the folder
+    /// ([`left_over`]): while both are the same, a pass leaves the day without reading its pack.
+    full_packs: Mutex<Lru<(Stamp, u64)>>,
     /// One lock per pack being opened, by `<key>/<day>`: threads reading one day's logs at once (the logs read ahead
     /// on many cores) open its pack once between them, not once each.
     pack_locks: KeyLocks<Mutex<()>>,
     /// How many times a pack file was read and unsealed (tests check a day read in a row opens its pack once).
     pack_opens: AtomicU64,
+    /// How many times a part of a pack file was read alone (its list and sidecars, or its list and notes).
+    pack_part_reads: AtomicU64,
     pack_stop: Mutex<Option<PackStop>>,
     trim_stop: Mutex<Option<TrimStop>>,
 }
@@ -385,6 +440,13 @@ impl Drop for Busy {
     fn drop(&mut self) {
         lock(&self.0.busy).remove(&self.1);
     }
+}
+
+/// A day's files in the car's folder (names and sizes) as one number, to tell whether any came, went or changed size.
+fn left_over(files: &[(String, u64)]) -> u64 {
+    let mut h = DefaultHasher::new();
+    files.hash(&mut h);
+    h.finish()
 }
 
 /// Whether a finished file's name is a log's (not a sidecar's).
@@ -543,8 +605,11 @@ impl Inner {
         match std::fs::File::open(&file) {
             Ok(f) => self.loose_note(f, &label),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let entry = self.packed(name).map_err(pack_err)?;
-                Ok(entry.and_then(|e| e.trimmed).map(|n| (*n).clone()))
+                let Some(pf) = self.pack_file_of(name) else { return Ok(None) };
+                let need = if surely_whole(name) { Known::Names } else { Known::Notes };
+                let index = self.pack_index(&pf, need).map_err(pack_err)?;
+                let note = index.and_then(|ix| pack::find(&ix, name).and_then(|e| e.trimmed.clone()));
+                Ok(note.map(|n| (*n).clone()))
             }
             Err(e) => Err(e.into()),
         }
@@ -627,6 +692,20 @@ impl Inner {
         Ok(Some((st, Pack::parse(plain).map_err(PackError::Damaged)?)))
     }
 
+    /// A pack file opened to read parts of it, with its plaintext's length. `Ok(None)`: no such file.
+    fn open_parts(&self, pf: &PackFile) -> Result<Option<PackParts>, PackError> {
+        let f = match std::fs::File::open(&pf.file) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let st = stamp(&f.metadata()?);
+        let len = vault::plaintext_len(st.len).ok_or_else(|| pack_vault_err(vault::Error::NotSealed))?;
+        self.pack_part_reads.fetch_add(1, Ordering::Relaxed);
+        let r = self.vault.open_reader(&pf.label, f, st.len).map_err(pack_vault_err)?;
+        Ok(Some((st, r, len)))
+    }
+
     /// The pack file's version now. `Ok(None)`: there is no pack.
     fn pack_stamp(pf: &PackFile) -> Result<Option<Stamp>, PackError> {
         match std::fs::metadata(&pf.file) {
@@ -651,7 +730,7 @@ impl Inner {
         }
         let Some((st, p)) = self.open_pack(&pf.file, &pf.label)? else { return Ok(None) };
         let p = Arc::new(p);
-        lock(&self.pack_indexes).put(pf.id.clone(), (st, p.index.clone()));
+        self.keep_list(pf, Listed { stamp: st, known: Known::Whole, index: p.index.clone() });
         lock(&self.packs).put(pf.id.clone(), (st, p.clone()));
         Ok(Some(p))
     }
@@ -664,20 +743,81 @@ impl Inner {
         }
     }
 
-    /// A day's pack's entries (names, lengths, SHA-256), without its bytes when they are known already.
-    fn pack_index(&self, pf: &PackFile) -> Result<Option<pack::Index>, PackError> {
-        let Some(now) = Inner::pack_stamp(pf)? else { return Ok(None) };
-        if let Some((st, ix)) = lock(&self.pack_indexes).get(&pf.id)
-            && *st == now
-        {
-            return Ok(Some(ix.clone()));
+    /// A day's pack's list from memory, when its file is still the version `now` and as much of it was read as is
+    /// needed.
+    fn cached_list(&self, pf: &PackFile, now: Stamp, need: Known) -> Option<pack::Index> {
+        match lock(&self.pack_indexes).get(&pf.id) {
+            Some(l) if l.stamp == now && l.known >= need => Some(l.index.clone()),
+            _ => None,
         }
-        Ok(self.pack_body(pf)?.map(|p| p.index.clone()))
+    }
+
+    /// Keeps a pack's list, unless the one kept of the same file says more.
+    fn keep_list(&self, pf: &PackFile, l: Listed) {
+        let mut lists = lock(&self.pack_indexes);
+        if lists.get(&pf.id).is_none_or(|had| had.stamp != l.stamp || had.known < l.known) {
+            lists.put(pf.id.clone(), l);
+        }
+    }
+
+    /// A day's pack's entries (names, lengths, SHA-256), reading no more of the pack than is needed when they are not
+    /// known already. Their `trimmed` is filled in from [`Known::Notes`] on.
+    fn pack_index(&self, pf: &PackFile, need: Known) -> Result<Option<pack::Index>, PackError> {
+        let Some(now) = Inner::pack_stamp(pf)? else { return Ok(None) };
+        if let Some(ix) = self.cached_list(pf, now, need) {
+            return Ok(Some(ix));
+        }
+        if let Some(p) = self.cached_pack(pf, now) {
+            return Ok(Some(p.index.clone()));
+        }
+        match need {
+            Known::Names => Ok(self.pack_sides(pf)?.map(|s| s.index.clone())),
+            Known::Notes => self.pack_notes(pf, now),
+            Known::Whole => Ok(self.pack_body(pf)?.map(|p| p.index.clone())),
+        }
+    }
+
+    /// A day's pack's list and sidecars, read without its logs (from memory when they are among the last read and the
+    /// file hasn't changed).
+    fn pack_sides(&self, pf: &PackFile) -> Result<Option<Arc<Sides>>, PackError> {
+        let Some(now) = Inner::pack_stamp(pf)? else { return Ok(None) };
+        let cached = || match lock(&self.pack_sides).get(&pf.id) {
+            Some((st, s)) if *st == now => Some(s.clone()),
+            _ => None,
+        };
+        if let Some(s) = cached() {
+            return Ok(Some(s));
+        }
+        // (one thread at a time, as in `pack_body`)
+        let one = self.pack_locks.get(&pf.id);
+        let _one = lock(&one);
+        if let Some(s) = cached() {
+            return Ok(Some(s));
+        }
+        let Some((st, mut r, len)) = self.open_parts(pf)? else { return Ok(None) };
+        let s = Arc::new(pack::read_sides(&mut r, len).map_err(pack_read_err)?);
+        self.keep_list(pf, Listed { stamp: st, known: Known::Names, index: s.index.clone() });
+        lock(&self.pack_sides).put(pf.id.clone(), (st, s.clone()));
+        Ok(Some(s))
+    }
+
+    /// A day's pack's list with its trimmed logs' notes, read without the rest of the logs.
+    fn pack_notes(&self, pf: &PackFile, now: Stamp) -> Result<Option<pack::Index>, PackError> {
+        let one = self.pack_locks.get(&pf.id);
+        let _one = lock(&one);
+        if let Some(ix) = self.cached_list(pf, now, Known::Notes) {
+            return Ok(Some(ix));
+        }
+        let Some((st, mut r, len)) = self.open_parts(pf)? else { return Ok(None) };
+        let index = pack::read_notes(&mut r, len).map_err(pack_read_err)?;
+        self.keep_list(pf, Listed { stamp: st, known: Known::Notes, index: index.clone() });
+        Ok(Some(index))
     }
 
     fn forget_pack(&self, pf: &PackFile) {
         lock(&self.packs).remove(&pf.id);
         lock(&self.pack_indexes).remove(&pf.id);
+        lock(&self.pack_sides).remove(&pf.id);
     }
 
     /// The day pack a name would be in.
@@ -686,16 +826,25 @@ impl Inner {
         Some(self.pack_file(n.vehicle_key, &day_of(n.started_ms)))
     }
 
-    /// A name's entry in its day pack. `Ok(None)`: not packed.
+    /// A name's entry in its day pack. `Ok(None)`: not packed. A log is only said to be there by a pack that was read
+    /// whole; a sidecar's part of the pack is enough for a sidecar.
     fn packed(&self, name: &str) -> Result<Option<pack::Entry>, PackError> {
         let Some(pf) = self.pack_file_of(name) else { return Ok(None) };
-        Ok(self.pack_index(&pf)?.and_then(|ix| pack::find(&ix, name).cloned()))
+        let need = if is_log(name) { Known::Whole } else { Known::Names };
+        Ok(self.pack_index(&pf, need)?.and_then(|ix| pack::find(&ix, name).cloned()))
     }
 
     /// A name's bytes from its day pack, exactly as stored (checked against their SHA-256; a trimmed log's note is
-    /// still on them).
+    /// still on them). A sidecar is read without the pack's logs, unless the pack is open already.
     fn read_packed(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PackError> {
         let Some(pf) = self.pack_file_of(name) else { return Ok(None) };
+        if !is_log(name) {
+            let Some(now) = Inner::pack_stamp(&pf)? else { return Ok(None) };
+            if self.cached_pack(&pf, now).is_none() {
+                let sides = self.pack_sides(&pf)?;
+                return sides.map_or(Ok(None), |s| s.read(name)).map_err(PackError::Damaged);
+            }
+        }
         match self.pack_body(&pf)? {
             Some(p) => p.read(name).map_err(PackError::Damaged),
             None => Ok(None),
@@ -943,6 +1092,15 @@ impl Inner {
         Ok(())
     }
 
+    /// Whether a new day pack of `bytes` has room beside everything that is here now.
+    fn room_for_pack(&self, bytes: u64) -> Result<(), PackError> {
+        if (self.free_bytes)(&self.dir) < bytes.saturating_add(PACK_LEAVES) {
+            let e = std::io::Error::new(std::io::ErrorKind::StorageFull, "not enough free space to pack CAN logs");
+            return Err(PackError::Io(e));
+        }
+        Ok(())
+    }
+
     /// Packs `names` (finished logs and sidecars of `day` in the car's folder) into the day's pack, with what the
     /// pack holds already; a file in the folder takes the place of the pack's entry of its name. See the module
     /// docs for the order that keeps every file readable whatever happens.
@@ -956,21 +1114,58 @@ impl Inner {
         remove_if_there(&pf.tmp)?;
         names.sort();
         names.dedup();
+        let found: Vec<(String, u64)> = names
+            .into_iter()
+            .filter_map(|name| {
+                let m = std::fs::symlink_metadata(car_dir.join(&name)).ok().filter(|m| m.is_file())?;
+                Some((name, m.len()))
+            })
+            .collect();
+        // (the lock is held: the pack stays the one it is now)
+        let seen = Inner::pack_stamp(&pf)?.map(|st| (st, left_over(&found)));
+        if seen.is_some() && lock(&self.full_packs).get(&pf.id).copied() == seen {
+            return Ok(report);
+        }
         // a pack that doesn't open stops here: nothing is written over it and nothing is removed
-        let old_index = self.pack_index(&pf)?;
-        let old_len =
-            |name: &str| old_index.as_deref().and_then(|ix| pack::find(ix, name)).map_or(0, |e: &pack::Entry| e.len);
-        let mut total: u64 = old_index.iter().flat_map(|ix| ix.iter()).map(|e| e.len).sum();
+        let old_index = self.pack_index(&pf, Known::Names)?;
+        let packed_already = |name: &str| old_index.as_deref().and_then(|ix| pack::find(ix, name)).map(|e| e.len);
+        let (mut logs, mut sides) = (0u64, 0u64);
+        for e in old_index.iter().flat_map(|ix| ix.iter()) {
+            *(if e.sidecar { &mut sides } else { &mut logs }) += e.len;
+        }
+        // a pack was full once its logs and sidecars together were: one of those (or one full by its logs alone) is
+        // left as it is for a few more sidecars, or for the one log that fits now that they are counted apart
+        let together = logs + sides;
+        let mut worth_it = old_index.is_none();
+        let mut has_some = false;
         let mut chosen = Vec::new();
-        for name in names {
-            let Ok(m) = std::fs::symlink_metadata(car_dir.join(&name)) else { continue };
-            let Some(len) = vault::plaintext_len(m.len()).filter(|_| m.is_file()) else { continue };
-            let after = total.saturating_sub(old_len(&name)).saturating_add(len);
-            if len > MAX_PACKED_FILE || after > MAX_PACK_BYTES {
+        for (name, sealed_len) in found {
+            let Some(len) = vault::plaintext_len(sealed_len) else { continue };
+            let had = packed_already(&name);
+            let (total, most) = if is_log(&name) { (&mut logs, MAX_PACK_BYTES) } else { (&mut sides, MAX_PACK_SIDES) };
+            let after = total.saturating_sub(had.unwrap_or(0)).saturating_add(len);
+            if len > MAX_PACKED_FILE || after > most {
                 continue;
             }
-            total = after;
-            chosen.push((name, m.len()));
+            *total = after;
+            // (one the pack holds already takes its entry's place, or is what a pass cut short did not get to remove)
+            has_some |= had.is_some();
+            worth_it |= had.is_some() || together.saturating_add(len) <= MAX_PACK_BYTES;
+            chosen.push((name, sealed_len));
+        }
+        if !worth_it && chosen.iter().filter(|(n, _)| !is_log(n)).count() < REPACK_SIDECARS {
+            chosen.clear();
+        }
+        if chosen.is_empty() {
+            if let Some(seen) = seen {
+                lock(&self.full_packs).put(pf.id, seen);
+            }
+            return Ok(report);
+        }
+        // before any work: a disk this full may stay so for many passes (what a pass cut short left needs no new pack
+        // and frees room: whether there is one to write is known below)
+        if !has_some {
+            self.room_for_pack(logs + sides)?;
         }
         // each file's bytes as uploaded; one that doesn't open stays where it is
         let mut files = Vec::new();
@@ -1011,15 +1206,14 @@ impl Inner {
         } else {
             let sealed = self.vault.seal(&pf.label, &plain).map_err(pack_vault_err)?;
             drop(plain);
+            self.room_for_pack(sealed.len() as u64)?;
             if let Some(d) = pf.tmp.parent() {
                 std::fs::create_dir_all(d)?;
             }
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut f =
-                    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&pf.tmp)?;
-                f.write_all(&sealed)?;
-                f.sync_all()?;
+            // (a half written one goes: on a full disk it would hold the very room the packing is to free)
+            if let Err(e) = Inner::write_synced(&pf.tmp, &sealed) {
+                let _ = std::fs::remove_file(&pf.tmp);
+                return Err(e.into());
             }
             drop(sealed);
             self.stop_at(PackStop::TempWritten)?;
@@ -1029,7 +1223,10 @@ impl Inner {
                 let _ = std::fs::remove_file(&pf.tmp);
                 return Err(e);
             }
-            vault::disk::rename(&pf.tmp, &pf.file)?;
+            if let Err(e) = vault::disk::rename(&pf.tmp, &pf.file) {
+                let _ = std::fs::remove_file(&pf.tmp);
+                return Err(e.into());
+            }
             self.forget_pack(&pf);
             self.stop_at(PackStop::Renamed)?;
         }
@@ -1103,7 +1300,7 @@ impl Inner {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".log.xz"))
             .count() as u64;
         for (day, _) in self.pack_sizes(key) {
-            match self.pack_index(&self.pack_file(key, &day)) {
+            match self.pack_index(&self.pack_file(key, &day), Known::Names) {
                 Ok(Some(ix)) => {
                     n += ix.iter().filter(|e| !e.sidecar && !car_dir.join(&e.name).exists()).count() as u64;
                 }
@@ -1340,7 +1537,9 @@ impl Inner {
                 return Err(ApiError::new(
                     507,
                     "car_full",
-                    format!("This car has {max} CAN logs here already; delete old ones first."),
+                    format!(
+                        "This car has {max} CAN logs here already, the most kept for one CAN key: no more are taken."
+                    ),
                 )
                 .received(0));
             }
@@ -1628,8 +1827,11 @@ impl Store {
             scans: AtomicU64::new(0),
             packs: Mutex::new(Lru::new(CACHED_PACKS)),
             pack_indexes: Mutex::new(Lru::new(CACHED_PACK_INDEXES)),
+            pack_sides: Mutex::new(Lru::new(CACHED_SIDES)),
+            full_packs: Mutex::new(Lru::new(FULL_PACKS)),
             pack_locks: KeyLocks::new(),
             pack_opens: AtomicU64::new(0),
+            pack_part_reads: AtomicU64::new(0),
             pack_stop: Mutex::new(None),
             trim_stop: Mutex::new(None),
         }))
@@ -1655,8 +1857,11 @@ impl Store {
             scans: AtomicU64::new(0),
             packs: Mutex::new(Lru::new(CACHED_PACKS)),
             pack_indexes: Mutex::new(Lru::new(CACHED_PACK_INDEXES)),
+            pack_sides: Mutex::new(Lru::new(CACHED_SIDES)),
+            full_packs: Mutex::new(Lru::new(FULL_PACKS)),
             pack_locks: KeyLocks::new(),
             pack_opens: AtomicU64::new(0),
+            pack_part_reads: AtomicU64::new(0),
             pack_stop: Mutex::new(None),
             trim_stop: Mutex::new(None),
         }))
@@ -1863,7 +2068,7 @@ impl Store {
         }
         let mut out = DayLogs::default();
         let car_dir = self.0.dir.join(key);
-        if let Some(ix) = self.0.pack_index(&self.0.pack_file(key, day))? {
+        if let Some(ix) = self.0.pack_index(&self.0.pack_file(key, day), Known::Whole)? {
             out.packed = ix.iter().filter(|e| !e.sidecar).map(|e| (e.name.clone(), e.len)).collect();
         }
         let loose = self.0.loose_days(key, None).remove(day).unwrap_or_default();
@@ -2006,9 +2211,14 @@ impl Store {
         Some(format!("{}/{}", n.vehicle_key, day_of(n.started_ms)))
     }
 
-    /// How many times a pack file was read and unsealed.
+    /// How many times a pack file was read and unsealed whole.
     pub fn pack_opens(&self) -> u64 {
         self.0.pack_opens.load(Ordering::Relaxed)
+    }
+
+    /// How many times only a part of a pack file was read (its list, with its sidecars or its trimmed logs' notes).
+    pub fn pack_part_reads(&self) -> u64 {
+        self.0.pack_part_reads.load(Ordering::Relaxed)
     }
 
     /// For tests: the next packing passes stop at `point` with [`PackError::TestStop`], as a crash there would.
@@ -2043,7 +2253,7 @@ impl Store {
 
     /// The names of the files in a day's pack (none: there is no pack of that day).
     pub(crate) fn pack_names(&self, key: &str, day: &str) -> Result<HashSet<String>, PackError> {
-        let index = self.0.pack_index(&self.0.pack_file(key, day))?;
+        let index = self.0.pack_index(&self.0.pack_file(key, day), Known::Whole)?;
         Ok(index.iter().flat_map(|ix| ix.iter()).map(|e| e.name.clone()).collect())
     }
 

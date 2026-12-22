@@ -427,6 +427,11 @@ pub async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Res
         if key == "cars" && text == "all" {
             continue;
         }
+        if key == "cars" && text == "current" {
+            // (which cars are sold is the handler's to read; cars that `car=` names go before the word)
+            parts.extensions.insert(CarsParam::Current);
+            continue;
+        }
         for part in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             match ids::parse_car(part).filter(|c| v.sees_existing(&app, *c)) {
                 Some(c) => named.get_or_insert_with(Vec::new).push(c),
@@ -437,7 +442,7 @@ pub async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Res
     if let Some(mut list) = named {
         list.sort_unstable();
         list.dedup();
-        parts.extensions.insert(CarsParam(Some(list)));
+        parts.extensions.insert(CarsParam::Named(list));
     }
     parts.extensions.insert(v.clone());
     let res = next.run(Request::from_parts(parts, body)).await;

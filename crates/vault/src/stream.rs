@@ -13,7 +13,7 @@
 use crate::{Error, Vault};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use zeroize::Zeroizing;
 
 pub const MAGIC: &[u8; 6] = b"SMENC\x01";
@@ -166,6 +166,33 @@ impl<R: Read> OpenReader<R> {
         self.pos = 0;
         self.counter += 1;
         Ok(true)
+    }
+}
+
+impl<R: Read + Seek> OpenReader<R> {
+    /// Goes on reading at plaintext byte `at` (inside the file), without reading what is between. A chunk opens by its
+    /// own number and place, so what is read there is checked as in a read from the start; the chunks passed over are
+    /// not. That the file was not cut short is known once its last chunk was read. `input` must start with the sealed
+    /// file's first byte.
+    pub fn go_to(&mut self, at: u64) -> io::Result<()> {
+        let chunk = at / CHUNK as u64;
+        if chunk >= self.chunks {
+            return Err(io::Error::other(Error::Damaged));
+        }
+        // (the chunk open now, if it is that one, is not read again)
+        if self.plain.is_empty() || self.counter != chunk + 1 {
+            self.plain = Zeroizing::new(Vec::new());
+            self.pos = 0;
+            self.input.seek(SeekFrom::Start(HEADER as u64 + chunk * (CHUNK + TAG) as u64))?;
+            self.counter = chunk;
+            self.next_chunk()?;
+        }
+        let pos = (at - chunk * CHUNK as u64) as usize;
+        if pos > self.plain.len() {
+            return Err(io::Error::other(Error::Damaged));
+        }
+        self.pos = pos;
+        Ok(())
     }
 }
 

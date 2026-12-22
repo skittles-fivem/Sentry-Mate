@@ -62,7 +62,8 @@ fn decode_log(
     if decoding::cancelled() {
         return Err(decoding::stopped());
     }
-    let read = |n: &str| e.store().read_here(n).map_err(|x| crate::Error::Store(x.to_string()));
+    // (a damaged file is as one that is gone: it costs its own readings, not the whole answer)
+    let read = |n: &str| e.store().read_found_here(n).map_err(|x| crate::Error::Store(x.to_string()));
     let Some(bytes) = read(name)? else { return Ok(0) };
     let side: serde_json::Value =
         read(&format!("{name}.json"))?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -209,9 +210,17 @@ pub fn last_key(e: &Engine, car: CarId) -> QResult<LastKey> {
 
 fn last_ac_charge(e: &Engine, car: CarId) -> QResult<Option<model::Charge>> {
     let places = e.places();
-    let page = e.db().list::<model::Charge>(car, &db::Query::default().limit(CHARGES))?;
-    let ac = |c: &model::Charge| super::charges::kind_of(c, &places).kind == Some(model::ChargeKind::Ac);
-    Ok(page.items.into_iter().find(ac))
+    // (the charges the lists show: an import's copy of the last charge is not it)
+    let shown = super::system::Shown::new(e, car, None)?;
+    let (mut seen, mut last) = (0, None);
+    super::drives::each_by::<model::Charge>(e, car, 0, u64::MAX, None, &shown, true, CHARGES, |c| {
+        seen += 1;
+        if super::charges::kind_of(&c, &places).kind == Some(model::ChargeKind::Ac) {
+            last = Some(c);
+        }
+        Ok(last.is_none() && seen < CHARGES)
+    })?;
+    Ok(last)
 }
 
 /// The last value of each of the signals `names` (the DBC's names, those of the car's own DBC alone) in the car's
@@ -275,7 +284,7 @@ fn charge_amps(e: &Engine, c: &model::Charge, profile: dbc::Profile, left: &mut 
     // (a voltage of the pack is that of a row without the charger's own figures)
     let mut ran: Vec<f64> = e
         .db()
-        .read_points::<model::ChargePoint>(c.car, c.source, *span.start(), *span.end() + 1)?
+        .read_points_past_damage::<model::ChargePoint>(c.car, c.source, *span.start(), *span.end() + 1)?
         .iter()
         .filter(|p| p.voltage_v.is_none_or(|v| v <= 300.0))
         .filter_map(|p| p.current_a.filter(|a| AC_AMPS.contains(a)))
@@ -308,13 +317,17 @@ impl Recorded {
 }
 
 pub fn recorded(e: &Engine, car: CarId) -> QResult<Recorded> {
-    let db = e.db();
-    let Some(now) = db.entry(car)?.and_then(|x| x.summary.now) else { return Ok(Recorded::default()) };
-    Ok(Recorded { sample: now.sample, times: records::now_at(db, car)?, from: records::now_from(db, car)? })
+    let read = e.now_read(car)?;
+    let Some(now) = read.now else { return Ok(Recorded::default()) };
+    Ok(Recorded { sample: now.sample, times: read.at, from: read.from })
 }
 
+/// The most rows of a page of [`latest`], more than a log has signals: every page decodes the whole log again, and the
+/// next one may be of a newer log, so the list is read in one.
+pub const MAX_ROWS: usize = 5000;
+
 /// `/cars/{car}/signals/latest`: every signal decoded from the newest log, by series name. `search` keeps the rows
-/// whose series, comment, message id, bus, unit or value name hold every word of it.
+/// whose series, comment, message id, bus, unit or value name hold every word of it. A page has up to [`MAX_ROWS`].
 pub fn latest(e: &Engine, car: CarId, search: Option<&str>, paging: &Paging) -> QResult<Scoped<List<SignalRow>>> {
     let c = car_of(e, car)?;
     let profile = profile_of(&c);
@@ -366,7 +379,7 @@ pub fn latest(e: &Engine, car: CarId, search: Option<&str>, paging: &Paging) -> 
     rows.sort_by(|a, b| a.series.cmp(&b.series));
     // paged by name (unique), so a signal that comes or goes between two pages moves no other row
     let sig = format!("signals-latest|{car}|{search:?}");
-    let limit = paging.limit()?;
+    let limit = paging.limit_up_to(MAX_ROWS)?;
     if let Some((_, name)) = read_after(paging, &sig)? {
         rows.retain(|row| row.series.as_str() > name.as_str());
     }

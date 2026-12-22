@@ -119,8 +119,13 @@ export function signedOut() {
   tell();
 }
 
+let lastSaves = null;
+/** f() resolves once what the pages still save is answered (or takes too long): signOut() waits for it. */
+export function beforeSignOut(f) { lastSaves = f; }
+
 /** Sign out on the server, then here. */
 export async function signOut() {
+  await lastSaves?.();
   try { await api.del('session'); } catch (e) { if (e.status !== 401) throw e; }
   await clearServiceWorker();
   signedOut();

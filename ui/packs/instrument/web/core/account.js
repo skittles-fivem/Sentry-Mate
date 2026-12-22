@@ -4,7 +4,7 @@
 // size on this device (Automatic or a fixed step), kept in this browser only (core/display.js).
 
 import * as state from '../shared/state.js';
-import { h, replace } from '../shared/dom.js';
+import { h, replace, settled } from '../shared/dom.js';
 import { icon } from './icons.js';
 import { getMe, getPrefs, savePrefs, onPrefs } from './prefs.js';
 import { getInterface, autoPercent, accountPercent, SIZES, onInterface, getTheme, applyDeviceSize } from './display.js';
@@ -15,14 +15,14 @@ import { signOut } from './session.js';
 
 let pop = null, anchor = null;
 
-/** One line on what the size means on this screen: 'Auto is 145 % here, so 100 % shows at 145 %.' */
+/** One line on what the size means on this screen: 'This screen is large, so Auto adds 45%: 100% shows at 145% of the standard size.' */
 export function sizeNote() {
   const i = getInterface();
   const a = autoPercent();
-  if (i.device) return `This device uses its own size (${i.device} %), so your account's ${i.size} % applies on your other devices only.`;
-  if (!i.follow) return `Follow screen size is off: ${i.size} % is ${i.size} % of the standard size on every screen.`;
-  if (a === 100) return `This screen uses the standard size, so ${i.size} % shows at ${i.size} %.`;
-  return `This screen is large, so Auto adds ${a - 100} %: ${i.size} % shows at ${accountPercent()} % of the standard size.`;
+  if (i.device) return `This device uses its own size (${i.device}%), so your account's ${i.size}% applies on your other devices only.`;
+  if (!i.follow) return `Follow screen size is off: ${i.size}% is ${i.size}% of the standard size on every screen.`;
+  if (a === 100) return `This screen uses the standard size, so ${i.size}% shows at ${i.size}%.`;
+  return `This screen is large, so Auto adds ${a - 100}%: ${i.size}% shows at ${accountPercent()}% of the standard size.`;
 }
 
 /** One line on the Interface size on this device. */
@@ -38,7 +38,7 @@ export function devicePicker(name, { grid = false } = {}) {
     deviceSizeOptions().map((o) => h('label', { class: 'size-opt' },
       h('input', { type: 'radio', name, value: o.value, checked: o.value === now, onchange: () => applyDeviceSize(o.value) }),
       h('span', null, o.label))));
-  const sync = (i) => { const v = i.device ? String(i.device) : 'auto'; for (const r of group.querySelectorAll('input')) r.checked = r.value === v; };
+  const sync = (i) => { const v = i.device ? String(i.device) : 'auto'; for (const r of group.querySelectorAll('input')) settled(r, r.value === v); };
   return { el: group, sync };
 }
 
@@ -51,19 +51,19 @@ export function sizePicker(name, { grid = false } = {}) {
   const group = h('div', { class: ['size-picker', grid && 'size-picker--grid'], role: 'radiogroup', 'aria-label': 'Interface size' },
     SIZES.map((s) => h('label', { class: 'size-opt' },
       h('input', { type: 'radio', name, value: String(s), checked: s === now, onchange: () => setSize(s) }),
-      h('span', null, `${s} %`))));
-  const sync = (i) => { for (const r of group.querySelectorAll('input')) r.checked = Number(r.value) === i.size; };
+      h('span', null, `${s}%`))));
+  const sync = (i) => { for (const r of group.querySelectorAll('input')) settled(r, Number(r.value) === i.size); };
   return { el: group, sync };
 }
 
 /** A "Follow screen size" switch (a real checkbox). */
 export function followSwitch(id) {
   const input = h('input', { type: 'checkbox', id, role: 'switch', checked: getInterface().follow, onchange: () => setFollow(input.checked) });
-  return { el: h('span', { class: 'switch' }, input, h('i', { 'aria-hidden': 'true' })), input, sync: (i) => { input.checked = i.follow; } };
+  return { el: h('span', { class: 'switch' }, input, h('i', { 'aria-hidden': 'true' })), input, sync: (i) => settled(input, i.follow) };
 }
 
 export async function setSize(size) {
-  try { await savePrefs({ interface_size: size }); } catch (e) { flash(`The size is used here, but could not be saved: ${e.message}`, { kind: 'error' }); }
+  try { await savePrefs({ interface_size: size }); } catch (e) { flash(`Could not save the Interface size, so it is back to what it was: ${e.message}`, { kind: 'error' }); }
 }
 export async function setFollow(on) {
   try { await savePrefs({ follow_screen: !!on }); } catch (e) { flash(`Could not save Follow screen size: ${e.message}`, { kind: 'error' }); }
@@ -90,9 +90,13 @@ function fill() {
   const size = sizePicker('acct-size', { grid: true });
   const follow = followSwitch('acct-follow');
   const theme = themeButtons();
-  const out = h('output', { for: 'acct-size' }, `${getInterface().size} %`);
+  const out = h('output', { for: 'acct-size' }, `${getInterface().size}%`);
   const noteEl = h('p', { class: 'setting-note' }, sizeNote());
-  const offI = onInterface((i) => { dev.sync(i); devOut.textContent = deviceSizeLabel(i.device); devNote.textContent = deviceNote(); size.sync(i); follow.sync(i); out.textContent = `${i.size} %`; noteEl.textContent = sizeNote(); });
+  const offI = onInterface((i) => {
+    dev.sync(i); devOut.textContent = deviceSizeLabel(i.device); devNote.textContent = deviceNote(); size.sync(i); follow.sync(i); out.textContent = `${i.size}%`; noteEl.textContent = sizeNote();
+    // (the menu has another size now, and so has the button it stands over: its foot, Sign out, stays on the screen)
+    requestAnimationFrame(() => { if (anchor?.isConnected && pop?.matches(':popover-open')) placePopover(pop, anchor, { side: 'above', align: 'start' }); });
+  });
   const offP = onPrefs((p) => theme.sync(p));
   pop.addEventListener('toggle', (e) => { if (e.newState === 'closed') { offI(); offP(); } }, { once: true });
   replace(pop,

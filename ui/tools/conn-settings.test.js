@@ -439,6 +439,9 @@ test('old links land by the connections as they are now: after one is added or r
     // the overview cannot be read: All settings still lists every connection and every add page, and old links land
     const unread = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     let asked = 0;
+    // (the live stream's `connections` events carry the overview too, the dev server's first about 0.5 s after a page
+    // opens: with one in, the states are known and the list rightly shows them. So the stream is shut here)
+    await unread.route((u) => u.pathname === '/api/v1/events', (route) => route.abort());
     await unread.route((u) => u.pathname === '/api/v1/integrations/overview', (route) => {
       asked += 1;
       return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'Made-up outage.' } }) });
@@ -539,6 +542,17 @@ test('Remove is only inside a connection\'s own page: none on the Overview or Al
       assert.equal(await page.locator(listRemove).count(), 0, 'the Overview: no Remove on a row');
       assert.equal(await page.$('#si-overview .co-table--acts, #si-overview .co-acts'), null, 'the Overview: no room kept for Remove');
       assert.doesNotMatch(await page.locator('#si-overview .co-note').innerText(), /Remove/, 'the Overview\'s note says nothing of Remove');
+      // the share of the time is what the figure over it is: "0 %" over "Not in a problem" said the opposite of a problem row
+      const up = await page.locator('#si-overview .co-row .co-up .co-s').allInnerTexts();
+      assert.ok(up.some((t) => t === 'time without a problem') && up.every((t) => /^(time without a problem|Off all week)$/.test(t)), up.join(' | '));
+      assert.doesNotMatch(await page.locator('#si-overview').innerText(), /in 0.s\b/, 'due now, never in 0 s');
+      // a CAN Bridge in trouble: its own page gives the reason in the row's words
+      const why = await page.$$eval('#si-overview .co-row[data-status="problem"]', (as) => as.map((a) => [new URL(a.href, location.href).searchParams.get('conn'), a.querySelector('.co-reason').textContent]).find(([id]) => id?.startsWith('smo:')));
+      assert.ok(why?.[1], `a CAN Bridge with a problem, with its reason: ${why}`);
+      const own = await open(every, `${server.origin}/settings/integrations?conn=${encodeURIComponent(why[0])}`, '#si-conn .cd-head .cd-reason');
+      await own.page.waitForFunction((want) => document.querySelector('#si-conn .cd-head .cd-reason').textContent.includes(want), why[1], { timeout: 10000 });
+      assert.deepEqual(own.errors, [], 'its page');
+      await own.page.close();
       await page.locator('#si-tab-details').click();
       await page.locator('#si-list .si-list-row').first().waitFor({ timeout: 10000 });
       assert.equal(await page.locator(listRemove).count(), 0, 'All settings: no Remove on a row');
@@ -615,4 +629,290 @@ test('Remove is only inside a connection\'s own page: none on the Overview or Al
     await server.stop();
     await browser.close();
   }
+});
+
+// Before the page's own scripts: a stream that opens at once and sends only what window.__send is given.
+function fakeStream() {
+  const open = new Set();
+  window.EventSource = class extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = String(url);
+      this.readyState = 0;
+      setTimeout(() => {
+        if (this.readyState === 2) return;
+        this.readyState = 1;
+        open.add(this);
+        this.dispatchEvent(new Event('open'));
+      }, 0);
+    }
+    close() { this.readyState = 2; open.delete(this); }
+  };
+  window.__send = (type, data) => {
+    for (const es of open) es.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data) }));
+    return open.size;
+  };
+}
+// the answer of GET `pathname` as `change(body, url)` leaves it (whole each time, never a 304)
+async function answered(page, pathname, change) {
+  await page.route((u) => u.pathname === pathname, async (route) => {
+    if (route.request().method() !== 'GET') { await route.fallback(); return; }
+    const { 'if-none-match': _, ...headers } = route.request().headers();
+    const res = await route.fetch({ headers });
+    const body = await res.json();
+    change(body, new URL(route.request().url()));
+    const { etag: __, ...out } = res.headers();
+    await route.fulfill({ status: 200, headers: out, json: body }).catch(() => {}); // (the page may have left it)
+  });
+}
+async function livePage(browser, { clock = false } = {}) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  await context.addInitScript(fakeStream);
+  const page = await context.newPage();
+  if (clock) await page.clock.install();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  return { context, page, errors };
+}
+const goConn = async (page, server, conn, wait) => {
+  await page.goto(`${server.origin}/settings/integrations?conn=${encodeURIComponent(conn)}`);
+  await page.waitForSelector(wait, { state: 'attached', timeout: 30000 });
+};
+
+test('Supercharger invoices: a job event keeps the month picked, and the sessions not matched follow the counts', { skip, timeout: 120000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  try {
+    const { context, page, errors } = await livePage(browser);
+    let sites = ['Alphaville'];
+    await answered(page, '/api/v1/integrations/invoices', (b) => {
+      const one = { id: 's0', site: '', start_ms: 1780000000000, total: 12.5, currency: 'USD', fees: [], charge: null };
+      b.items = sites.map((site, i) => ({ ...one, id: `s${i}`, site }));
+    });
+    await goConn(page, server, 'tesla:ta1', '#tesla-invoices .inv-list li');
+    const list = () => page.$$eval('#tesla-invoices .inv-list li', (els) => els.map((e) => e.firstElementChild.textContent));
+    assert.deepEqual(await list(), ['Alphaville']);
+    const picked = await page.$eval('#tesla-invoices select', (s) => { s.value = s.options[3].value; s.dispatchEvent(new Event('change', { bubbles: true })); return s.value; });
+    const link = () => page.$eval('#tesla-invoices .inv-month a', (a) => a.getAttribute('href'));
+    const href = await link();
+    const status = (await page.evaluate(() => fetch('/api/v1/integrations/tesla', { headers: { 'X-Sentry-Mate': '1' } }).then((r) => r.json()))).invoices;
+    // the same counts: only the time of the check
+    await page.evaluate((d) => window.__send('job', d), { kind: 'invoices', id: 'tesla', status: { ...status, requests_today: 7 } });
+    await page.waitForFunction(() => /7 requests today/.test(document.querySelector('#tesla-invoices')?.textContent || ''), null, { timeout: 10000 });
+    assert.equal(await page.$eval('#tesla-invoices select', (s) => s.value), picked, 'the month picked stays');
+    assert.equal(await link(), href, 'and the link is still of it');
+    // invoices Tesla does not give are said, and not called downloaded
+    await page.evaluate((d) => window.__send('job', d), { kind: 'invoices', id: 'tesla', status: { ...status, pdfs_waiting: 0, pdfs_unavailable: 2 } });
+    await page.waitForFunction(() => {
+      const t = document.querySelector('#tesla-invoices')?.textContent || '';
+      return /2 not available: Tesla did not give them/.test(t) && !/All downloaded/.test(t);
+    }, null, { timeout: 10000 });
+    // a session more
+    sites = ['Alphaville', 'Betatown'];
+    await page.evaluate((d) => window.__send('job', d), { kind: 'invoices', id: 'tesla', status: { ...status, sessions: status.sessions + 1, unmatched: status.unmatched + 1 } });
+    await page.waitForFunction(() => document.querySelectorAll('#tesla-invoices .inv-list li').length === 2, null, { timeout: 10000 });
+    assert.deepEqual(await list(), ['Alphaville', 'Betatown']);
+    assert.equal(await link(), href, 'the link is still of the month picked');
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+});
+
+// one page, what it is read with changed under it; `run({ page, server })`
+async function withPage(run, args = []) {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer(args);
+  try {
+    const { context, page, errors } = await livePage(browser);
+    await run({ page, server });
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+}
+const says = (page, sel, re, timeout = 25000) => page.waitForFunction(([s, src]) => [...document.querySelectorAll(s)].some((e) => new RegExp(src).test(e.textContent || '')), [sel, re.source], { timeout });
+
+test('All settings: a read of the states that fails does not take away the states the page has while the stream is open', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, server }) => {
+    let down = false;
+    await page.route((u) => u.pathname === '/api/v1/integrations/overview', (route) => (down
+      ? route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'Made-up outage.' } }) })
+      : route.fallback()));
+    await page.goto(`${server.origin}/settings/integrations`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-integrations', null, { timeout: 30000 });
+    await page.waitForFunction(() => window.__send('none', {}) === 1, null, { timeout: 10000 });
+    const row = () => page.locator('#si-list .si-list-row[data-conn="mqtt"]').textContent();
+    const before = await row();
+    assert.match(before, /·/, 'its state');
+    down = true;
+    const failed = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/integrations/overview' && r.status() === 503, { timeout: 15000 });
+    await page.locator('#si-tab-details').click();
+    await failed;
+    // (time for the reads of each kind, which would take its place)
+    await page.waitForTimeout(1500);
+    assert.equal(await row(), before);
+    assert.doesNotMatch(await page.locator('#si-list').innerText(), /could not be read/i);
+  });
+});
+
+test('MQTT publishing: the broker status follows the connection without a press of Refresh', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, server }) => {
+    let up = false;
+    await answered(page, '/api/v1/settings/mqtt/status', (b) => { Object.assign(b, { enabled: true, connected: up, broker: '192.0.2.5' }); });
+    await goConn(page, server, 'mqtt', '#si-conn .si-status-top');
+    await says(page, '.si-status-top', /Not connected/);
+    up = true;
+    await says(page, '.si-status-top', /^Connected/);
+  });
+});
+
+test('a Tesla account that could not be read is not called removed, and can be read again', { skip, timeout: 120000 }, async () => {
+  for (const [conn, base] of [['tesla:ta1', 'tesla'], ['teslafi:fa1', 'teslafi']]) {
+    await withPage(async ({ page, server }) => {
+      let down = true;
+      const status = (route) => (down && route.request().method() === 'GET'
+        ? route.fulfill({ status: 403, json: { error: { code: 'made_up', message: 'Not now.' } } }) : route.fallback());
+      await page.route((u) => u.pathname === `/api/v1/integrations/${base}/accounts`, status);
+      await goConn(page, server, conn, '#si-conn .cd-status');
+      await says(page, '#si-conn .cd-status', /could not be read/);
+      assert.equal(await page.locator('#si-conn .cd-gone').isVisible(), false, `${conn}: not called removed`);
+      assert.doesNotMatch(await page.locator('#si-conn').innerText(), /not here any more/);
+      down = false;
+      // (the page reads it again by itself too: the button may be gone by then)
+      await page.locator('#si-conn .cd-status button:has-text("Try again")').click({ timeout: 3000 }).catch(() => {});
+      await page.waitForSelector('#si-conn .cd-config .cd-actions', { timeout: 25000 });
+      await page.waitForFunction(() => !/could not be read/.test(document.querySelector('#si-conn .cd-status')?.textContent || ''), null, { timeout: 5000 });
+    });
+  }
+});
+
+test('an account\'s page follows what is read of it, and keeps what is being typed', { skip, timeout: 180000 }, async () => {
+  for (const [conn, base, form] of [['tesla:ta1', 'tesla', '.ta-name-form'], ['teslafi:fa1', 'teslafi', '.tf-name-form']]) {
+    await withPage(async ({ page, server }) => {
+      let later = false;
+      await answered(page, `/api/v1/integrations/${base}/accounts`, (b) => {
+        if (later) for (const a of b.items) Object.assign(a, { rate_limited_until_ms: Date.now() + 3600000, version: a.version + 1, label: 'Changed elsewhere' });
+      });
+      await goConn(page, server, conn, `#si-conn ${form}`);
+      await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-integrations', null, { timeout: 30000 });
+      const name = page.locator(`${form} input[name="label"]`);
+      const was = await name.inputValue();
+      await name.fill('Half typed');
+      const lists = [];
+      page.on('request', (r) => { if (new URL(r.url()).pathname === '/api/v1/integrations/invoices') lists.push(r.url()); });
+      later = true;
+      await page.waitForSelector('#si-conn .cd-status .ta-limited', { timeout: 25000 });
+      assert.equal(await name.inputValue(), 'Half typed', `${conn}: the name being typed stays`);
+      // left as it was: the settings changed elsewhere are drawn
+      await name.fill(was);
+      await name.blur();
+      await page.waitForFunction((s) => document.querySelector(`${s} input[name="label"]`)?.value === 'Changed elsewhere', form, { timeout: 25000 });
+      assert.deepEqual(lists, [], `${conn}: the invoices not matched are not read again while their counts stay`);
+    });
+  }
+});
+
+test('a new token that is another Tesla account\'s is refused in words, in the dialog', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, server }) => {
+    await page.route((u) => u.pathname === '/api/v1/integrations/tesla/accounts/ta1', (route) => (route.request().method() === 'PATCH'
+      ? route.fulfill({ status: 409, json: { error: { code: 'other_account', message: 'Made up.' } } }) : route.fallback()));
+    await goConn(page, server, 'tesla:ta1', '#si-conn .cd-actions button');
+    await page.locator('#si-conn button', { hasText: 'Replace token' }).first().click();
+    await page.fill('dialog[open] textarea[name=refresh_token]', 'made-up-token');
+    await page.fill('dialog[open] input[name=password]', PW);
+    await page.locator('dialog[open] button[type="submit"]').click();
+    // (as a change made elsewhere it would close the dialog)
+    await says(page, 'dialog[open]', /This token is of another Tesla account/);
+  });
+});
+
+test('How often Tesla is asked: a change made elsewhere while the dialog is open is not written over', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, server }) => {
+    const base = '/api/v1/integrations/tesla';
+    let later = false, reads = 0, version = null;
+    await answered(page, base, (b) => {
+      if (!later) { version = b.version; return; }
+      reads++;
+      b.version += 1;
+    });
+    const sent = [];
+    await page.route((u) => u.pathname === base, async (route) => {
+      if (route.request().method() !== 'PATCH') { await route.fallback(); return; }
+      sent.push(route.request().postDataJSON().version);
+      await route.fulfill({ status: 409, json: { error: { code: 'stale_version', message: 'Changed meanwhile.' } } });
+    });
+    await goConn(page, server, 'tesla:ta1', '#si-conn .ta-pace button');
+    await page.$eval('#si-conn .ta-pace button', (b) => b.click());
+    await page.locator('dialog[open] input[type="password"]').fill(PW);
+    later = true;
+    // the second read begins once the first is taken in
+    for (let i = 0; i < 160 && reads < 2; i++) await page.waitForTimeout(250);
+    assert.ok(reads >= 2, 'the page read the settings again under the dialog');
+    await page.locator('dialog[open] button[type="submit"]').click();
+    for (let i = 0; i < 40 && !sent.length; i++) await page.waitForTimeout(250);
+    assert.deepEqual(sent, [version], 'the version the dialog was opened with');
+  });
+});
+
+test('TeslaFi: a time zone the browser knows by another name than its list is taken', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, server }) => {
+    await goConn(page, server, 'teslafi:fa1', '#si-conn .tf-name-form');
+    const zone = page.locator('.tf-name-form input[name="time_zone"]');
+    const both = await page.evaluate(() => {
+      const list = Intl.supportedValuesOf('timeZone');
+      return ['Asia/Kolkata', 'Asia/Calcutta', 'Europe/Kyiv', 'Europe/Kiev'].filter((z) => !list.includes(z));
+    });
+    assert.ok(both.length, 'names the list leaves out');
+    await zone.fill('Nowhere/Nothing');
+    await page.locator('.tf-name-form button[type="submit"]').click();
+    await says(page, '.tf-name-form', /Nowhere\/Nothing is not a time zone/, 5000);
+    await zone.fill(both[0]);
+    await page.locator('.tf-name-form button[type="submit"]').click();
+    await page.locator('dialog[open] input[type="password"]').waitFor({ timeout: 5000 });
+    await cancelDialog(page);
+  });
+});
+
+test('the MQTT broker\'s page follows who is connected and which car publishes, and keeps a prefix being typed', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, server }) => {
+    let live = false;
+    await answered(page, '/api/v1/integrations/mqtt-broker', (b) => {
+      b.topics = { enabled: true, cars: [{ car: 'c1', prefix: 'sentrymate/made-up', live, stream_on: true }] };
+      for (const l of b.logins) l.connected = live ? 1 : 0;
+    });
+    await goConn(page, server, 'mqtt_broker', '#mqtt-broker-topics .mb-car');
+    await says(page, '.mb-car', /waiting for frames/);
+    await says(page, '.mb-login', /not connected/);
+    const prefix = page.locator('.mb-car input').first();
+    await prefix.fill('sentrymate/half');
+    live = true;
+    await says(page, '.mb-car', /Publishing/);
+    await page.waitForFunction(() => ![...document.querySelectorAll('.mb-login')].some((e) => /not connected/.test(e.textContent)), null, { timeout: 5000 });
+    assert.equal(await prefix.inputValue(), 'sentrymate/half');
+  }, ['--carlink-login']);
+});
+
+test('a Wall Connector\'s page: its readings follow, and those of one that does not answer are not called now', { skip, timeout: 120000 }, async () => {
+  await withPage(async ({ page, server }) => {
+    let up = false;
+    await answered(page, '/api/v1/integrations/wall-connectors', (b) => {
+      const c = b.items.find((x) => x.id === 'wc1');
+      c.paused = false;
+      c.status.state = up ? 'ok' : 'unreachable';
+      c.vitals = { ...c.vitals, at_ms: c.added_ms, contactor_closed: true, vehicle_connected: true, current_a: 12, phases: 1 };
+    });
+    await goConn(page, server, 'wall_connector:wc1', '#si-conn .wc-now');
+    const label = () => page.$eval('#si-conn .wc-now > .metric-label', (e) => e.textContent);
+    assert.match(await label(), /^Last read/);
+    const name = page.locator('#si-conn .cd-config input[name="name"]');
+    await name.fill('Half typed');
+    up = true;
+    await says(page, '#si-conn .wc-now > .metric-label', /^Charging now$/);
+    assert.equal(await name.inputValue(), 'Half typed');
+  });
 });

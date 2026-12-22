@@ -215,6 +215,7 @@ class Health(ServerCase):
     def test_health(self):
         c1 = self.c.get("/api/v1/cars/c1/health")
         self.assertTrue(c1["healthy"])
+        self.assertEqual([(x["input"], x["readings"]) for x in c1["left_out"]], [("tesla_api", 14)])
         self.assertEqual(c1["reasons"], [])
         self.assertEqual(c1["last_log_trust"]["result"], "verified")
         self.assertEqual(len(c1["keys"]), 2)
@@ -409,7 +410,7 @@ class Storage(ServerCase):
         c3 = self.walk("/api/v1/cars/c3/storage", limit=500)
         self.assertFalse([x for x in c3 if x["source"] == "teslamate" and x["series"] == "logs"])
         self.assertTrue([x for x in c3 if x["source"] == "teslamate"])
-        self.assertEqual(max(x["date"] for x in c3), "2026-11-14")
+        self.assertIn(max(x["date"] for x in c3), ("2026-11-14", "2026-11-15"))  # (UTC days)
         only = self.c.get("/api/v1/cars/c1/storage?kinds=logs&limit=5")["items"]
         self.assertEqual({x["series"] for x in only}, {"logs"})
 

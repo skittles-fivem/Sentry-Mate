@@ -1275,7 +1275,7 @@ async fn the_publisher_sends_events_and_clears_old_layouts() {
     let c = format!("c{car}");
 
     // what the events list says a subscriber got
-    let types = "drive_started,drive_ended,charge_started,charge_ended";
+    let types = "drive_started,drive_ended,charge_started,charge_ended,software_changed";
     let from = now - web::resources::mqtt::RECENT_MS;
     let listed =
         ok(&mut admin, &format!("/api/v1/cars/{c}/events?types={types}&from_ms={from}&to_ms={now}&limit=200")).await;
@@ -1411,6 +1411,96 @@ async fn save_mqtt(c: &mut Client, mut b: Value) {
     b["version"] = ok(c, "/api/v1/settings/mqtt").await["version"].clone();
     let r = c.put("/api/v1/settings/mqtt", b).await;
     assert_eq!(r.status, 200, "{}", r.text());
+}
+
+/// Makes the server's settings unreadable, as a disk that fails does, until the call it returns.
+fn settings_unreadable(t: &Seeded) -> impl FnOnce() {
+    let dir = t._dir.path().join("data").join("db");
+    let (snap, aside) = (dir.join("settings.snap"), dir.join("aside.snap"));
+    let had = snap.exists();
+    if had {
+        std::fs::rename(&snap, &aside).unwrap();
+    }
+    // a folder in the file's place: the next time the changes are folded into it fails, and so does every read then
+    std::fs::create_dir(&snap).unwrap();
+    std::fs::write(snap.join("x"), b"x").unwrap();
+    let db = t.engine.db();
+    // (text that hardly packs, so it takes few of them)
+    let filler = |n: u32| -> String { (0..400).map(|i| hex::encode(Sha256::digest(format!("{n}-{i}")))).collect() };
+    assert!((0..50).any(|n| db.set_setting(&format!("filler{n}"), json!(filler(n))).is_err()));
+    assert!(db.setting("mqtt").is_err(), "read again, and unreadable");
+    move || {
+        std::fs::remove_dir_all(&snap).unwrap();
+        if had {
+            std::fs::rename(&aside, &snap).unwrap();
+        }
+    }
+}
+
+/// Settings that can't be read when the publisher starts are not MQTT turned off: it connects once they can be read,
+/// with nothing saved in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_publisher_reads_unreadable_settings_again() {
+    let t = bare().await;
+    let mut admin = t.s.admin().await;
+    let broker = Broker::start().await;
+    save_mqtt(&mut admin, on_body(0, broker.port, "sm", false)).await;
+    let readable = settings_unreadable(&t);
+    let task = web::resources::mqtt::spawn(t.s.app.clone());
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(broker.clients().is_empty());
+    readable();
+    wait_until("the publisher's connection", || !broker.clients().is_empty()).await;
+    let st = ok(&mut admin, "/api/v1/settings/mqtt/status").await;
+    assert!(st["last_error"].is_null(), "read by now, so no error of it stays: {st}");
+    task.abort();
+}
+
+/// New software in a car is an event, once, as the events list has it, also when nothing drove or charged.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_software_is_published_as_an_event() {
+    let t = bare().await;
+    let car = made_up_car(&t.engine, "Car 1");
+    let task = web::resources::mqtt::spawn(t.s.app.clone());
+    let mut admin = t.s.admin().await;
+    let broker = Broker::start().await;
+    save_mqtt(&mut admin, on_body(0, broker.port, "sm", false)).await;
+    let update = |version: &str| {
+        let at = engine::now_ms();
+        let u = model::Update {
+            car,
+            start_ms: at,
+            end_ms: Some(at),
+            version: version.into(),
+            source: model::Source::Live,
+            inputs: model::Inputs::NONE,
+        };
+        t.engine.db().upsert(car, &[db::UpdateRow { id: at, update: u }]).unwrap();
+        t.engine.emit_for_tests(engine::Event::Rows { car, kinds: vec!["updates"], from_ms: at, to_ms: at + 1 });
+    };
+    let got = |b: &Broker| -> Vec<Value> {
+        b.got()
+            .iter()
+            .filter(|g| g.topic == format!("sm/cars/c{car}/event"))
+            .map(|g| serde_json::from_str(&g.payload).unwrap())
+            .collect()
+    };
+    // (what was stored before the publisher began is no news to it: one more until one goes out)
+    let mut n = 0;
+    while got(&broker).is_empty() {
+        n += 1;
+        assert!(n < 60, "no event ever went out");
+        update(&format!("2026.44.{n}"));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    task.abort();
+    let sent = got(&broker);
+    let listed = ok(&mut admin, &format!("/api/v1/cars/c{car}/events?types=software_changed&limit=200")).await;
+    let listed: Vec<&Value> = listed["items"].as_array().unwrap().iter().map(|r| &r["payload"]).collect();
+    assert!(sent[0]["event_type"] == "software_changed" && sent[0]["version"].is_string(), "{sent:?}");
+    assert!(sent.iter().all(|p| listed.contains(&p)), "{sent:?} not all in {listed:?}");
+    let versions: std::collections::BTreeSet<String> = sent.iter().map(|p| p["version"].to_string()).collect();
+    assert_eq!(versions.len(), sent.len(), "each once: {sent:?}");
 }
 
 /// A made-up drive that began `ago_min` minutes ago, stored and said as the engine says its own. Its id.

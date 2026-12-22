@@ -11,7 +11,7 @@
 // place is ever shown: the server answers none.
 //
 // rowModel(row, when) and changeModel(change, when) -> the slots of a row as text. gpsFitHistory({ api, car, ... })
-// -> { el, ready, load(), stop() }: the block, built once and changed in place (classes gp-*, styled by each pack).
+// -> { el, ready (the first read: null, or its error), load(), stop() }: the block, built once and changed in place (classes gp-*, styled by each pack).
 
 import { formatNumber } from './i18n.js';
 import { h } from './dom.js';
@@ -20,6 +20,8 @@ export const TITLE = 'Past fits';
 export const CHANGES_TITLE = 'Layouts used over time';
 export const EMPTY = 'No fit has run yet.';
 export const CHANGES_EMPTY = 'The layout has not been changed here yet.';
+const UNREAD = 'The past fits could not be read.';
+const CHANGES_UNREAD = 'The layouts used over time could not be read.';
 const STANDARD = 'standard (DBC)';
 const PAGE = 5;
 
@@ -47,7 +49,7 @@ export function rowModel(r, when = (ms) => new Date(ms).toISOString()) {
   const state = r?.state || 'done';
   let verdict;
   let tone;
-  if (state === 'running') { verdict = `Running (${r.percent ?? 0} %)`; tone = 'wait'; }
+  if (state === 'running') { verdict = `Running (${r.percent ?? 0}%)`; tone = 'wait'; }
   else if (state === 'failed') { verdict = 'Failed'; tone = 'error'; }
   else if (!r.enough) { verdict = 'Too few pairs'; tone = 'warn'; }
   else if (!r.layout) { verdict = 'No layout found'; tone = 'warn'; }
@@ -104,17 +106,21 @@ export function gpsFitHistory({ api, car, when = (ms) => new Date(ms).toISOStrin
   let changesNext = null;
   let fitsTotal = 0;
   let changesTotal = 0;
-  let loaded = false;
+  // null: not read yet; false: that failed; true: read (a later read that fails leaves what is shown)
+  let loaded = null;
+  let changesLoaded = null;
   let busy = false;
   const openId = { v: null };
   const detail = new Map();
+  const unread = new Set();   // the fits whose details could not be read
+  const failed = (e) => { if (alive() && e?.name !== 'AbortError') flash(errorText(e), { kind: 'error' }); };
 
   const list = h('ul', { class: 'gp-list' });
   const empty = h('p', { class: 'gp-empty' }, EMPTY);
-  const more = h('button', { class: ghostClass, type: 'button', hidden: true, onclick: () => loadFits(true) }, 'Show more');
+  const more = h('button', { class: ghostClass, type: 'button', hidden: true, onclick: () => loadFits(true).catch(failed) }, 'Show more');
   const clist = h('ul', { class: 'gp-list gp-changes' });
   const cempty = h('p', { class: 'gp-empty' }, CHANGES_EMPTY);
-  const cmore = h('button', { class: ghostClass, type: 'button', hidden: true, onclick: () => loadChanges(true) }, 'Show more');
+  const cmore = h('button', { class: ghostClass, type: 'button', hidden: true, onclick: () => loadChanges(true).catch(failed) }, 'Show more');
   const el = h('div', { class: 'gp', id: 'gps-fits' },
     h('h4', { class: 'gp-title' }, TITLE),
     empty, list, more,
@@ -123,7 +129,8 @@ export function gpsFitHistory({ api, car, when = (ms) => new Date(ms).toISOStrin
 
   async function loadFits(append = false) {
     const q = append && fitsNext ? `?limit=${PAGE}&after=${enc(fitsNext)}` : `?limit=${PAGE}`;
-    const r = await api.get(`${fitsPath(car)}${q}`);
+    let r;
+    try { r = await api.get(`${fitsPath(car)}${q}`); } catch (e) { loaded ||= false; if (alive()) paint(); throw e; }
     fits = append ? fits.concat(r.items || []) : (r.items || []);
     fitsNext = r.next || null;
     fitsTotal = r.total ?? fits.length;
@@ -132,10 +139,12 @@ export function gpsFitHistory({ api, car, when = (ms) => new Date(ms).toISOStrin
   }
   async function loadChanges(append = false) {
     const q = append && changesNext ? `?limit=${PAGE}&after=${enc(changesNext)}` : `?limit=${PAGE}`;
-    const r = await api.get(`${changesPath(car)}${q}`);
+    let r;
+    try { r = await api.get(`${changesPath(car)}${q}`); } catch (e) { changesLoaded ||= false; if (alive()) paint(); throw e; }
     changes = append ? changes.concat(r.items || []) : (r.items || []);
     changesNext = r.next || null;
     changesTotal = r.total ?? changes.length;
+    changesLoaded = true;
     if (alive()) paint();
   }
   async function load() {
@@ -147,15 +156,16 @@ export function gpsFitHistory({ api, car, when = (ms) => new Date(ms).toISOStrin
   async function open(row) {
     if (openId.v === row.id) { openId.v = null; paint(); return; }
     openId.v = row.id;
+    unread.delete(row.id); // (opened again: read again)
     paint();
     if (!detail.has(row.id)) {
-      try { detail.set(row.id, await api.get(fitOnePath(car, row.id))); } catch (e) { if (alive()) flash(errorText(e), { kind: 'error' }); }
+      try { detail.set(row.id, await api.get(fitOnePath(car, row.id))); } catch (e) { unread.add(row.id); failed(e); }
       if (alive()) paint();
     }
   }
 
   async function applyRow(row) {
-    const d = detail.get(row.id) || await api.get(fitOnePath(car, row.id)).catch(() => null);
+    const d = detail.get(row.id) || await api.get(fitOnePath(car, row.id)).catch((e) => { failed(e); return null; });
     const r = d?.result;
     if (!r?.layout) return;
     busy = true;
@@ -196,15 +206,16 @@ export function gpsFitHistory({ api, car, when = (ms) => new Date(ms).toISOStrin
       await api.send('DELETE', fitOnePath(car, row.id), {});
       detail.delete(row.id);
       flash('Fit removed.', { kind: 'info' });
-    } catch (e) { if (alive()) flash(errorText(e), { kind: 'error' }); }
+    } catch (e) { flash(alive() ? errorText(e) : `The fit was not removed: ${errorText(e)}`, { kind: 'error' }); }
     busy = false;
     if (alive()) { await load().catch(() => {}); paint(); }
   }
 
   /** The opened result: the fit block's own words (headline, pairs, latitude and longitude with their errors). */
-  function resultEl(s) {
-    const x = model(s);
-    if (!x) return h('p', { class: 'gp-wait' }, 'Reading the fit…');
+  function resultEl(s, id) {
+    // (not read yet is not "Not run yet.", which is what the model says of nothing)
+    const x = s ? model(s) : null;
+    if (!x) return h('p', { class: 'gp-wait' }, unread.has(id) ? 'This fit could not be read. Close it and open it again to try once more.' : 'Reading the fit…');
     return h('div', { class: 'gf gp-result', 'data-state': x.state, 'data-tone': x.tone },
       h('p', { class: 'gp-head' }, x.headline),
       h('p', { class: 'gp-pairs' }, x.pairs),
@@ -229,7 +240,7 @@ export function gpsFitHistory({ api, car, when = (ms) => new Date(ms).toISOStrin
         h('span', { class: 'gp-err' }, r.err),
         h('span', { class: 'gp-applied' }, r.applied),
         h('span', { class: 'gp-acts' }, open1, apply, del)),
-      isOpen ? resultEl(detail.get(f.id)) : null);
+      isOpen ? resultEl(detail.get(f.id), f.id) : null);
   }
 
   function changeEl(c) {
@@ -244,11 +255,13 @@ export function gpsFitHistory({ api, car, when = (ms) => new Date(ms).toISOStrin
   }
 
   function paint() {
-    empty.hidden = !loaded || fits.length > 0;
+    empty.hidden = loaded == null || fits.length > 0;
+    empty.textContent = loaded === false ? UNREAD : EMPTY;
     list.replaceChildren(...fits.map(rowEl));
     more.hidden = !fitsNext;
     more.textContent = `Show more (${Math.max(0, fitsTotal - fits.length)})`;
-    cempty.hidden = !loaded || changes.length > 0;
+    cempty.hidden = changesLoaded == null || changes.length > 0;
+    cempty.textContent = changesLoaded === false ? CHANGES_UNREAD : CHANGES_EMPTY;
     clist.replaceChildren(...changes.map(changeEl));
     cmore.hidden = !changesNext;
     cmore.textContent = `Show more (${Math.max(0, changesTotal - changes.length)})`;
@@ -256,6 +269,6 @@ export function gpsFitHistory({ api, car, when = (ms) => new Date(ms).toISOStrin
   }
 
   paint();
-  const ready = load().catch(() => {});
+  const ready = load().then(() => null, (e) => e);
   return { el, ready, load, stop: () => {}, fits: () => fits };
 }

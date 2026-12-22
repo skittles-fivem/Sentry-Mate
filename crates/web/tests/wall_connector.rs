@@ -77,10 +77,11 @@ async fn fake_at(addr: &str) -> Fake {
                         r#"{{"firmware_version":"99.1.0-test","part_number":"{part}","serial_number":"WC-TEST-0001"}}"#
                     ),
                     "/api/1/vitals" => format!(
-                        r#"{{"contactor_closed":{on},"vehicle_connected":{on},"grid_v":240.0,"handle_temp_c":22.0,
+                        r#"{{"contactor_closed":{on},"vehicle_connected":{on},"grid_v":240.0,"handle_temp_c":{handle},
                             "vehicle_current_a":{amps},"currentA_a":{amps},"currentB_a":{amps},"session_s":10,
                             "session_energy_wh":{wh},"uptime_s":5000,"current_alerts":{alerts}}}"#,
                         amps = if on { 32.0 } else { 0.0 },
+                        handle = if alert.as_deref() == Some("made_up_heat") { 71.0 } else { 22.0 },
                         wh = if on { 30.0 } else { 0.0 }
                     ),
                     "/api/1/lifetime" => r#"{"energy_wh":8123400,"charge_starts":912,"thermal_foldbacks":0}"#.into(),
@@ -287,6 +288,33 @@ async fn alerts_are_notices_for_admins_only() {
     let mut watch = w.s.watch(&mut admin, &[w.car]).await;
     let n = watch.get("/api/v1/notices").await.json();
     assert!(!n["items"].as_array().unwrap().iter().any(|n| n["code"].as_str().unwrap().starts_with("wall_connector")));
+    w.svc.stop();
+}
+
+/// The notice of a hot handle says the temperature in the unit of the admin who reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hot_handle_is_told_in_the_readers_unit() {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    *w.fake.alert.lock().unwrap() = Some("made_up_heat".into());
+    let r = admin.post(T, json!({ "name": "Garage", "host": "127.0.0.1", "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let mut said = Vec::new();
+    for unit in ["c", "f"] {
+        let r = admin.patch("/api/v1/me/preferences", json!({ "units": { "temperature": unit } })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        for _ in 0..100 {
+            let n = admin.get("/api/v1/notices").await.json();
+            if let Some(x) = n["items"].as_array().unwrap().iter().find(|n| n["code"] == "wall_connector_handle_hot") {
+                said.push(x["message"].as_str().unwrap().to_string());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("reached 71 °C (over 60 °C)"), "{}", said[0]);
+    assert!(said[1].contains("reached 160 °F (over 140 °F)"), "{}", said[1]);
     w.svc.stop();
 }
 

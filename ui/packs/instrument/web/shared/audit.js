@@ -217,6 +217,7 @@ const BY_GROUP = {
     'import-discarded': 'Discarded an import',
     'import-cars': 'Chose the cars to import',
     'import-started': 'Ran an import',
+    'import-currency': 'Set the currency of an import’s costs',
     'import-rows-moved': 'Moved imported rows to another car',
     'import-rows-ignored': 'Left aside imported rows that wait for a car',
     'import-times-corrected': 'Corrected the times of imported TeslaFi rows read as UTC',

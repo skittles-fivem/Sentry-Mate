@@ -97,6 +97,15 @@ fn words(p: &Params, name: &str, allowed: &[&str]) -> ApiResult<Option<String>> 
     Ok(p.list(name, Some(allowed), 50)?.map(|v| v.join(",")).filter(|s| !s.is_empty()))
 }
 
+/// How many places a filter takes (a list of all a car's places is one a page sends).
+const MAX_PLACE_IDS: usize = 1_000;
+
+/// A comma list of place ids as the engine takes it: counted by the place, not by the character, so a car with many
+/// places can have them all in it.
+fn place_ids(p: &Params, name: &str) -> ApiResult<Option<String>> {
+    Ok(p.list(name, None, MAX_PLACE_IDS)?.map(|v| v.join(",")).filter(|s| !s.is_empty()))
+}
+
 /// The `{drive}` of the path (an id that cannot be one is no such drive).
 fn drive_id(path: &HashMap<String, String>) -> ApiResult<u64> {
     path.get("drive").and_then(|s| ids::parse_big(s)).ok_or_else(|| ApiError::not_found("no_such_drive"))
@@ -129,7 +138,7 @@ fn file(body: impl IntoResponse, content_type: &'static str, name: &str) -> Resp
 fn drives_query(p: &Params) -> ApiResult<q::drives::DrivesQuery> {
     Ok(q::drives::DrivesQuery {
         period: period(p)?,
-        places: text(p, "places")?,
+        places: place_ids(p, "places")?,
         place_side: p.one_of("place_side", &["start", "end", "any"])?.map(str::to_string),
         q: text(p, "q")?,
         min_distance_km: p.float("min_distance_km", 0.0, 1e6)?,
@@ -144,10 +153,13 @@ fn drives_query(p: &Params) -> ApiResult<q::drives::DrivesQuery> {
     })
 }
 
-/// `/cars/{car}/drives?from_ms=&to_ms=&places=&place_side=&q=&min_distance_km=&min_avg_kph=&source=&flags=&efficiency=&sort=&dir=&limit=&after=`.
+/// `/cars/{car}/drives?from_ms=&to_ms=&places=&place_side=&q=&min_distance_km=&min_avg_kph=&source=&flags=&efficiency=&sort=&dir=&limit=&after=&summary=`.
+/// `summary=0` leaves the summary (worked out from every drive) out, for a page that shows a few drives of a list
+/// sorted by start.
 async fn list(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     super::travel::load_towns(&app).await;
     let (query, first, csv) = (drives_query(&p)?, paging(&p)?, p.wants_csv()?);
+    let short = p.one_of("summary", &["0", "1"])? == Some("0");
     if csv {
         // every matching row, from one pass over the period (not one per page)
         let rows = run(&app, move |e| {
@@ -164,7 +176,11 @@ async fn list(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -
         .await?;
         return Ok(crate::csv::response("drives", crate::csv::rows(&rows)));
     }
-    let out = value(&app, move |e| q::drives::drives(e, car, &query, &first)).await?;
+    let out = if short {
+        value(&app, move |e| q::drives::short_list(e, car, &query, &first)).await?
+    } else {
+        value(&app, move |e| q::drives::drives(e, car, &query, &first)).await?
+    };
     crate::csv::answer(&p, "drives", out)
 }
 
@@ -346,7 +362,7 @@ async fn drive_stats(
     CarParam(car): CarParam,
     p: Params,
 ) -> ApiResult<Response> {
-    let (per, exclude, now) = (period(&p)?, text(&p, "exclude_places")?, app.now());
+    let (per, exclude, now) = (period(&p)?, place_ids(&p, "exclude_places")?, app.now());
     super::travel::load_towns(&app).await;
     let z = crate::prefs::account_zone(&app, v.id());
     let out =

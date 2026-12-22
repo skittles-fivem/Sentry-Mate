@@ -13,7 +13,7 @@
 import * as state from '../shared/state.js';
 import { h, replace, setVars, cssVar, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column } from '../shared/csv.js';
-import { format, formatMoney, formatMoneyList, unitLabel } from '../shared/units.js';
+import { format, formatMoney, formatMoneyList, unitLabel, convert } from '../shared/units.js';
 import { formatTime, formatDate, formatDuration, buckets, bucketKey, shownZone, getAccountZone, zoneOwner } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
@@ -21,7 +21,7 @@ import { spotText, costText, chargerLocation, CHARGER_TYPES, periodInWords } fro
 import { pageHead, panel, metric, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
-import { loadUPlot, mountPlot, timeAxis, valueAxis, colors, hexA, chartFont } from '../core/chart.js';
+import { loadUPlot, mountPlot, timeAxis, valueAxis, colors, hexA } from '../core/chart.js';
 import { createMap, mapFallback, boundsOf } from '../core/map.js';
 import { nearNow } from '../shared/lazy.js';
 import { placePopover } from '../core/popover.js';
@@ -32,7 +32,7 @@ import { setPrice, priceInForce } from '../shared/prices.js';
 const PRICE_CLS = { btn: 'btn', primary: 'btn--primary', ghost: 'btn--ghost', input: 'input', select: 'select' };
 import { rpx } from '../core/display.js';
 import { srcTitle, sourceOptions } from '../core/source.js';
-import { firstReads, chargeFilters, chargesBase, chargesQuery, chargeStatsQuery, chargePlacesRead, chargeFleetRead, placesQuery, curveSpanOf, curveRead } from '../core/first-reads.js';
+import { firstReads, chargeFilters, chargesBase, chargesQuery, chargeStatsQuery, chargePlacesRead, chargeFleetRead, notNegative, carsInView, carsWords, placesQuery, curveSpanOf, curveRead } from '../core/first-reads.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
 import { costSourceLabel, taxNoteWords } from '../shared/invoices.js';
 import { seed, turned } from './provisional.js';
@@ -131,15 +131,14 @@ export async function mount(ctx) {
   if (!ctx.alive()) return;
   const carById = new Map(fleet.map((c) => [c.id, c]));
   if (fixedCar) carById.set(fixedCar.id, fixedCar);
-  const chosen = fixedCar ? [fixedCar.id] : (!q.cars || q.cars === 'all' ? 'all' : q.cars.split(',').filter(Boolean));
   // (cars of the address that are not there, removed or hidden since, are left out: the server answers a
   // list that names one of them with 404)
-  const viewCars = chosen === 'all' ? fleet.map((c) => c.id) : chosen.filter((c) => carById.has(c));
+  const view = fixedCar ? { chosen: [fixedCar.id], ids: [fixedCar.id], param: null } : carsInView(q.cars, fleet);
+  const { chosen, ids: viewCars, param: carsParam } = view;
   const multi = !fixedCar;
-  const carsParam = fixedCar ? null : (chosen === 'all' ? 'all' : viewCars.join(','));
   const carName = (cid) => carById.get(cid)?.name || cid;
   const carZone = (cid) => shownZone(carById.get(cid)?.time_zone || tz);
-  const scopeName = fixedCar ? fixedCar.name : chosen === 'all' ? (fleet.length === 1 ? fleet[0].name : fleet.length ? `All ${formatNumber(fleet.length)} cars` : 'No car yet') : viewCars.length === 1 ? carName(viewCars[0]) : `${formatNumber(viewCars.length)} cars`;
+  const scopeName = fixedCar ? fixedCar.name : carsWords(view, fleet, formatNumber) || 'No car yet';
   const listPath = fixedCar ? `cars/${enc(fixedCar.id)}/charges` : 'charges';
   const statsPath = fixedCar ? `cars/${enc(fixedCar.id)}/charging-stats` : 'charging-stats';
   const fileBase = fixedCar ? fixedCar.name : scopeName;
@@ -156,7 +155,7 @@ export async function mount(ctx) {
 
   const root = h('div', { class: 'charges-page', cover: ['shots.charges', 'shots.charging-stats'] });
   replace(ctx.view, root);
-  if (multi && chosen !== 'all' && !viewCars.length) {
+  if (multi && Array.isArray(chosen) && !viewCars.length) {
     root.append(pageHead({ title: 'Charges', sub: [period.label] }), panel({}, emptyState({ icon: 'bolt', title: fleet.length ? 'None of these cars is yours to see' : 'There is no car yet',
       text: fleet.length ? 'The cars in this address are unknown or hidden from your account. Pick other cars.' : 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.',
       action: !fleet.length ? null : h('a', { class: 'btn', href: state.buildUrl('charges', { period: state.current().period, query: { ...queryOf(), cars: 'all' } }) }, 'Every car') })));
@@ -173,7 +172,7 @@ export async function mount(ctx) {
 
   /* ---------- a pick list in a popover (cars, places) */
   const pops = [];
-  function pickList({ label, hint, items, selected, allText, onApply, instant = false, cover: cv, title }) {
+  function pickList({ label, hint, items, selected, allText, noneText = allText, extra = null, onApply, instant = false, cover: cv, title }) {
     const sel = new Set(selected);
     let soldOpen = false;
     const text = h('span', { class: 'pick-text' });
@@ -186,10 +185,11 @@ export async function mount(ctx) {
       h('p', { class: 'pick-hint' }, hint), items.length > 8 ? find : null, list,
       h('div', { class: 'pick-actions' },
         h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => { sel.clear(); paint(); if (instant) onApply([...sel]); } }, allText),
+        extra ? h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => { pop.hidePopover(); extra.onApply(); } }, extra.text) : null,
         instant ? h('button', { class: 'btn btn--sm', type: 'button', onclick: () => pop.hidePopover() }, 'Done') : applyBtn));
     const paintText = () => {
       const names = items.filter((x) => sel.has(x.id)).map((x) => x.label);
-      text.textContent = names.length ? (names.length > 2 ? `${formatNumber(names.length)} ${label.toLowerCase()}` : names.join(', ')) : allText;
+      text.textContent = names.length ? (names.length > 2 ? `${formatNumber(names.length)} ${label.toLowerCase()}` : names.join(', ')) : noneText;
       btn.classList.toggle('is-on', names.length > 0);
     };
     const paint = () => {
@@ -223,16 +223,21 @@ export async function mount(ctx) {
     const query = queryOf();
     const all = !ids.length || (fleet.length > 1 && ids.length === fleet.length);
     ctx.navigate(ids.length === 1 ? state.buildUrl('charges', { car: ids[0], period: period0, query })
-      : state.buildUrl('charges', { period: period0, query: { ...query, cars: all ? 'all' : ids.join(',') } }));
+      : state.buildUrl('charges', { period: period0, query: { ...query, cars: !ids.length ? 'current' : all ? 'all' : ids.join(',') } }));
   };
+  const anySold = fleet.some((c) => state.isSold(c));
   const carBtn = pickList({
+    noneText: chosen === 'all' && anySold ? 'Every car, sold too' : 'Every car',
+    extra: anySold ? { text: 'Sold ones too', onApply: () => goCars(fleet.map((c) => c.id)) } : null,
     label: 'Cars', allText: 'Every car', items: fleet.map((c) => ({ id: c.id, label: c.name, sold: state.isSold(c), sub: [c.model, c.year].filter(Boolean).join(' · ') })),
-    selected: chosen === 'all' ? [] : viewCars, onApply: goCars, cover: ['charges.filter.car', 'cs.filter.car'],
-    hint: 'Tick one car, several, or none for every car. Every figure, chart and list on this page then covers the cars you picked, in one view.',
+    selected: Array.isArray(chosen) ? viewCars : [], onApply: goCars, cover: ['charges.filter.car', 'cs.filter.car'],
+    hint: 'Tick one car, several, or none for every car not sold. Every figure, chart and list on this page then covers the cars you picked, in one view.',
     title: 'Which cars this page covers',
   });
   const placeBtn = pickList({
-    label: 'Places', allText: 'Any place', items: places.map((p) => ({ id: p.id, label: p.name, sub: placeSub(p) })),
+    label: 'Places', allText: 'Any place', items: [...places.map((p) => ({ id: p.id, label: p.name, sub: placeSub(p) })),
+      // (a chosen one beyond the page of places read, or removed since: its filter is on, so it is in the list)
+      ...(f.places ? f.places.split(',') : []).filter((x) => !places.some((p) => p.id === x)).map((x) => ({ id: x, label: 'The place in the link', sub: 'Not among the most visited ones listed here' }))],
     selected: f.places ? f.places.split(',') : [], instant: true, onApply: (ids) => { f.places = ids.join(','); apply(true); },
     cover: ['charges.filter.geofence', 'cs.filter.geofence'],
     hint: 'Keep only charges at the ticked saved places. A charge belongs to the place whose circle holds it (the nearest centre wins). This also narrows the statistics below.',
@@ -257,7 +262,7 @@ export async function mount(ctx) {
   function apply(nowNow = false) {
     clearTimeout(timer);
     timer = setTimeout(() => {
-      Object.assign(f, { place_kind: kindSel.value, q: textIn.value.trim(), min_cost: costIn.value, unpriced: unpricedIn.checked, min_dur: durIn.value, source: sourceSel.value, flags: flagSel.value });
+      Object.assign(f, { place_kind: kindSel.value, q: textIn.value.trim(), min_cost: notNegative(costIn.value), unpriced: unpricedIn.checked, min_dur: notNegative(durIn.value), source: sourceSel.value, flags: flagSel.value });
       ctx.setQuery(queryOf());
       table.reload(listParams(), { asked: true });
       loadStats();
@@ -363,7 +368,7 @@ export async function mount(ctx) {
         c.has_gaps ? h('span', { class: 'flag-ico', title: `Data missing for ${formatDuration(c.flags?.gap_ms || 0)} inside this charge` }, icon('warn', 'ico--sm')) : null)),
       csv: (c) => iso(c.start_ms) },
     { key: 'charger', label: 'Charger', cls: 'col-charger', title: 'The kind of charger: from the invoice, the saved place or the name, or as set on the charge’s page', render: (c) => chargerTag(c), csv: (c) => CHARGER_TYPES[c.charger_type] || '' },
-    { key: 'place', label: 'Place', cls: 'col-place', cover: ['charges.table.location', 'charges.link.geofence'], render: (c) => {
+    { key: 'place', label: 'Place', cls: 'col-place col-grow', cover: ['charges.table.location', 'charges.link.geofence'], render: (c) => {
       const href = placeHref(c);
       return h('span', { class: 'cell-text' },
         href ? h('a', { class: 'main place-link', href, title: c.place ? `Edit the place ${c.place.name}` : `${placeLabel(c)}: save this spot as a place` }, placeLabel(c)) : h('span', { class: 'main' }, placeLabel(c)),
@@ -385,8 +390,8 @@ export async function mount(ctx) {
     { key: 'grid', label: 'From grid', num: true, cover: 'charges.table.energy_used', title: 'AC: measured at the car’s charger input. DC: the kWh its Supercharger invoice billed or entered with its cost, or the energy used its import kept (marked so), else what the charger delivered at the inlet.', render: (c) => (gridValue(c) || (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy')
       : c.dc_inlet_kwh != null ? h('span', { class: 'cell-text cell-num', title: 'Not measured: a fast charger’s grid side is unknown. This is what the charger delivered at the car’s inlet.' }, h('span', { class: 'main faint' }, format(c.dc_inlet_kwh, 'energy')), h('span', { class: 'sub' }, 'at the inlet')) : h('span', { class: 'faint' }, '—'))),
       csv: column('Energy from grid', 'energy_grid_kwh', 'energy') },
-    { key: 'eff', label: 'Efficiency', cover: 'charges.table.efficiency', title: 'Energy into the pack over energy from the grid. DC: added ÷ the energy used its import kept or the kWh billed, when both are known', render: effCell, csv: (c) => c.efficiency_pct },
-    { key: 'cost', label: 'Cost', num: true, sort: 'cost', cover: ['charges.table.cost', 'charges.link.set_cost', 'charges.table.cost_per_kwh'], title: 'The cost, then its price per kWh: of the grid energy (AC) or of the energy added (DC)', render: costCell, csv: (c) => (c.cost ? `${c.cost.amount} ${c.cost.currency}` : '') },
+    { key: 'eff', label: 'Efficiency', num: true, cover: 'charges.table.efficiency', title: 'Energy into the pack over energy from the grid. DC: added ÷ the energy used its import kept or the kWh billed, when both are known', render: effCell, csv: (c) => c.efficiency_pct },
+    { key: 'cost', label: 'Cost', num: true, cls: 'col-cost', sort: 'cost', cover: ['charges.table.cost', 'charges.link.set_cost', 'charges.table.cost_per_kwh'], title: 'The cost, then its price per kWh: of the grid energy (AC) or of the energy added (DC)', render: costCell, csv: (c) => (c.cost ? `${c.cost.amount} ${c.cost.currency}` : '') },
     { key: 'power', label: 'Power', num: true, cls: 'col-power', sort: 'power_max', cover: 'charges.table.avg_power', title: 'Average while charging (waiting time left out); the peak in each value’s title', render: (c) => h('span', { class: 'nowrap', title: [c.power_avg_kw == null ? c.power_avg_note : null, c.power_max_kw != null ? `Peak ${format(c.power_max_kw, 'power')}` : null].filter(Boolean).join('. ') || null }, format(c.power_avg_kw, 'power')),
       csv: column('Average power', 'power_avg_kw', 'power') },
     { key: 'soc', label: 'Battery', cls: 'col-soc', sort: 'end_soc', cover: ['charges.table.start_soc', 'charges.table.end_soc', 'charges.table.temp'], title: 'Battery level at the start and the end; the temperatures in each value’s title', render: (c) => {
@@ -420,8 +425,8 @@ export async function mount(ctx) {
     side: isAdmin() ? h('button', { class: 'btn btn--sm', type: 'button', onclick: rebuild, title: 'Read the stored logs again for this period and rebuild charges, drives, states and stops' }, icon('reset', 'ico--sm'), 'Rebuild the period') : null,
     columns: [
       multi ? { key: 'car', label: 'Car', render: (c) => carName(c.car), csv: (c) => carName(c.car) } : null,
-      { key: 'id', label: 'Charge', cover: 'charges.incomplete.col.id', render: (c) => (c.flags?.provisional ? h('span', { class: 'main mono' }, c.id) : h('a', { class: 'main mono', href: state.buildUrl('charge', { car: c.car, charge: c.id }) }, c.id)), csv: (c) => c.id },
-      { key: 'start', label: 'Start', cover: 'charges.incomplete.col.start_date', render: (c) => `${formatDate(c.start_ms, shownZone(c.time_zone || tz), { year: false })}, ${formatTime(c.start_ms, shownZone(c.time_zone || tz))}`, csv: (c) => iso(c.start_ms) },
+      // (the start opens the charge; its number is in the CSV)
+      { key: 'start', label: 'Start', cover: ['charges.incomplete.col.id', 'charges.incomplete.col.start_date'], render: (c) => { const z = shownZone(c.time_zone || tz); const t = `${formatDate(c.start_ms, z, { year: false })}, ${formatTime(c.start_ms, z)}`; return c.flags?.provisional ? h('span', { class: 'main' }, t) : h('a', { class: 'main', href: state.buildUrl('charge', { car: c.car, charge: c.id }), title: 'Open this charge' }, t); }, csv: (c) => iso(c.start_ms) },
       { key: 'end', label: 'Last recorded', cover: 'charges.incomplete.col.end_date', render: (c) => (c.end_ms ? formatTime(c.end_ms, shownZone(c.time_zone || tz)) : 'still going'), csv: (c) => iso(c.end_ms) },
       { key: 'why', label: 'What is missing', render: (c) => (c.flags?.in_progress || c.end_ms == null ? 'Under way; it ends when the next logs arrive' : `No data for ${formatDuration(c.flags?.gap_ms || 0)} inside it; open it to see where`) },
       { key: 'added', label: 'Added', num: true, cover: 'charges.incomplete.col.energy_added', render: (c) => format(c.energy_added_kwh, 'energy'), csv: column('Energy added', 'energy_added_kwh', 'energy') },
@@ -432,15 +437,56 @@ export async function mount(ctx) {
     ].filter(Boolean),
     empty: () => emptyState({ icon: 'check', title: 'No charge is missing data', text: 'Every charge in this period has all its data, and none is under way.' }),
   });
-  async function rebuild() {
-    const ids = fixedCar ? [fixedCar.id] : [...new Set(incomplete.rows().map((c) => c.car))];
-    if (!ids.length) { flash('No charge in this period is missing data, so there is nothing to rebuild.', { kind: 'info' }); return; }
+  // each car is asked on its own: one that cannot be rebuilt does not stop the others. A long rebuild goes on after its
+  // answer (status "running"), and after one that never came (a timeout): the page follows it by the car's health and
+  // loads again when it is over
+  let rebuilding = false;
+  async function rebuild(e) {
+    if (rebuilding) return;
+    rebuilding = true;
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try {
-      let logs = 0;
-      for (const cid of ids) logs += (await ctx.api.post(`cars/${enc(cid)}/rebuild`, ctx.params))?.logs_read ?? 0;
-      flash(`Rebuilt from ${formatNumber(logs)} stored logs.`);
-      ctx.reload();
-    } catch (e) { flash(`Could not rebuild: ${e.message}`, { kind: 'error' }); }
+      // (every row of the list, not only those shown so far: a car further down has charges to mend too)
+      const ids = fixedCar ? [fixedCar.id]
+        : [...new Set((await ctx.api.list(listPath, { ...base(), flags: 'gap,in_progress' }, { limit: 500 }).all({ max: 5000 })).map((c) => c.car))];
+      if (!ctx.alive()) return;
+      if (!ids.length) { flash('No charge in this period is missing data, so there is nothing to rebuild.', { kind: 'info' }); return; }
+      let logs = 0, done = 0;
+      const running = [], failed = [], stopped = [];
+      for (const cid of ids) {
+        try {
+          const r = await ctx.api.post(`cars/${enc(cid)}/rebuild`, ctx.params);
+          if (r?.status === 'running') running.push(cid);
+          else if (r?.status === 'cancelled') stopped.push(cid);
+          else { done += 1; logs += r?.logs_read ?? 0; }
+        } catch (err) {
+          if (err.name === 'AbortError') continue; // (the page was left, and a note said why; the other cars are asked)
+          if (err.code === 'timeout') running.push(cid); else failed.push(`${carName(cid)}: ${err.message}`);
+        }
+      }
+      if (!ctx.alive()) return;
+      if (failed.length) flash(`Could not rebuild ${failed.join('; ')}`, { kind: 'error' });
+      if (stopped.length) flash(`Cancelled before it was done: ${stopped.map(carName).join(', ')}.`, { kind: 'info' });
+      if (running.length) {
+        flash(`The rebuild${multi ? ` of ${running.map(carName).join(', ')}` : ''} takes a while and goes on by itself. This page loads again when it is done.`, { kind: 'info' });
+        for (const cid of running) if (!await rebuildOver(cid)) return;
+        flash('The rebuild is over; the charges were loaded again.');
+      } else if (done) flash(`Rebuilt from ${formatNumber(logs)} stored logs.`);
+      if (done || running.length || stopped.length) ctx.reload();
+    } catch (err) { if (err.name !== 'AbortError') flash(`Could not rebuild: ${err.message}`, { kind: 'error' }); }
+    finally { rebuilding = false; btn.disabled = false; }
+  }
+  /** Waits until no rebuild of the car is left: true then, false when the page was left first. */
+  async function rebuildOver(cid) {
+    for (;;) {
+      await new Promise((ok) => { setTimeout(ok, 3000); });
+      if (!ctx.alive()) return false;
+      // (a read that failed is asked again: the server may be busy with it)
+      const hl = await ctx.api.get(`cars/${enc(cid)}/health`, null, { fresh: true }).catch(() => null);
+      if (!ctx.alive()) return false;
+      if (hl && !hl.rebuild_pending) return true;
+    }
   }
 
   /* ---------- statistics panels */
@@ -515,7 +561,7 @@ export async function mount(ctx) {
         metric('Price per kWh', priceStack(ppk.all), null, { cover: 'cs.stat.cost_per_kwh', why: 'No priced charge', explain: 'all priced sessions: cost over the kWh billed (by an invoice, or as entered), the grid energy (AC) or the energy added' }),
         metric('AC price per kWh', priceStack(ppk.ac), null, { cover: 'cs.stat.cost_per_kwh_ac', why: 'No priced AC charge', explain: 'cost over the kWh billed as entered, else the grid energy, measured' }),
         metric('DC price per kWh', priceStack(ppk.dc), null, { cover: 'cs.stat.cost_per_kwh_dc', why: 'No priced DC charge', explain: 'cost over the kWh billed (by an invoice, or as entered), else the energy added' }),
-        metric(`Cost per 100 ${unitLabel('distance')}`, stack((c100.value || []).map((x) => [format({ amount: x.amount, currency: x.currency }, 'money_per_distance'), x.currency])), null, { cover: 'cs.stat.cost_per_100', why: c100.distance_km ? 'No charge has a price' : 'No driving in the period',
+        metric(`Cost per 100 ${unitLabel('distance')}`, stack((c100.value || []).map((x) => [formatMoney(convert(x.amount, 'money_per_distance'), x.currency), x.currency])), null, { cover: 'cs.stat.cost_per_100', why: c100.distance_km ? 'No charge has a price' : 'No driving in the period',
           explain: `${c100.method || 'charging cost over distance driven'}${c100.distance_km != null ? ` (${format(c100.distance_km, 'distance')})` : ''}` })),
       h('p', { class: 'note' }, 'Unpriced charges are left out of the prices, not counted as free. Prices come from each place’s tariff, a cost typed on the charge, or imported history; a free Supercharging period counts as zero.'));
   }
@@ -529,11 +575,12 @@ export async function mount(ctx) {
       const total = sum(k);
       const el = h('div', { class: 'split', cover: cv },
         h('div', { class: 'split-head' }, h('span', { class: 'list-title' }, label), h('b', null, k === 'kwh' ? format(total, 'energy') : formatDuration(total))),
-        h('div', { class: 'split-bar', role: 'img', 'aria-label': `${label}: ${kinds.map((x) => `${KIND[x]} ${total ? Math.round(((bk[x]?.[k] || 0) / total) * 100) : 0} %`).join(', ')}` },
-          kinds.map((x) => { const i = h('i', { class: `split-${x}` }); setVars(i, { '--w': `${total ? ((bk[x]?.[k] || 0) / total) * 100 : 0}%` }); return i; })),
+        h('div', { class: 'split-bar', role: 'img', 'aria-label': `${label}: ${kinds.map((x) => `${KIND[x]} ${total ? Math.round(((bk[x]?.[k] || 0) / total) * 100) : 0}%`).join(', ')}` },
+          // (a kind with nothing has no part: an empty one would leave a gap at the bar's end)
+          kinds.filter((x) => (bk[x]?.[k] || 0) > 0).map((x) => { const i = h('i', { class: `split-${x}` }); setVars(i, { '--w': `${(bk[x][k] / total) * 100}%` }); return i; })),
         h('ul', { class: 'split-legend' }, kinds.map((x) => h('li', null, h('span', { class: ['swatch', `split-${x}`] }),
           h('span', null, KIND[x]), h('b', null, k === 'kwh' ? format(bk[x]?.kwh || 0, 'energy') : formatDuration(bk[x]?.ms || 0)),
-          h('span', { class: 'faint' }, total ? `${formatNumber(((bk[x]?.[k] || 0) / total) * 100, { maximumFractionDigits: 0 })} %` : '—')))));
+          h('span', { class: 'faint' }, total ? `${formatNumber(((bk[x]?.[k] || 0) / total) * 100, { maximumFractionDigits: 0 })}%` : '—')))));
       return el;
     };
     replace(splitPanel,
@@ -552,7 +599,7 @@ export async function mount(ctx) {
     const allLfp = viewCars.length > 0 && viewCars.every((cid) => lfpSet.has(cid));
     const someLfp = lfpSet.size > 0 && !allLfp;
     const upper = allLfp ? 100 : 80;
-    const guideText = allLfp ? '20 % to 100 %: an LFP pack is happy to charge full' : someLfp ? `20 % to 80 % (NCA or NMC packs); ${[...lfpSet].map(carName).join(', ')} ${lfpSet.size === 1 ? 'has' : 'have'} an LFP pack, which may go to 100 %` : '20 % to 80 %, the usual daily band for an NCA or NMC pack';
+    const guideText = allLfp ? '20% to 100%: an LFP pack is happy to charge full' : someLfp ? `20% to 80% (NCA or NMC packs); ${[...lfpSet].map(carName).join(', ')} ${lfpSet.size === 1 ? 'has' : 'have'} an LFP pack, which may go to 100%` : '20% to 80%, the usual daily band for an NCA or NMC pack';
 
     // the battery-level map over time: columns are days, weeks or months; rows are 10 % bands
     const from = ctx.params.from_ms ?? (rows[0]?.start_ms ?? now());
@@ -562,7 +609,8 @@ export async function mount(ctx) {
     let cols = [];
     try { cols = buckets(from, to, unit, tz, { max: 3000 }); } catch { cols = []; }
     const colIndex = new Map(cols.map((b, i) => [b.key, i]));
-    const bandOf = (v) => Math.max(0, Math.min(9, Math.floor(v / 10)));
+    // (a charge that stopped at its 80 % limit is in the band up to 80 %, not in the one above it)
+    const bandOf = (v, side) => Math.max(0, Math.min(9, side === 'end' ? Math.ceil(v / 10) - 1 : Math.floor(v / 10)));
     const grid = (side) => {
       const g = Array.from({ length: 10 }, () => new Array(cols.length).fill(0));
       for (const c of rows) {
@@ -570,17 +618,18 @@ export async function mount(ctx) {
         const t = side === 'start' ? c.start_ms : c.end_ms ?? c.start_ms;
         if (v == null) continue;
         const i = colIndex.get(bucketKey(t, unit, tz));
-        if (i != null) g[bandOf(v)][i]++;
+        if (i != null) g[bandOf(v, side)][i]++;
       }
       return g;
     };
-    const socMap = h('div', { class: 'socmap', role: 'img' });
+    const socMap = h('div', { class: 'socmap', role: 'img', 'data-snap-cells': '' });
     const socAxis = h('div', { class: 'socmap-axis', 'aria-hidden': 'true' });
     const socRead = h('span', { class: 'chart-read' });
     const hl = h('i', { class: 'socmap-hl', hidden: true });
     let curGrid = null;
     const colLabel = (b) => (unit === 'month' ? formatDate(b.start_ms + 86400000, tz, { weekday: false, year: 'auto' }).replace(/\s?\d{1,2},?/, '') : formatDate(b.start_ms + 3600000, tz, { weekday: false, year: false }));
-    const idleRead = () => replace(socRead, rows.length ? `${formatNumber(rows.length)} sessions; darker means more sessions ${heatSide === 'start' ? 'started' : 'ended'} at that level` : 'no session in the period');
+    const sessionsWord = () => `${formatNumber(rows.length)} ${rows.length === 1 ? 'session' : 'sessions'}`;
+    const idleRead = () => replace(socRead, rows.length ? `${sessionsWord()}; a stronger colour means more sessions ${heatSide === 'start' ? 'started' : 'ended'} at that level` : 'no session in the period');
     function paintSocMap() {
       curGrid = grid(heatSide);
       const max = Math.max(1, ...curGrid.flat());
@@ -588,7 +637,7 @@ export async function mount(ctx) {
       socMap.setAttribute('aria-label', `Battery level at the ${heatSide} of each session, by ${unit}`);
       const cells = [];
       for (let r = 9; r >= 0; r--) {
-        cells.push(h('span', { class: 'socmap-y' }, `${r * 10}–${r * 10 + 10} %`));
+        cells.push(h('span', { class: 'socmap-y' }, `${r * 10}–${r * 10 + 10}%`));
         for (let i = 0; i < cols.length; i++) {
           const n = curGrid[r][i];
           cells.push(h('i', { class: ['socmap-cell', n && 'has', heatSide === 'end' && 'is-end', r * 10 >= upper && 'over', r < 2 && 'under'], dataset: { col: i }, vars: { '--a': (n / max).toFixed(3) } }));
@@ -598,7 +647,8 @@ export async function mount(ctx) {
       replace(socMap, cells, hl);
       const step = Math.max(1, Math.ceil(cols.length / (document.documentElement.dataset.phone === 'tall' ? 4 : 8)));
       setVars(socAxis, { '--n': String(Math.max(1, cols.length)) });
-      replace(socAxis, h('span'), cols.map((b, i) => (i % step === 0 ? h('span', { class: 'socmap-x', vars: { '--col': String(i + 2), '--span': String(Math.min(step, cols.length - i)) } }, colLabel(b)) : null)));
+      // (a last label with little room to its right is left out: it would be cut)
+      replace(socAxis, h('span'), cols.map((b, i) => (i % step === 0 && (!i || cols.length - i >= step / 2) ? h('span', { class: 'socmap-x', vars: { '--col': String(i + 2), '--span': String(Math.min(step, cols.length - i)) } }, colLabel(b)) : null)));
       idleRead();
     }
     const showCol = (i, fromChart = false) => {
@@ -608,7 +658,7 @@ export async function mount(ctx) {
       const n = curGrid.reduce((a, r) => a + r[i], 0);
       const b = cols[i];
       replace(socRead, `${unit === 'day' ? formatDate(b.start_ms + 3600000, tz, { year: false }) : `${unit === 'week' ? 'Week of ' : ''}${formatDate(b.start_ms + 3600000, tz, { weekday: false, year: false })}`} · `,
-        h('b', null, `${formatNumber(n)} ${n === 1 ? 'session' : 'sessions'}`), n ? ` ${heatSide === 'start' ? 'started' : 'ended'} at ${curGrid.map((r, k) => (r[i] ? `${k * 10}–${k * 10 + 10} %` : null)).filter(Boolean).reverse().join(', ')}` : '');
+        h('b', null, `${formatNumber(n)} ${n === 1 ? 'session' : 'sessions'}`), n ? ` ${heatSide === 'start' ? 'started' : 'ended'} at ${curGrid.map((r, k) => (r[i] ? `${k * 10}–${k * 10 + 10}%` : null)).filter(Boolean).reverse().join(', ')}` : '');
       if (!fromChart && delta?.u) {
         const u = delta.u;
         const mid = (b.start_ms + b.end_ms) / 2000;
@@ -629,12 +679,12 @@ export async function mount(ctx) {
     // the start-to-end band of every session
     const deltaEl = h('div', { class: 'delta-chart' });
     const deltaRead = h('span', { class: 'chart-read' });
-    const idleDelta = () => replace(deltaRead, rows.length ? `${formatNumber(rows.length)} sessions; shaded: ${guideText}` : 'no session in the period');
+    const idleDelta = () => replace(deltaRead, rows.length ? `${sessionsWord()}; shaded: ${guideText}` : 'no session in the period');
     idleDelta();
     let delta = null;
 
     // when in the week sessions start or end (the car's local time)
-    const week = h('div', { class: 'weekmap', role: 'img' });
+    const week = h('div', { class: 'weekmap', role: 'img', 'data-snap-cells': '' });
     const weekIdle = `Sessions by the hour they start (or end), in ${getAccountZone() ? zoneOwner() : 'each car’s own time'}.`;
     const weekRead = h('p', { class: 'note week-read', 'aria-live': 'polite' }, weekIdle);
     // a cell's figures show below the grid when pointed at or tapped
@@ -666,7 +716,7 @@ export async function mount(ctx) {
         const lo = parseInt(b.band, 10);
         const tone = side === 'end' ? (lo >= upper ? 'is-high' : null) : (lo < 10 ? 'is-danger' : lo < 20 ? 'is-high' : null);
         const bar = h('i'); setVars(bar, { '--w': `${(b.count / max) * 100}%` });
-        return h('li', { class: tone }, h('span', { class: 'hbar-label' }, `${b.band.replace('-', '–')} %`), h('span', { class: 'hbar' }, bar), h('span', { class: 'hbar-val' }, `${formatNumber(b.count)} ${b.count === 1 ? 'session' : 'sessions'}`));
+        return h('li', { class: tone }, h('span', { class: 'hbar-label' }, `${b.band.replace('-', '–')}%`), h('span', { class: 'hbar' }, bar), h('span', { class: 'hbar-val' }, `${formatNumber(b.count)} ${b.count === 1 ? 'session' : 'sessions'}`));
       }));
     };
     const bandCols = [column('Band (%)', 'band'), column('Sessions', 'count')];
@@ -689,13 +739,13 @@ export async function mount(ctx) {
         h('span', { class: 'panel-side' }, sideSeg,
           h('span', { class: 'faint', cover: ['cs.filter.heatmap_window', 'cs.filter.charge_delta_window'], title: 'These charts follow the page’s period, the one in the top bar.' }, `Follows the period: ${period.label}`))),
       h('div', { class: 'habit-figures' },
-        metric('Ended above 80 %', s.share_above_80_pct, 'percent', { why: 'No charge', explain: allLfp ? 'of the sessions; fine for an LFP pack' : 'of the sessions; keep it for trips with an NCA or NMC pack' }),
-        metric('Started below 20 %', s.share_below_20_pct, 'percent', { why: 'No charge', explain: 'of the sessions' }),
-        metric('Daily band', allLfp ? '20–100 %' : '20–80 %', null, { explain: guideText, cls: 'band-metric' })),
+        metric('Ended above 80%', s.share_above_80_pct, 'percent', { why: 'No charge', explain: allLfp ? 'of the sessions; fine for an LFP pack' : 'of the sessions; keep it for trips with an NCA or NMC pack' }),
+        metric('Started below 20%', s.share_below_20_pct, 'percent', { why: 'No charge', explain: 'of the sessions' }),
+        metric('Daily band', allLfp ? '20–100%' : '20–80%', null, { explain: guideText, cls: 'band-metric' })),
       h('div', { class: 'habit-block', cover: ['cs.chart.heatmap', 'cs.control.shared_crosshair'] },
         h('div', { class: 'chart-head' }, h('span', { class: 'chart-title' }, `Battery level at the start or end of each session (pick above), by ${unit}`),
           h('span', { class: 'chart-side' }, socRead, csvOf(`charging-levels-by-${unit}`, () => cols.map((b, i) => { const o = { period: b.key }; for (let r = 0; r < 10; r++) o[`${r * 10}-${r * 10 + 10}`] = curGrid[r][i]; return o; }),
-            [column(unit[0].toUpperCase() + unit.slice(1), 'period'), ...Array.from({ length: 10 }, (_, r) => column(`${heatSide} ${r * 10}-${r * 10 + 10} %`, `${r * 10}-${r * 10 + 10}`))]))),
+            [column(unit[0].toUpperCase() + unit.slice(1), 'period'), ...Array.from({ length: 10 }, (_, r) => column(`${heatSide} ${r * 10}-${r * 10 + 10}%`, `${r * 10}-${r * 10 + 10}`))]))),
         socMap, socAxis),
       h('div', { class: 'habit-block', cover: ['cs.chart.charge_delta', 'cs.chart.charge_delta.band'] },
         h('div', { class: 'chart-head' }, h('span', { class: 'chart-title' }, 'Each session, from its start level to its end level'),
@@ -709,11 +759,11 @@ export async function mount(ctx) {
         h('div', { cover: ['cs.table.discharge_stats', 'cs.table.discharge_stats.soc', 'cs.table.discharge_stats.count'] },
           h('div', { class: 'list-head' }, h('h3', { class: 'list-title' }, 'Level when plugging in'), csvOf('charging-start-bands', s.start_bands || [], bandCols)),
           bandList(s.start_bands, 'start'),
-          h('p', { class: 'note', cover: 'cs.text.discharge_stats_help' }, 'How low the battery is when charging starts. Every session counts once, at its starting level; back-to-back top-ups are listed below as well, so you can see which starts were really low. Below 10 % is red, below 20 % amber.')),
+          h('p', { class: 'note', cover: 'cs.text.discharge_stats_help' }, 'How low the battery is when charging starts. Every session counts once, at its starting level; back-to-back top-ups are listed below as well, so you can see which starts were really low. Below 10% is red, below 20% amber.')),
         h('div', { cover: ['cs.table.charge_stats', 'cs.table.charge_stats.soc', 'cs.table.charge_stats.count'] },
           h('div', { class: 'list-head' }, h('h3', { class: 'list-title' }, 'Level when charging stops'), csvOf('charging-end-bands', s.end_bands || [], bandCols)),
           bandList(s.end_bands, 'end'),
-          h('p', { class: 'note' }, `Where sessions end. Amber bands are above the daily band (${upper} %).`)),
+          h('p', { class: 'note' }, allLfp ? 'Where sessions end. An LFP pack may go to 100%.' : `Where sessions end. Amber bands are above the daily band (${upper}%).`)),
         h('div', null,
           h('div', { class: 'list-head' }, h('h3', { class: 'list-title' }, 'When in the week'), csvOf(`charging-${heatSide}-week-hours`, () => (s.heatmap?.[heatSide] || []).map((r, d) => ({ day: DAYS[d], ...Object.fromEntries(r.map((n, hr) => [`h${hr}`, n])) })),
             [column('Day', 'day'), ...Array.from({ length: 24 }, (_, hr) => column(`${String(hr).padStart(2, '0')}:00`, `h${hr}`))])),
@@ -733,13 +783,13 @@ export async function mount(ctx) {
     const hi = rows.map((c) => c.end_soc_pct ?? c.start_soc_pct);
     const spanMs = (to - from);
     const make = (width, height) => {
-      const c = colors();
       const pal = { ac: cssVar('--c-charge'), dc: cssVar('--c-power'), unknown: cssVar('--st-unknown'), band: cssVar('--live') };
       return {
-        width, height, padding: [rpx(10), rpx(14), 0, 0], legend: { show: false },
+        // (at the right: room for half of the last date under the chart)
+        width, height, padding: [rpx(10), rpx(26), 0, 0], legend: { show: false },
         cursor: { sync: { key: 'charges-habits', setSeries: false }, y: false, points: { show: false }, drag: { x: false, y: false } },
         scales: { x: { time: true, range: () => [from / 1000, to / 1000] }, y: { range: () => [0, 100] } },
-        axes: [timeAxis(tz, { spanMs }), { ...valueAxis({ size: 44 }), values: (u, v) => v.map((n) => `${n} %`), splits: () => [0, 20, 40, 60, 80, 100] }],
+        axes: [timeAxis(tz, { spanMs }), { ...valueAxis({ size: 44 }), values: (u, v) => v.map((n) => `${n}%`), splits: () => [0, 20, 40, 60, 80, 100] }],
         series: [{}, { stroke: 'transparent', width: 0, points: { show: false } }, { stroke: 'transparent', width: 0, points: { show: false } }],
         hooks: {
           drawAxes: [(u) => {
@@ -749,16 +799,22 @@ export async function mount(ctx) {
             g.fillStyle = hexA(pal.band, 0.08); g.fillRect(left, yU, w, y20 - yU);
             g.strokeStyle = hexA(pal.band, 0.55); g.lineWidth = Math.max(1, rpx(1) * pxr(u)); g.setLineDash([rpx(4) * pxr(u), rpx(4) * pxr(u)]);
             for (const y of someLfp ? [y20, yU, u.valToPos(100, 'y', true)] : [y20, yU]) { g.beginPath(); g.moveTo(left, y); g.lineTo(left + w, y); g.stroke(); }
-            g.setLineDash([]); g.fillStyle = c.axis; g.font = chartFont(10).replace(/(\d+)px/, (_, n) => `${Math.round(n * pxr(u))}px`); g.textAlign = 'left';
-            g.fillText(`${upper} %`, left + rpx(4) * pxr(u), yU - rpx(4) * pxr(u));
             g.restore();
           }],
           draw: [(u) => {
             const g = u.ctx;
-            const bw = Math.max(rpx(2.5), Math.min(rpx(9), (u.bbox.width / pxr(u) / Math.max(1, rows.length)) * 0.6)) * pxr(u);
+            // (no wider than the room to the nearest session: two in a row stay two bars)
+            const at = xs.map((v) => u.valToPos(v, 'x'));
+            const room = at.map(() => Infinity);
+            at.map((_, i) => i).sort((a, b) => at[a] - at[b]).forEach((i, k, order) => {
+              if (!k) return;
+              const before = order[k - 1], d = at[i] - at[before];
+              room[i] = Math.min(room[i], d); room[before] = Math.min(room[before], d);
+            });
+            const most = Math.min(rpx(9), (u.bbox.width / pxr(u) / Math.max(1, rows.length)) * 0.6);
             g.save();
             rows.forEach((r, i) => {
-              const x = u.valToPos(xs[i], 'x', true);
+              const x = u.valToPos(xs[i], 'x', true), bw = Math.max(rpx(2.5), Math.min(most, room[i] * 0.8)) * pxr(u);
               const y1 = u.valToPos(lo[i], 'y', true), y2 = u.valToPos(hi[i], 'y', true);
               g.fillStyle = hexA(pal[r.kind] || pal.unknown, u.cursor.idx === i ? 1 : 0.78);
               g.fillRect(x - bw / 2, Math.min(y1, y2), bw, Math.max(rpx(2) * pxr(u), Math.abs(y1 - y2)));
@@ -807,7 +863,7 @@ export async function mount(ctx) {
           if (saved && ctx.alive()) { flash(`Prices at ${saved.name} saved.`); paintPlaces(sp); }
         } catch (e) { if (ctx.alive()) flash(`Could not set the price: ${e.message}`, { kind: 'error' }); }
       },
-    }, icon('settings', 'ico--sm'), p.place ? 'Set price' : 'Save place and set price') : null) };
+    }, icon('settings', 'ico--sm'), p.place ? 'Set price' : 'Save and set price') : null) };
     const byEnergy = dataTable(ctx, {
       title: 'By energy', icon: 'bolt', path: 'charging-stats/places', params: { ...pp, sort: 'energy' }, limit: 10, csvName: 'charging-places-energy', cls: 'places-table', cover: 'cs.table.top_energy',
       columns: [placeCol('cs.table.top_energy.location'), sessionsCol, { key: 'energy', label: 'Added', num: true, cover: 'cs.table.top_energy.charged', render: (p) => format(p.energy_added_kwh, 'energy') }, setPriceCol],
@@ -832,7 +888,8 @@ export async function mount(ctx) {
     replace(placesPanel, head('pin', 'Charging places'), h('div', { class: 'places-grid' }, mapBox, h('div', { class: 'places-tables' }, byEnergy.el, byCost.el)));
     try { pts = (await ctx.api.page('charging-stats/places', { ...pp, sort: 'energy' }, { limit: 200 })).items || []; } catch { pts = []; }
     if (!ctx.alive()) return;
-    replace(mapRead, pts.length ? `${formatNumber(pts.length)} places${pts.length >= 200 ? ' (the 200 with most energy)' : ''}` : 'no place');
+    const mapCount = () => (pts.length ? `${formatNumber(pts.length)} ${pts.length === 1 ? 'place' : 'places'}${pts.length >= 200 ? ' (the 200 with most energy)' : ''}` : 'no place');
+    replace(mapRead, mapCount());
     const mapping = (async () => {
       if (!pts.length) { mapEl.append(h('div', { class: 'map-fallback' }, 'No charge in this period, so there is nothing to map.')); return; }
       let m;
@@ -848,7 +905,7 @@ export async function mount(ctx) {
         const p = pts[e.features?.[0]?.properties?.i];
         if (p) replace(mapRead, h('b', null, p.label), ` · ${format(p.energy_added_kwh, 'energy')} · ${formatNumber(p.sessions)} ${p.sessions === 1 ? 'session' : 'sessions'}`);
       });
-      m.map.on('mouseleave', 'cplaces', () => { m.map.getCanvas().classList.remove('is-clickable'); replace(mapRead, `${formatNumber(pts.length)} places`); });
+      m.map.on('mouseleave', 'cplaces', () => { m.map.getCanvas().classList.remove('is-clickable'); replace(mapRead, mapCount()); });
       const again = tapAgain();
       m.map.on('click', 'cplaces', (e) => {
         const p = pts[e.features?.[0]?.properties?.i];
@@ -857,7 +914,7 @@ export async function mount(ctx) {
         if (!again(e.originalEvent, p)) return;
         if (p.place) { f.places = p.place; ctx.setQuery(queryOf()); ctx.reload(); } else ctx.navigate(state.buildUrl('places', { query: { lat: p.lat.toFixed(5), lon: p.lon.toFixed(5), new: 1 } }));
       });
-      m.frame(() => { if (pts.length === 1) m.map.jumpTo({ center: [pts[0].lon, pts[0].lat], zoom: 13 }); else m.map.fitBounds(boundsOf(pts.map((p) => [p.lon, p.lat])), { padding: rpx(36), duration: 0, maxZoom: 14 }); });
+      m.frame(() => { if (pts.length === 1) m.map.jumpTo({ center: [pts[0].lon, pts[0].lat], zoom: 13 }); else m.fit(boundsOf(pts.map((p) => [p.lon, p.lat])), { padding: rpx(36), duration: 0, maxZoom: 14 }); });
     })();
     // a map below the fold is made when it comes near (core/map.js): ready waits for it only when it is near now
     await Promise.all([byEnergy.ready, byCost.ready, nearNow(mapEl) ? mapping : null]);
@@ -971,14 +1028,15 @@ export async function mount(ctx) {
       const p = pal();
       const med = cssVar('--text');
       return {
-        width, height, padding: [rpx(10), rpx(14), 0, 0], legend: { show: false },
+        // (at the right: room for half of "100 %" under the chart)
+        width, height, padding: [rpx(10), rpx(26), 0, 0], legend: { show: false },
         cursor: { x: false, y: false, points: { show: false }, drag: { x: false, y: false } },
         scales: { x: { time: false, range: () => [0, 100] }, y: { range: () => [0, maxP * 1.08] } },
-        axes: [{ ...valueAxis({ size: 26 }), values: (u, v) => v.map((n) => `${n} %`), space: rpx(60) }, { ...valueAxis({ size: 48 }), values: (u, v) => v.map((n) => `${formatNumber(n)} kW`) }],
-        series: [{}, { stroke: med, width: rpx(2.5), points: { show: true, size: rpx(6), stroke: med, fill: med }, spanGaps: false }],
+        axes: [{ ...valueAxis({ size: 26 }), values: (u, v) => v.map((n) => `${n}%`), space: rpx(60) }, { ...valueAxis({ size: 48 }), values: (u, v) => v.map((n) => `${formatNumber(n)} kW`) }],
+        series: [{}, { stroke: med, width: rpx(2.5), points: { show: medX.length < 2, size: rpx(6), stroke: med, fill: med }, spanGaps: false }],
         hooks: {
           drawAxes: [(u) => {
-            const g = u.ctx; const pr = pxr(u); const r = rpx(2.6) * pr;
+            const g = u.ctx; const pr = pxr(u); const r = rpx(3.4) * pr; // (wider than the line: one session's dots are its median too)
             dots = [];
             g.save();
             // the faint sessions first, so the period's are drawn over them

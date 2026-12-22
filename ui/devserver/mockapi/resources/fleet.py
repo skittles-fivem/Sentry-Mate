@@ -723,7 +723,7 @@ def _num_rule(body, k, lo, hi, rule, bad, allow_null=True):
 
 
 def _default_price_rule(v, rule, bad):
-    """`default_price_per_kwh`: { value 0 to 10, currency three letters } (null forgets it)."""
+    """`default_price_per_kwh`: { value 0 to 100000, currency three letters } (null forgets it)."""
     import re
     k = "default_price_per_kwh"
     if not isinstance(v, dict):
@@ -732,8 +732,8 @@ def _default_price_rule(v, rule, bad):
     val, cur = v.get("value"), v.get("currency")
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         bad[k + ".value"] = "Must be a number."
-    elif not 0 <= val <= 10:
-        rule[k + ".value"] = "Must be between 0 and 10."
+    elif not 0 <= val <= 100000:
+        rule[k + ".value"] = "Must be between 0 and 100000."
     if not isinstance(cur, str):
         bad[k + ".currency"] = "Must be a currency code such as USD."
     elif not re.fullmatch(r"[A-Za-z]{3}", cur):

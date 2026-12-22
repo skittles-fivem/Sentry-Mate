@@ -49,6 +49,10 @@ pub enum FeedError {
     /// TeslaFi does not take the token: wrong, revoked, or the subscription ended.
     #[error("TeslaFi refused the token (a wrong token, or the TeslaFi subscription ended)")]
     Refused,
+    /// A 403 that does not say the token is not taken: something before TeslaFi (a shield against robots) turned this
+    /// one request away. It passes, and is waited out like a server error.
+    #[error("TeslaFi turned the request away (403)")]
+    Forbidden,
     /// The token may not run this (TeslaFi's Commands tab): never expected for a read.
     #[error("TeslaFi says this read is not enabled for the token")]
     NotEnabled,
@@ -69,6 +73,7 @@ impl FeedError {
     pub fn code(&self) -> &'static str {
         match self {
             FeedError::Refused => "token_refused",
+            FeedError::Forbidden => "forbidden",
             FeedError::NotEnabled => "not_enabled",
             FeedError::RateLimited { .. } => "rate_limited",
             FeedError::Server(_) => "server_error",
@@ -128,7 +133,8 @@ impl Feed for Client {
 pub fn classify(status: u16, retry_after_s: Option<u64>, body: &[u8]) -> Result<Poll, FeedError> {
     match status {
         200 => {}
-        401 | 403 => return Err(FeedError::Refused),
+        401 => return Err(FeedError::Refused),
+        403 => return Err(forbidden(body)),
         429 => return Err(FeedError::RateLimited { retry_after_s }),
         300..=399 => return Err(FeedError::Redirect),
         s => return Err(FeedError::Server(s)),
@@ -139,19 +145,34 @@ pub fn classify(status: u16, retry_after_s: Option<u64>, body: &[u8]) -> Result<
         return Err(FeedError::NotEnabled);
     }
     let Ok(Value::Object(o)) = serde_json::from_str::<Value>(t) else { return Err(FeedError::NotData) };
-    if let Some(r) = o.get("response") {
-        // `{"response":{"result":"unauthorized"}}`: the token is not taken; any other `response` is not data
-        let refused = r.get("result").and_then(Value::as_str).is_some_and(|x| x.eq_ignore_ascii_case("unauthorized"));
-        return Err(if refused { FeedError::Refused } else { FeedError::NotData });
+    if says_unauthorized(&o) {
+        return Err(FeedError::Refused);
     }
-    if o.get("success").and_then(Value::as_bool) == Some(false) {
-        let code = o.get("error").and_then(|e| e.get("code")).and_then(Value::as_u64);
-        return Err(if code == Some(401) { FeedError::Refused } else { FeedError::NotData });
+    // (any other `response` is not data)
+    if o.contains_key("response") || o.get("success").and_then(Value::as_bool) == Some(false) {
+        return Err(FeedError::NotData);
     }
     if o.contains_key("error") || !(o.contains_key("Date") || o.contains_key("data_id")) {
         return Err(FeedError::NotData);
     }
     Ok(o)
+}
+
+/// TeslaFi's own words for a token it does not take: `{"response":{"result":"unauthorized"}}`, or
+/// `{"success":false,"error":{"code":401}}`.
+fn says_unauthorized(o: &Poll) -> bool {
+    let result = o.get("response").and_then(|r| r.get("result")).and_then(Value::as_str);
+    let code = o.get("error").and_then(|e| e.get("code")).and_then(Value::as_u64);
+    result.is_some_and(|x| x.eq_ignore_ascii_case("unauthorized"))
+        || (o.get("success").and_then(Value::as_bool) == Some(false) && code == Some(401))
+}
+
+/// What a 403 means: the token is not taken only when its body says so.
+pub(crate) fn forbidden(body: &[u8]) -> FeedError {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(o)) if says_unauthorized(&o) => FeedError::Refused,
+        _ => FeedError::Forbidden,
+    }
 }
 
 #[cfg(test)]
@@ -180,6 +201,12 @@ mod tests {
         let none = br#"{"success":false,"error":{"message":"Unauthorized","code":401}}"#;
         assert_eq!(classify(401, None, none), Err(FeedError::Refused));
         assert_eq!(classify(200, None, none), Err(FeedError::Refused));
+        // a 403 is the token's only when it says so: a shield's page passes
+        assert_eq!(classify(403, None, none), Err(FeedError::Refused));
+        assert_eq!(classify(403, None, refused), Err(FeedError::Refused));
+        assert_eq!(classify(403, None, b"<html>checking your browser</html>"), Err(FeedError::Forbidden));
+        assert_eq!(classify(403, None, b""), Err(FeedError::Forbidden));
+        assert_eq!(classify(401, None, b""), Err(FeedError::Refused));
         assert_eq!(classify(200, None, b"This command is not enabled for API use."), Err(FeedError::NotEnabled));
         assert_eq!(classify(200, None, b"Vehicle is asleep or unavailable."), Err(FeedError::NotData));
         assert_eq!(classify(200, None, b"<html>maintenance</html>"), Err(FeedError::NotData));

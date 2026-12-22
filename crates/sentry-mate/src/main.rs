@@ -886,6 +886,12 @@ async fn serve(
     // before the vault is opened or made: what a crash left, an import ready to switch to, a move coming in
     moving::import::tidy(data, keys);
     moving::pull::tidy(data, keys);
+    // and what an older version left that kept a new server from taking either in (through the gate: a command beside
+    // the server may be taking a copy of the data)
+    if let Ok(_pass) = ingest::api::enter_gate(&gate, GATE_WAIT).await {
+        let (d, k) = (data.to_path_buf(), keys.to_path_buf());
+        tokio::task::spawn_blocking(move || migrate::new_again(&d, &k)).await?;
+    }
     let mut refused: Option<String> = None;
     let mut tried: Option<String> = None;
     // the web pages' set-up claim, kept across the starts below (a restore's switch starts the web side again)
@@ -1970,6 +1976,16 @@ async fn begin_move(data: &Path, keys: &Path, from: &str, code: &str, opts: &Arc
     }
 }
 
+/// [`migrate::new_again`] for a command that brings data in, when no server runs on the data folder (a running one
+/// did it as it started).
+fn new_again_alone(data: &Path, keys: &Path) {
+    if data.join("db").is_dir()
+        && let Ok(Some(_alone)) = gate::ServerLock::try_take(data)
+    {
+        migrate::new_again(data, keys);
+    }
+}
+
 /// What `import` runs with: as the pages' restore, what a first start of the server wrote before anyone set it up
 /// is not the owner's data (docs/moving.md: "start it with empty folders, then import").
 fn import_options() -> moving::Options {
@@ -2023,7 +2039,11 @@ fn report_moved_in(done: &moving::pull::Done, port: u16) {
     }
 }
 
-/// After a move in: tells the old server this one serves, trying again every 30 s until it is told.
+/// The move's log line once the old server is no longer asked.
+const OLD_IS_GONE: &str = "The old server never answered that this one serves the data: it is not asked any more.";
+
+/// After a move in: tells the old server this one serves, trying again every 30 s until it is told, for
+/// [`moving::pull::TELL_OLD_FOR_MS`] after the move at most (an old server gone for good never answers).
 fn spawn_confirm(data: &Path, v: Arc<Vault>) -> Option<tokio::task::JoinHandle<()>> {
     let note = moving::pull::moved_in(data, &v)?;
     if note.confirmed || note.forced {
@@ -2034,6 +2054,18 @@ fn spawn_confirm(data: &Path, v: Arc<Vault>) -> Option<tokio::task::JoinHandle<(
         let mut said = false;
         loop {
             let (d, v2) = (data.clone(), v.clone());
+            if note.old_is_gone(ingest::store::now_ms()) {
+                if !note.log.iter().any(|l| l.text == OLD_IS_GONE) {
+                    tracing::info!(
+                        "move: the old server never answered that this one serves; it is not asked any more"
+                    );
+                    let noted = tokio::task::spawn_blocking(move || {
+                        moving::pull::note_moved_in(&d, &v2, OLD_IS_GONE);
+                    });
+                    let _ = noted.await;
+                }
+                return;
+            }
             match tokio::task::spawn_blocking(move || moving::pull::confirm(&d, &v2, Duration::from_secs(30))).await {
                 Ok(Ok(_)) => {
                     tracing::info!(
@@ -2113,7 +2145,7 @@ fn report_switch(
             }
         }
         Err(e) => {
-            tracing::error!("import: the switch didn't happen: {e}");
+            tracing::error!("import: the switch didn't happen: {e} (tried again when it can, and at the next start)");
             if let moving::Pending::Ready { export_id } = moving::import::pending(data, keys) {
                 *refused = Some(export_id);
             }
@@ -2213,8 +2245,15 @@ async fn carry_on_import(
     }
 }
 
-/// Resolves once an import has been read and checked by the `import` command (it looks every second).
+/// How long after a refused switch to an import it is tried again, when the folders are a new server's ...
+const REFUSED_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// ... looked at this often from then on.
+const REFUSED_LOOK: Duration = Duration::from_secs(60);
+
+/// Resolves once an import has been read and checked by the `import` command (it looks every second). The import the
+/// switch was `refused` for before: once nothing in the folders is in its way any more.
 async fn import_ready(data: PathBuf, keys: PathBuf, refused: Option<String>) {
+    let mut look_again = tokio::time::Instant::now() + REFUSED_AGAIN;
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         if !data.join(moving::import::STAGING).exists() {
@@ -2223,9 +2262,18 @@ async fn import_ready(data: PathBuf, keys: PathBuf, refused: Option<String>) {
         let (d, k) = (data.clone(), keys.clone());
         if let Ok(moving::Pending::Ready { export_id }) =
             tokio::task::spawn_blocking(move || moving::import::pending(&d, &k)).await
-            && refused.as_deref() != Some(export_id.as_str())
         {
-            return;
+            if refused.as_deref() != Some(export_id.as_str()) {
+                return;
+            }
+            if tokio::time::Instant::now() < look_again {
+                continue;
+            }
+            look_again = tokio::time::Instant::now() + REFUSED_LOOK;
+            let (d, k) = (data.clone(), keys.clone());
+            if tokio::task::spawn_blocking(move || moving::import::may_switch(&d, &k)).await.unwrap_or(false) {
+                return;
+            }
         }
     }
 }
@@ -2698,6 +2746,7 @@ async fn import_cmd(
     }
     let ex = moving::import::open_file(file, APP_VERSION)?;
     std::fs::create_dir_all(data)?;
+    new_again_alone(data, keys);
     let h = &ex.header;
     eprintln!(
         "import: an export made by Sentry Mate {} on {}: {} files, {}",
@@ -2851,7 +2900,13 @@ fn show_status(data: &Path, keys: &Path) -> Result<(), Box<dyn std::error::Error
     };
     let moved_in = moving::pull::moved_in(data, &v);
     if let Some(n) = &moved_in {
-        let told = if n.confirmed { "the old server was told" } else { "the old server wasn't told yet" };
+        let told = match n.confirmed {
+            true => "the old server was told",
+            false if n.old_is_gone(ingest::store::now_ms()) => {
+                "the old server never answered and is not asked any more"
+            }
+            false => "the old server wasn't told yet",
+        };
         println!(
             "This server's data came from {} by a move (move code {}) on {}; {told}.",
             n.from,
@@ -3106,6 +3161,7 @@ async fn move_from_cmd(
     code: &str,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     std::fs::create_dir_all(data)?;
+    new_again_alone(data, keys);
     let opts = move_options();
     eprintln!("move: proving the move code to {address} ...");
     let (d, k, a, c) = (data.to_path_buf(), keys.to_path_buf(), address.to_string(), code.to_string());
@@ -4092,6 +4148,64 @@ mod tests {
         snap.write_to(&ov, &mut out).unwrap();
         std::fs::write(&file, out).unwrap();
         (ov.key_id().to_owned(), rk.as_str().to_string(), file)
+    }
+
+    /// An import that waits, ready, on a new server where an older version's empty compaction pass left its note in
+    /// the database: the start takes the note away and switches to the import, with nothing asked of anybody.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_import_held_up_by_an_older_versions_empty_pass_is_switched_to_at_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key_id, rk, file) = made_up_export(dir.path()).await;
+        let (ctl, d, k) = new_server(&dir.path().join("new"));
+        let (first, _) = Vault::create(&d, &k, Kdf::FAST_FOR_TESTS).unwrap();
+        let mut opts = import_options();
+        opts.min_free = 0;
+        let ex = moving::import::open_file(&file, APP_VERSION).unwrap();
+        let mut imp = moving::import::begin(&d, &k, &ex, &rk, &opts).unwrap();
+        assert_eq!(imp.run(|_| std::ops::ControlFlow::Continue(())).unwrap(), moving::Outcome::Ready);
+        drop(imp);
+        let db = db::Db::open(&d, Arc::new(first), db::Options::default()).unwrap();
+        db.kv().put("engine", "compaction", br#"{"started_ms":1,"finished_ms":2}"#).unwrap();
+        drop(db);
+        assert!(moving::import::switch(&d, &k).is_err(), "the note keeps the switch from beginning");
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            _ = async {
+                first_start(&ctl).await;
+                assert_eq!(Vault::open(&d, &k).unwrap().key_id(), key_id, "not switched to the import");
+            } => {}
+        }
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(20), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 20 s after the stop signal") };
+        r.unwrap();
+    }
+
+    /// An old server that never answered is told for 30 days that this one serves; after that it is not asked any
+    /// more, and the move's log says so once.
+    #[tokio::test]
+    async fn an_old_server_gone_for_good_is_not_asked_for_ever() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_ctl, d, k) = new_server(dir.path());
+        let v = Arc::new(Vault::create(&d, &k, Kdf::FAST_FOR_TESTS).unwrap().0);
+        let from = moving::client::Address { host: "127.0.0.1".into(), port: 9 };
+        moving::pull::mark_moved_in_for_tests(&d, &v, from, &"08".repeat(32), false).unwrap();
+        let now = ingest::store::now_ms();
+        assert!(!moving::pull::moved_in(&d, &v).unwrap().old_is_gone(now), "a move of today");
+        moving::pull::date_moved_in_for_tests(&d, &v, now - 40 * 86_400_000).unwrap();
+        // (a later start finds the line there already)
+        for _ in 0..2 {
+            let asking = spawn_confirm(&d, v.clone()).unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(20), asking).await;
+            assert!(ended.is_ok(), "the old server is still asked 40 days after the move");
+            let n = moving::pull::moved_in(&d, &v).unwrap();
+            assert!(!n.confirmed, "nobody was told");
+            assert_eq!(n.log.iter().filter(|l| l.text == OLD_IS_GONE).count(), 1);
+        }
     }
 
     /// An import is ready to switch to while the engine's own work that writes the data folder (a full rebuild's

@@ -106,6 +106,7 @@ mod group;
 mod journal;
 mod kv;
 mod logged;
+mod met;
 mod plain;
 mod readonly;
 mod rows;
@@ -468,6 +469,8 @@ struct Inner {
     table_checks_unwritten: AtomicU64,
     /// The cars' files found damaged since the db was opened ([`Db::damaged`]).
     damaged: Mutex<BTreeMap<String, DamagedFile>>,
+    /// The damage reads met ([`Db::damage_met`], [`Db::damage_key`]).
+    met: met::Met,
     /// The cars whose summary's last activity from their points' writes is held ([`Db::hold_bumps`]): how many
     /// hold it, and the newest activity held.
     bumps_held: Mutex<HashMap<CarId, (u32, Option<u64>)>>,
@@ -651,6 +654,7 @@ impl Db {
                 tables_read_min: cars::PerMinute::new(),
                 table_checks_unwritten: AtomicU64::new(0),
                 damaged: Mutex::new(BTreeMap::new()),
+                met: met::Met::default(),
                 bumps_held: Mutex::new(HashMap::new()),
                 compaction_holds: HoldCount::default(),
                 slow_uses: Mutex::new(None),
@@ -689,6 +693,12 @@ impl Db {
     #[doc(hidden)]
     pub fn fleet_sync_hook(&self, hook: Option<FleetSyncHook>) {
         self.inner.fleet.set_hook(hook);
+    }
+
+    /// Lets go of the days kept opened that are over what the memory free now allows ([`Options::max_cached_bytes`]).
+    /// A read of a day does it too; this is for while nothing is read.
+    pub fn fit_cached_days(&self) {
+        self.inner.ctx.plain.fit_now();
     }
 
     pub fn stats(&self) -> Stats {
@@ -835,17 +845,21 @@ impl Db {
         Ok(true)
     }
 
-    /// Keeps a car's newest values (older ones than those kept are ignored): whether that changed the car's summary.
+    /// Keeps a car's newest values (older ones than those kept are ignored, but for one kept ahead of the server's
+    /// clock, as an older server could store it): whether that changed the car's summary.
     /// The very Now kept already changes nothing and writes nothing to the fleet's journal (a commit every car's writes
     /// share); it returns once what was kept is as safe as a write would have left it.
     pub fn set_now(&self, now: Now) -> Result<bool> {
         check_storable(&now, "the car's Now")?;
+        // (a Now dated ahead of the server's clock gives way to one that is not: its values were never of that time)
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let ahead = |t: u64| u128::from(t) > wall + 60_000;
         self.inner.fleet.write(&self.inner.ctx, u64::from(now.car), |f| {
             let old = f.get(now.car).ok_or(Error::NoSuchCar(now.car))?;
-            if old.summary.now.as_ref().is_some_and(|n| n.at_ms > now.at_ms) {
+            if old.summary.now.as_ref().is_some_and(|n| n.at_ms > now.at_ms && (ahead(now.at_ms) || !ahead(n.at_ms))) {
                 return Ok((None, false));
             }
-            let activity = old.summary.last_activity_ms.max(Some(now.at_ms));
+            let activity = old.summary.last_activity_ms.filter(|&t| !ahead(t) || ahead(now.at_ms)).max(Some(now.at_ms));
             if old.summary.now.as_ref() == Some(&now) && old.summary.last_activity_ms == activity {
                 return Ok((None, false));
             }
@@ -1269,6 +1283,19 @@ impl Db {
 
     /// Keeps a damaged file of a car that a read or a write met, for [`Db::damaged`].
     fn note_damage(&self, car: CarId, err: &Error) {
+        self.inner.met.note(car, err, true, &self.inner.ctx.data);
+        self.keep_damaged(car, err);
+    }
+
+    /// Notes the month's packs a listing of days went past ([`Db::days_past_damage`]).
+    fn note_packs_left_out(&self, car: CarId, damage: &[Error]) {
+        for e in damage {
+            self.inner.met.note(car, e, false, &self.inner.ctx.data);
+            self.keep_damaged(car, e);
+        }
+    }
+
+    fn keep_damaged(&self, car: CarId, err: &Error) {
         let Error::Damaged { file, why } = err else { return };
         if !file.starts_with(&format!("db/cars/{car}/")) {
             return;
@@ -1288,6 +1315,21 @@ impl Db {
             since_ms,
             from_logs,
         });
+    }
+
+    /// How many reads of the car's files met damage since the db was opened: another number after a piece of work than
+    /// before it, and what the work made may lack what is in a damaged file, so it is not kept as if whole. A month's
+    /// pack left out of a list of days ([`Db::days_past_damage`], [`Db::day_stamps_past_damage`]) does not count: its
+    /// days are in the list again once it reads, and what is kept is kept by the days listed.
+    pub fn damage_met(&self, car: CarId) -> u64 {
+        self.inner.met.times(car)
+    }
+
+    /// 0 while no damage to the car's files was met; else a key of what the files found damaged are now, for what is
+    /// kept in memory. It changes when another one is found and when one of them is written, put back (also by hand,
+    /// over the damaged one) or removed, and every few minutes while one is as it was found.
+    pub fn damage_key(&self, car: CarId) -> u64 {
+        self.inner.met.key(car, &self.inner.ctx.data)
     }
 
     /// Forgets that these files of a car were found damaged (they were put aside or written again).
@@ -1436,7 +1478,60 @@ impl Db {
             self.with_car_as(car, what, |_, _, dir| segment::journaled_plain::<P>(ctx, dir, stream, day))
         })
         .inspect_err(|e| self.note_damage(car, e))?;
-        segment::points_of(days, from_ms, to_ms)
+        segment::points_of(days, from_ms, to_ms).inspect_err(|e| self.note_damage(car, e))
+    }
+
+    /// [`Db::read_points`] for an answer that damage must cost no more than what is in it: the days that do not read
+    /// are noted ([`Db::damaged`], [`Db::damage_met`]) and left out.
+    pub fn read_points_past_damage<P: Point>(
+        &self,
+        car: CarId,
+        stream: impl Into<Stream>,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Vec<P>> {
+        let stream = stream.into();
+        self.past_damage::<P, Vec<P>>(
+            car,
+            stream,
+            (from_ms, to_ms),
+            |a, b| self.read_points(car, stream, a, b),
+            Vec::new(),
+            |out, mut day| out.append(&mut day),
+        )
+    }
+
+    /// `[from_ms, to_ms)` as `read` gives it at once, or where that meets damage, each of its days by itself put
+    /// together by `add`, those that do not read left out.
+    fn past_damage<P: Point, T>(
+        &self,
+        car: CarId,
+        stream: Stream,
+        (from_ms, to_ms): (u64, u64),
+        read: impl Fn(u64, u64) -> Result<T>,
+        mut out: T,
+        add: impl Fn(&mut T, T),
+    ) -> Result<T> {
+        match read(from_ms, to_ms) {
+            Err(e) if e.is_damage() => {}
+            whole => return whole,
+        }
+        // (within one day there is nothing beside the damage)
+        if from_ms / DAY_MS == to_ms.saturating_sub(1) / DAY_MS {
+            return Ok(out);
+        }
+        for d in self.days_past_damage::<P>(car, stream)? {
+            let (from, to) = (from_ms.max(d.start_ms), to_ms.min(d.start_ms + DAY_MS));
+            if from >= to {
+                continue;
+            }
+            match read(from, to) {
+                Ok(day) => add(&mut out, day),
+                Err(e) if e.is_damage() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
     }
 
     /// Some fields of a series in `[from_ms, to_ms)`, as columns (what a chart draws; faster than whole points).
@@ -1458,7 +1553,27 @@ impl Db {
             self.with_car(car, |_, _, dir| segment::journaled_plain::<P>(ctx, dir, stream, day))
         })
         .inspect_err(|e| self.note_damage(car, e))?;
-        segment::fields_of::<P>(days, from_ms, to_ms, fields)
+        segment::fields_of::<P>(days, from_ms, to_ms, fields).inspect_err(|e| self.note_damage(car, e))
+    }
+
+    /// [`Db::read_fields`] past damage, as [`Db::read_points_past_damage`].
+    pub fn read_fields_past_damage<P: Point>(
+        &self,
+        car: CarId,
+        stream: impl Into<Stream>,
+        from_ms: u64,
+        to_ms: u64,
+        fields: &[&str],
+    ) -> Result<Fields> {
+        let stream = stream.into();
+        self.past_damage::<P, Fields>(
+            car,
+            stream,
+            (from_ms, to_ms),
+            |a, b| self.read_fields::<P>(car, stream, a, b, fields),
+            Fields::new(fields),
+            |out, day| out.extend_range(day, from_ms, to_ms),
+        )
     }
 
     /// Per day of a series (its UTC start), a key of what its files are now: it changes whenever the day is written
@@ -1468,10 +1583,30 @@ impl Db {
         self.with_car(car, |db, _, dir| segment::day_stamps::<P>(&db.inner.ctx, dir, stream))
     }
 
+    /// [`Db::day_stamps`] without the days only a damaged month's pack has, as [`Db::days_past_damage`]: a day left out
+    /// has another key once its pack reads again (it has one then).
+    pub fn day_stamps_past_damage<P: Point>(&self, car: CarId, stream: impl Into<Stream>) -> Result<Vec<(u64, u64)>> {
+        let stream = stream.into();
+        let (stamps, damage) =
+            self.with_car(car, |db, _, dir| segment::day_stamps_past_damage::<P>(&db.inner.ctx, dir, stream))?;
+        self.note_packs_left_out(car, &damage);
+        Ok(stamps)
+    }
+
     /// The days a series has.
     pub fn days<P: Point>(&self, car: CarId, stream: impl Into<Stream>) -> Result<Vec<DayInfo>> {
         let stream = stream.into();
         self.with_car(car, |db, _, dir| segment::days::<P>(&db.inner.ctx, dir, stream))
+    }
+
+    /// [`Db::days`] for an answer that damage must cost no more than what is in it: a month's pack that does not read
+    /// is noted ([`Db::damaged`]), and the days only it has are left out.
+    pub fn days_past_damage<P: Point>(&self, car: CarId, stream: impl Into<Stream>) -> Result<Vec<DayInfo>> {
+        let stream = stream.into();
+        let (days, damage) =
+            self.with_car(car, |db, _, dir| segment::days_past_damage::<P>(&db.inner.ctx, dir, stream))?;
+        self.note_packs_left_out(car, &damage);
+        Ok(days)
     }
 
     /// One key of what the files of a series' days in `[from_ms, to_ms)` are now: it changes whenever a point in

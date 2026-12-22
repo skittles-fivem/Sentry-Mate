@@ -26,18 +26,16 @@ import { soldParts, soldToggle } from '../core/carswitch.js';
 import { pageHead, panel, metric, csvButton, tag } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState, errorWords } from '../core/states.js';
-import { date, dateTime, time, dur, tzName, DASH, spotText } from '../core/fmt.js';
+import { date, dateTime, time, dur, tzName, DASH, spotText, zoneTail, carColors } from '../core/fmt.js';
 import { createMap, mapFallback, boundsOf, padClear } from '../core/map.js';
 import { placePopover } from '../core/popover.js';
 import { rpx } from '../core/display.js';
+import { carsInView, carsWords } from '../core/first-reads.js';
 import { srcMark, srcText } from '../core/source.js';
 
 export const id = 'travel';
 export const css = true;
 
-// line colours for cars, in order (the legend names each car)
-// (never --warm or --c-charge: the city and place markers are warm, and a car line must not look like them)
-const CAR_COLORS = ['--live', '--c-power', '--c-soc', '--c-regen', '--c-elev'];
 const CAP = 5000; // grouped rows loaded for the map, the rankings and the local tables
 const RANKS = [
   ['days', 'Days', 'Calendar days with at least one stop there (a day counts once per car)'],
@@ -58,38 +56,41 @@ export async function mount(ctx) {
   let cityPicked = !!q.city; // picked by the viewer (kept in the address), else the city with the most days
 
   /* ---------- which cars */
-  const chosen = !q.cars || q.cars === 'all' ? 'all' : q.cars.split(',').filter(Boolean);
+  const { chosen } = carsInView(q.cars, []);
 
   /* ---------- live (heard from before the first read: the stream sends a change once, and one that comes while the
      page loads builds it again once it is ready) */
   let liveTimer = 0;
   ctx.events('rows', (ev) => {
     const d = ev.data || {};
-    if (d.car && chosen !== 'all' && !chosen.includes(d.car)) return;
+    if (d.car && Array.isArray(chosen) && !chosen.includes(d.car)) return;
     if (d.kinds && !d.kinds.some((k) => k === 'visits' || k === 'drives' || k === 'charges')) return;
     if (liveTimer) return;   // (words that keep coming, as in a rebuild, never put it off)
     liveTimer = setTimeout(() => { liveTimer = 0; ctx.refresh(); }, 1500);
   });
   ctx.onCleanup(() => clearTimeout(liveTimer));
 
-  // every car (the usual case): the lists do not depend on the car list, so they are asked for with it, not after it
-  let carsParam = chosen === 'all' ? 'all' : null;
-  let batchP = chosen === 'all' ? loadBatch() : null;
+  // every car, or every one not sold (the usual case): the lists do not depend on the car list, so they are asked for
+  // with it, not after it
+  let carsParam = Array.isArray(chosen) ? null : chosen;
+  let batchP = carsParam ? loadBatch() : null;
   batchP?.catch(() => {}); // handled below
   let fleet = [];
   try { fleet = (await ctx.api.page('cars', { sort: 'name' }, { limit: 200 })).items || []; } catch (e) { ctx.fail(e); return; }
   if (!ctx.alive()) return;
   const carById = new Map(fleet.map((c) => [c.id, c]));
-  const viewCars = chosen === 'all' ? fleet.map((c) => c.id) : chosen.filter((c) => carById.has(c));
+  const view = carsInView(q.cars, fleet);
+  const viewCars = view.ids;
+  const picked = Array.isArray(chosen) ? viewCars : []; // the cars ticked (none: every car, or every car not sold)
   const multi = viewCars.length > 1;
-  carsParam = chosen === 'all' ? 'all' : viewCars.join(',');
+  carsParam = view.param;
   const carName = (cid) => carById.get(cid)?.name || cid;
   const carTz = (cid) => shownZone(carById.get(cid)?.time_zone || ctx.tz);
-  const colorOf = new Map(viewCars.map((cid, i) => [cid, CAR_COLORS[i % CAR_COLORS.length]]));
+  // (no warm colour: the city and place markers are warm, and a car line must not look like them)
+  const colorOf = carColors(viewCars, { warm: false });
   const rowTz = (r) => shownZone(r.time_zone || (r.car ? carTz(r.car) : r.cars?.length === 1 ? carTz(r.cars[0]) : ctx.tz));
-  const scopeName = chosen === 'all' ? (fleet.length === 1 ? fleet[0].name : `All ${formatNumber(fleet.length)} cars`)
-    : viewCars.length === 1 ? carName(viewCars[0]) : `${formatNumber(viewCars.length)} cars`;
-  const fileBase = chosen === 'all' ? 'all-cars' : viewCars.map(carName).join('-');
+  const scopeName = carsWords(view, fleet, formatNumber);
+  const fileBase = viewCars.length === fleet.length ? 'all-cars' : chosen === 'current' && multi ? 'current-cars' : viewCars.map(carName).join('-');
   const csvOf = (name, rows, cols, cv) => csvButton({ cover: cv, onClick: () => downloadCsv(csvFilename(fileBase, name), typeof rows === 'function' ? rows() : rows, cols) });
 
   const root = h('div', { class: 'tv-page', cover: ['shots.locations', 'shots.visited'] });
@@ -97,7 +98,7 @@ export async function mount(ctx) {
   if (!viewCars.length) {
     root.append(pageHead({ title: 'Travel', sub: [period.label] }), panel({}, emptyState({ icon: 'globe', title: fleet.length ? 'None of these cars is yours to see' : 'There is no car yet',
       text: fleet.length ? 'The cars in this address are unknown or hidden from your account. Pick other cars.' : 'Travel lists where the cars have been once a CAN Bridge has sent its first logs.',
-      action: fleet.length ? h('a', { class: 'btn', href: state.buildUrl('travel', { period: state.current().period }) }, 'Every car') : null })));
+      action: fleet.length ? h('a', { class: 'btn', href: state.buildUrl('travel', { period: state.current().period, query: { cars: 'all' } }) }, 'Every car') : null })));
     ctx.ready();
     return;
   }
@@ -108,7 +109,7 @@ export async function mount(ctx) {
     for (const k of Object.keys(p)) if (p[k] == null || p[k] === '') delete p[k];
     return p;
   }
-  const queryOf = () => ({ cars: chosen === 'all' ? null : viewCars.join(','), q: f.q || null, place: f.place || null, country: f.country || null, region: f.region || null, city: cityPicked ? city : null });
+  const queryOf = () => ({ cars: chosen === 'current' ? null : carsParam, q: f.q || null, place: f.place || null, country: f.country || null, region: f.region || null, city: cityPicked ? city : null });
   const apply = () => { refocusSearch = document.activeElement === textIn; ctx.setQuery(queryOf()); ctx.reload(); };
 
   async function all(path, p) {
@@ -153,13 +154,19 @@ export async function mount(ctx) {
   if (!city) city = topCity();
   const cityRow = () => cities.items.find((c) => c.key === city) || null;
   const cityName = (key) => { const c = cities.items.find((x) => x.key === key); const last = (key || '').split('/').pop(); return (c ? c.label || c.locality : null) || (last && last !== '-' ? last : null) || 'no known town'; };
+  // (a row of stops whose town is not known is no city: it says so, and the country's count leaves it out)
+  // a stop still under way counts up to the moment the server answered: that is no time a car was seen or left
+  function isNow(ms) { return ms != null && Math.abs(ctx.api.now() - ms) < 5 * 60000; }
+  const cityWord = (c) => c?.label || c?.locality || 'No known town';
+  function cityMarkWord() { return `${cities.items.some((c) => c.lat != null && !c.label && !c.locality) ? 'a city, or stops with no known town' : 'a city'}: bigger means more days`; }
+  const cityTitle = (c) => (c.label ? `List the days in ${c.label}` : 'List the days of the stops with no known town');
   const citiesPer = new Map();
-  for (const c of cities.items) citiesPer.set(c.country_code || '-', (citiesPer.get(c.country_code || '-') || 0) + 1);
+  for (const c of cities.items) if (c.label || c.locality) citiesPer.set(c.country_code || '-', (citiesPer.get(c.country_code || '-') || 0) + 1);
 
   /* ---------- head */
   const refreshBtn = h('button', { class: 'btn', type: 'button', onclick: () => ctx.reload(), cover: ['locations.control.refresh', 'visited.control.refresh'],
     title: 'Load every figure, the map and the lists again. The page also does this by itself when a drive, a charge or a stop starts or ends.' },
-  icon('reset', 'ico--sm'), 'Load again');
+  icon('reset', 'ico--sm'), 'Reload');
   root.append(cover(pageHead({
     eyebrow: scopeName, title: 'Travel',
     sub: [period.label, multi && !getAccountZone() ? `days in each car’s own time zone, dates in ${tzName(ctx.tz)}` : `days in ${tzName(ctx.tz)}`, plural(summary.visits ?? 0, 'stop')],
@@ -169,8 +176,13 @@ export async function mount(ctx) {
   /* ---------- filters */
   const pops = [];
   ctx.onCleanup(() => { for (const p of pops) { if (p.matches(':popover-open')) p.hidePopover(); p.remove(); } });
+  // (none: every car not sold; all of them: the sold ones too)
+  const goCars = (ids) => ctx.navigate(state.buildUrl('travel', { period: state.current().period,
+    query: { ...queryOf(), city: null, cars: !ids.length ? null : ids.length === fleet.length ? 'all' : ids.join(',') } }));
   function carPicker() {
-    const sel = new Set(chosen === 'all' ? [] : viewCars);
+    const sel = new Set(picked);
+    const anySold = fleet.some((c) => state.isSold(c));
+    const none = chosen === 'all' && anySold ? 'Every car, sold too' : 'Every car';
     let soldOpen = false;
     const text = h('span', { class: 'tv-pick-text' });
     const btn = h('button', { class: 'btn tv-pick-btn', type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', title: 'Which cars this page covers',
@@ -178,27 +190,23 @@ export async function mount(ctx) {
     const find = h('input', { class: 'input', type: 'search', placeholder: 'Find a car', 'aria-label': 'Find a car' });
     const list = h('div', { class: 'tv-pick-list', role: 'group', 'aria-label': 'Cars' });
     const pop = h('div', { class: 'popover tv-pick-pop', popover: 'auto', role: 'dialog', 'aria-label': 'Cars' },
-      h('p', { class: 'tv-pick-hint' }, 'Tick one car, several, or none for every car. The figures, the map and every list then cover the cars you picked together, with a car column, instead of one copy of the page per car.'),
+      h('p', { class: 'tv-pick-hint' }, 'Tick one car, several, or none for every car not sold. The figures, the map and every list then cover the cars you picked together, with a car column, instead of one copy of the page per car.'),
       fleet.length > 8 ? find : null, list,
       h('div', { class: 'tv-pick-actions' },
         h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => { sel.clear(); paint(); } }, 'Every car'),
-        h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: () => {
-          pop.hidePopover();
-          const ids = [...sel];
-          const everyCar = !ids.length || ids.length === fleet.length;
-          ctx.navigate(state.buildUrl('travel', { period: state.current().period, query: { ...queryOf(), city: null, cars: everyCar ? null : ids.join(',') } }));
-        } }, 'Show')));
+        anySold ? h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => { pop.hidePopover(); goCars(fleet.map((c) => c.id)); } }, 'Sold ones too') : null,
+        h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: () => { pop.hidePopover(); goCars([...sel]); } }, 'Show')));
     document.body.append(pop); // a popover must be in the document to open; the cleanup removes it
     const paintText = () => {
       const names = fleet.filter((c) => sel.has(c.id)).map((c) => c.name);
-      text.textContent = names.length ? (names.length > 2 ? `${formatNumber(names.length)} cars` : names.join(', ')) : fleet.length === 1 ? fleet[0].name : 'Every car';
+      text.textContent = names.length ? (names.length > 2 ? `${formatNumber(names.length)} cars` : names.join(', ')) : fleet.length === 1 ? fleet[0].name : none;
       btn.classList.toggle('is-on', names.length > 0);
     };
     const paint = () => {
       const needle = find.value.trim().toLowerCase();
       const shown = fleet.filter((c) => !needle || c.name.toLowerCase().includes(needle));
       // sold cars wait behind "Sold cars (n)" unless picked or searched for
-      const { main, sold } = soldParts(shown, [...(chosen === 'all' ? [] : viewCars), ...sel], { search: !!needle });
+      const { main, sold } = soldParts(shown, [...picked, ...sel], { search: !!needle });
       const row = (c) => h('label', { class: 'check' },
         h('input', { type: 'checkbox', checked: sel.has(c.id), onchange: (e) => { if (e.target.checked) sel.add(c.id); else sel.delete(c.id); paintText(); } }),
         h('span', null, c.name), state.isSold(c) ? h('span', { class: 'tag tag--plain' }, 'Sold') : null, h('span', { class: 'faint tv-pick-sub' }, [c.model, c.year].filter(Boolean).join(' · ')));
@@ -261,7 +269,7 @@ export async function mount(ctx) {
       cityChip,
       anyFilter ? h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => { f.q = f.place = f.country = f.region = ''; apply(); } }, icon('x', 'ico--sm'), 'Clear filters') : null),
     h('p', { class: 'note' }, icon('info', 'ico--sm'),
-      'Text, place, country and region narrow every figure, marker and list below. The route lines on the map follow only the cars and the period.')));
+      'Text, place, country and region narrow the stops: their figures, the markers and the lists below. Distance, energy, efficiency and cost are of every drive and charge of the cars in the period, and so are the route lines on the map.')));
   if (refocusSearch) { refocusSearch = false; textIn.focus(); const n = textIn.value.length; textIn.setSelectionRange(n, n); }
 
   /* ---------- the cars (one colour each, as on the map) */
@@ -292,14 +300,14 @@ export async function mount(ctx) {
   group('When', [
     metric('Days out', s.days, 'count', { explain: `Calendar days with a stop, in ${zoneOwner({ each: true })}; a day counts once per car`, cover: 'visited.stat.days' }),
     metric('First visit', s.first_ms != null ? date(s.first_ms, sumTz, { year: true }) : null, null, { explain: s.first_ms != null ? `arrived ${time(s.first_ms, sumTz)}` : null, why: 'no stop in this period', cover: 'visited.stat.first_visit' }),
-    metric('Last visit', s.last_ms != null ? date(s.last_ms, sumTz, { year: true }) : null, null, { explain: s.last_ms != null ? `left ${time(s.last_ms, sumTz)}, or still there` : null, why: 'no stop in this period', cover: 'visited.stat.last_visit' }),
+    metric('Last visit', s.last_ms != null ? date(s.last_ms, sumTz, { year: true }) : null, null, { explain: s.last_ms == null ? null : isNow(s.last_ms) ? 'a car is still there' : `left ${time(s.last_ms, sumTz)}`, why: 'no stop in this period', cover: 'visited.stat.last_visit' }),
     metric('Stops at no saved place', s.unnamed_stops, 'count', { explain: s.unnamed_stops ? `${plural(s.unnamed_stops, 'stop')} counted one by one, however often at the same spot${s.unnamed_spots != null ? ` (${plural(s.unnamed_spots, 'distinct spot')})` : ''}; save one from “Places visited”` : 'Every stop was at a saved place' }),
   ]),
   group('Driving and charging', [
     metric('Distance', s.distance_km, 'distance', { explain: 'Drives that started in the period', cover: 'visited.stat.distance' }),
     metric('Energy added', s.energy_added_kwh, 'energy', { explain: 'Into the battery, measured at the pack', cover: 'visited.stat.energy_added' }),
-    metric('Energy drawn', s.energy_grid_kwh, 'energy', { explain: s.energy_grid_kwh ? 'Measured on AC; billed, imported or estimated on fast charging' : 'No charge has its charger side known', cover: 'visited.stat.energy_drawn' }),
-    metric('Charging efficiency', s.efficiency?.value ?? null, 'percent', { digits: 1, explain: 'Energy added ÷ energy drawn, over the charges that measured both', why: 'no charge measured both sides', cover: 'visited.stat.charging_efficiency' }),
+    metric('Energy drawn', s.energy_grid_kwh, 'energy', { explain: s.energy_grid_kwh ? 'Of the charges whose charger side is known: measured on AC; billed, imported or estimated on fast charging' : 'No charge has its charger side known', cover: 'visited.stat.energy_drawn' }),
+    metric('Charging efficiency', s.efficiency?.value ?? null, 'percent', { digits: 1, explain: `Energy added ÷ energy drawn, over ${s.efficiency?.charges_counted != null ? plural(s.efficiency.charges_counted, 'AC charge') : 'the AC charges'} that ${s.efficiency?.charges_counted === 1 ? 'knows' : 'know'} both`, why: 'no AC charge knows both sides', cover: 'visited.stat.charging_efficiency' }),
     metric('Charging cost', moneyEl, null, { explain: `Per currency, never added across currencies${s.charges_without_cost ? `; ${plural(s.charges_without_cost, 'charge')} without a price` : ''}`, why: 'no charge with a price', cover: 'visited.stat.charging_cost' }),
   ]),
   h('p', { class: 'note tv-shared', cover: 'visited.text.shared_visits_help' }, icon('info', 'ico--sm'),
@@ -315,7 +323,7 @@ export async function mount(ctx) {
   const legend = h('div', { class: 'glass-card tv-legend' },
     h('b', null, 'On the map'),
     viewCars.slice(0, 6).map((cid) => h('span', { vars: { '--cc': cssVar(colorOf.get(cid)) } }, h('i', { class: 'tv-line', 'aria-hidden': 'true' }), multi ? `${carName(cid)}’s drives` : 'Every drive')),
-    h('span', null, h('i', { class: 'tv-dot', 'aria-hidden': 'true' }), h('span', { class: 'tv-mark-word' }, 'a city: bigger means more days')),
+    h('span', null, h('i', { class: 'tv-dot', 'aria-hidden': 'true' }), h('span', { class: 'tv-mark-word' }, cityMarkWord())),
     markSeg);
   let tracks = null;
   const routeRead = h('span', { class: 'faint tv-route-read' });
@@ -330,7 +338,7 @@ export async function mount(ctx) {
       h('div', { class: 'map-overlay map-overlay--tl' }, legend),
       h('div', { class: 'map-overlay map-overlay--tr' }, hoverCard)),
     h('p', { class: 'note tv-map-help', cover: 'visited.text.map_help' }, icon('info', 'ico--sm'),
-      'Lines are every drive of the period, from 1 Hz positions, one line per drive in its car’s colour. Dots are where the cars stopped: one per city, or per place. Hover a dot for its details (on a phone, tap it); click a city to list its days below, or a place to open it in the place editor. Tiles come from Sentry Mate itself unless an admin turned on an online map.'));
+      'Lines are every drive of the period, from 1\u00a0Hz positions, one line per drive in its car’s colour. Dots are where the cars stopped: one per city, or per place. Hover a dot for its details (on a phone, tap it); click a city to list its days below, or a place to open it in the place editor. Tiles come from Sentry Mate itself unless an admin turned on an online map.'));
   root.append(h('div', { class: 'tv-top' }, mapPanel, summaryPanel));
 
   /* ---------- countries, rankings */
@@ -361,7 +369,7 @@ export async function mount(ctx) {
     columns: [
       { key: 'label', label: 'Country', sort: true, cover: 'visited.countries.country', render: (r) => (r.country_code ? h('button', { class: 'link-btn', type: 'button', title: `Show only ${r.label}`, onclick: () => filterCountry(r.country_code) }, r.label) : h('span', { class: 'faint' }, 'No address')),
         csv: (r) => r.label },
-      { key: 'cities', label: 'Cities', num: true, sort: true, value: cityCount, cover: 'visited.countries.cities', render: (r) => formatNumber(cityCount(r)), csv: cityCount },
+      { key: 'cities', label: 'Cities', num: true, sort: true, value: cityCount, cover: 'visited.countries.cities', render: (r) => (cityCount(r) ? formatNumber(cityCount(r)) : h('span', { class: 'faint', title: 'No town of its stops is known' }, DASH)), csv: (r) => cityCount(r) || null },
       { key: 'visits', label: 'Stops', num: true, sort: true, render: (r) => formatNumber(r.visits) },
       { key: 'days', label: 'Days', num: true, sort: true, cover: 'visited.countries.days', render: (r) => formatNumber(r.days) },
       dwellCol(null),
@@ -378,7 +386,8 @@ export async function mount(ctx) {
     RANKS.map(([k, l, help]) => h('button', { class: 'seg-btn', type: 'button', title: help, 'aria-pressed': String(rankBy === k), dataset: { k },
       onclick: () => { rankBy = k; for (const b of rankSeg.children) b.setAttribute('aria-pressed', String(b.dataset.k === k)); ctx.setQuery({ rank: k === 'days' ? null : k }); paintRanks(); } }, l)));
   const rankText = (r) => (rankBy === 'dwell_ms' ? dur(r.dwell_ms) : formatNumber(r[rankBy]));
-  function ranking(title, rows, tone, cv, onPick, csvName) {
+  // what: a row's name (never empty), and what a press on it does in words (none: the row is no button)
+  function ranking(title, rows, tone, cv, what, onPick, csvName) {
     const top = [...rows].sort((a, b) => (b[rankBy] - a[rankBy]) || compareText(a.label || '', b.label || '')).slice(0, 10);
     const max = Math.max(1, ...top.map((r) => r[rankBy] || 0));
     return h('div', { class: 'tv-rank', dataset: { tone }, cover: cv },
@@ -388,19 +397,20 @@ export async function mount(ctx) {
         const share = (r[rankBy] || 0) / max;
         return h('li', { dataset: { tier: share >= 2 / 3 ? '1' : share >= 1 / 3 ? '2' : '3' } },
           h('span', { class: 'tv-bar-rank' }, String(i + 1)),
-          onPick ? h('button', { class: 'tv-bar-label link-btn', type: 'button', title: `List the days in ${r.label}`, onclick: () => onPick(r) }, r.label || DASH) : h('span', { class: 'tv-bar-label' }, r.label || DASH, r.country_code ? h('span', { class: 'faint' }, ` ${r.country_code}`) : null),
+          what.press(r) ? h('button', { class: 'tv-bar-label link-btn', type: 'button', title: what.press(r), onclick: () => onPick(r) }, what.name(r)) : h('span', { class: 'tv-bar-label faint' }, what.name(r)),
           h('span', { class: 'tv-bar', 'aria-hidden': 'true' }, h('i', { vars: { '--w': `${Math.max(2, share * 100).toFixed(1)}%` } })),
           h('span', { class: 'tv-bar-val' }, rankText(r)));
       })) : h('p', { class: 'note' }, 'Nothing to rank in this period.'));
   }
   function paintRanks() {
     replace(rankSlot,
-      ranking('Top cities', cities.items, 'city', ['locations.chart.top_cities', 'locations.chart.rank_shading'], (r) => pickCity(r.key), 'travel-city-ranking'),
-      ranking('Top regions', regions.items, 'region', 'locations.chart.top_regions', (r) => { f.region = r.region || ''; f.country = r.country_code || f.country; apply(); }, 'travel-region-ranking'));
+      ranking('Top cities', cities.items, 'city', ['locations.chart.top_cities', 'locations.chart.rank_shading'], { name: cityWord, press: cityTitle }, (r) => pickCity(r.key), 'travel-city-ranking'),
+      ranking('Top regions', regions.items, 'region', 'locations.chart.top_regions', { name: (r) => r.label || 'No known region',
+        press: (r) => (r.label ? `Show only ${r.label}` : r.country_code ? `Show only ${r.country || r.country_code}` : null) }, (r) => { f.region = r.region || ''; f.country = r.country_code || f.country; apply(); }, 'travel-region-ranking'));
   }
   paintRanks();
   const rankPanel = panel({ title: 'Cities and regions', icon: 'stats', cls: 'tv-rank-panel', side: rankSeg }, rankSlot,
-    h('p', { class: 'note' }, 'The ten with the most, with the count printed on each bar. A bar is full colour from two thirds of the top one, lighter from a third, and faint below that, so the gap to the top shows at a glance. Click a city to list its days, a region to narrow the page to it.'));
+    h('p', { class: 'note' }, 'The ten with the most, with the count beside each bar. A bar is full colour from two thirds of the top one, lighter from a third, and faint below that, so the gap to the top shows at a glance. Click a city to list its days, a region to narrow the page to it.'));
   root.append(h('div', { class: 'tv-pair' }, countryTable.el, rankPanel));
 
   /* ---------- cities table, with its own column filters */
@@ -421,7 +431,7 @@ export async function mount(ctx) {
     note: cities.more ? `The first ${formatNumber(CAP)} cities by stops; narrow the period or the filters for the rest.` : 'A city is its name with its region and country. Click one to list its days.',
     columns: [
       { key: 'label', label: 'City', sort: true, cover: ['visited.cities.city', 'visited.link.city_days'],
-        render: (r) => h('button', { class: ['link-btn', 'tv-city-btn', r.key === city && 'is-chosen'], dataset: { key: r.key }, type: 'button', title: `List the days in ${r.label}`, onclick: () => pickCity(r.key) }, r.label || DASH), csv: (r) => r.label },
+        render: (r) => h('button', { class: ['link-btn', 'tv-city-btn', r.key === city && 'is-chosen'], dataset: { key: r.key }, type: 'button', title: cityTitle(r), onclick: () => pickCity(r.key) }, cityWord(r)), csv: (r) => r.label },
       { key: 'region', label: 'Region', sort: true, cover: 'visited.cities.region', render: (r) => r.region || DASH },
       { key: 'country', label: 'Country', sort: true, cover: 'visited.cities.country', render: (r) => r.country || r.country_code || DASH },
       { key: 'visits', label: 'Stops', num: true, sort: true, render: (r) => formatNumber(r.visits) },
@@ -448,7 +458,7 @@ export async function mount(ctx) {
   function paintDays() {
     const c = cityRow();
     const citySel = h('select', { class: 'select select--sm', 'aria-label': 'City' },
-      cities.items.map((x) => h('option', { value: x.key, selected: x.key === city }, `${x.label}${x.region ? `, ${x.region}` : ''} (${plural(x.days, 'day')})`)));
+      cities.items.map((x) => h('option', { value: x.key, selected: x.key === city }, `${cityWord(x)}${x.region ? `, ${x.region}` : ''} (${plural(x.days, 'day')})`)));
     citySel.addEventListener('change', () => pickCity(citySel.value));
     if (!city) {
       replace(daysSlot, panel({ title: 'Days in a city', icon: 'calendar', cover: 'visited.table.city_days' },
@@ -458,7 +468,7 @@ export async function mount(ctx) {
     daysTable = dataTable(ctx, {
       title: `Days in ${cityName(city)}`, icon: 'calendar', path: 'visits/days', params: params({ city }), limit: 20, csvName: `travel-days-${cityName(city)}`,
       cover: 'visited.table.city_days', cls: 'tv-tbl', side: cities.items.length > 1 ? citySel : null,
-      note: `One row per day and car${c?.region ? ` in ${c.label}, ${c.region}` : ''}, newest first, in ${getAccountZone() ? zoneOwner() : 'that car’s own time zone'}. The list follows the city picked on the map, in the rankings or in the city list; click a date for that day’s drives.`,
+      note: `One row per day and car${c?.region ? ` in ${cityName(city)}, ${c.region}` : ''}, newest first, in ${getAccountZone() ? zoneOwner() : 'that car’s own time zone'}. The list follows the city picked on the map, in the rankings or in the city list; click a date for that day’s drives.`,
       noteCover: 'visited.text.city_days_help',
       columns: [
         { key: 'date', label: 'Date', cover: ['visited.city_days.date', 'visited.link.day_drives'],
@@ -467,10 +477,10 @@ export async function mount(ctx) {
         { key: 'first_ms', label: 'First seen', num: true, cover: 'visited.city_days.first_seen', title: 'Arrived in the city, or “start of day” when the car was already there at midnight',
           render: (r) => (r.first_ms === dayOf(r).from ? h('span', { class: 'faint' }, 'start of day') : time(r.first_ms, rowTz(r))), csv: (r) => iso(r.first_ms) },
         { key: 'last_ms', label: 'Last seen', num: true, cover: 'visited.city_days.last_seen', title: 'Left the city, or “end of day” when the car was still there at midnight',
-          render: (r) => (r.last_ms != null && r.last_ms >= dayOf(r).to ? h('span', { class: 'faint' }, 'end of day') : time(r.last_ms, rowTz(r))), csv: (r) => iso(r.last_ms) },
+          render: (r) => (r.last_ms != null && r.last_ms >= dayOf(r).to ? h('span', { class: 'faint' }, 'end of day') : isNow(r.last_ms) ? h('span', { class: 'faint' }, 'still there') : time(r.last_ms, rowTz(r))), csv: (r) => iso(r.last_ms) },
         { key: 'drives', label: 'Drives', num: true, cover: 'visited.city_days.drives', title: 'Drives that arrived in or left the city that day', render: (r) => countLink(r.drives.length, 'drives', r, 'The drives'), csv: (r) => r.drives.length },
         { key: 'charges', label: 'Charges', num: true, cover: 'visited.city_days.charges', render: (r) => countLink(r.charges.length, 'charges', r, 'The charges'), csv: (r) => r.charges.length },
-        { key: 'places', label: 'Places', cls: 'tv-wrap', cover: 'visited.city_days.places', render: (r) => r.places.join(', '), csv: (r) => r.places.join('; ') },
+        { key: 'places', label: 'Places', cls: 'tv-wrap', cover: 'visited.city_days.places', render: (r) => r.places.join(', ') || DASH, csv: (r) => r.places.join('; ') },
       ],
       empty: () => emptyState({ icon: 'calendar', title: `No day in ${cityName(city)}`, text: 'No stop in this city matches the period and filters. Pick another city.' }),
     });
@@ -481,11 +491,12 @@ export async function mount(ctx) {
   /* ---------- recent stops */
   const placeHref = (r) => (r.place?.id ? state.buildUrl('places', { query: { place: r.place.id } }) : state.buildUrl('places', { query: { lat: r.lat.toFixed(5), lon: r.lon.toFixed(5), new: 1 } }));
   const recent = dataTable(ctx, {
+    // (a time in another zone than the page's says which: two cars' stops can be of two zones)
     title: 'Recent stops', icon: 'clock', path: 'visits', params: params({ sort: 'arrived_desc' }), limit: 15, csvName: 'travel-recent-stops', cover: 'locations.table.last_visited', cls: 'tv-tbl',
     note: 'Newest first. A stop runs from arriving to leaving; one still under way says so.',
     columns: [
-      { key: 'arrived_ms', label: 'Arrived', cover: 'locations.last_visited.date', render: (r) => dateTime(r.arrived_ms, rowTz(r)), csv: (r) => iso(r.arrived_ms) },
-      { key: 'left_ms', label: 'Left', render: (r) => (r.left_ms == null ? tag('still there', 'live') : dateTime(r.left_ms, rowTz(r))), csv: (r) => iso(r.left_ms) },
+      { key: 'arrived_ms', label: 'Arrived', cover: 'locations.last_visited.date', render: (r) => dateTime(r.arrived_ms, rowTz(r)) + zoneTail(r.arrived_ms, rowTz(r), ctx.tz), csv: (r) => iso(r.arrived_ms) },
+      { key: 'left_ms', label: 'Left', render: (r) => (r.left_ms == null ? tag('still there', 'live') : dateTime(r.left_ms, rowTz(r)) + zoneTail(r.left_ms, rowTz(r), ctx.tz)), csv: (r) => iso(r.left_ms) },
       { key: 'dwell', label: 'Time there', num: true, title: 'Arriving to leaving; time without a log is named, not counted as asleep',
         render: (r) => h('span', { class: 'cell-text' }, h('span', { class: 'main' }, dur((r.left_ms ?? ctx.api.now()) - r.arrived_ms)), r.unknown_ms ? h('span', { class: 'sub warn' }, `${dur(r.unknown_ms)} unknown`) : null),
         csv: column('Time there (h)', (r) => Math.round(((r.left_ms ?? ctx.api.now()) - r.arrived_ms) / 36e3) / 100) },
@@ -536,7 +547,7 @@ export async function mount(ctx) {
   function hoverText(r) {
     const t = rowTz(r);
     replace(hoverCard,
-      h('div', { class: 'tv-hover-name' }, r.label || spotText(r) || DASH),
+      h('div', { class: 'tv-hover-name' }, r.label || (markMode === 'cities' ? cityWord(r) : spotText(r)) || DASH),
       h('div', { class: 'faint' }, [markMode === 'places' && r.locality, r.region, r.country].filter(Boolean).join(', ')),
       h('dl', { class: 'tv-hover-kv' },
         h('dt', null, 'Days'), h('dd', null, formatNumber(r.days)),
@@ -565,7 +576,7 @@ export async function mount(ctx) {
   const markRows = () => (markMode === 'cities' ? cities.items : placesG.items).filter((r) => r.lat != null && r.lon != null);
   function paintMarks() {
     const word = legend.querySelector('.tv-mark-word');
-    if (word) word.textContent = markMode === 'cities' ? 'a city: bigger means more days' : 'a place: bigger means more days';
+    if (word) word.textContent = markMode === 'cities' ? cityMarkWord() : 'a place: bigger means more days';
     closeCard();
     if (!m) return;
     const rows = markRows();
@@ -618,5 +629,5 @@ export async function mount(ctx) {
     if (onPhone()) { if (r) hoverText(r); else closeCard(); return; }
     if (r) markAct(r);
   });
-  m.frame(() => { if (pts.length === 1) m.map.jumpTo({ center: pts[0], zoom: 12 }); else m.map.fitBounds(boundsOf(pts), { padding: padClear(mapEl, legend, { beside: true }), duration: 0, maxZoom: 13 }); });
+  m.frame(() => { if (pts.length === 1) m.map.jumpTo({ center: pts[0], zoom: 12 }); else m.fit(boundsOf(pts), { padding: padClear(mapEl, legend, { beside: true, right: 72 }), duration: 0, maxZoom: 13 }); });
 }

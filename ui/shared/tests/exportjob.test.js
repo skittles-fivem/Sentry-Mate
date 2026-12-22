@@ -11,6 +11,7 @@ test('the words of a length of time, a speed and an amount', () => {
   assert.equal(spanWords(130), '2 min 10 s');
   assert.equal(spanWords(600), '10 min');
   assert.equal(spanWords(4800), '1 h 20 min');
+  assert.deepEqual([3569, 3580, 7180, 7230, 295].map(spanWords), ['59 min', '1 h', '2 h', '2 h 1 min', '4 min 55 s']);
   assert.equal(leftWords(0.4), 'almost done');
   assert.equal(leftWords(90), 'about 1 min 30 s left');
   assert.equal(leftWords(null), null);
@@ -42,7 +43,7 @@ test('collecting: a bar, x of y GB, the speed and the time left', () => {
   const e = preparing({ phase: 'collecting', step: 3, steps: 3, files_done: 21_974, files_total: 52_318, bytes_done: 7.74 * GB, bytes_total: 18.43 * GB, percent: 42.0, bytes_per_s: 153_000_000, eta_s: 70, quiet_ms: 400, stalled: false });
   const m = exportModel(e);
   assert.equal(m.percent, 42);
-  assert.equal(m.percentText, '42 %');
+  assert.equal(m.percentText, '42%');
   assert.equal(m.amount, '7.7 GB of 18.4 GB');
   assert.equal(m.files, '21,974 of 52,318 files');
   assert.equal(m.speed, '153 MB/s · about 1 min 10 s left');
@@ -81,7 +82,7 @@ test('ready: the size, then the SHA-256 once it is worked out', () => {
   let m = exportModel(e);
   assert.equal(m.kind, 'ready');
   assert.equal(m.sub, '4.3 MB · 412 files');
-  assert.match(m.checksum, /50 %/);
+  assert.match(m.checksum, /50%/);
   assert.ok(m.canDownload && !m.canCancel);
   assert.equal(exportPollMs(e), 2000);
   m = exportModel({ ...e, sha256: 'ab'.repeat(32), checksum: { state: 'done' } });

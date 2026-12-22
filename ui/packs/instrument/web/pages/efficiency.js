@@ -22,13 +22,15 @@ import { formatDateTime, formatDate, shapeTimes, getAccountZone, zoneOwner } fro
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, csvButton, note, tag } from '../core/page.js';
+import { carColors } from '../core/fmt.js';
 import { dataTable, cardLabels } from '../core/table.js';
 import { emptyState, errorState } from '../core/states.js';
-import { loadUPlot, mountPlot, timeAxis, TIME_INCRS, valueAxis, colors, hexA } from '../core/chart.js';
+import { loadUPlot, mountPlot, timeAxis, valueAxis, colors, hexA } from '../core/chart.js';
 import { openCarSwitcher, soldParts, soldToggle } from '../core/carswitch.js';
 import { rpx } from '../core/display.js';
 import { srcMark } from '../core/source.js';
 import { onRows } from '../shared/live.js';
+import { stepDigits } from './axis-digits.js';
 
 export const id = 'efficiency';
 export const css = true;
@@ -37,9 +39,12 @@ const enc = encodeURIComponent;
 const DAY = 86400000;
 const n0 = (v) => (v == null ? '—' : formatNumber(v, { maximumFractionDigits: 0 }));
 const pct = (v, digits = 0) => format(v, 'percent', { digits });
-const CAR_COLORS = ['--live', '--warm', '--c-soc', '--c-elev', '--c-power', '--c-regen', '--c-charge', '--c-speed'];
 const DIST_CHOICES = [1, 5, 10, 25, 50];
 const TEMP_CHOICES = { c: [2, 5, 10], f: [5, 10, 20] };
+// the lines of the temperature chart hidden by their chips, per car: a live refresh builds the whole page again, and they
+// stay hidden over it until the tab is loaded again
+const HIDDEN = new Map();
+const hiddenLines = (cid) => { if (!HIDDEN.has(cid)) HIDDEN.set(cid, new Set()); return HIDDEN.get(cid); };
 
 export async function mount(ctx) {
   const car = ctx.car, cid = car.id, tz = ctx.tz, base = `cars/${enc(cid)}`;
@@ -75,13 +80,17 @@ export async function mount(ctx) {
   const head = cover(pageHead({
     eyebrow: car.name, title: 'Efficiency and temperatures',
     sub: [period.label, `Times and days in ${zoneOwner()} (${tz})`],
-    purpose: 'How much energy driving takes, how the weather changes it, and the temperatures the car saw. Energy is measured by the pack, so no estimate is needed.',
+    purpose: 'How much energy driving takes, how the weather changes it, and the temperatures the car saw. Energy is measured by the pack; the drives it was not read on are marked as estimated.',
     actions: [h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: 'tp.filter.car', title: 'Show another car on this page' }, icon('car'), 'Switch car')],
   }), ['ef.filter.time_range', 'tp.filter.time_range']); // the period is the top bar's picker
 
   const segMin = segment(DIST_CHOICES.map((v) => [v, `${v} ${dUnit}`]), opt.minD, (v) => { opt.minD = v; ctx.setQuery({ min_d: v === 1 ? null : String(v), group: null }); opt.group = null; refreshEfficiency(); }, 'Minimum drive distance');
   const segT = segment(TEMP_CHOICES[fahr ? 'f' : 'c'].map((v) => [v, `${v} ${unitLabel('temperature')}`]), opt.tgW, (v) => { opt.tgW = v; ctx.setQuery({ tg_w: v === (fahr ? 10 : 5) ? null : String(v), group: null }); opt.group = null; refreshEfficiency(); }, 'Temperature group width');
   const carsBox = h('div', { class: 'ef-cars' });
+  // the menu of cars closes as every menu does: by a press outside it, or Escape (its button has the focus again)
+  const closeCars = () => { const d = carsBox.querySelector('details[open]'); if (d) d.open = false; return d; };
+  ctx.on(document, 'pointerdown', (e) => { if (!carsBox.querySelector('details')?.contains(e.target)) closeCars(); });
+  ctx.on(carsBox, 'keydown', (e) => { if (e.key === 'Escape') closeCars()?.querySelector('summary').focus(); });
   const filters = h('section', { class: 'panel panel-pad ef-filters', 'aria-label': 'Filters' },
     h('div', { class: 'ef-filter-row' },
       h('div', { class: 'filter', cover: 'ef.filter.min_distance', title: 'Drives shorter than this are left out of every efficiency figure on this page' }, h('span', { class: 'form-label' }, 'Shortest drive'), segMin),
@@ -198,7 +207,7 @@ export async function mount(ctx) {
           explain: `The ${n0(d.drives)} ${d.drives === 1 ? 'drive' : 'drives'} that started in this period and are at least ${minText} long.` }),
         metric('Parked share', parkedShare, 'percent', { digits: 0,
           why: 'No energy used in this period', explain: 'Of all the energy used in the period (every drive plus parked), the part used while the car stood still.' })),
-      est ? h('p', { class: 'note warn' }, tag('estimated', 'warm'), ` ${n0(est)} of the ${n0(d.drives)} drives are imported history: their energy is worked out from range and the energy factor, not measured.`) : null,
+      est ? h('p', { class: 'note warn' }, tag('estimated', 'warm'), ` The energy of ${n0(est)} of the ${n0(d.drives)} drives is not measured by the pack: imported history, or drives only an input such as the Tesla API saw.`) : null,
       h('div', { class: 'ef-cons-help', cover: 'ef.help.headline_stats' },
         h('p', { class: 'note' }, icon('info', 'ico--sm'), ` Net shows how efficiently the car drives: drives of at least ${minText}. Gross is what owning it costs in energy per distance: every drive and all parked energy, so the shortest-drive filter does not change it.`),
         h('p', { class: 'note', cover: 'faq.no-consumption' }, icon('check', 'ico--sm'), ` Nothing to wait for: consumption is measured from the first drive, with no charges needed to calibrate it. A blank figure means there was no drive of at least ${minText} in the period; pick a longer period or a shorter shortest drive.`)));
@@ -238,7 +247,7 @@ export async function mount(ctx) {
           h('td', { class: 'ef-rowhead' }, r.kind, r.mine && !r.same ? h('span', { class: 'faint' }, ' (yours)') : null),
           h('td', { class: 'is-num', cover: r.vc, title: r.value == null ? 'Not shown: no reading gives a factor a car can have (150 to 450 Wh/mi). A range read in the wrong unit, or a signal that is not the range it is named for, is left out.' : null }, format(r.value, 'efficiency', { digits: 1 })),
           h('td', { class: 'is-num', cover: r.cc }, r.readings == null ? '—' : n0(r.readings)),
-          h('td', null, r.source)))))),
+          h('td', { class: 'card-wide' }, r.source)))))),
       note(`A cross-check only: the car uses this to turn energy into the range it shows. Consumption above is measured, so it never depends on it. Each reading is one second where the pack energy and the range were both read${f.as_of_ms ? `; last reading ${formatDateTime(f.as_of_ms, tz, { now: now() })}` : ''}.`),
       h('a', { class: 'panel-link', href: state.buildUrl('settings-cars', { car: cid }) }, 'Type a value in Car settings', icon('chev-r', 'ico--sm')));
     factorSlot.querySelectorAll('table.tbl').forEach(cardLabels);
@@ -276,7 +285,7 @@ export async function mount(ctx) {
           render: (g) => h('button', { class: ['btn', 'btn--sm', 'btn--ghost', opt.group === g.temp_c && 'is-on'], type: 'button', 'aria-pressed': String(opt.group === g.temp_c), onclick: () => openGroup(g, d) }, n0(g.drives), icon('chev-r', 'ico--sm')) },
         { key: 'wh', label: 'Consumption', num: true, sort: true, value: (g) => g.wh_per_km, cover: 'ef.temp.col.consumption', title: 'Pack energy over distance, driving only',
           render: (g) => h('span', { class: 'ef-whcell' }, h('span', { class: 'bar', 'aria-hidden': 'true', vars: { '--w': `${((g.wh_per_km || 0) / maxWh) * 100}%` } }, h('i')), format(g.wh_per_km, 'efficiency')) },
-        { key: 'eff', label: `Of ${word} range`, num: true, sort: true, value: (g) => rangeEff(g, d.factor), cover: 'ef.temp.col.efficiency', title: `Distance driven as a share of the ${word} range used. 100 % matches the car’s estimate.`,
+        { key: 'eff', label: `Of ${word} range`, num: true, sort: true, value: (g) => rangeEff(g, d.factor), cover: 'ef.temp.col.efficiency', title: `Distance driven as a share of the ${word} range used. 100% matches the car’s estimate.`,
           render: (g) => { const v = rangeEff(g, d.factor); return h('span', { class: ['ef-eff', v == null ? null : v < 65 ? 'is-low' : v < 99 ? 'is-mid' : 'is-ok'] }, pct(v)); } },
         { key: 'dist', label: 'Distance', num: true, sort: true, value: (g) => g.distance_km, cover: 'ef.temp.col.distance', render: (g) => format(g.distance_km, 'distance') },
         { key: 'speed', label: 'Average speed', num: true, sort: true, value: (g) => g.avg_kph, cover: 'ef.temp.col.speed', title: 'Distance over driving time, stops in traffic included', render: (g) => format(g.avg_kph, 'speed') },
@@ -292,7 +301,7 @@ export async function mount(ctx) {
         { label: `Average speed (${unitLabel('speed')})`, value: (g) => round1(g.avg_kph == null ? null : convert(g.avg_kph, 'speed')) },
       ] },
       empty: () => emptyState({ icon: 'thermo', title: 'No drives to group', text: d.drives ? 'None of the drives has an outside temperature.' : `No drive of at least ${format(toMetric(opt.minD, 'distance'), 'distance')} started in this period. Pick a longer period or a shorter shortest drive.` }),
-      note: `Each drive goes in the group of its average outside temperature, in ${opt.tgW} ${unitLabel('temperature')} steps. “Of ${word} range” is the distance driven for each ${unitLabel('range')} of range used: under 100 % the car used more range than it drove.${wordNote} Drives button: the drives behind a group.`,
+      note: `Each drive goes in the group of its average outside temperature, in ${opt.tgW} ${unitLabel('temperature')} steps. “Of ${word} range” is the distance driven for each ${unitLabel('range')} of range used: under 100% the car used more range than it drove.${wordNote} Drives button: the drives behind a group.`,
     });
     replace(byTempSlot, t.el,
       nt.drives ? h('p', { class: 'note ef-nt' }, icon('info', 'ico--sm'), ` ${n0(nt.drives)} ${nt.drives === 1 ? 'drive' : 'drives'} (${format(nt.distance_km, 'distance')}) had no outside temperature and are counted in the figures above but in no group.`) : null);
@@ -403,7 +412,8 @@ export async function mount(ctx) {
       ctx.api.get('compare', { cars: seen.join(','), metric: 'wh_per_km', min_distance_km: effParams().min_distance_km, ...ctx.params }).catch((e) => ({ error: e })),
     ]);
     if (my !== compareGen || !ctx.alive()) return;
-    const rows = ids.map((i, k) => ({ id: i, name: cars[k]?.name || null, color: CAR_COLORS[k % CAR_COLORS.length], e: effs[k] })).filter((r) => r.name);
+    const colorOf = carColors(ids);
+    const rows = ids.map((i, k) => ({ id: i, name: cars[k]?.name || null, color: colorOf.get(i), e: effs[k] })).filter((r) => r.name);
     const missing = ids.length - rows.length;
     const best = Math.min(...rows.map((r) => r.e?.net_wh_per_km ?? Infinity));
     const csvRows = rows.map((r) => ({ car: r.name, net: r.e?.net_wh_per_km, gross: r.e?.gross_wh_per_km, distance: r.e?.distance_km, drives: r.e?.drives, parked: r.e?.parked_kwh }));
@@ -441,7 +451,7 @@ export async function mount(ctx) {
         width, height, padding: [rpx(10), rpx(14), 0, 0], legend: { show: false },
         cursor: { drag: { x: false, y: false }, points: { size: rpx(7), width: rpx(2), stroke: c.cursor } },
         scales: { x: { time: true, min: fromMs / 1000, max: toMs / 1000 }, y: { auto: true } },
-        axes: [xAxis(tz, span), valueAxis({ size: 44 })],
+        axes: [timeAxis(tz, { spanMs: span }), valueAxis({ size: 44 })],
         series: [{}, ...series.map((s) => ({ label: s.name, stroke: cssVar(s.color), width: rpx(2), spanGaps: false, points: { show: true, size: rpx(5), fill: cssVar(s.color) } }))],
         hooks: { setCursor: [(u) => {
           const i = u.cursor.idx;
@@ -471,7 +481,7 @@ export async function mount(ctx) {
         h('div', { class: 'tp-cov', cover: cv.cov, title: 'Share of the period with readings: the car reads temperatures only while awake' },
           h('span', { class: 'metric-label' }, 'Readings cover'),
           h('span', { class: ['bar', (t.coverage_pct ?? 0) < 25 && 'bar--warm'], 'aria-hidden': 'true', vars: { '--w': `${Math.min(100, t.coverage_pct ?? 0)}%` } }, h('i')),
-          h('b', null, none ? '0 %' : pct(t.coverage_pct, 1)), h('span', { class: 'faint' }, ' of the period')));
+          h('b', null, none ? '0%' : pct(t.coverage_pct, 1)), h('span', { class: 'faint' }, ' of the period')));
     };
     replace(tSumSlot,
       h('div', { class: 'tp-cols' },
@@ -494,24 +504,26 @@ export async function mount(ctx) {
       outside: v.outside_c || [], cabin: v.cabin_c || [], battery: v.battery_c || [],
       setpoint: (v.setpoint_left_c || []).map((x, i) => (on(i) ? x : null)),
     };
+    // (the set points of the time before now are not kept for every car: with none in the answer there is no line, key, row
+    // or word of them, and nothing is said of what the car sends)
+    const hasSet = raw.setpoint.some((x) => x != null);
     const rows = ts.map((t, i) => ({ t_ms: t, outside: raw.outside[i], cabin: raw.cabin[i], battery: raw.battery[i], setpoint: raw.setpoint[i], climate: climate[i] ?? null, state: st[i] ?? null }));
-    replace(tHistSide, srcMark(d, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'temperatures', period.preset), rows, [timeColumn('Bucket start', 't_ms', tz), column('Outside', 'outside', 'temperature', { digits: 1 }), column('Cabin', 'cabin', 'temperature', { digits: 1 }), column('Battery', 'battery', 'temperature', { digits: 1 }), column('Set point (climate on)', 'setpoint', 'temperature', { digits: 1 }), column('Climate', 'climate'), column('State', 'state')]) }));
+    replace(tHistSide, srcMark(d, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'temperatures', period.preset), rows, [timeColumn('Bucket start', 't_ms', tz), column('Outside', 'outside', 'temperature', { digits: 1 }), column('Cabin', 'cabin', 'temperature', { digits: 1 }), column('Battery', 'battery', 'temperature', { digits: 1 }), ...(hasSet ? [column('Set point (climate on)', 'setpoint', 'temperature', { digits: 1 })] : []), column('Climate', 'climate'), column('State', 'state')]) }));
     if (!ts.length || !['outside', 'cabin', 'battery'].some((k) => raw[k].some((x) => x != null))) {
       replace(tHistSlot, emptyState({ icon: 'thermo', title: 'No temperature readings in this period', text: 'The car was asleep or not logged the whole time. Choose a longer period in the period picker.' }));
       return;
     }
     const conv = Object.fromEntries(Object.entries(raw).map(([k, a]) => [k, a.map((x) => (x == null ? null : convert(x, 'temperature')))]));
-    const keys = ['outside', 'cabin', 'battery', 'setpoint'];
-    const noSet = !raw.setpoint.some((x) => x != null);
+    const keys = ['outside', 'cabin', 'battery', ...(hasSet ? ['setpoint'] : [])];
     const stat = (a) => { const f = a.filter((x) => x != null); if (!f.length) return null; return { min: Math.min(...f), max: Math.max(...f), mean: f.reduce((s, x) => s + x, 0) / f.length }; };
-    const plot = {};
+    const plot = {}, off = hiddenLines(cid);
     const chips = keys.map((k, idx) => {
       const s = SERIES[k];
-      const b = h('button', { class: 'legend-chip', type: 'button', 'aria-pressed': 'true', title: 'Show or hide this line', cover: s.cover },
+      const b = h('button', { class: 'legend-chip', type: 'button', 'aria-pressed': String(!off.has(k)), title: 'Show or hide this line', cover: s.cover },
         h('i', { class: ['legend-swatch', k === 'setpoint' && 'is-dashed'], vars: { '--c': `var(${s.color})` } }), h('span', null, s.label),
         // the room of the widest value it can show, so pointing at the chart resizes no chip
-        steady(h('b', { class: 'legend-val' }, ''), ['—', ...shapeValues(raw[k], 'temperature').map((x) => format(x, 'temperature'))]));
-      b.addEventListener('click', () => { const vis = b.getAttribute('aria-pressed') !== 'true'; b.setAttribute('aria-pressed', String(vis)); plot.p?.u?.setSeries(idx + 1, { show: vis }); });
+        steady(h('b', { class: 'legend-val' }, '—'), ['—', ...shapeValues(raw[k], 'temperature').map((x) => format(x, 'temperature'))]));
+      b.addEventListener('click', () => { const vis = b.getAttribute('aria-pressed') !== 'true'; b.setAttribute('aria-pressed', String(vis)); if (vis) off.delete(k); else off.add(k); plot.p?.u?.setSeries(idx + 1, { show: vis }); });
       return b;
     });
     const at = h('span', { class: 'faint ef-readout' }, 'Point at the chart for the values at a time.');
@@ -519,18 +531,18 @@ export async function mount(ctx) {
     const tUnit = unitLabel('temperature');
     const bw = bucketWords(bms);
     const statsTbl = h('div', { class: 'tbl-scroll' }, h('table', { class: 'tbl tp-stats', 'aria-label': `Lines in the chart, from ${bw} averages: lowest, average, highest and last` },
-      h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Line'), [`Lowest ${bw} average`, 'Average', `Highest ${bw} average`, `Last ${bw} average`].map((l) => h('th', { scope: 'col', class: 'is-num' }, l)))),
+      h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Line'), [`Lowest ${bw} average`, `Average of ${bw} averages`, `Highest ${bw} average`, `Last ${bw} average`].map((l) => h('th', { scope: 'col', class: 'is-num' }, l)))),
       h('tbody', null, keys.map((k) => { const sv = stat(raw[k]); const last = [...raw[k]].reverse().find((x) => x != null);
         return h('tr', null, h('td', { class: 'ef-rowhead' }, h('i', { class: ['legend-swatch', k === 'setpoint' && 'is-dashed'], vars: { '--c': `var(${SERIES[k].color})` } }), SERIES[k].label),
           sv ? [h('td', { class: 'is-num' }, format(sv.min, 'temperature')), h('td', { class: 'is-num' }, format(sv.mean, 'temperature')), h('td', { class: 'is-num' }, format(sv.max, 'temperature')), h('td', { class: 'is-num' }, format(last, 'temperature'))]
-            : h('td', { class: 'faint', colspan: 4 }, k === 'setpoint' ? 'Climate was not on, or this car does not send its set point' : 'No reading')); }))));
+            : h('td', { class: 'faint', colspan: 4 }, 'No reading')); }))));
     cardLabels(statsTbl.querySelector('table'));
     const plotEl = h('div', { class: 'chart tp-hist-chart' });
     replace(tHistSlot,
       h('div', { class: 'tp-top' }, h('div', { class: 'legend', role: 'group', 'aria-label': 'Temperature lines' }, chips), atBox),
       plotEl,
       statsTbl,
-      h('p', { class: 'note' }, h('i', { class: 'k-asleep', 'aria-hidden': 'true' }), ' Asleep (blue) and ', h('i', { class: 'k-unknown', 'aria-hidden': 'true' }), ` unknown (grey) time: the car reads nothing then, so the lines break instead of guessing. The dashed set point is the driver’s climate setting, drawn only while climate runs${noSet ? ' (none in this period)' : ''}. Values are ${tUnit}, averaged per ${bw}, so the table’s lowest and highest are of those averages: the single readings in the summary above reach further.`));
+      h('p', { class: 'note' }, h('i', { class: 'k-asleep', 'aria-hidden': 'true' }), ' Asleep (blue) and ', h('i', { class: 'k-unknown', 'aria-hidden': 'true' }), ` unknown (grey) time: the car reads nothing then, so the lines break instead of guessing.${hasSet ? ' The dashed set point is the driver’s climate setting, drawn only while climate runs.' : ''} Values are ${tUnit}, averaged per ${bw}, so the table’s lowest and highest are of those averages: the single readings in the summary above reach further.${bw === 'day' ? '' : ` The table’s average is that of the ${bw} averages, the summary’s that of the daily averages, so the two can differ a little.`}`));
     const xs = ts.map((t) => t / 1000);
     const make = (width, height) => {
       const c = colors();
@@ -538,18 +550,18 @@ export async function mount(ctx) {
         width, height, padding: [rpx(10), rpx(14), 0, 0], legend: { show: false },
         cursor: { sync: { key: sync, setSeries: false }, drag: { x: false, y: false }, points: { size: rpx(7), width: rpx(2), stroke: c.cursor } },
         scales: { x: { time: true, min: fromMs / 1000, max: toMs / 1000 }, y: { auto: true } },
-        axes: [xAxis(tz, span), { ...valueAxis({ size: 46 }), values: (u, vv) => vv.map((n) => `${formatNumber(n, { maximumFractionDigits: 0 })}°`) }],
+        axes: [timeAxis(tz, { spanMs: span }), { ...valueAxis({ size: 46 }), values: degrees }],
         series: [{}, ...keys.map((k) => {
           const col = cssVar(SERIES[k].color);
           return k === 'setpoint'
-            ? { label: SERIES[k].label, stroke: col, width: rpx(1.5), dash: [rpx(5), rpx(4)], paths: window.uPlot.paths.stepped({ align: 1 }), points: { show: false }, spanGaps: false }
-            : { label: SERIES[k].label, stroke: col, width: rpx(k === 'outside' ? 2 : 1.75), points: { show: false }, spanGaps: false };
+            ? { label: SERIES[k].label, show: !off.has(k), stroke: col, width: rpx(1.5), dash: [rpx(5), rpx(4)], paths: window.uPlot.paths.stepped({ align: 1 }), points: { show: false }, spanGaps: false }
+            : { label: SERIES[k].label, show: !off.has(k), stroke: col, width: rpx(k === 'outside' ? 2 : 1.75), points: { show: false }, spanGaps: false };
         })],
         hooks: {
           drawClear: [stateShade(ts, st, bms)],
           setCursor: [(u) => {
             const i = u.cursor.idx;
-            if (i == null || u.cursor.left < 0) { chips.forEach((ch) => { ch.querySelector('.legend-val').textContent = ''; }); at.textContent = 'Point at the chart for the values at a time.'; return; }
+            if (i == null || u.cursor.left < 0) { chips.forEach((ch) => { ch.querySelector('.legend-val').textContent = '—'; }); at.textContent = 'Point at the chart for the values at a time.'; return; }
             keys.forEach((k, j) => { chips[j].querySelector('.legend-val').textContent = format(raw[k][i], 'temperature'); });
             at.textContent = `${formatDateTime(ts[i], tz, { now: now() })}${st[i] && st[i] !== 'driving' && st[i] !== 'parked' && st[i] !== 'charging' ? ` · ${st[i]}` : ''}`;
           }],
@@ -593,7 +605,7 @@ export async function mount(ctx) {
         width, height, padding: [rpx(10), rpx(14), 0, 0], legend: { show: false },
         cursor: { sync: { key: sync, setSeries: false }, drag: { x: false, y: false }, points: { size: rpx(10), width: rpx(2), stroke: c.cursor } },
         scales: { x: { time: true, min: fromMs / 1000, max: toMs / 1000 }, y: { auto: true, range: (u, a, b) => [Math.floor(a - 2), Math.ceil(b + 2)] } },
-        axes: [xAxis(tz, span), { ...valueAxis({ size: 46 }), values: (u, vv) => vv.map((n) => `${formatNumber(n, { maximumFractionDigits: 0 })}°`) }],
+        axes: [timeAxis(tz, { spanMs: span }), { ...valueAxis({ size: 46 }), values: degrees }],
         series: [{}, { label: 'Outside at charge', stroke: col, width: 0, paths: () => null, points: { show: true, size: rpx(7), width: rpx(1), fill: hexA(col, 0.8), stroke: col } }],
         hooks: { setCursor: [(u) => {
           const i = u.cursor.idx;
@@ -612,7 +624,7 @@ export async function mount(ctx) {
     if (temps.error) { replace(tDaySlot, errorState(temps.error, { compact: true, home: false, retry: () => ctx.reload() })); return; }
     const days = temps.daily || [];
     replace(tDaySide, csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'daily-outside-temperature', period.preset), days, [column('Day', 'date'), column('Lowest', 'min_c', 'temperature', { digits: 1 }), column('15th percentile', 'p15_c', 'temperature', { digits: 1 }), column('85th percentile', 'p85_c', 'temperature', { digits: 1 }), column('Highest', 'max_c', 'temperature', { digits: 1 }), column('Awake share of the day', 'coverage_pct', 'percent', { digits: 1 })]) }));
-    const help = h('p', { class: 'note', cover: 'tp.chart.daily_envelope_help' }, h('i', { class: 'k-whisker', 'aria-hidden': 'true' }), ' The thin line runs from the day’s lowest to its highest reading; ', h('i', { class: 'k-box', 'aria-hidden': 'true' }), ' the box holds the middle 70 % of readings (15th to 85th percentile). ', h('i', { class: 'k-cov', 'aria-hidden': 'true' }), ' The bars at the bottom are how much of the day the car was awake: a day with a small bar was measured only for a short time, so trust it less. A day with no box had no reading.');
+    const help = h('p', { class: 'note', cover: 'tp.chart.daily_envelope_help' }, h('i', { class: 'k-whisker', 'aria-hidden': 'true' }), ' The thin line runs from the day’s lowest to its highest reading; ', h('i', { class: 'k-box', 'aria-hidden': 'true' }), ' the box holds the middle 70% of readings (15th to 85th percentile). ', h('i', { class: 'k-cov', 'aria-hidden': 'true' }), ' The bars at the bottom are how much of the day the car was awake: a day with a small bar was measured only for a short time, so trust it less. A day with no box had no reading.');
     if (!days.some((x) => x.max_c != null)) {
       replace(tDaySlot, h('div', { cover: ['tp.chart.daily_envelope', 'tp.chart.daily_coverage'] }, emptyState({ icon: 'calendar', title: 'No day with an outside reading', text: 'The car was asleep or not logged the whole period. Choose a longer period in the period picker.' })), help);
       return;
@@ -636,7 +648,7 @@ export async function mount(ctx) {
         width, height, padding: [rpx(10), rpx(14), 0, 0], legend: { show: false },
         cursor: { sync: { key: sync, setSeries: false }, drag: { x: false, y: false }, points: { show: false } },
         scales: { x: { time: true, min: fromMs / 1000, max: toMs / 1000 }, y: { auto: true, range: (u, a, b) => { const pad = Math.max(1, (b - a) * 0.08); return [a - pad - (b - a) * 0.3, b + pad]; } }, cov: { range: [0, 100] } },
-        axes: [xAxis(tz, span), { ...valueAxis({ size: 46 }), values: (u, vv) => vv.map((n) => `${formatNumber(n, { maximumFractionDigits: 0 })}°`) }],
+        axes: [timeAxis(tz, { spanMs: span }), { ...valueAxis({ size: 46 }), values: degrees }],
         series: [{}, ...[mn, p15, p85, mx].map((_, k) => ({ label: ['Lowest', '15th', '85th', 'Highest'][k], stroke: col, width: 0, paths: () => null, points: { show: false } })), { label: 'Awake', scale: 'cov', stroke: covCol, width: 0, paths: () => null, points: { show: false } }],
         hooks: {
           draw: [(u) => {
@@ -717,11 +729,11 @@ function bucketWords(ms) {
   if (ms >= 60000) return `${formatNumber(ms / 60000, { maximumFractionDigits: 0 })} min`;
   return `${formatNumber(ms / 1000, { maximumFractionDigits: 0 })} s`;
 }
-// long periods need month and year steps too, so the axis keeps its labels
-function xAxis(tz, spanMs) {
-  const ax = { ...timeAxis(tz, { spanMs }), incrs: [...TIME_INCRS, 5184000, 7776000, 15552000, 31536000] };
-  if (spanMs > 300 * DAY) ax.values = (u, v) => v.map((t) => formatDate(t * 1000, tz, { weekday: false, month: 'short', year: true }));
-  return ax;
-}
+// a temperature axis' labels, with the decimals of its own step
+const degrees = (u, v, axis, space, incr) => {
+  const d = stepDigits(incr);
+  return v.map((n) => `${formatNumber(n, { maximumFractionDigits: d })}°`);
+};
+
 const round1 = (v) => (v == null ? null : Math.round(v * 10) / 10);
 const round3 = (v) => (v == null ? null : Math.round(v * 1000) / 1000);

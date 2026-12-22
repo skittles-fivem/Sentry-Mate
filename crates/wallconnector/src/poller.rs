@@ -19,14 +19,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 /// Reads kept per connector for the incoming-data view (at 5 s, ten minutes of a charge).
 pub const RING: usize = 120;
 
-/// The open session is written at least this often (ms).
-const SAVE_OPEN_MS: u64 = 5 * 60_000;
+/// The open session is written at least this often.
+const SAVE_OPEN: Duration = Duration::from_secs(5 * 60);
+
+/// Whether what was last done at `last` is due again after `every` (never done: due). By a clock that nobody sets:
+/// the server's own clock set back does not put it off.
+fn due(last: Option<Instant>, every: Duration) -> bool {
+    last.is_none_or(|t| t.elapsed() >= every)
+}
 
 /// How often the connector is asked.
 #[derive(Debug, Clone, Copy)]
@@ -211,6 +217,9 @@ pub struct Status {
 pub(crate) struct Shared {
     pub status: Mutex<Status>,
     pub ring: Mutex<VecDeque<Reading>>,
+    /// The session going on with its whole curve, as the last good read left it: what a stop writes
+    /// ([`Poller::flush`]).
+    pub open: Mutex<Option<Session>>,
     pub wake: Notify,
     /// An admin's "Pull now" ([`crate::Service::pull`]).
     pub pull: Mutex<PullDesk>,
@@ -228,6 +237,7 @@ impl Shared {
         Shared {
             status: Mutex::new(Status::default()),
             ring: Mutex::new(VecDeque::new()),
+            open: Mutex::new(None),
             wake: Notify::new(),
             pull: Mutex::new(PullDesk::default()),
         }
@@ -329,7 +339,7 @@ impl Poller {
         parse: impl Fn(&[u8]) -> Result<T, ParseError>,
     ) -> Result<T, ReadError> {
         let t0 = now_ms();
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let r = fetch(&self.http, host, read).await.and_then(|b| parse(&b).map_err(ReadError::Parse));
         let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         {
@@ -387,9 +397,9 @@ impl Poller {
         let mut errors: u32 = 0;
         // failed reads of its settings, in a row
         let mut unread: u32 = 0;
-        let mut last_slow: Option<u64> = None;
-        let mut last_wifi: Option<u64> = None;
-        let mut last_saved: u64 = 0;
+        let mut last_slow: Option<Instant> = None;
+        let mut last_wifi: Option<Instant> = None;
+        let mut last_saved: Option<Instant> = None;
         let mut steady = Steady::default();
         // (a server that kept a sensor's filler as a session's hottest puts its log right by itself)
         match self.store.mend(&self.id) {
@@ -421,6 +431,7 @@ impl Poller {
                 // what comes after a pause is not known to be the same plug-in: the open session ends at its last
                 // reading (one loaded from the store too)
                 let b = builder.get_or_insert_with(|| self.builder());
+                *lock(&self.shared.open) = None;
                 if let Some(s) = b.close() {
                     self.save(&s);
                 }
@@ -456,6 +467,8 @@ impl Poller {
                     let at = now_ms();
                     steady.apply(at, &mut v);
                     let step = b.feed(at, &v);
+                    // (before anything is written: a stop meanwhile writes no session that has just ended as open)
+                    *lock(&self.shared.open) = b.open().cloned();
                     let to_save = match step {
                         Step::Ended(s) => Some(*s),
                         Step::Started => b.open().cloned(),
@@ -463,10 +476,10 @@ impl Poller {
                             self.save(&old);
                             b.open().cloned()
                         }
-                        Step::Same => b.open().filter(|_| at.saturating_sub(last_saved) >= SAVE_OPEN_MS).cloned(),
+                        Step::Same => b.open().filter(|_| due(last_saved, SAVE_OPEN)).cloned(),
                     };
                     if let Some(s) = to_save {
-                        last_saved = at;
+                        last_saved = Some(Instant::now());
                         self.save(&s);
                     }
                     {
@@ -479,12 +492,12 @@ impl Poller {
                         st.session = b.open().map(Session::summary);
                     }
                     // the slower reads, while it answers
-                    if last_slow.is_none_or(|t| at.saturating_sub(t) >= self.pace.slow.as_millis() as u64) {
-                        last_slow = Some(at);
+                    if due(last_slow, self.pace.slow) {
+                        last_slow = Some(Instant::now());
                         self.slow(&c.host).await;
                     }
-                    if last_wifi.is_none_or(|t| at.saturating_sub(t) >= self.pace.wifi.as_millis() as u64) {
-                        last_wifi = Some(at);
+                    if due(last_wifi, self.pace.wifi) {
+                        last_wifi = Some(Instant::now());
                         if let Ok(w) = self.read(&c.host, Read::WifiStatus, Wifi::parse).await {
                             let mut st = lock(&self.shared.status);
                             st.wifi = Some(w);
@@ -524,17 +537,14 @@ impl Poller {
         }
     }
 
-    /// Writes the open session (on a stop).
+    /// Writes the open session (on a stop): its totals and its curve up to the last good read. Nothing when none was
+    /// read since the start (it is as it was saved).
     pub fn flush(shared: &Shared, store: &Store) {
-        let open = lock(&shared.status).session.clone();
+        let open = lock(&shared.open).take();
         if let Some(s) = open
-            && let Ok(all) = store.sessions_saved(&s.connector)
-            && let Some(full) = all.into_iter().find(|x| x.id == s.id)
+            && let Err(e) = store.put_session(&s)
         {
-            // the saved one (not as a part number reads it) has the curve; take the newer totals into it
-            let mut merged = s;
-            merged.points = full.points;
-            let _ = store.put_session(&merged);
+            tracing::warn!(connector = %s.connector, "wall connector session not saved: {e}");
         }
     }
 
@@ -552,9 +562,7 @@ impl Poller {
         }
         if let Ok(l) = self.read(host, Read::Lifetime, Lifetime::parse).await {
             if let Some(n) = l.thermal_foldbacks {
-                let _ = self.store.note(&self.id, |c| {
-                    c.foldbacks_seen.get_or_insert(n);
-                });
+                let _ = self.store.note(&self.id, |c| c.count_foldbacks(n, now_ms()));
             }
             let mut st = lock(&self.shared.status);
             st.lifetime = Some(l);

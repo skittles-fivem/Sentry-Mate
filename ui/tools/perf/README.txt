@@ -16,6 +16,7 @@ Files
                    --server-args "--rows-every-s 60", then --server-args "--rebuild-running"
   measure.js   the harness: per pack x page, a cold load, a warm load and a return visit on an emulated phone; writes
                JSON + a markdown table
+  pages.js     the pages measure.js can open, each with its address
   setup.js     first-run setup of a freshly seeded server (reads SETUP-CODE.txt, POST /api/v1/setup over HTTPS)
   settled.js   waits until the engine has decoded the seeded logs (drive/charge counts stop changing)
   run.sh       stop/start a given binary on the seeded data folder and run the harness
@@ -23,7 +24,7 @@ Files
 Needs: Node with Playwright resolvable via require('playwright') and its Chromium; a sentry-mate binary built
 with --features dev-seed only for seeding (serving works with any build).
 
-Below, P is a scratch folder holding a copy of these files (data/ and keys/ go next to them; keep it out of the
+Below, P is a scratch folder holding a copy of these files, with ui/tools/builtin-packs.js in the folder above it (data/ and keys/ go next to them; keep it out of the
 repository), D=$P/data, K=$P/keys.
 
 1. Seed once (already done for the baseline: 30 light days, 2 cars, start 31 days before 2026-11-23)
@@ -53,8 +54,10 @@ measure.js options
   --base URL (https://127.0.0.1:10101)  --user owner  --pass '...'  --car c1 (default: first car)
   --packs instrument,logbook,horizon,console,pebble,manager
   --pages car,drives,drive,charges,battery,statistics,settings,settings-integrations (these when left out; also:
-          fleet, thermal, timeline, charge, logbook). The pages asked for are written into the results: compare means
-          only of runs over the same pages
+          fleet, thermal, timeline, charge, logbook, trip, software, health, signals-chart, efficiency, logs, travel,
+          places, wall-connector-report, settings-cars, settings-server, settings-maps, import, system), or all for
+          every one. The pages asked for are written into the results: compare means only of runs over the same pages.
+          "Live" has no page of its own: thermal and car are the ones the live stream keeps up to date
   --out FILE.json  --md FILE.md  --label NAME  --timeout 90000  --quiet 500
   --cpu 4  --latency 150  --no-throttle  --warm-pause MS  --verbose (every request in the JSON)
   --desktop  1440x900 at 1x, no touch, no CPU or network throttling
@@ -67,6 +70,7 @@ measure.js options
   --drive ID the drive page's drive (default: the car's first drive)
   --charge ID the charge page's charge (default: the car's first charge)
   --no-return leaves the return visits out (see "return" below)
+  --query Q  put behind the address of every page loaded: --query preset=all (not for the pages of --nav)
   --device laptop (1440x900 at 1x, CPU 2x, no network throttling unless --latency)  --scroll (scroll the list: fps)
   --pages logbook (also: the Logbook). rows ms / list ms: first list row painted, from navigation / from the list's
   request; dom rows and nodes at the end. The dev server works too: --base http://127.0.0.1:PORT --user admin
@@ -109,13 +113,19 @@ What is measured (see the header of measure.js for detail)
   --signed-in  the profile carries the note of a browser that was signed in at its last page (an emptied cache, not a
            first visit): its session reads leave from boot.js
   long tasks  PerformanceObserver 'longtask' (buffered, injected by addInitScript): count, total ms, max
+  snaps    the runs of core/snap.js over the whole page (its performance measures sm-snap): count, the one as the page
+           is put in place (snap_ready_ms), the longest, all of them, and document.fonts.status when the view was ready
   dup GETs    identical API GET URLs (path+query) requested more than once during the load (SSE excluded): sum of n-1;
               a stale-ok read the service worker answers from its memory (X-Sentry-Mate-Stale) reaches no server
               and is not counted (memory_api_gets in the JSON counts those)
 
 Page paths (all packs share ui/packs/*/web/shared/state.js ROUTES):
   fleet / (All cars, where the installed app starts), thermal /cars/{car}/thermal, timeline /cars/{car}/timeline,
-  charge /cars/{car}/charges/{charge}, logbook /cars/{car}/logbook,
+  charge /cars/{car}/charges/{charge}, logbook /cars/{car}/logbook, trip /cars/{car}/trip,
+  software /cars/{car}/software, health /cars/{car}/health, signals-chart /cars/{car}/signals-chart,
+  efficiency /cars/{car}/efficiency, logs /cars/{car}/logs, travel /travel, places /places,
+  wall-connector-report /reports/wall-connector, settings-cars /settings/cars, settings-server /settings/server,
+  settings-maps /settings/maps, import /settings/import, system /system (Health, for the whole server),
   car /cars/{car}, drives /cars/{car}/drives, drive /cars/{car}/drives/{drive}, charges /cars/{car}/charges,
   battery /cars/{car}/battery, statistics /cars/{car}/statistics, settings-integrations /settings/integrations,
   settings /settings/display ("Settings: Display and units"; no pack has a plain /settings route of its own,

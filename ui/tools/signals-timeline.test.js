@@ -9,6 +9,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
 const { spawn } = require('child_process');
+const { pathToFileURL } = require('url');
 
 const UI_DIR = path.dirname(__dirname);
 const REPO_DIR = path.dirname(UI_DIR);
@@ -70,6 +71,14 @@ async function plotBox(page) {
   });
 }
 async function settled(page, ms = 700) { await page.waitForTimeout(ms); }
+
+test('Signals over time: a car silent for days opens on its last values, any other on the last 6 hours', async () => {
+  const { firstView } = await import(pathToFileURL(path.join(UI_DIR, 'packs', 'instrument', 'web', 'core', 'signals.js')).href);
+  const H = 3600000, bounds = [NOW - 90 * DAY, NOW];
+  for (const newest of [NOW - 60000, NOW - 5 * H, null, undefined]) assert.deepEqual(firstView(bounds, newest), [NOW - 6 * H, NOW]);
+  const [from, to] = firstView(bounds, NOW - 3 * DAY);
+  assert.ok(to - from === 6 * H && from < NOW - 3 * DAY && to > NOW - 3 * DAY && to < NOW - 2 * DAY);
+});
 
 test('Signals over time: a drag pans, the wheel zooms around the pointer, the data is asked for once the view rests', { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
   const browser = await playwright.chromium.launch();
@@ -290,7 +299,7 @@ test('Signals over time: a named signal missing from the latest rows still draws
     // Try again after the list failed: the lane is made from the row, as bands
     failLatest = false;
     await page.getByRole('button', { name: 'Try again' }).click();
-    await page.waitForSelector('.sc-row[data-signal="bms_state"].is-on', { timeout: 15000 });
+    await page.waitForSelector('.sig-row[data-signal="bms_state"].is-on', { timeout: 15000 });
     await page.waitForTimeout(500);
     assert.equal(await page.locator('.scrub').getAttribute('data-lane-types'), 'bands');
     assert.equal(await page.locator('.scrub-chip .scrub-swatch--bands').count(), 1, 'the chip shows bands');

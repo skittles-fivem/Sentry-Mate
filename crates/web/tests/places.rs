@@ -939,7 +939,7 @@ async fn dated_prices_are_kept_in_order_checked_and_price_alone_changes_the_one_
             "/api/v1/places",
             json!({ "name": "X", "lat": 1.0, "lon": 1.0, "prices": [
             { "from": "2026-02-30", "price": usd(0.1) }, { "from": "2026-03-01", "price": usd(0.1) },
-            { "from": "2026-03-01", "price": usd(11.0) }] }),
+            { "from": "2026-03-01", "price": usd(100_011.0) }] }),
         )
         .await;
     assert_eq!(r.status, 422, "{}", r.text());
@@ -965,7 +965,7 @@ async fn dated_prices_are_kept_in_order_checked_and_price_alone_changes_the_one_
         p["prices"].as_array().unwrap().iter().map(|x| x["price"]["per_kwh"].as_f64().unwrap()).collect();
     assert_eq!(per, vec![0.1, 0.25, 0.9], "{p}");
     // its errors are named price.…
-    let r = admin.patch(&format!("/api/v1/places/{id}"), json!({ "version": 2, "price": usd(12.0) })).await;
+    let r = admin.patch(&format!("/api/v1/places/{id}"), json!({ "version": 2, "price": usd(100_002.0) })).await;
     assert_eq!(r.status, 422, "{}", r.text());
     assert!(r.json()["error"]["fields"].get("price.per_kwh").is_some(), "{}", r.text());
     // the list back as it was given (invoice prices among them are the server's: left as they are)

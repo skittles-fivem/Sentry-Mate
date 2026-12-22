@@ -129,6 +129,10 @@ impl Col {
     }
 }
 
+/// What TeslaFi says of a waiting update: the status, the version, the % downloaded. Older downloads have none of these
+/// columns, so they are never said to be missing.
+const UPDATE_COLS: [&str; 3] = ["newVersionStatus", "newVersion", "download_perc"];
+
 /// Columns of TeslaFi's raw data a file must have some of to be taken for one.
 const MARKS: [&str; 11] = [
     "data_id",
@@ -158,6 +162,8 @@ pub(crate) enum HeaderKind {
 #[derive(Debug, Clone)]
 pub(crate) struct Header {
     at: BTreeMap<Col, usize>,
+    /// Where [`UPDATE_COLS`] are.
+    update: [Option<usize>; 3],
     /// Columns not read here, and how many.
     pub unknown: usize,
     pub fields: usize,
@@ -186,7 +192,8 @@ impl Header {
                 known += 1;
             }
         }
-        Header { at, unknown: names.len().saturating_sub(known), fields: names.len() }
+        let update = UPDATE_COLS.map(|c| names.iter().position(|n| n.trim().eq_ignore_ascii_case(c)));
+        Header { at, update, unknown: names.len().saturating_sub(known), fields: names.len() }
     }
 
     pub fn has(&self, c: Col) -> bool {
@@ -225,6 +232,16 @@ impl Row<'_> {
                 .or_else(|| m.iter().find(|(k, _)| k.eq_ignore_ascii_case(c.name())).map(|(_, v)| v))
                 .map(|v| std::borrow::Cow::Borrowed(v.trim())),
         }
+    }
+
+    /// What the row says of a waiting update: the status, the version, the % downloaded.
+    pub fn update(&self) -> (Option<String>, Option<String>, Option<f64>) {
+        let Row::Csv { h, f, line } = self else { return (None, None, None) };
+        let [status, version, pct] = h.update.map(|i| {
+            let v = f.get(line, i?)?;
+            (!is_null(&v)).then(|| v.into_owned())
+        });
+        (status, version, pct.and_then(|p| p.parse().ok()))
     }
 
     /// Whether the row has the column at all.
@@ -404,7 +421,15 @@ pub(crate) fn read(row: &Row<'_>, dist: Distance, temp: Temperature, bad: &mut B
             (None, None)
         }
     };
-    let pct = |c: Col, bad: &mut BTreeMap<&'static str, u64>| row.num(c, bad).map(|x| x.clamp(0.0, 100.0));
+    // (a % outside 0 to 100 is no reading, not a full or an empty battery)
+    let pct = |c: Col, bad: &mut BTreeMap<&'static str, u64>| {
+        let v = row.num(c, bad)?;
+        let can_be = (0.0..=100.0).contains(&v);
+        if !can_be {
+            *bad.entry(c.name()).or_default() += 1;
+        }
+        can_be.then_some(v)
+    };
     let ideal = row.num(Col::IdealBatteryRange, bad).filter(|x| *x < 998.0 && *x >= 0.0).map(km);
     let fast = row.flag(Col::FastChargerPresent);
     let fast_type = row.text(Col::FastChargerType);

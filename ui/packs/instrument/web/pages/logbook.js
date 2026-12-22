@@ -22,7 +22,7 @@ import { windowTable } from '../core/table.js';
 import { emptyState, skel } from '../core/states.js';
 import { openCarSwitcher } from '../core/carswitch.js';
 import { openDialog, confirmDialog } from '../core/dialog.js';
-import { field, form, showApiError } from '../core/form.js';
+import { field, form, once, showApiError } from '../core/form.js';
 import { flash } from '../core/flash.js';
 import { isAdmin } from '../core/prefs.js';
 import { q, qt, unit, DASH } from '../core/fmt.js';
@@ -34,6 +34,12 @@ const enc = encodeURIComponent;
 const GAP_KM = 0.05; // below 50 m the odometer and the logged start agree (rounding, a car moved in a car park)
 // The threshold in the chosen unit: 50 m, or about 160 ft with miles.
 const gapWords = () => (unit('distance') === 'mi' ? 'about 160 ft' : '50 m');
+
+/** A drive's length between the clock times shown beside it (whole minutes), so the row adds up; one within a minute keeps its seconds. */
+function clockLength(r) {
+  const min = r.end_ms == null ? 0 : Math.floor(r.end_ms / MINUTE) - Math.floor(r.start_ms / MINUTE);
+  return min > 0 ? min * MINUTE : r.duration_ms;
+}
 
 const PURPOSES = {
   business: { label: 'Business', text: 'Work trips you can claim: customer visits, errands for an employer.' },
@@ -110,7 +116,7 @@ export async function mount(ctx) {
 
   /* ---------- totals per purpose and export */
   const totalsSlot = h('div', { class: 'lb-totals' });
-  const exportCsv = h('a', { class: 'btn btn--sm', download: '', title: 'Every drive of the period as the server writes it (metric, times in UTC epoch ms), whatever the purpose filter.' },
+  const exportCsv = h('a', { class: 'btn btn--sm', download: '', title: 'Every drive of the period as the server writes it (in metric units, times in UTC), whatever the purpose filter.' },
     icon('download', 'ico--sm'), 'Full CSV');
   const exportPdf = h('a', { class: 'btn btn--sm', href: pdfLink.href, download: `logbook-${cid}.pdf`, title: pdfLink.title }, icon('download', 'ico--sm'), 'PDF');
   const exportPanel = panel({
@@ -158,8 +164,8 @@ export async function mount(ctx) {
       return h('div', { class: ['lb-total', `lb-p--${k}`, !t.drives && 'is-zero'] },
         h('div', { class: 'lb-total-head' }, purposeChip(k === 'none' ? null : k),
           h('span', { class: 'lb-total-km' }, q(t.distance_km, 'distance', { digits: 1 }))),
-        h('div', { class: 'bar lb-bar', vars: { '--w': `${share.toFixed(2)}%` }, role: 'img', 'aria-label': `${formatNumber(share, { maximumFractionDigits: 1 })} % of the distance` }, h('i')),
-        h('span', { class: 'explain' }, `${formatNumber(t.drives)} ${t.drives === 1 ? 'drive' : 'drives'} · ${formatNumber(share, { maximumFractionDigits: 1 })} % of the distance`));
+        h('div', { class: 'bar lb-bar', vars: { '--w': `${share.toFixed(2)}%` }, role: 'img', 'aria-label': `${formatNumber(share, { maximumFractionDigits: 1 })}% of the distance` }, h('i')),
+        h('span', { class: 'explain' }, `${formatNumber(t.drives)} ${t.drives === 1 ? 'drive' : 'drives'} · ${formatNumber(share, { maximumFractionDigits: 1 })}% of the distance`));
     }));
     const unset = tot.none?.drives || 0;
     if (unset && count) {
@@ -187,14 +193,14 @@ export async function mount(ctx) {
         metric('In the logbook', c.logged_km, 'distance', { digits: 1, explain: 'The sum of the drives’ distances (each end odometer minus its start).' }),
         metric('Not logged', c.missing_km, 'distance', {
           digits: 1, cls: c.gaps ? 'is-warn' : 'is-ok',
-          explain: c.gaps ? `${formatNumber(c.gaps)} ${c.gaps === 1 ? 'place' : 'places'} where the odometer moved between two drives with no log (more than ${gapWords()}).` : 'Every drive starts where the one before ended: the rows add up to the odometer.',
+          explain: c.gaps ? `${formatNumber(c.gaps)} ${c.gaps === 1 ? 'place' : 'places'} where the odometer moved between two drives with no log (more than ${gapWords()})${worst.some((r) => r.seq === 1) ? ', the stretch before drive 1 too' : ''}.` : 'Every drive starts where the one before ended: the rows add up to the odometer.',
         }),
       ]),
       worst.length ? h('ul', { class: 'lb-gaps', 'aria-label': 'The largest missing stretches' }, worst.map((r) => h('li', null,
         icon('warn', 'ico--sm'),
-        h('span', null, q(r.continuity_gap_km, 'distance', { digits: 1 }), ` before drive ${formatNumber(r.seq)}, ${formatDate(r.start_ms, tz, { year: true })}`),
+        h('span', null, h('b', null, qt(r.continuity_gap_km, 'distance', { digits: 1 })), ` before drive ${formatNumber(r.seq)}, ${formatDate(r.start_ms, tz, { year: true })}`),
         h('a', { class: 'panel-link', href: gapHref(r), title: 'What the timeline knows about this stretch' }, 'Timeline', icon('chev-r', 'ico--sm'))))) : null,
-      h('p', { class: 'note' }, 'Missing distance comes from time without a log: the recorder was off, or the car drove before it was installed. They are flagged, never filled in, so the logbook stays truthful.'));
+      h('p', { class: 'note' }, 'Missing distance comes from time without a log: the recorder was off, or the car drove before it was installed. It is marked, never filled in, so the logbook stays truthful.'));
   }
 
   /* ---------- the logbook table */
@@ -214,8 +220,8 @@ export async function mount(ctx) {
   }
 
   function continuityCell(r) {
-    if (r.continuity_gap_km == null) return h('span', { class: 'cell-text' }, r.seq === 1
-      ? h('span', { class: 'faint', title: 'The first drive of the period has nothing before it to compare with.' }, 'first')
+    if (r.continuity_gap_km == null) return h('span', { class: 'cell-text' }, r.seq === 1 && r.prev_end_ms == null
+      ? h('span', { class: 'faint', title: 'The car\'s first drive has nothing before it to compare with.' }, 'first')
       : h('span', { class: 'faint', title: 'No odometer reading to compare with.' }, 'not known'));
     if (!hasGap(r)) return h('span', { class: 'cell-text lb-ok', title: 'This drive starts where the one before ended.' }, h('span', null, icon('check', 'ico--sm'), ' adds up'));
     return h('span', { class: 'cell-text' },
@@ -242,17 +248,17 @@ export async function mount(ctx) {
       render: (r) => h('span', { class: 'cell-text' }, h('span', { class: 'main' }, odo(r.start_odometer_km)), h('span', { class: 'sub' }, h('span', { class: 'lb-arrow', 'aria-label': 'to' }, '→ '), odo(r.end_odometer_km))),
     },
     {
-      key: 'from', label: 'From', sort: 'from', value: (r) => r.start_place || r.start_address, cover: 'dt.col.start_address', title: 'Where the drive started: the saved place, else the address (looked up on this server).',
+      key: 'from', label: 'From', cls: 'col-grow', sort: 'from', value: (r) => r.start_place || r.start_address, cover: 'dt.col.start_address', title: 'Where the drive started: the saved place, else the address (looked up on this server).',
       render: (r) => placeCell(r.start_place, r.start_address, r.start_place_id),
     },
     {
-      key: 'to', label: 'To', sort: 'to', value: (r) => r.end_place || r.end_address, cover: 'dt.col.end_address', title: 'Where the drive ended: the saved place, else the address.',
+      key: 'to', label: 'To', cls: 'col-grow', sort: 'to', value: (r) => r.end_place || r.end_address, cover: 'dt.col.end_address', title: 'Where the drive ended: the saved place, else the address.',
       render: (r) => placeCell(r.end_place, r.end_address, r.end_place_id),
     },
     {
       key: 'distance_km', label: 'Distance', num: true, sort: 'distance', cover: ['dt.col.distance', 'dt.col.duration'], title: 'The distance (end odometer minus start odometer) and, below it, how long the drive took.',
       render: (r) => h('span', { class: 'cell-text' }, h('span', { class: 'main' }, q(r.distance_km, 'distance', { digits: 1 })),
-        h('span', { class: 'sub nowrap', title: 'Duration' }, r.duration_ms == null ? DASH : formatDuration(r.duration_ms), r.end_ms == null ? ' so far' : '')),
+        h('span', { class: 'sub nowrap', title: 'Duration' }, r.duration_ms == null ? DASH : formatDuration(clockLength(r)), r.end_ms == null ? ' so far' : '')),
     },
     {
       key: 'purpose', label: 'Purpose', sort: 'purpose', value: (r) => PURPOSES[r.purpose || 'none'].label, title: 'Business, commute or private, with the relation (who or what for) and a note. Set by an admin or by a rule; the owner’s choice wins.',
@@ -276,7 +282,7 @@ export async function mount(ctx) {
     csv: (p) => ctx.api.csvUrl(path, p),
     boxLabel: 'The drives of the logbook (scrolls; the arrow keys scroll it)',
     rowHref: (r) => state.buildUrl('drive', { car: cid, drive: r.drive }),
-    note: 'Oldest first, as a logbook is kept. Each row opens its drive; a place opens it in Places; a warning in the last column opens the timeline where distance went unlogged. Download CSV holds every drive the purpose and the search leave (metric, times in UTC epoch ms).',
+    note: 'Oldest first, as a logbook is kept. Each row opens its drive; a place opens it in Places; a warning in the last column opens the timeline where distance went unlogged. Download CSV holds every drive the purpose and the search leave, in metric units with times in UTC.',
     onPage: (pg) => { data = pg; },
     onError: (err) => flash(err?.message || 'The logbook could not be loaded.', { kind: 'error' }),
     empty: () => (data?.count
@@ -376,14 +382,14 @@ export async function mount(ctx) {
     const noteF = field({ label: 'Note', name: 'note', type: 'textarea', path: 'note', value: r.note || '', hint: 'Anything a reader of the logbook needs. Up to 500 characters.', attrs: { maxlength: '500', rows: '3' } });
     const removeBtn = r.purpose_source === 'owner' ? h('button', {
       class: 'btn btn--ghost', type: 'button',
-      onclick: async () => {
+      onclick: once(async () => {
         try {
           await ctx.api.del(`cars/${enc(cid)}/drives/${enc(r.drive)}/purpose`);
           flash(`Drive ${formatNumber(r.seq)} has no purpose set by hand now${rules.length ? '; a rule may still name it' : ''}.`);
           f.el.closest('dialog')?.close();
           refresh();
         } catch (err) { showApiError(f, err); }
-      },
+      }),
     }, 'Remove the purpose') : null;
     const f = form({
       fields: [purpose, relation, noteF], submit: 'Save', secondary: removeBtn,
@@ -429,7 +435,7 @@ export async function mount(ctx) {
       await ctx.api.del(`${rulesPath}/${enc(x.id)}`);
       flash('Rule removed.');
       refresh();
-    } catch (err) { flash(err?.message || 'The rule could not be removed.', { kind: 'error' }); }
+    } catch (err) { if (err?.name !== 'AbortError') flash(err?.message || 'The rule could not be removed.', { kind: 'error' }); }
   }
 
   let busy = null, again = false;

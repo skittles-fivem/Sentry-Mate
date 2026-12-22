@@ -122,7 +122,8 @@ export async function mount(ctx) {
   }
 
   async function reread() {
-    try { set = await ctx.api.get(CC_SETTINGS, null, { maxAgeMs: 0 }); } catch (e) { flash(`Could not read car control again: ${ccWords(e)}`, { kind: 'error' }); return; }
+    if (!ctx.alive()) return;   // (a change sent just before the page was left is saved; the page is gone)
+    try { set = await ctx.api.get(CC_SETTINGS, null, { maxAgeMs: 0 }); } catch (e) { if (e?.name !== 'AbortError') flash(`Could not read car control again: ${ccWords(e)}`, { kind: 'error' }); return; }
     if (!ctx.alive()) return;
     refreshAccess({ fresh: true });   // (a car paired now has its Controls in the menu from the next page on)
     if (!find(car)) { car = firstCar(); paintCar(); }

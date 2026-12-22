@@ -8,16 +8,15 @@
 //! as `GET` would.
 
 use super::now::{answer, list_answer, period, run, text};
+use super::statistics::cars_of;
 use crate::ctx::target;
 use crate::{ApiError, ApiResult, AppState, CarParam, CarsParam, Fields, JsonBody, Params, Viewer};
 use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
-use engine::Engine;
 use engine::costs;
 use engine::query as q;
-use model::CarId;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -34,14 +33,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/charging-stats/places", get(places))
         .route("/api/v1/cars/{car}/charging-stats/curves", get(curves))
         .route("/api/v1/cars/{car}/charging-stats/dc-curve", get(dc_curve))
-}
-
-/// The cars a request covers: those `cars=` names (checked by the guard), else every car the account sees.
-fn cars_of(e: &Engine, access: &accounts::CarAccess, named: &CarsParam) -> q::QResult<Vec<CarId>> {
-    match &named.0 {
-        Some(list) => Ok(list.clone()),
-        None => Ok(q::all_cars(e)?.into_iter().filter(|c| access.allows(*c)).collect()),
-    }
 }
 
 /// The list's filters (the stats take the period, `places` and `min_duration_min` of them).

@@ -22,6 +22,7 @@
 /* the set-up: one list, the next step with what to do */
 .cc-anchor { scroll-margin-top: calc(var(--topbar-h, 4rem) + 1rem); }
 .cc-todo { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.note + .cc-todo { margin-top: round(0.375rem, var(--e)); } /* (each step has 7 px of its own) */
 .cc-todo > li { display: flex; align-items: flex-start; gap: round(0.75rem, var(--e)); padding: round(0.4375rem, var(--e)) 0; color: var(--text-2); }
 .cc-todo > li > div { flex: 1 1 0; min-width: 0; }
 .cc-todo b { font-weight: 500; }

@@ -20,10 +20,9 @@
 .st-pick-actions { display: flex; justify-content: space-between; gap: round(0.5rem, var(--e)); margin-top: round(0.875rem, var(--e)); padding-top: round(0.75rem, var(--e)); border-top: 1px solid var(--line); }
 
 /* totals */
-.st-totals { display: grid; grid-template-columns: repeat(auto-fill, minmax(round(13.5rem, var(--e)), 1fr)); gap: round(1.25rem, var(--e)) round(1.5rem, var(--e)); }
+.st-totals { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(13.5rem, var(--e))), 1fr)); gap: round(1.25rem, var(--e)) round(1.5rem, var(--e)); }
 .st-totals .metric { min-width: 0; }
 .st-totals .metric-value { overflow-wrap: anywhere; white-space: normal; }
-.st-totals .metric--lg { grid-column: span 2; }
 .st-totals .explain { --LH: round(calc(1.4 * 1em), 2px); }
 .st-money { display: inline-flex; flex-direction: column; gap: round(0.125rem, var(--e)); }
 .st-money > span { white-space: nowrap; }
@@ -65,7 +64,7 @@
 .st-mileage .note { margin-top: round(0.75rem, var(--e)); }
 
 /* milestones */
-.st-stones { display: grid; grid-template-columns: repeat(auto-fill, minmax(round(18rem, var(--e)), 1fr)); gap: round(0.875rem, var(--e)); margin: 0; padding: 0; list-style: none; }
+.st-stones { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(18rem, var(--e))), 1fr)); gap: round(0.875rem, var(--e)); margin: 0; padding: 0; list-style: none; }
 .st-stone { display: flex; gap: round(0.875rem, var(--e)); padding: round(1rem, var(--e)); border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--glass); min-width: 0; }
 .st-stone-ico { flex: none; display: grid; place-items: center; width: round(2.25rem, var(--e)); height: round(2.25rem, var(--e)); border-radius: 50%; background: var(--live-soft); color: var(--live-ink); }
 .st-stone--first .st-stone-ico { background: var(--warm-soft); color: var(--warm-ink); }
@@ -73,7 +72,7 @@
 .st-stone-body b { font-size: max(0.9375rem, var(--fs-floor)); color: var(--text); font-weight: 600; }
 .st-stone-kind { font-size: max(0.6875rem, var(--fs-floor)); text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-3); }
 .st-stone .link { margin-top: round(0.25rem, var(--e)); }
-.stats-page .panel > .note { margin-top: round(0.875rem, var(--e)); }
+.stats-page .panel > .note { margin-top: round(0.75rem, var(--e)); }
 
 @container page (min-width: 140rem) {
   .st-chart { height: round(18rem, var(--e)); }
@@ -83,7 +82,6 @@
 }
 @container page (max-width: 50rem) {
   .st-totals { grid-template-columns: minmax(0, 1fr); }
-  .st-totals .metric--lg { grid-column: auto; }
   .st-pick-pop { width: min(round(21rem, var(--e)), calc(100vw - round(2rem, var(--e)))); }
 }
 .st-mileage .st-mile-fail { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)); margin: 0 0 round(0.75rem, var(--e)); }
@@ -92,5 +90,5 @@
 
 /* phone (<html data-phone>): links in the cards and the milestones big enough to tap */
 :root[data-phone] .stats-page .tbl a.st-car, :root[data-phone] .stats-page .tbl a.st-count { min-height: var(--tap); min-width: var(--tap); }
-:root[data-phone] .stats-page .tbl a.st-count { display: inline-flex; align-items: center; }
+:root[data-phone] .stats-page .tbl a.st-count { display: flex; align-items: center; width: fit-content; margin-block: round(-0.75rem, var(--e)); } /* (level with the plain values beside them) */
 :root[data-phone] .st-stone .link { display: inline-flex; align-items: center; width: fit-content; min-height: var(--tap); margin-top: 0; }

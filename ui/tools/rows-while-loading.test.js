@@ -2,7 +2,7 @@
 // made-up event stream that sends only what a test tells it to (the stream sends a change once):
 // - a drive or a charge that ends while its own page loads is shown as finished, not as in progress; the distance and
 //   the energy heard meanwhile are on the page; a finished one is not built again (a drive's series and route, which may
-//   lack its end, are read once more), and one that failed to load stays so;
+//   lack its end, are read once more), and one that failed to load is not read over and over;
 // - Travel, Trip, Logbook and Places show the rows that came while they loaded;
 // - Software is ready with its version drawn, also when an update is heard of before its list is in.
 // Run: node --test ui/tools/rows-while-loading.test.js. Skipped when Playwright is not installed.
@@ -203,7 +203,7 @@ test('a drive stored while its page reads has its series and route read again, a
   held.settle();
   await ready(page, 'drive');
   assert.deepEqual([drives, series, tracks], [1, 2, 2]);
-  await says(page, 'drive', 'does not send the climate mode');
+  await says(page, 'drive', 'The line is the fan step');
 }));
 
 test('a drive under way whose page failed to load is not read over and over', OPTS, () => withPage(async (page) => {
@@ -221,8 +221,16 @@ test('a drive under way whose page failed to load is not read over and over', OP
   await send(page, 'rows', rows('drives'));
   held.settle();
   await page.locator('main [role=alert]').first().waitFor({ timeout: 30000 });
-  assert.equal(await rebuilds(page, 'rows', rows('drives')), false);
   assert.equal(reads, 1);
+  // a change is a reason to try once more; one that fails too leaves the error, and more changes do not hurry the next try
+  assert.equal(await rebuilds(page, 'rows', rows('drives')), true);
+  const until = Date.now() + 15000;
+  while (reads < 2 && Date.now() < until) await page.waitForTimeout(20);
+  await page.waitForTimeout(300);
+  for (let i = 0; i < 5; i++) await send(page, 'rows', rows('drives'));
+  await page.waitForTimeout(300);
+  assert.equal(reads, 2);
+  assert.equal(await page.locator('main [role=alert]').count(), 1);
 }));
 
 test('Software: an update heard of while it loads does not leave it ready without its version, and is on it after', OPTS, () => withPage(async (page) => {

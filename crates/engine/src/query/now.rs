@@ -86,7 +86,7 @@ pub struct Location {
     pub address: Option<Address>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ChargeNow {
     /// `disconnected`, `charging`, `complete`, `stopped` ... (null when no input says more than that the car does not
     /// charge: `plugged` then tells what is known).
@@ -237,7 +237,7 @@ pub(crate) fn newest_can_ms(
         .or_else(|| n.filter(|_| times.is_empty()).map(|n| n.at_ms))
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Software {
     pub version: Option<String>,
     pub version_source: Option<&'static str>,
@@ -246,17 +246,21 @@ pub struct Software {
 }
 
 /// The whole Now of a car.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct NowView {
     pub car: CarRef,
     pub time_zone: String,
     /// `driving`, `charging`, `parked`, `asleep` or `unknown`.
     pub state: &'static str,
     pub since_ms: Option<u64>,
+    /// Since when the car stands where it is ([`StateNow::here_since_ms`]): when its newest drive ended.
+    pub here_since_ms: Option<u64>,
     /// The newest sample.
     pub at_ms: Option<u64>,
     /// When the log it came in was worked on.
     pub received_ms: Option<u64>,
+    /// When the car's newest log arrived ([`smo_received_of`]): `received_ms` is an API input's newest reading too.
+    pub smo_received_ms: Option<u64>,
     pub delay_s: Option<f64>,
     pub stale: bool,
     /// The live inputs these values came from, with each one's newest value.
@@ -519,7 +523,7 @@ fn svf(x: &Option<model::Sourced<f64>>, d: i32) -> Option<SV<f64>> {
     sv(x).and_then(|s| Some(SV { value: r(Some(s.value), d)?, ..s }))
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct WindowsView {
     pub driver_front: Option<SV<bool>>,
     pub passenger_front: Option<SV<bool>>,
@@ -527,7 +531,7 @@ pub struct WindowsView {
     pub passenger_rear: Option<SV<bool>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct RouteView {
     pub destination: Option<SV<String>>,
     pub km: Option<SV<f64>>,
@@ -536,13 +540,15 @@ pub struct RouteView {
 }
 
 /// [`NowView::off_can`].
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct OffCanView {
     pub version: Option<SV<String>>,
     pub update_available: Option<SV<bool>>,
     pub update_version: Option<SV<String>>,
     pub update_download_pct: Option<SV<f64>>,
     pub update_installing: Option<SV<bool>>,
+    /// An update that waited and went without installing in the last 7 days ([`super::offers`]).
+    pub update_gone: Option<super::offers::UpdateGone>,
     pub locked: Option<SV<bool>>,
     pub windows_open: Option<SV<bool>>,
     pub windows: WindowsView,
@@ -562,6 +568,7 @@ impl From<&model::OffCanNow> for OffCanView {
             update_version: sv(&o.update_version),
             update_download_pct: svf(&o.update_download_pct, 0),
             update_installing: sv(&o.update_installing),
+            update_gone: None,
             locked: sv(&o.locked),
             windows_open: sv(&o.windows_open),
             windows: WindowsView {
@@ -772,8 +779,16 @@ const MARK_STEP_MS: u64 = 60_000;
 
 /// When one of the marks of age of the car's Now next turns with no new data (after `now_ms`): its data becomes
 /// `stale` ([`STALE_MS`] after the newest arrived), or a value no CAN message carries passes its age limit
-/// ([`model::off_can::max_age_ms`]), within [`MARK_STEP_MS`] after that. `None`: none does.
-fn marks_change_at(received_ms: Option<u64>, o: &model::OffCanNow, car: CarId, now_ms: u64) -> Option<u64> {
+/// ([`model::off_can::max_age_ms`]), or a schedule time passes (it is none then), or its newest log's data
+/// (`newest_ms`) is a day old and the car no longer `healthy` for MQTT, within [`MARK_STEP_MS`] after that. `None`:
+/// none does.
+fn marks_change_at(
+    received_ms: Option<u64>,
+    newest_ms: Option<u64>,
+    o: &model::OffCanNow,
+    car: CarId,
+    now_ms: u64,
+) -> Option<u64> {
     use model::off_can::{Kind, max_age_ms};
     fn end<T>(x: &Option<model::Sourced<T>>, kind: Kind) -> Option<u64> {
         x.as_ref().map(|s| s.at_ms.saturating_add(max_age_ms(kind)))
@@ -781,6 +796,7 @@ fn marks_change_at(received_ms: Option<u64>, o: &model::OffCanNow, car: CarId, n
     let own = u64::from(car) % 60 * 1000;
     [
         received_ms.map(|t| t.saturating_add(STALE_MS)),
+        newest_ms.map(|t| t.saturating_add(24 * STALE_MS)),
         end(&o.version, Kind::Version),
         end(&o.update_available, Kind::Update),
         end(&o.update_version, Kind::Update),
@@ -792,6 +808,8 @@ fn marks_change_at(received_ms: Option<u64>, o: &model::OffCanNow, car: CarId, n
         end(&o.sunroof_pct, Kind::Body),
         end(&o.scheduled_charge_start_ms, Kind::Schedule),
         end(&o.scheduled_departure_ms, Kind::Schedule),
+        o.scheduled_charge_start_ms.as_ref().map(|s| s.value),
+        o.scheduled_departure_ms.as_ref().map(|s| s.value),
         end(&o.route_destination, Kind::Route),
         end(&o.route_km, Kind::Route),
         end(&o.route_min, Kind::Route),
@@ -828,13 +846,152 @@ fn word_changes(e: &Engine, car: CarId, now_ms: u64) -> Option<u64> {
 fn marks_change(e: &Engine, car: CarId, now_ms: u64) -> QResult<Option<u64>> {
     let c = car_of(e, car)?;
     let meta = records::meta(e.db(), car)?;
-    Ok(marks_change_at(received_of(e, &c, &meta), &off_can_now(e, car, now_ms)?, car, now_ms))
+    Ok(marks_change_at(received_of(e, &c, &meta), meta.newest_ms, &off_can_now(e, car, now_ms)?, car, now_ms))
 }
 
-/// The car's newest 8 state spans, as the Now reads them ([`Engine::live_read`]: on its way to the live stream or a
-/// page, not waiting long for long work that holds the car's store).
+/// How many of the car's newest state spans a Now is made with.
+const NEWEST_SPANS: usize = 8;
+
+/// The car's newest [`NEWEST_SPANS`] state spans, as the Now reads them ([`Engine::live_read`]: on its way to the live
+/// stream or a page, not waiting long for long work that holds the car's store).
 fn newest_spans(e: &Engine, car: CarId) -> QResult<Vec<model::StateSpan>> {
-    e.live_read(car, "newest spans", crate::live::ReadFor::default(), || super::timeline::newest_spans(e, car, 8))
+    e.live_read(car, "newest spans", crate::live::ReadFor::default(), || {
+        super::timeline::newest_spans(e, car, NEWEST_SPANS)
+    })
+}
+
+/// Since when the car is awake by its spans (newest first): the start of the newest awake one, or of an older one it
+/// goes on from without a break, whatever buses each had awake (a span ends whenever a bus wakes or goes quiet, which
+/// is no news of a parked car). A stretch nothing is known of between two awake ones (a log lost or still to come, an
+/// API's reading some seconds after SMO's newest log) is no break when it is too short for a sleep
+/// ([`timeline::MIN_ASLEEP_MS`]) and `stood` says the car did not move from its start to its end. Also whether every
+/// span given was gone through: the car may be awake since before the last.
+fn awake_since(
+    spans: &[model::StateSpan],
+    mut stood: impl FnMut(u64, u64) -> QResult<bool>,
+) -> QResult<Option<(u64, bool)>> {
+    let Some(i) = spans.iter().position(|s| s.state == State::Online) else { return Ok(None) };
+    let mut start = spans[i].start_ms;
+    let short = |from: u64, to: u64| to.saturating_sub(from) < timeline::MIN_ASLEEP_MS;
+    for s in &spans[i + 1..] {
+        match s.state {
+            State::Unknown if short(s.start_ms, start) => {}
+            State::Online if s.end_ms >= start || (short(s.end_ms, start) && stood(s.end_ms, start)?) => {
+                start = start.min(s.start_ms);
+            }
+            _ => return Ok(Some((start, false))),
+        }
+    }
+    Ok(Some((start, true)))
+}
+
+/// How far before and after a stretch nothing is known of the car's odometer, place and gear are looked for (ms): an
+/// API reads a parked car about once a minute.
+const STOOD_LOOK_MS: u64 = 90_000;
+/// Two inputs' odometers of a car that stands are this close (km): one is read to a tenth of a mile. Its places too.
+const STOOD_KM: f64 = 0.2;
+
+/// What is known of the car at one side of a stretch nothing is known of ([`stood_still`]).
+#[derive(Default)]
+struct Beside {
+    km: Option<f64>,
+    place: Option<(f64, f64)>,
+    gear: Option<Gear>,
+}
+
+impl Beside {
+    /// Takes what is not known yet from `samples`, the one nearest to the stretch first.
+    fn fill<'a>(&mut self, samples: impl Iterator<Item = &'a Sample>) {
+        for s in samples.filter(|s| !s.is_kept_copy()) {
+            self.km = self.km.or(possible_odometer(s.odometer_km));
+            self.place = self.place.or_else(|| crate::live_gps::fix_of(s).map(|(_, lat, lon)| (lat, lon)));
+            self.gear = self.gear.or(s.gear);
+        }
+    }
+}
+
+/// Whether the car stood still from `from` to `to`, a stretch nothing is known of: not when it was out of P as the
+/// stretch began (it parked somewhere in it), else by its odometer on both sides. A parked car may send none: then by
+/// its place on both sides, or by the odometer its newest drive ended with. `false`: it moved, or none of that is
+/// known. Worked out once for each stretch ([`crate::live::Live::stood`]), but for one a few minutes old at most that
+/// nothing speaks for yet: another input may still give it.
+fn stood_still(e: &Engine, car: CarId, from: u64, to: u64) -> QResult<bool> {
+    if let Some(stood) = e.inner.live.stood(car, (from, to)) {
+        return Ok(stood);
+    }
+    let to_second = to - to % 1000;
+    let (mut before, mut after) = (Beside::default(), Beside::default());
+    // (a day that does not read, damaged or its store held, says nothing: the Now is shown all the same, and nothing is
+    // kept of it)
+    let mut whole = true;
+    for input in e.source_order(car).iter() {
+        let earlier = e.input_points(car, input, from.saturating_sub(STOOD_LOOK_MS), from.saturating_add(1));
+        let later = e.input_points(car, input, to_second, to.saturating_add(STOOD_LOOK_MS));
+        whole &= earlier.is_ok() && later.is_ok();
+        before.fill(earlier.unwrap_or_default().iter().rev());
+        after.fill(later.unwrap_or_default().iter());
+    }
+    let near = |a: f64, b: f64| (b - a).abs() <= STOOD_KM;
+    let there = |a: (f64, f64), b: (f64, f64)| places::distance_m(a.0, a.1, b.0, b.1) <= STOOD_KM * 1_000.0;
+    let known = if before.gear.is_some_and(|g| g != Gear::P) {
+        Some(false)
+    } else if let Some((a, b)) = before.km.zip(after.km) {
+        Some(near(a, b))
+    } else if before.place.zip(after.place).is_some_and(|(a, b)| there(a, b)) {
+        Some(true)
+    } else if let Some(km) = after.km {
+        let newest = db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) };
+        let drive = e.db().list::<Drive>(car, &newest)?.items.into_iter().next().filter(|d| d.end_ms <= from);
+        drive.and_then(|d| possible_odometer(d.end_odometer_km)).filter(|end| near(*end, km)).map(|_| true)
+    } else {
+        None
+    };
+    let stood = known.unwrap_or(false);
+    if whole && (known.is_some() || now_ms().saturating_sub(to) > 2 * timeline::MIN_ASLEEP_MS) {
+        e.inner.live.note_stood(car, (from, to), stood);
+    }
+    Ok(stood)
+}
+
+/// Since when a car its state calls parked is so, from its newest `spans`: awake that long without a break
+/// ([`awake_since`]), but no longer than since `floor`, when its newest drive or charge ended (a drive or a charge is
+/// no break between spans). More spans are read only while the ones given may not reach back to either.
+fn parked_since(e: &Engine, car: CarId, spans: &[model::StateSpan], floor: Option<u64>) -> QResult<Option<u64>> {
+    const MOST: usize = 512;
+    // (a short stretch nothing is known of: whether the car stood through it takes a read of its samples)
+    let mut gap = false;
+    let looked = awake_since(spans, |_, _| {
+        gap = true;
+        Ok(false)
+    })?;
+    let Some((start, all)) = looked else { return Ok(None) };
+    let gap = gap && floor.is_none_or(|f| start > f);
+    let reaches = |start: u64, all: bool, had: usize, asked: usize| {
+        !all || had < asked || floor.is_some_and(|f| start <= f) || asked >= MOST
+    };
+    let start = if !gap && reaches(start, all, spans.len(), NEWEST_SPANS) {
+        start
+    } else {
+        // (a read that gives nothing, long work holding the store: what the newest spans say)
+        e.live_read_or_blank(car, "parked spans", crate::live::ReadFor::default(), || {
+            let mut asked = 8 * NEWEST_SPANS;
+            loop {
+                let more = super::timeline::newest_spans(e, car, asked)?;
+                let since = awake_since(&more, |from, to| {
+                    // (what is from before its newest drive or charge ended is no matter)
+                    Ok(floor.is_none_or(|f| to > f) && stood_still(e, car, from, to)?)
+                })?;
+                let Some((start, all)) = since else { return Ok::<_, QueryError>(None) };
+                if reaches(start, all, more.len(), asked) {
+                    return Ok(Some(start));
+                }
+                asked *= 2;
+            }
+        })?
+        .flatten()
+        .map_or(start, |s| s.min(start))
+    };
+    Ok(Some(floor.map_or(start, |f| start.max(f))))
 }
 
 pub fn gear_word(g: Gear) -> &'static str {
@@ -939,7 +1096,25 @@ fn recent_wh_km_read(e: &Engine, car: CarId, at: u64) -> QResult<Option<f64>> {
 /// before `at` (`est_range_km` of the Now, `range_estimated` on MQTT).
 pub fn estimated_range_km(e: &Engine, car: CarId, s: &Sample, at: u64) -> QResult<Option<f64>> {
     let Some(kwh) = s.energy_remaining_kwh else { return Ok(None) };
-    Ok(recent_wh_km(e, car, at)?.map(|w| kwh * 1000.0 / w))
+    Ok(recent_wh_km(e, car, at)?.map(|w| range_left_km(kwh, s.extra.buffer_kwh, w)))
+}
+
+/// How far `kwh` of energy left takes the car at `wh_km`, km: the pack's figure of the energy left holds its buffer,
+/// which is not there to drive on (0 % is where only the buffer is left), so a known one is taken off; never below 0.
+/// A buffer no pack has (raw noise) counts as not known.
+fn range_left_km(kwh: f64, buffer_kwh: Option<f64>, wh_km: f64) -> f64 {
+    let buffer = buffer_kwh.filter(|b| (0.0..25.0).contains(b)).unwrap_or(0.0);
+    (kwh - buffer).max(0.0) * 1000.0 / wh_km
+}
+
+/// The charge port as it goes with the cable: a cable that is in holds the port open, so a "closed" that is not
+/// clearly newer than the word of the cable gives way to it. (The port's own message can say closed all the while the
+/// car charges.)
+fn port_with_cable(port: Option<V<bool>>, plugged: Option<V<bool>>) -> Option<V<bool>> {
+    match (port, plugged) {
+        (Some(o), Some(p)) if p.value && !o.value && o.at_ms <= p.at_ms.saturating_add(NEWER_MS) => Some(p),
+        _ => port,
+    }
 }
 
 /// What the Now says where a newer word of another input goes over the car's own on CAN ([`agreed`]).
@@ -1006,11 +1181,7 @@ fn agreed(s: &mut Sample, driving: bool, at: u64, t: &dyn Fn(&str) -> At, m: Opt
         .or_else(|| v(charging.then_some("charging"), t("charging")))
         .or_else(|| api_charge.filter(|w| (w.value == "disconnected") == unplugged))
         .or_else(|| v((s.charging == Some(false) && unplugged).then_some("disconnected"), t("charging")));
-    // (a cable in by a newer word than the port's closed: the port is open)
-    let charge_port_open = v(x.charge_port_open, t("extra.charge_port_open")).map(|o| match plugged {
-        Some(p) if p.value && !o.value && p.at_ms > o.at_ms.saturating_add(NEWER_MS) => p,
-        _ => o,
-    });
+    let charge_port_open = port_with_cable(v(x.charge_port_open, t("extra.charge_port_open")), plugged);
     Agreed { plugged, status, charging_now, charge_port_open, service_mode, service_mode_plus }
 }
 
@@ -1022,9 +1193,9 @@ fn api_current(m: &tesla::ApiMeta, at: u64) -> bool {
 
 /// Puts into a stored Now what the Now page shows where its values alone would mislead: a car in P stands still
 /// ([`crate::pipeline::stands_in_park`]), the cable, the charge status, the charge port and service mode by the newest
-/// word of any input ([`agreed`]), and the charge limit, climate and keep climate of the Tesla API's current reading
-/// where the car sent none or its word gave way.
-fn put_agreed(e: &Engine, car: CarId, n: &mut Now) -> QResult<()> {
+/// word of any input ([`agreed`]), and the charge limit, climate, keep climate, Sentry and someone in the car of the
+/// Tesla API's current reading where the car sent none or its word gave way.
+fn put_agreed(e: &Engine, car: CarId, n: &mut Now, off_can: &model::OffCanNow) -> QResult<()> {
     let db = e.db();
     let (mut times, mut from) = (records::now_at(db, car)?, records::now_from(db, car)?);
     crate::pipeline::stands_in_park(&mut n.sample, &mut times, &mut from);
@@ -1038,6 +1209,8 @@ fn put_agreed(e: &Engine, car: CarId, n: &mut Now) -> QResult<()> {
     let m = Some(&api).filter(|m| api_current(m, at));
     let a = agreed(&mut n.sample, driving, at, &t, m);
     let x = &mut n.sample.extra;
+    let installing = v(x.update_installing, t("extra.update_installing"));
+    x.update_installing = installing_by_can(installing, &off_can.update_installing, now_ms()).map(|u| u.value);
     if let Some(m) = m {
         x.charge_limit_pct = x.charge_limit_pct.or(m.charge_limit_soc);
         if x.keep_climate.is_none() {
@@ -1047,6 +1220,8 @@ fn put_agreed(e: &Engine, car: CarId, n: &mut Now) -> QResult<()> {
         if x.climate_on.is_none() && m.climate_on.is_some() {
             (x.climate_on, x.preconditioning_cabin) = (m.climate_on, m.preconditioning);
         }
+        x.sentry_mode = x.sentry_mode.or(m.sentry_mode);
+        x.user_present = x.user_present.or(m.user_present);
     }
     x.plugged_in = a.plugged.map(|p| p.value);
     x.charge_status = a.status.map(|w| w.value.to_string());
@@ -1056,9 +1231,46 @@ fn put_agreed(e: &Engine, car: CarId, n: &mut Now) -> QResult<()> {
     Ok(())
 }
 
+/// Whether the last sign of charging of a car whose buses went quiet ran out, its state word (`state`) asleep: its
+/// newest values still say it charges, and it charges no more. The Now, the list of cars and MQTT ask this alike.
+fn charge_ran_out(n: Option<&Now>, state: &str) -> bool {
+    state == "asleep" && n.is_some_and(charging_shown)
+}
+
+/// Puts the state the Now page shows (`word`, [`state_now`]'s) into a Now to be published: MQTT's `state`, `charging`
+/// and the charge's figures are read from the values it changes here, so the two never say different things. A car
+/// whose last sign of charging ran out charges no more: what its charge ran on goes with it.
+fn put_word(n: &mut Now, word: &str) {
+    let charged = n.sample.charging == Some(true) || (word == "asleep" && charging_shown(n));
+    match word {
+        "driving" => return,
+        "charging" => {
+            n.sample.charging = Some(true);
+            return;
+        }
+        "asleep" => n.state = Some(State::Asleep),
+        "parked" => n.state = Some(State::Online),
+        _ => n.state = Some(State::Unknown),
+    }
+    if !charged {
+        return;
+    }
+    let s = &mut n.sample;
+    s.charging = Some(false);
+    (s.charge_power_kw, s.charge_kind) = (None, None);
+    (s.charger_voltage_v, s.charger_current_a) = (None, None);
+    let x = &mut s.extra;
+    (x.time_to_full_min, x.energy_to_charge_kwh) = (None, None);
+    (x.charger_phases, x.charge_current_limit_a) = (None, None);
+    if x.charge_status.as_deref() == Some("charging") {
+        x.charge_status = None;
+    }
+}
+
 /// The car's stored Now with Sentry Mate's own figures filled in (the range estimate and the Data health verdict),
-/// as MQTT publishes it, its cable, charge status, charge port, service mode, charge limit and climate as the Now page
-/// shows them ([`put_agreed`]). `None` before the car sent anything.
+/// as MQTT publishes it, its state and charge as the Now page's word has them ([`put_word`]), its cable, charge
+/// status, charge port, service mode, charge limit and climate as the Now page shows them ([`put_agreed`]). `None`
+/// before the car sent anything.
 pub fn published_now(e: &Engine, car: CarId) -> QResult<Option<Now>> {
     Ok(published_now_read(e, car)?.0)
 }
@@ -1066,17 +1278,31 @@ pub fn published_now(e: &Engine, car: CarId) -> QResult<Option<Now>> {
 /// [`published_now`], and whether the software version could not be read (the newest update's read gave nothing,
 /// or failed): the version is then left out, not guessed ([`HeldReads::version_unread`]).
 fn published_now_read(e: &Engine, car: CarId) -> QResult<(Option<Now>, bool)> {
-    let Some(mut n) = e.db().entry(car)?.and_then(|x| x.summary.now) else { return Ok((None, false)) };
+    let Some(mut n) = e.db().entry(car)?.and_then(super::possible::now_of) else { return Ok((None, false)) };
     n.sample.odometer_km = possible_odometer(n.sample.odometer_km);
-    put_agreed(e, car, &mut n)?;
+    // (the coolant's raw 0 a Now stored by an older server may hold, as [`now_view`] leaves it out)
+    let x = &mut n.sample.extra;
+    for c in [&mut x.battery_inlet_c, &mut x.powertrain_inlet_c] {
+        *c = c.filter(|c| *c >= timeline::COOLANT_MIN_C);
+    }
+    let off_can = off_can_now(e, car, now_ms())?;
+    put_agreed(e, car, &mut n, &off_can)?;
     // (a figure that can't be worked out now is left out, not the whole Now)
     n.range_estimated_km = estimated_range_km(e, car, &n.sample, n.at_ms).ok().flatten();
     n.healthy = super::system::healthy(e, car).ok();
-    n.since_ms = state_now(e, car, Some(&n)).ok().and_then(|s| s.since_ms);
+    match state_now(e, car, Some(&n)) {
+        Ok(s) => {
+            n.since_ms = s.since_ms;
+            put_word(&mut n, s.state);
+        }
+        Err(_) => {
+            let word = state_word(Some(&n));
+            put_word(&mut n, word);
+        }
+    }
     if let Ok(Some(c)) = e.db().car(car) {
         n.trim = super::fleet::trim_of(e, &c).ok().flatten();
     }
-    let off_can = off_can_now(e, car, now_ms())?;
     // the software version as the Now page shows it. A read of the update rows that gives nothing (long work holds
     // the store, nothing kept) or fails leaves it out and says so: the API input's reading alone could be older than
     // an update that started since, and MQTT publishes the version it last had instead (`HeldReads::version_unread`)
@@ -1182,11 +1408,14 @@ fn newest_update(
 
 /// The version an API input reads, when it is the one the car runs: it read it after the newest update started and
 /// was not still saying the version from before it, or the newest update names none and the car itself did not say
-/// it changed then (an update without fingerprints).
+/// it changed then (an update without fingerprints). A version an admin typed for the newest update is the one shown,
+/// as on the Software page: no input's goes over it.
 fn api_version<'a>(off_can: &'a model::OffCanNow, newest: Option<&NewestUpdate>) -> Option<&'a model::Sourced<String>> {
     off_can.version.as_ref().filter(|v| {
         newest.is_none_or(|n| {
-            (n.update.version.is_empty() && !n.fingerprint) || (v.at_ms >= n.update.start_ms && !n.live_held)
+            let unnamed = n.update.version.is_empty();
+            let typed = !unnamed && n.source == Some("owner");
+            (unnamed && !n.fingerprint) || (!typed && v.at_ms >= n.update.start_ms && !n.live_held)
         })
     })
 }
@@ -1319,8 +1548,12 @@ pub(crate) struct StateNow {
     /// The drive or charge under way as the car's newest values show it, while the history has no row of it yet
     /// (its logs wait for the car's work): what the Now shows meanwhile.
     pub provisional: Option<crate::live::Activity>,
-    /// The drive's or charge's start, else the start of the newest span of the state the car is in.
+    /// The drive's or charge's start; of a parked car since when it is awake where it stands, never from before its
+    /// newest drive or charge ended ([`parked_since`]); else the start of the newest span of the state the car is in.
     pub since_ms: Option<u64>,
+    /// Since when the car stands where it is, asleep or awake, charging or not: when its newest drive ended. None while
+    /// it drives, in a state not known, and while no drive of it is known.
+    pub here_since_ms: Option<u64>,
 }
 
 /// [`StateNow`] of the car whose stored Now is `n`.
@@ -1333,7 +1566,7 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     // the car's newest state spans, joined across the rows they are stored in (the newest row is often a stub at
     // the end of the newest log)
     let spans = or_blank(
-        e.live_read_or_blank(car, "newest spans", any, || super::timeline::newest_spans(e, car, 8))?,
+        e.live_read_or_blank(car, "newest spans", any, || super::timeline::newest_spans(e, car, NEWEST_SPANS))?,
         &mut blank,
     );
     let state = state_word_with(n, &spans);
@@ -1344,7 +1577,7 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     let newest = db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) };
     let drive = if n.is_some_and(drives_now) {
         let d = e.live_read_or_blank(car, "newest drive", any, || {
-            Ok::<_, db::Error>(db.list::<Drive>(car, &newest)?.items.into_iter().next())
+            Ok::<_, db::Error>(db.list::<Drive>(car, &newest)?.items.into_iter().next().map(super::possible::row))
         })?;
         or_blank(d, &mut blank)
             .filter(|d| row_under_way(e, d.end_ms, d.inputs, at, activity.as_ref(), crate::live::Doing::Driving))
@@ -1353,7 +1586,8 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     };
     let charge = if n.is_some_and(|n| n.sample.charging == Some(true)) {
         let ch = e.live_read_or_blank(car, "newest charge", any, || {
-            Ok::<_, db::Error>(db.list::<model::Charge>(car, &newest)?.items.into_iter().next())
+            let ch = db.list::<model::Charge>(car, &newest)?.items.into_iter().next();
+            Ok::<_, db::Error>(ch.map(super::possible::row))
         })?;
         or_blank(ch, &mut blank)
             .filter(|ch| row_under_way(e, ch.end_ms, ch.inputs, at, activity.as_ref(), crate::live::Doing::Charging))
@@ -1369,12 +1603,42 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     let want = match state {
         "asleep" => Some(State::Asleep),
         "unknown" => Some(State::Unknown),
-        "parked" => Some(State::Online),
         _ => None,
+    };
+    // when the car's newest drive and its newest charge ended, by its history
+    let stops = if matches!(state, "driving" | "unknown") {
+        Some((None, None))
+    } else {
+        e.live_read_or_blank(car, "newest stops", any, || {
+            let drove = db.list::<Drive>(car, &newest)?.items.first().map(|d| d.end_ms);
+            let charged = db.list::<model::Charge>(car, &newest)?.items.first().map(|c| c.end_ms);
+            Ok::<_, db::Error>((drove, charged))
+        })?
+    };
+    let (drove_ms, charged_ms) = stops.unwrap_or_default();
+    // (not read, the store held: the car is parked no longer than since when its small records last said so)
+    let parked_floor = || {
+        if stops.is_some() {
+            return drove_ms.max(charged_ms);
+        }
+        let m = records::meta(db, car).ok()?;
+        m.state_since_ms.filter(|_| m.state_since_word.as_deref() == Some("parked"))
+    };
+    let last = e.inner.live.doing_last(car, at);
+    let here_since_ms = if matches!(state, "driving" | "unknown") {
+        None
+    } else {
+        // (a drive whose logs still wait for the car's work: when the newest values last showed it)
+        let seen = last.as_ref().filter(|a| a.doing == crate::live::Doing::Driving).map(|a| a.last_ms);
+        match (drove_ms, seen) {
+            (Some(d), Some(s)) if s <= d.saturating_add(crate::live::JOIN_GAP_MS) => Some(d),
+            (d, s) => d.max(s),
+        }
     };
     let since_ms = match state {
         "driving" => drive.as_ref().map(|d| d.start_ms),
         "charging" => charge.as_ref().map(|ch| ch.start_ms),
+        "parked" => parked_since(e, car, &spans, parked_floor())?,
         _ => None,
     }
     .or_else(|| provisional.as_ref().map(|a| a.start_ms))
@@ -1398,12 +1662,12 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     // before that second
     let since_ms = match (state, since_ms) {
         ("driving" | "charging", s) | (_, s @ None) => s,
-        (_, Some(s)) => match e.inner.live.doing_last(car, at) {
+        (_, Some(s)) => match last {
             Some(a) if s < a.last_ms.saturating_sub(crate::live::JOIN_GAP_MS) => Some(a.last_ms),
             _ => Some(s),
         },
     };
-    Ok(StateNow { state, spans, drive, charge, provisional, since_ms })
+    Ok(StateNow { state, spans, drive, charge, provisional, since_ms, here_since_ms })
 }
 
 /// What a read ([`Engine::live_read_or_blank`]) gave, or nothing where it gave nothing (`blank` then set).
@@ -1458,7 +1722,7 @@ pub(crate) struct Provisional {
 /// to its logs long before that, and a list never shows a drive "under way" whose data stopped).
 pub(crate) fn provisional_of(e: &Engine, car: CarId, doing: crate::live::Doing) -> QResult<Option<Provisional>> {
     let db = e.db();
-    let n = db.entry(car)?.and_then(|x| x.summary.now);
+    let n = db.entry(car)?.and_then(super::possible::now_of);
     let at = n.as_ref().map_or(0, |n| n.at_ms);
     // (the quick look first: most cars have no drive or charge under way the history lacks)
     if e.inner.live.activity(car, at).is_none_or(|a| a.doing != doing) {
@@ -1488,9 +1752,10 @@ fn possible_odometer(km: Option<f64>) -> Option<f64> {
     km.filter(|k| (0.0..=2.0e6).contains(k))
 }
 
-/// No car has a range below 0 km: a Now an older server put a record of something else in shows none rather than that.
+/// No car has a range below 0 km, or past the most there is: a Now an older server put a record of something else in
+/// shows none rather than that.
 pub(super) fn possible_range(km: Option<f64>) -> Option<f64> {
-    km.filter(|k| *k >= 0.0)
+    timeline::guard::possible("range_km", km)
 }
 
 /// The input a live charge row was made from: SMO's CAN unless it has none of its own (a car that an API input
@@ -1706,6 +1971,216 @@ pub(crate) fn smo_received_of(e: &Engine, c: &model::Car, meta: &records::CarMet
     meta.arrived_ms(now).max(live).max(uploaded)
 }
 
+/// What the list of cars shows of a car's Now ([`listed_now`]).
+pub(crate) struct ListedNow {
+    pub state: &'static str,
+    pub since_ms: Option<u64>,
+    pub at_ms: Option<u64>,
+    pub received_ms: Option<u64>,
+    pub smo_received_ms: Option<u64>,
+    pub stale: bool,
+    pub soc_pct: Option<f64>,
+    pub usable_soc_pct: Option<f64>,
+    pub range_km: Option<f64>,
+    pub ideal_range_km: Option<f64>,
+    pub plugged: Option<bool>,
+    pub charge_power_kw: Option<f64>,
+}
+
+/// What [`listed_now`] read of a car's store, and what it read it for: read again once the car's Now or its meta
+/// record changed, so a list of cars nothing came from since reads nothing.
+#[derive(Clone)]
+struct ListedRead {
+    /// The engine it was read of (held, so no other engine is ever at its address, [`LISTED`]'s key).
+    engine: std::sync::Weak<crate::Inner>,
+    now: std::sync::Arc<Now>,
+    meta: std::sync::Arc<records::CarMeta>,
+    read_ms: u64,
+    /// The Now's values the list shows and what the live stream goes over ([`listed_view`]).
+    view: std::sync::Arc<NowView>,
+    /// The newest state spans, where the state word needs them ([`word_needs_spans`]).
+    spans: std::sync::Arc<Vec<model::StateSpan>>,
+    /// Since when, of the state it was asked for.
+    since: Option<(&'static str, Option<u64>)>,
+}
+
+/// [`ListedRead`]s by engine and car.
+type ListedReads = std::collections::HashMap<(usize, CarId), std::sync::Arc<ListedRead>>;
+static LISTED: std::sync::LazyLock<std::sync::Mutex<ListedReads>> = std::sync::LazyLock::new(Default::default);
+
+/// Cars kept in [`LISTED`] at most (all are forgotten at once past it).
+const LISTED_KEPT: usize = 8192;
+
+/// How long a [`ListedRead`] stands at most, ms: what else it was made of (when each value was recorded, the Tesla
+/// API's reading) is written just before the car's Now or meta record, whose change has it read again; this is for a
+/// write between the two reads.
+const LISTED_MS: u64 = 10 * 60_000;
+
+/// Whether the state word of a Now can be another with the car's newest spans than without ([`state_word_with`]).
+fn word_needs_spans(n: &Now) -> bool {
+    !drives_now(n)
+        && n.state != Some(State::Asleep)
+        && (charging_shown(n) || matches!(n.state, Some(State::Unknown) | None))
+}
+
+/// The values of a stored Now the list of cars shows, and what the live stream goes over, as [`now_view`] has them:
+/// the rest of the view is left out.
+fn listed_view(e: &Engine, car: CarId, n: &Now) -> QResult<NowView> {
+    let db = e.db();
+    let mut s = n.sample.clone();
+    s.odometer_km = possible_odometer(s.odometer_km);
+    let (mut times, mut from) = (records::now_at(db, car)?, records::now_from(db, car)?);
+    crate::pipeline::stands_in_park(&mut s, &mut times, &mut from);
+    let origin = |f: &str| from.get(f).map_or(model::Origin::Smo, |i| model::Origin::from(*i));
+    let t = |f: &str| At(value_time(&times, f, n.at_ms), origin(f));
+    let api = records::api_meta(db, car, model::Input::TeslaApi)?.meta;
+    let m = Some(&api).filter(|m| api_current(m, n.at_ms));
+    let Agreed { plugged, status, charging_now, .. } = agreed(&mut s, drives_now(n), n.at_ms, &t, m);
+    let line = on_line(charging_now, plugged.as_ref().map(|p| p.value));
+    let soc = vf(s.car_soc(), 1, t("soc"));
+    // (SMO's newest data: what the stream's word of a drive or charge that ended is held against)
+    let smo_last = newest_can_ms(Some(n), &times, &from);
+    let inputs = smo_last.map(|t| InputNow { input: model::Origin::Smo.into(), last_ms: Some(t), received_ms: None });
+    Ok(NowView {
+        car: CarRef(car),
+        at_ms: Some(n.at_ms),
+        inputs: inputs.into_iter().collect(),
+        soc_pct: soc,
+        usable_soc_pct: usable_beside(vf(usable_of(&s), 2, t("extra.usable_soc")), soc),
+        range_km: vf(possible_range(s.range_km), 1, t("range_km")),
+        ideal_range_km: vf(possible_range(s.ideal_range_km), 1, t("ideal_range_km")),
+        charge: ChargeNow {
+            status,
+            plugged,
+            power_kw: vf(s.charge_power_kw.filter(|_| line), 1, t("charge_power_kw")),
+            ..ChargeNow::default()
+        },
+        live_basis: LiveBasis { s, ..LiveBasis::default() },
+        ..NowView::default()
+    })
+}
+
+/// The car's stored Now `n` for the list: its values, its state word, and since when, once asked for (`since`), all
+/// as [`now_view`] has them. A read the store gives nothing or an error for (long work holds it) leaves its part out
+/// and is made again by the next list.
+fn listed_read(
+    e: &Engine,
+    car: CarId,
+    n: &Now,
+    meta: &std::sync::Arc<records::CarMeta>,
+    since: bool,
+    now: u64,
+) -> (std::sync::Arc<NowView>, &'static str, Option<u64>) {
+    let at = (std::sync::Arc::as_ptr(&e.inner) as usize, car);
+    let kept = crate::lock(&LISTED).get(&at).cloned();
+    let kept = kept.filter(|k| {
+        now.saturating_sub(k.read_ms) <= LISTED_MS
+            && *k.now == *n
+            && (std::sync::Arc::ptr_eq(&k.meta, meta) || *k.meta == **meta)
+    });
+    if let Some(k) = &kept {
+        let state = state_word_with(Some(n), &k.spans);
+        match k.since {
+            _ if !since => return (k.view.clone(), state, None),
+            Some((of, t)) if of == state => return (k.view.clone(), state, t),
+            _ => {}
+        }
+    }
+    let ((read, whole), held, blanks) = crate::live::live_reads_blanks(|| {
+        let mut whole = true;
+        let (view, spans) = match &kept {
+            Some(k) => (k.view.clone(), k.spans.clone()),
+            None => {
+                let view = listed_view(e, car, n);
+                let spans = if word_needs_spans(n) { newest_spans(e, car) } else { Ok(Vec::new()) };
+                whole = view.is_ok() && spans.is_ok();
+                (std::sync::Arc::new(view.unwrap_or_default()), std::sync::Arc::new(spans.unwrap_or_default()))
+            }
+        };
+        let state = state_word_with(Some(n), &spans);
+        let since = since.then(|| {
+            // since when as the car's history last said it, when that was of the state the car is in now (of a parked
+            // car worked out: it may have been said from the start of the span its last drive was in)
+            let said = meta.state_since_word.as_deref();
+            if said == Some(state) && state != "parked" {
+                return (state, meta.state_since_ms);
+            }
+            let t = state_now(e, car, Some(n)).inspect_err(|_| whole = false).ok();
+            // (a record from before the word was kept says it of no state: only where the spans say nothing)
+            let kept = || meta.state_since_ms.filter(|_| said.is_none_or(|w| w == state));
+            (state, t.filter(|s| s.state == state).and_then(|s| s.since_ms).or_else(kept))
+        });
+        let engine = std::sync::Arc::downgrade(&e.inner);
+        let (now_kept, read_ms) = match &kept {
+            Some(k) => (k.now.clone(), k.read_ms),
+            None => (std::sync::Arc::new(n.clone()), now),
+        };
+        (ListedRead { engine, now: now_kept, meta: meta.clone(), read_ms, view, spans, since }, whole)
+    });
+    let out = (read.view.clone(), state_word_with(Some(n), &read.spans), read.since.and_then(|(_, t)| t));
+    if whole && !held && blanks.is_empty() {
+        let mut all = crate::lock(&LISTED);
+        if all.len() >= LISTED_KEPT && !all.contains_key(&at) {
+            all.clear();
+        }
+        // (what was read of an engine that is gone)
+        if !all.contains_key(&at) {
+            all.retain(|_, k| k.engine.strong_count() > 0);
+        }
+        all.insert(at, std::sync::Arc::new(read));
+    }
+    out
+}
+
+/// The car's Now as the list of cars shows it, by the Overview's rules ([`shown_view`]): the same state, values and
+/// age, with the car's live stream over them while the car is opted in and not `sold`. `since`: also since when it is
+/// in its state (`since_ms`, none when not asked). `n`: the car's stored Now, `meta`: its meta record as the list
+/// reads it. Nothing is read of the store while neither changed ([`ListedRead`]).
+pub(crate) fn listed_now(
+    e: &Engine,
+    c: &model::Car,
+    n: Option<&Now>,
+    meta: &std::sync::Arc<records::CarMeta>,
+    sold: bool,
+    since: bool,
+    now: u64,
+) -> ListedNow {
+    let received_ms = received_of(e, c, meta);
+    let old = |t: Option<u64>| t.is_none_or(|t| now.saturating_sub(t) > STALE_MS);
+    let (view, state, since_ms) = match n {
+        Some(n) => listed_read(e, c.id, n, meta, since, now),
+        None => (std::sync::Arc::new(NowView::default()), "unknown", meta.state_since_ms.filter(|_| since)),
+    };
+    let stale = old(received_ms.or(view.at_ms));
+    let live = if sold || !e.live_now_on(c.id) { None } else { e.live_can_last(c.id) };
+    let shown = live.map(|live| {
+        let mut v = NowView { state, since_ms, stale, ..NowView::clone(&view) };
+        if live.age_ms <= e.inner.opts.live_now_fresh_ms {
+            with_live_as(&mut v, &live, None, now, LiveMode::Overview);
+        } else {
+            last_live_over(&mut v, &live, now);
+        }
+        v
+    });
+    let v = shown.as_ref().unwrap_or(&view);
+    let (state, since_ms, stale) = shown.as_ref().map_or((state, since_ms, stale), |v| (v.state, v.since_ms, v.stale));
+    let of = |x: Option<V<f64>>| x.map(|x| x.value);
+    ListedNow {
+        state,
+        since_ms: since_ms.filter(|_| since),
+        at_ms: v.at_ms,
+        received_ms,
+        smo_received_ms: smo_received_of(e, c, meta),
+        stale,
+        soc_pct: of(v.soc_pct),
+        usable_soc_pct: of(v.usable_soc_pct),
+        range_km: of(v.range_km),
+        ideal_range_km: of(v.ideal_range_km),
+        plugged: v.charge.plugged.map(|p| p.value),
+        charge_power_kw: of(v.charge.power_kw).filter(|_| !charge_ran_out(n, state)),
+    }
+}
+
 /// When a value of the Now was recorded: its own time in `times` (field name -> ms). A value with no time of its own
 /// next to values that have one was kept from some older reading whose time was lost (a Now adopted without its
 /// times): it must never look fresh, so it is put one [`STALE_MS`] before the Now (old for every age shown or
@@ -1720,12 +2195,12 @@ fn value_time(times: &std::collections::BTreeMap<String, u64>, field: &str, at: 
     }
 }
 
-/// Leaves service mode, the charge limit, climate and keep climate each to the Tesla API's word (`m`, while its reading
-/// is current) once that is more than [`CAN_GIVES_WAY_MS`] newer than the car's own (`at`: when a value was recorded):
-/// with the bridge offline or unplugged (as at a service visit) the last CAN word would hide what was changed since, or
-/// outlast it. One the API does not give stays the car's. Service mode and Service Mode Plus go together, and climate
-/// and the cabin's preconditioning, so an old half stands beside no newer word. (Sentry's and someone in the car stay
-/// the car's however old: `docs/ui-api.md`.)
+/// Leaves service mode, the charge limit, climate, keep climate and an update being installed each to the Tesla API's
+/// word (`m`, while its reading is current) once that is more than [`CAN_GIVES_WAY_MS`] newer than the car's own
+/// (`at`: when a value was recorded): with the bridge offline or unplugged (as at a service visit) the last CAN word
+/// would hide what was changed since, or outlast it. One the API does not give stays the car's. Service mode and
+/// Service Mode Plus go together, and climate and the cabin's preconditioning, so an old half stands beside no newer
+/// word. (Sentry's and someone in the car stay the car's however old: `docs/ui-api.md`.)
 fn old_can_by_age(x: &mut model::SampleExtra, at: &dyn Fn(&str) -> u64, m: Option<&tesla::ApiMeta>) {
     let Some(m) = m else { return };
     let older = |f: &str| m.at_ms > at(f).saturating_add(CAN_GIVES_WAY_MS);
@@ -1741,6 +2216,23 @@ fn old_can_by_age(x: &mut model::SampleExtra, at: &dyn Fn(&str) -> u64, m: Optio
     if m.climate_on.is_some() && older("extra.climate_on") {
         (x.climate_on, x.preconditioning_cabin) = (None, None);
     }
+    if m.off_can.update_status.as_deref().and_then(model::off_can::update_words).is_some()
+        && older("extra.update_installing")
+    {
+        x.update_installing = None;
+    }
+}
+
+/// The car's own word (CAN) of a software update being installed, where the Now page and MQTT say it: once its age let
+/// it stand ([`old_can_by_age`]), unless it is out of date and an API input's (`api`) is not.
+fn installing_by_can(can: Option<V<bool>>, api: &Option<model::Sourced<bool>>, now: u64) -> Option<SV<bool>> {
+    let limit = model::off_can::max_age_ms(model::off_can::Kind::Update);
+    let c = can?;
+    let stale = now.saturating_sub(c.at_ms) > limit;
+    if stale && api.as_ref().is_some_and(|a| !a.stale) {
+        return None;
+    }
+    Some(SV { value: c.value, at_ms: c.at_ms, sources: [c.origin.into()], stale })
 }
 
 /// What keeps the car awake as far as its values tell, in the order the page lists them: the car's own word (CAN)
@@ -1821,7 +2313,7 @@ pub(crate) fn wake_values_now(
     car: CarId,
 ) -> QResult<Option<(u64, model::SampleExtra, Option<tesla::ApiMeta>)>> {
     let db = e.db();
-    let Some(mut n) = db.entry(car)?.and_then(|x| x.summary.now) else {
+    let Some(mut n) = db.entry(car)?.and_then(super::possible::now_of) else {
         return Ok(None);
     };
     if !wakes_in(state_now(e, car, Some(&n))?.state) {
@@ -1854,7 +2346,8 @@ pub(crate) fn parked_reasons_now(e: &Engine, car: CarId) -> QResult<Vec<&'static
 pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QResult<NowView> {
     let c = car_of(e, car)?;
     let db = e.db();
-    let n = db.entry(car)?.and_then(|x| x.summary.now);
+    // (each value at the time it was recorded: a value kept from an older log keeps its own time)
+    let crate::live::NowRead { now: n, at: mut times, mut from } = e.now_read(car)?;
     let meta = records::meta(db, car)?;
     // when the newest data arrived: SMO's newest log, or the Tesla API's newest reading
     let received_ms = received_of(e, &c, &meta);
@@ -1862,9 +2355,6 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     let mut s: Sample = n.as_ref().map(|n| n.sample.clone()).unwrap_or_default();
     s.odometer_km = possible_odometer(s.odometer_km);
     let at = n.as_ref().map_or(0, |n| n.at_ms);
-    // each value at the time it was recorded (a value kept from an older log keeps its own time)
-    let mut times = records::now_at(db, car)?;
-    let mut from = records::now_from(db, car)?;
     // (a Now stored before that rule, of a car asleep since)
     crate::pipeline::stands_in_park(&mut s, &mut times, &mut from);
     let origin = |f: &str| from.get(f).map_or(model::Origin::Smo, |i| model::Origin::from(*i));
@@ -1889,6 +2379,8 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     // a charge port pin colder than any reads ([`timeline::CHARGE_PIN_MIN_C`]): the car's raw 0, which a Now stored
     // before the pins' raw 0 was no reading may still hold, is dropped when it is read
     let pin = |c: Option<f64>| c.filter(|c| *c >= timeline::CHARGE_PIN_MIN_C);
+    // the coolant's inlets the same way ([`timeline::COOLANT_MIN_C`])
+    let coolant = |c: Option<f64>| c.filter(|c| *c >= timeline::COOLANT_MIN_C);
     // each API input's newest values beside its samples, while they are the car's newest, in the order inputs win
     let mut beside: Vec<(At, tesla::ApiMeta)> = Vec::new();
     for input in model::Input::apis() {
@@ -1908,7 +2400,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     let first = |get: &dyn Fn(&tesla::ApiMeta) -> Option<f64>, d: i32| {
         beside.iter().find_map(|(at, meta)| vf(get(meta), d, *at))
     };
-    let StateNow { state, spans, drive, charge: current_charge, provisional, since_ms } =
+    let StateNow { state, spans, drive, charge: current_charge, provisional, since_ms, here_since_ms } =
         state_now(e, car, n.as_ref())?;
     let places = e.places();
     let location = match (s.lat, s.lon) {
@@ -1930,11 +2422,16 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
             provisional.as_ref().filter(|a| a.doing == crate::live::Doing::Driving).and_then(|a| a.start_odometer_km)
         }
     };
+    // how far it came by the odometer, where a car can have come so far since
+    let driven = |start_ms: u64, start_km: Option<f64>| {
+        let ms = at.saturating_sub(start_ms);
+        s.odometer_km.zip(start_km).and_then(|(now, start)| super::possible::driven(start, now, ms))
+    };
     let drive = drive
         .map(|d| DriveNow {
             drive_id: d.id.to_string(),
             start_ms: d.start_ms,
-            distance_km: r(s.odometer_km.zip(d.start_odometer_km).map(|(a, b)| a - b).or(d.distance_km), 3),
+            distance_km: r(driven(d.start_ms, d.start_odometer_km).or(d.distance_km), 3),
             energy_kwh: r(d.energy_used_kwh, 3),
             provisional: false,
         })
@@ -1943,7 +2440,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
             provisional.as_ref().filter(|a| a.doing == crate::live::Doing::Driving).map(|a| DriveNow {
                 drive_id: timeline::drive_id(car, a.start_ms).to_string(),
                 start_ms: a.start_ms,
-                distance_km: r(s.odometer_km.zip(a.start_odometer_km).map(|(x, y)| (x - y).max(0.0)), 3),
+                distance_km: r(driven(a.start_ms, a.start_odometer_km), 3),
                 energy_kwh: None,
                 provisional: true,
             })
@@ -1995,7 +2492,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         (None, None, None, None, charge_eta::Eta::default())
     };
     let line = on_line(charging_now, plugged.as_ref().map(|p| p.value));
-    let charge = ChargeNow {
+    let mut charge = ChargeNow {
         status,
         plugged,
         kind: v(s.charge_kind.map(kind_word), t("charge_kind")),
@@ -2023,12 +2520,19 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         finish_ms,
         charge_id,
     };
+    // (what the charge ran on goes with it, as on MQTT: [`put_word`])
+    if charge_ran_out(n.as_ref(), state) {
+        charge.status = charge.status.filter(|w| w.value != "charging");
+        (charge.kind, charge.limit_source) = (None, None);
+        (charge.power_kw, charge.volts_v, charge.amps_a) = (None, None, None);
+        (charge.phases, charge.pilot_a) = (None, None);
+    }
     // (only while the car is awake and not driving: the same values the flags show, never their spell's age, so the
     // card and the flags never disagree)
     let reasons = if wakes_in(state) { wake_reasons(&s.extra, m, charging) } else { Vec::new() };
     // (the consumption also when the Now has no energy left: the live stream's may come)
     let wh_km = recent_wh_km(e, car, at)?;
-    let est_range = s.energy_remaining_kwh.zip(wh_km).map(|(kwh, w)| kwh * 1000.0 / w);
+    let est_range = s.energy_remaining_kwh.zip(wh_km).map(|(kwh, w)| range_left_km(kwh, s.extra.buffer_kwh, w));
     let tyres = tyres_shown(e, car, &s, read)?;
     let recommended = |kpa: f64, field: &str| {
         let src = tyres.as_ref().map(|t| t.recommended.source);
@@ -2090,8 +2594,10 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         time_zone: c.time_zone.clone(),
         state,
         since_ms,
+        here_since_ms,
         at_ms: n.as_ref().map(|n| n.at_ms),
         received_ms,
+        smo_received_ms: smo_received_of(e, &c, &meta),
         delay_s: received_ms.zip(n.as_ref().map(|n| n.at_ms)).map(|(rcv, a)| rcv.saturating_sub(a) as f64 / 1000.0),
         stale: received_ms.is_none_or(|rcv| now.saturating_sub(rcv) > STALE_MS),
         inputs: {
@@ -2144,8 +2650,8 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         outside_c: vf(s.outside_temp_c, 1, t("outside_temp_c")),
         cabin_c: vf(s.inside_temp_c, 1, t("inside_temp_c")),
         battery_c: vf(s.battery_temp_c, 1, t("battery_temp_c")),
-        battery_inlet_c: can(s.extra.battery_inlet_c, 1, "extra.battery_inlet_c"),
-        powertrain_inlet_c: can(s.extra.powertrain_inlet_c, 1, "extra.powertrain_inlet_c"),
+        battery_inlet_c: can(coolant(s.extra.battery_inlet_c), 1, "extra.battery_inlet_c"),
+        powertrain_inlet_c: can(coolant(s.extra.powertrain_inlet_c), 1, "extra.powertrain_inlet_c"),
         rear_motor_kw: can(s.extra.rear_motor_kw, 1, "extra.rear_motor_kw"),
         front_motor_kw: can(s.extra.front_motor_kw, 1, "extra.front_motor_kw"),
         rear_motor_c: can(s.extra.rear_motor_c, 1, "extra.rear_motor_c"),
@@ -2171,7 +2677,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         setpoint_right_c: can(s.extra.setpoint_right_c, 1, "extra.setpoint_right_c"),
         lv_v: vf(s.lv_voltage_v, 2, t("lv_voltage_v")),
         lv_cells,
-        pack_v: vf(s.battery_voltage_v, 1, t("battery_voltage_v")),
+        pack_v: vf(super::series::pack_volts(&s), 1, t("battery_voltage_v")),
         // (`+ 0.0`: no -0 A)
         pack_a: vf(s.battery_current_a.map(|a| -a + 0.0), 1, t("battery_current_a")),
         location,
@@ -2226,7 +2732,16 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
                 }
             }
         },
-        off_can: OffCanView::from(&off_can),
+        off_can: OffCanView {
+            update_installing: installing_by_can(
+                v(s.extra.update_installing, t("extra.update_installing")),
+                &off_can.update_installing,
+                now,
+            )
+            .or_else(|| sv(&off_can.update_installing)),
+            update_gone: super::offers::recent_gone(e, car, now),
+            ..OffCanView::from(&off_can)
+        },
         live: None,
         live_basis: LiveBasis {
             s: s.clone(),
@@ -2283,8 +2798,8 @@ const LIVE_VALUES: &[(LiveGet, LiveSlot, i32)] = &[
     (|s| s.battery_temp_c, |n| &mut n.battery_c, 1),
     (|s| s.outside_temp_c, |n| &mut n.outside_c, 1),
     (|s| s.inside_temp_c, |n| &mut n.cabin_c, 1),
-    (|s| s.extra.battery_inlet_c, |n| &mut n.battery_inlet_c, 1),
-    (|s| s.extra.powertrain_inlet_c, |n| &mut n.powertrain_inlet_c, 1),
+    (|s| s.extra.battery_inlet_c.filter(|c| *c >= timeline::COOLANT_MIN_C), |n| &mut n.battery_inlet_c, 1),
+    (|s| s.extra.powertrain_inlet_c.filter(|c| *c >= timeline::COOLANT_MIN_C), |n| &mut n.powertrain_inlet_c, 1),
     (|s| s.extra.rear_motor_kw, |n| &mut n.rear_motor_kw, 1),
     (|s| s.extra.front_motor_kw, |n| &mut n.front_motor_kw, 1),
     (|s| s.extra.rear_motor_c, |n| &mut n.rear_motor_c, 1),
@@ -2295,7 +2810,7 @@ const LIVE_VALUES: &[(LiveGet, LiveSlot, i32)] = &[
     (|s| s.extra.set_speed_kph, |n| &mut n.set_speed_kph, 1),
     (|s| s.extra.speed_limit_kph, |n| &mut n.speed_limit_kph, 1),
     (|s| s.lv_voltage_v, |n| &mut n.lv_v, 2),
-    (|s| s.battery_voltage_v, |n| &mut n.pack_v, 1),
+    (super::series::pack_volts, |n| &mut n.pack_v, 1),
     // (the Now's pack current is positive into the pack, the samples' out of it; `+ 0.0`: no -0 A)
     (|s| s.battery_current_a.map(|a| -a + 0.0), |n| &mut n.pack_a, 1),
     (|s| s.charge_power_kw, |n| &mut n.charge.power_kw, 1),
@@ -2505,6 +3020,18 @@ fn live_tyres_over(n: &mut NowView, live: &Sample, seen: u128, smo: model::Origi
     }
 }
 
+/// Sentry Mate's range estimate from the energy left the stream gives, where that is the energy shown: less the pack's
+/// buffer, the stream's word of it or the last log's ([`range_left_km`]).
+fn live_range_over(n: &mut NowView, live: &Sample, smo: model::Origin) {
+    let t = live.t_ms;
+    let energy = n.energy_remaining_kwh.filter(|e| e.at_ms == t && e.origin == smo);
+    if let (Some(e), Some(w)) = (energy, n.live_basis.wh_km) {
+        let buffer = live.extra.buffer_kwh.or(n.live_basis.s.extra.buffer_kwh);
+        let km = range_left_km(e.value, buffer, w);
+        n.est_range_km = r(Some(km), 1).map(|value| V { value, at_ms: t, origin: smo });
+    }
+}
+
 /// A car's live values (its live feed, memory only: [`crate::Engine::live_can_now`]) put over its Now by
 /// the Now's own rules, as of the stream's newest frame (`live.t_ms`):
 ///
@@ -2542,6 +3069,19 @@ pub(crate) fn live_doing(live: &Sample, gear: Option<Gear>, charging: Option<boo
     }
 }
 
+/// The time the car's whole minutes to full (`m`) count from, when it gives the same figure since `since` and gave it
+/// again in its newest frame at `t`: since they changed while that is under a minute and a half (each figure stands
+/// about a minute, so the end stays put), and from then on a whole minute later with each minute the figure stands on.
+/// The end so moves on by the minute, where it used to stay for ten minutes and then jump by all of them. A figure
+/// whose end so counted is past by `now` (the last minute, said for longer) counts from the newest frame, to a
+/// quarter of a minute.
+fn minutes_told_at(m: f64, since: u64, t: u64, now: u64) -> u64 {
+    const MIN: u64 = 60_000;
+    let age = t.saturating_sub(since);
+    let at = if age < MIN + MIN / 2 { since } else { since + (age - MIN / 2) / MIN * MIN };
+    if at.saturating_add((m.max(0.0) * MIN as f64) as u64) > now { at } else { since + age / (MIN / 4) * (MIN / 4) }
+}
+
 /// How the live values go over a Now ([`with_live_as`]). Both rank the stream's values against the Now's the same
 /// way, newest wins: a value the stream carries stands in unless the Now's is newer (by the frames' own time), whatever
 /// input sent it and whatever the car's order of inputs.
@@ -2553,6 +3093,27 @@ pub enum LiveMode {
     /// source and age), and the values are the live stream's ([`model::Origin::SmoLive`]). The Now's `stale` goes by
     /// the stream's arrival too; `received_ms` and `delay_s` stay the stored data's.
     Overview,
+}
+
+/// Since when the drive or charge the Now shows goes on, where the car's live stream saw it begin (`doing`: what the
+/// stream says the car does, [`live_doing`]) before the Now's own word of it: an API's first reading of a drive comes
+/// up to a minute into it, and SMO's log of its start later still. The drive's start and km then are the stream's too.
+/// `stopped`: the stream's newest frame, of one that stopped: the drive must have gone on in it as the Now's began,
+/// or it is another.
+fn begun_in_stream(n: &mut NowView, view: &crate::live_can::LiveCanNow, doing: u8, stopped: Option<u64>) {
+    if !matches!((doing, n.state), (1, "driving") | (2, "charging")) {
+        return;
+    }
+    let later = |s: u64| n.since_ms.is_some_and(|own| s < own && stopped.is_none_or(|t| own <= t));
+    let Some(since) = view.doing_since_ms.filter(|s| later(*s)) else { return };
+    n.since_ms = Some(since);
+    let Some(d) = n.drive.as_mut().filter(|_| doing == 1) else { return };
+    d.start_ms = since;
+    if let Some(start) = view.doing_odometer_km {
+        let start = n.live_basis.drive_odometer_km.map_or(start, |known| known.min(start));
+        n.live_basis.drive_odometer_km = Some(start);
+        d.distance_km = r(n.odometer_km.map(|o| (o.value - start).max(0.0)), 3);
+    }
 }
 
 /// [`with_live`], in either [`LiveMode`].
@@ -2598,6 +3159,7 @@ pub fn with_live_as(
         wake.climate_on = live.extra.climate_on;
         wake.preconditioning_cabin = live.extra.preconditioning_cabin;
     }
+    n.live_basis.flags.charge_port_open = port_with_cable(n.live_basis.flags.charge_port_open, n.charge.plugged);
     // unplugged by the stream: no line and no charge power (the stream gives none while not charging), whatever the
     // Now's older figures said (the Now shows none unplugged)
     if live.extra.plugged_in == Some(false) && !live_on_line(live) {
@@ -2608,11 +3170,7 @@ pub fn with_live_as(
         }
     }
     live_tyres_over(n, live, seen, smo, blank);
-    // Sentry Mate's range estimate from the energy left the stream gives
-    if let (Some(e), Some(w)) = (n.energy_remaining_kwh.filter(|e| e.at_ms == t && e.origin == smo), n.live_basis.wh_km)
-    {
-        n.est_range_km = r(Some(e.value * 1000.0 / w), 1).map(|value| V { value, at_ms: t, origin: smo });
-    }
+    live_range_over(n, live, smo);
     // what the car does
     let gear = live.gear.or(view.gear_held);
     let charging = live.charging.or(view.charging_held);
@@ -2635,6 +3193,7 @@ pub fn with_live_as(
         drop_older(&mut n.charge.status, t, smo);
     }
     let was = n.state;
+    let mut ended = None;
     let state = if doing == 1 {
         "driving"
     } else if doing == 2 {
@@ -2659,14 +3218,31 @@ pub fn with_live_as(
         let known = n.since_ms.max(logs);
         if let Some(s) = view.doing_since_ms.filter(|s| *s <= t && known.is_none_or(|k| *s > k)) {
             n.since_ms = Some(s);
+            ended = Some(s);
         }
     }
+    // since when the car stands where it is: not since before a drive the stream saw and the logs do not have yet.
+    // Whether a drive or a charge ended, the odometer says; where it does not, the car may have moved
+    let went = live.odometer_km.zip(n.live_basis.s.odometer_km).map(|(a, b)| a - b > 0.05);
+    n.here_since_ms = match (state, was) {
+        ("driving", _) => None,
+        ("parked", "driving") => n.since_ms,
+        (_, "driving") => None,
+        _ if went == Some(true) => ended,
+        _ if ended.is_some() && went.is_none() => None,
+        _ => n.here_since_ms,
+    };
     n.driving = state == "driving";
+    if !blank {
+        begun_in_stream(n, view, doing, None);
+    }
     // the drive's distance from the live odometer
     if let (Some(d), Some(odo), Some(start)) =
         (n.drive.as_mut(), n.odometer_km.filter(|o| o.at_ms == t && o.origin == smo), n.live_basis.drive_odometer_km)
     {
-        d.distance_km = r(Some((odo.value - start).max(0.0)), 3);
+        // (none a car can have come: the stored one stays)
+        let km = super::possible::driven(start, odo.value, t.saturating_sub(d.start_ms));
+        d.distance_km = r(km, 3).or(d.distance_km);
     }
     n.awake_reasons =
         if wakes_in(state) { wake_reasons(&wake, n.live_basis.api.as_ref(), state == "charging") } else { Vec::new() };
@@ -2697,14 +3273,10 @@ pub fn with_live_as(
         s.charge_power_kw = live.charge_power_kw.or(s.charge_power_kw);
         s.charge_kind = live.charge_kind.or(s.charge_kind);
         let live_at = |has: bool, kept: Option<At>| if has { At(t, smo) } else { kept.unwrap_or(At(0, smo)) };
-        // (the car's whole minutes from when they changed, while that is not past their end or too old)
+        // (the car's whole minutes from when they changed; a figure the car goes on giving is moved on by whole
+        // minutes, so the end never jumps)
         let minutes_at = match (x.time_to_full_min, view.time_to_full_since_ms) {
-            (Some(m), Some(since))
-                if since.saturating_add((m.max(0.0) * 60_000.0) as u64) > now
-                    && since.saturating_add(CAR_ETA_FRESH_MS) >= now =>
-            {
-                At(since, smo)
-            }
+            (Some(m), Some(since)) if since <= t => At(minutes_told_at(m, since, t, now), smo),
             (m, _) => live_at(m.is_some(), b.time_at),
         };
         // (an API input's count of a session belongs to this charge only when the Now itself charged)
@@ -2849,7 +3421,12 @@ pub(crate) fn last_live_over(n: &mut NowView, view: &crate::live_can::LiveCanNow
     }
     let live = &view.sample;
     let (t, smo) = (live.t_ms, model::Origin::SmoLive);
-    let same = match live_doing(live, view.gear_held, view.charging_held) {
+    // (it drove on past what the logs have: since when it stands there they do not say yet)
+    if live.odometer_km.zip(n.live_basis.s.odometer_km).is_some_and(|(a, b)| a - b > 0.05) {
+        n.here_since_ms = None;
+    }
+    let doing = live_doing(live, view.gear_held, view.charging_held);
+    let same = match doing {
         1 => n.state == "driving",
         2 => n.state == "charging",
         _ => !matches!(n.state, "driving" | "charging"),
@@ -2888,6 +3465,7 @@ pub(crate) fn last_live_over(n: &mut NowView, view: &crate::live_can::LiveCanNow
         flags = true;
     }
     if flags {
+        n.live_basis.flags.charge_port_open = port_with_cable(n.live_basis.flags.charge_port_open, n.charge.plugged);
         n.flags = flags_json(&n.live_basis.flags);
         if wakes_in(n.state) {
             n.awake_reasons = wake_reasons(&wake, n.live_basis.api.as_ref(), n.state == "charging");
@@ -2898,16 +3476,14 @@ pub(crate) fn last_live_over(n: &mut NowView, view: &crate::live_can::LiveCanNow
         live_tyres_over(n, live, view.seen, smo, false);
         took |= n.tyres_kpa.iter().flatten().any(|v| v.at_ms == t && v.origin == smo);
     }
-    if let (Some(e), Some(w)) = (n.energy_remaining_kwh.filter(|e| e.at_ms == t && e.origin == smo), n.live_basis.wh_km)
-    {
-        n.est_range_km = r(Some(e.value * 1000.0 / w), 1).map(|value| V { value, at_ms: t, origin: smo });
-    }
+    live_range_over(n, live, smo);
     if took || flags {
         n.inputs.retain(|i| i.input.kind != smo.kind());
         n.inputs.insert(0, InputNow { input: smo.into(), last_ms: Some(t), received_ms: Some(view.arrived_ms) });
         n.stale = n.stale && now.saturating_sub(view.arrived_ms) > STALE_MS;
         n.at_ms = Some(n.at_ms.unwrap_or(0).max(t));
     }
+    begun_in_stream(n, view, doing, Some(t));
 }
 
 /// [`last_live_over`] of a stream that stopped longer ago than its live view is shown for ([`crate::live_can::IDLE_MS`]),
@@ -3271,6 +3847,36 @@ mod tests {
         assert_eq!(state_word_with(Some(&n), &spans[2..]), "parked");
     }
 
+    /// The version an admin typed for the newest update stands on the Overview and MQTT, as on the Software page,
+    /// beside an input that read another since.
+    #[test]
+    fn a_typed_version_is_shown_over_an_inputs() {
+        let read = model::Sourced {
+            value: "2026.44.1".to_string(),
+            at_ms: 9_000,
+            input: model::Input::TeslaApi,
+            stale: false,
+        };
+        let o = model::OffCanNow { version: Some(read), ..model::OffCanNow::default() };
+        let newest = |source: Option<&'static str>| NewestUpdate {
+            update: model::Update {
+                car: 1,
+                version: "2026.44.2".into(),
+                start_ms: 5_000,
+                end_ms: Some(5_000),
+                source: Source::Live,
+                inputs: Default::default(),
+            },
+            source,
+            fingerprint: true,
+            live_held: false,
+            fallback: None,
+        };
+        let shown = |n: &NewestUpdate| software_now(&o, Some(n)).unwrap().version;
+        assert_eq!(shown(&newest(Some("owner"))), "2026.44.2");
+        assert_eq!(shown(&newest(Some("teslafi"))), "2026.44.1");
+    }
+
     const MIN: u64 = timeline::MIN_ASLEEP_MS;
 
     #[test]
@@ -3356,20 +3962,29 @@ mod tests {
     fn the_marks_of_age_turn_once_their_time_is_past() {
         let t = 1_800_000_000_000;
         let none = model::OffCanNow::default();
-        let due = marks_change_at(Some(t), &none, 7, t).unwrap();
+        let due = marks_change_at(Some(t), None, &none, 7, t).unwrap();
         assert!(due > t + STALE_MS && due <= t + STALE_MS + MARK_STEP_MS, "{due}");
-        assert_eq!(marks_change_at(Some(t + 1), &none, 7, t), Some(due), "one time for data that comes every second");
-        assert_eq!(marks_change_at(Some(t), &none, 8, t), Some(due + 1000), "each car at a second of its own");
-        assert_eq!(marks_change_at(Some(t), &none, 7, due), None, "stale: nothing more turns");
-        assert_eq!(marks_change_at(None, &none, 7, t), None);
+        let next = marks_change_at(Some(t + 1), None, &none, 7, t);
+        assert_eq!(next, Some(due), "one time for data that comes every second");
+        assert_eq!(marks_change_at(Some(t), None, &none, 8, t), Some(due + 1000), "each car at a second of its own");
+        assert_eq!(marks_change_at(Some(t), None, &none, 7, due), None, "stale: nothing more turns");
+        assert_eq!(marks_change_at(None, None, &none, 7, t), None);
+        // a day after its newest log's data the car is not healthy any more: MQTT is told then
+        let silent = marks_change_at(Some(t), Some(t), &none, 7, due).unwrap();
+        assert!(silent > t + 24 * STALE_MS && silent <= t + 24 * STALE_MS + MARK_STEP_MS, "{silent}");
         // a route read with it is old after 10 minutes, the lock state after an hour
         let read = |value: bool| model::Sourced { value, at_ms: t, input: model::Input::TeslafiApi, stale: false };
         let route = model::Sourced { value: 12.0, at_ms: t, input: model::Input::TeslafiApi, stale: false };
         let o = model::OffCanNow { locked: Some(read(false)), route_km: Some(route), ..model::OffCanNow::default() };
-        let first = marks_change_at(None, &o, 7, t).unwrap();
+        let first = marks_change_at(None, None, &o, 7, t).unwrap();
         assert!(first > t + 600_000 && first <= t + 600_000 + MARK_STEP_MS, "{first}");
-        assert_eq!(marks_change_at(None, &o, 7, first), Some(due), "then the lock state");
-        assert_eq!(marks_change_at(None, &o, 7, due), None);
+        assert_eq!(marks_change_at(None, None, &o, 7, first), Some(due), "then the lock state");
+        assert_eq!(marks_change_at(None, None, &o, 7, due), None);
+        // a departure an hour and a half away passes long before its reading is old
+        let leaves = model::Sourced { value: t + 5_400_000, at_ms: t, input: model::Input::TeslafiApi, stale: false };
+        let o = model::OffCanNow { scheduled_departure_ms: Some(leaves), ..model::OffCanNow::default() };
+        let passed = marks_change_at(None, None, &o, 7, t).unwrap();
+        assert!(passed > t + 5_400_000 && passed <= t + 5_400_000 + MARK_STEP_MS, "{passed}");
     }
 
     /// A car that drives and goes silent is sent once more when its data turns stale, though its state word stays: the
@@ -3421,8 +4036,39 @@ mod live_values_tests {
             charging_held: None,
             time_to_full_since_ms: None,
             doing_since_ms: None,
+            doing_odometer_km: None,
             lv: Default::default(),
         }
+    }
+
+    /// Since when the car stands where it is follows a drive the stream alone saw, by the odometer: none while it
+    /// drives, when it stopped where the stream saw that, and not known where it did not.
+    #[test]
+    fn a_drive_only_the_stream_saw_ends_the_old_here_since() {
+        let (_d, mut base) = stored();
+        let before = T - 3_600_000;
+        (base.state, base.since_ms, base.here_since_ms) = ("parked", Some(before), Some(before));
+        base.live_basis.s.odometer_km = Some(1_000.0);
+        let view = |gear: Gear, km: f64, changed: Option<u64>| {
+            let mut v = live(Sample { t_ms: T, gear: Some(gear), odometer_km: Some(km), ..Sample::default() });
+            v.doing_since_ms = changed;
+            v.seen |= if changed.is_some() { SEEN_DOING_CHANGED } else { 0 };
+            v
+        };
+        let here = |v: &LiveCanNow| {
+            let mut n = base.clone();
+            with_live_as(&mut n, v, None, T, LiveMode::Overview);
+            n.here_since_ms
+        };
+        assert_eq!(here(&view(Gear::P, 1_000.0, None)), Some(before), "it stood still");
+        assert_eq!(here(&view(Gear::D, 1_005.0, Some(T - 60_000))), None, "driving");
+        assert_eq!(here(&view(Gear::P, 1_005.0, Some(T - 10_000))), Some(T - 10_000), "stopped then");
+        assert_eq!(here(&view(Gear::P, 1_000.0, Some(T - 10_000))), Some(before), "a charge ended: it never moved");
+        assert_eq!(here(&view(Gear::P, 1_005.0, None)), None, "when it stopped nobody saw");
+        // the stream stopped since
+        let mut n = base.clone();
+        last_live_over(&mut n, &view(Gear::P, 1_005.0, None), T);
+        assert_eq!(n.here_since_ms, None);
     }
 
     /// Parked with a door open, Sentry and Tow mode on, a trailer, the cable in, the odometer and four tyres in wheel
@@ -3548,6 +4194,97 @@ mod live_values_tests {
         let (before, inputs) = (n.pack_v, n.inputs.clone());
         shown_over(&mut n, &view, None, T + 65_500, 10_000, 250);
         assert_eq!((got(n.pack_v), &n.inputs), (got(before), &inputs));
+    }
+
+    /// The cable is in and the port's own message says closed all the while, in the same frame: the port is open.
+    /// With the cable out, closed stays closed; and a closed clearly newer than the cable's word stands.
+    #[test]
+    fn a_cable_that_is_in_holds_the_charge_port_open() {
+        let (_d, base) = stored();
+        let port = |plugged: bool, fresh: bool| {
+            let mut s = parked();
+            (s.extra.plugged_in, s.extra.charge_port_open) = (Some(plugged), Some(false));
+            let mut n = base.clone();
+            let old = |value: bool| Some(V { value, at_ms: T - 780_000, origin: Origin::Smo });
+            (n.charge.plugged, n.live_basis.flags.charge_port_open) = (old(false), old(false));
+            let mut view = live(s);
+            view.age_ms = if fresh { 1_000 } else { 65_000 };
+            shown_over(&mut n, &view, None, T + 1_000, 10_000, 250);
+            n.flags["charge_port_open"]["value"].as_bool()
+        };
+        for fresh in [true, false] {
+            assert_eq!(port(true, fresh), Some(true), "the stream sends: {fresh}");
+            assert_eq!(port(false, fresh), Some(false), "the stream sends: {fresh}");
+        }
+        let at = |value: bool, at_ms: u64| Some(V { value, at_ms, origin: Origin::Smo });
+        let open = |port, cable| port_with_cable(port, cable).map(|p| p.value);
+        assert_eq!(open(at(false, T + NEWER_MS), at(true, T)), Some(true));
+        assert_eq!(open(at(false, T + NEWER_MS + 1), at(true, T)), Some(false));
+        assert_eq!(open(None, at(true, T)), None, "no word of the port is no word");
+    }
+
+    /// The range estimate leaves the pack's buffer out: at 0 % there is no way left to go.
+    #[test]
+    fn the_range_estimate_takes_the_buffer_off_the_energy_left() {
+        assert_eq!(range_left_km(50.0, Some(3.5), 160.0), 290.625);
+        assert_eq!(range_left_km(50.0, None, 160.0), 312.5, "a buffer not known is not taken off");
+        assert_eq!(range_left_km(50.0, Some(204.7), 160.0), 312.5, "nor one no pack has");
+        assert_eq!(range_left_km(3.5, Some(3.5), 160.0), 0.0);
+        assert_eq!(range_left_km(3.2, Some(3.5), 160.0), 0.0);
+        // over the Now by the live stream, with the last log's buffer where the stream has none
+        let (_d, mut base) = stored();
+        base.live_basis.wh_km = Some(160.0);
+        base.live_basis.s.extra.buffer_kwh = Some(3.5);
+        base.energy_remaining_kwh = Some(V { value: 51.0, at_ms: T - 60_000, origin: Origin::Smo });
+        for age_ms in [1_000, 65_000] {
+            let mut view = live(Sample { t_ms: T, energy_remaining_kwh: Some(50.0), ..Sample::default() });
+            view.age_ms = age_ms;
+            let mut n = base.clone();
+            shown_over(&mut n, &view, None, T + 1_000, 10_000, 250);
+            assert_eq!(n.est_range_km.map(|v| v.value), Some(290.6), "a frame {age_ms} ms old");
+        }
+    }
+
+    /// The car says the same minutes to full for long: the end it gives moves on by a minute at a time, never by the
+    /// ten minutes it stood at once, and stands still between two frames of one minute.
+    #[test]
+    fn the_end_of_a_charge_never_jumps_while_the_cars_minutes_stand() {
+        const MIN: u64 = 60_000;
+        let (_d, mut base) = stored();
+        base.state = "charging";
+        let ends = |minutes: f64, age: u64| {
+            let mut s = Sample {
+                t_ms: T,
+                gear: Some(Gear::P),
+                charging: Some(true),
+                charge_power_kw: Some(1.1),
+                soc: Some(50.0),
+                soc_basis: Some(model::SocBasis::Screen),
+                ..Sample::default()
+            };
+            s.extra.time_to_full_min = Some(minutes);
+            let mut view = live(s);
+            view.time_to_full_since_ms = Some(T - age);
+            let mut n = base.clone();
+            let h = ChargeHistory { health_test_charges: false, learned: None };
+            with_live_as(&mut n, &view, Some(&h), T, LiveMode::Overview);
+            n.charge.finish_ms.map(|f| f as i64 - T as i64)
+        };
+        let end = |age: u64| ends(700.0, age).unwrap();
+        for age in [20_000, 89_000, 90_001, 3 * MIN, 10 * MIN - 1_000, 10 * MIN + 1_000, 25 * MIN] {
+            let (from, to) = (end(age), 700 * MIN as i64);
+            assert!((to - from).abs() <= 90_000, "after {age} ms the end is {} ms early", to - from);
+        }
+        assert!((end(10 * MIN - 1_000) - end(10 * MIN + 1_000)).abs() <= MIN as i64);
+        // (the frame's time moves with its age: the end itself is the same)
+        let told = |m: f64, age: u64| minutes_told_at(m, T, T + age, T + age + 1_000);
+        assert_eq!(told(700.0, 5 * MIN), told(700.0, 5 * MIN + 250));
+        assert_eq!(told(700.0, 89_999), T, "a figure in its first minute counts from its own time");
+        // the last minute, said for longer: never past its end
+        assert!(ends(1.0, 80_000).is_some_and(|f| f > 0));
+        for age in [59_500, 61_000, 89_000, 91_000, 5 * MIN] {
+            assert!(told(1.0, age) + MIN > T + age + 1_000, "after {age} ms the end is past");
+        }
     }
 
     /// Just unplugged and in P, the drive unit asleep: the stream gives no gear, and the GPS of the parked car reads
@@ -3818,6 +4555,42 @@ mod live_values_tests {
         assert_eq!(since(&b, &view), Some(T - 5_000));
         b.inputs = vec![input(T - 4_000)];
         assert_eq!(since(&b, &view), b.since_ms, "the logs know of the stop");
+    }
+
+    /// The stream saw the drive begin at a minute to `T`; the Now has it from an API's first reading half a minute
+    /// later: since when, its start and its km are the stream's, also once the stream stopped. A drive that began in
+    /// the Now after the stream stopped is another one, and one the Now has from before the stream's first frames
+    /// stays as it is.
+    #[test]
+    fn a_drive_goes_on_since_the_stream_saw_it_begin() {
+        let (_d, mut base) = stored();
+        let began = T - 60_000;
+        let km = |value: f64| Some(V { value, at_ms: T - 1_000, origin: Origin::TeslaApi });
+        (base.state, base.driving, base.odometer_km) = ("driving", true, km(1_000.9));
+        let shown = |own: u64, age_ms: u64| {
+            let mut n = base.clone();
+            n.since_ms = Some(own);
+            n.live_basis.drive_odometer_km = Some(1_000.5);
+            n.drive = Some(DriveNow {
+                drive_id: "1".into(),
+                start_ms: own,
+                distance_km: Some(0.4),
+                energy_kwh: None,
+                provisional: false,
+            });
+            let sample = Sample { t_ms: T, gear: Some(Gear::D), odometer_km: Some(1_001.0), ..Sample::default() };
+            let mut view = live(sample);
+            (view.age_ms, view.doing_since_ms, view.doing_odometer_km) = (age_ms, Some(began), Some(1_000.0));
+            shown_over(&mut n, &view, None, T + age_ms, 10_000, 250);
+            let d = n.drive.unwrap();
+            assert_eq!(n.since_ms, Some(d.start_ms));
+            (d.start_ms, d.distance_km)
+        };
+        for age_ms in [1_000, 65_000] {
+            assert_eq!(shown(T - 30_000, age_ms), (began, Some(1.0)), "the newest frame {age_ms} ms old");
+            assert_eq!(shown(T - 90_000, age_ms).0, T - 90_000, "a drive from before the stream");
+        }
+        assert_eq!(shown(T + 30_000, 65_000).0, T + 30_000, "another drive");
     }
 }
 

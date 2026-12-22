@@ -53,6 +53,7 @@ pub mod full;
 pub mod full_view;
 pub mod gps_fit;
 pub mod gps_fit_runs;
+mod guarding;
 mod health;
 pub mod history;
 pub mod import_rezone;
@@ -70,6 +71,7 @@ mod rank;
 pub use pipeline::NEW_CAR_NAME;
 mod hot;
 mod memo;
+pub mod offers;
 pub mod place_costs;
 pub mod placing;
 pub mod query;
@@ -90,6 +92,7 @@ mod warm;
 pub use tesla_in::{TeslaSink, TeslafiSink, TeslamateLocalSink};
 
 pub use digest::DigestStats;
+pub use guarding::LeftOut;
 pub use jobs::{Job, JobStatus, Scope};
 pub use records::DECODE_VERSION;
 pub use set_up::InputsSetUp;
@@ -430,6 +433,8 @@ pub(crate) enum Work {
     PlaceCosts,
     /// The stored records of Tesla's stream that are no reading of their car looked for ([`stream_out`]).
     StreamCheck,
+    /// The kept TeslaFi uploads read again for the updates they told of ([`offers::fill_from_uploads`]).
+    UpdatesLook,
 }
 
 /// A car's newest values as the live stream gets them while a rebuild of the car runs.
@@ -488,6 +493,8 @@ pub(crate) struct Inner {
     /// The seconds of each car's stored Tesla API samples left out of every reading, as read or found
     /// ([`stream_out`]).
     pub(crate) stream_out: Mutex<HashMap<CarId, Arc<stream_out::Out>>>,
+    /// Each car's gate in front of its Now ([`guarding`]).
+    guards: Mutex<HashMap<CarId, Arc<Mutex<guarding::Guarded>>>>,
     /// The live fast path ([`live`]).
     pub(crate) live: live::Live,
     /// The live CAN view, memory only ([`live_can`]).
@@ -505,6 +512,8 @@ pub(crate) struct Inner {
     pub(crate) lane_order: Mutex<Option<Vec<String>>>,
     /// Tests: the lane panics on the log of this name.
     pub(crate) lane_panic_on: Mutex<Option<String>>,
+    /// Tests: a look or a rebuild panics as it decodes the log of this name.
+    pub(crate) decode_panic_on: Mutex<Option<String>>,
     /// Tests: a wait after each log a lane works on, the car held (a decoding that takes a while).
     pub(crate) lane_log_pause_ms: AtomicU64,
     /// Tests: how long a hold of a car's lane over its logs lasts at most in ms, in place of [`LOCK_BUDGET`] (`0`:
@@ -820,6 +829,9 @@ pub(crate) struct Inner {
     /// A web side that gives [`Inner::replay`] is to come (the server's start): until it is there, a repair waits for
     /// it rather than take the imports for none ([`Engine::expect_import_replay`]).
     pub(crate) replay_expected: std::sync::atomic::AtomicBool,
+    /// [`Work::UpdatesLook`] found the web side not there yet: sent again as it comes. Changed with [`Inner::replay`]
+    /// locked.
+    pub(crate) updates_look_owed: std::sync::atomic::AtomicBool,
     /// The cars whose drives table is being repaired, and those whose repair has no audit entry yet.
     pub(crate) repairing: Mutex<std::collections::HashSet<CarId>>,
     pub(crate) repair_audit: Mutex<repair::AuditList>,
@@ -995,6 +1007,27 @@ async fn pool_watch() {
     }
 }
 
+/// How often [`cache_watch`] looks.
+const CACHE_WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Has the db give back what its opened days hold over what the memory free now allows, once a minute: reads do it
+/// too, but a server nobody reads from makes none. Ends with the engine.
+async fn cache_watch(inner: std::sync::Weak<Inner>) {
+    loop {
+        tokio::time::sleep(CACHE_WATCH_EVERY).await;
+        let inner = inner.clone();
+        // (it reads the kernel's memory files, which can take a while)
+        let there = tokio::task::spawn_blocking(move || {
+            let Some(inner) = inner.upgrade() else { return false };
+            inner.db.fit_cached_days();
+            true
+        });
+        if !matches!(there.await, Ok(true)) {
+            return;
+        }
+    }
+}
+
 impl Inner {
     pub(crate) fn default_zone(&self) -> String {
         self.default_zone.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -1026,18 +1059,20 @@ impl Inner {
         tz::pick(None, found, &self.default_zone())
     }
 
-    /// A car's newest known position (`Some(None)`: none known): its Now's, else its newest drive's end (or start).
+    /// A car's newest known position (`Some(None)`: none known): its Now's, else its newest drive's end (or start), as
+    /// the answers show them ([`query::possible`]: a place that is none is not one to go by).
     /// The drive is a read of the car's store: on a thread that makes a Now or a page that must not wait long
     /// ([`live::live_reads`]: the lists over the cars too), it waits no longer than a Now's read does, and `None` is
     /// the store held by other work past that ([`live::Live::read_unless_held`]). Elsewhere it waits as long as it
     /// takes.
     fn position_of(&self, car: CarId) -> Option<Option<(f64, f64)>> {
-        let now = self.db.entry(car).ok().flatten().and_then(|x| x.summary.now);
+        let now = self.db.entry(car).ok().flatten().and_then(query::possible::now_of);
         if let Some(p) = now.and_then(|n| n.sample.lat.zip(n.sample.lon)) {
             return Some(Some(p));
         }
         let newest = || self.db.list::<model::Drive>(car, &db::Query::default().limit(1));
         let drive = self.live.read_unless_held(car, newest)?.ok().and_then(|page| page.items.into_iter().next());
+        let drive = drive.map(query::possible::row);
         Some(drive.and_then(|d| d.end.or(d.start)).map(|p| (p.lat, p.lon)))
     }
 
@@ -1104,11 +1139,13 @@ impl Engine {
                 live,
                 live_can: live_can::LiveCan::default(),
                 stream_out: Mutex::default(),
+                guards: Mutex::default(),
                 live_tick: live_tick::LiveTick::default(),
                 told: Arc::default(),
                 key_wait: Mutex::new(HashMap::new()),
                 lane_order: Mutex::new(None),
                 lane_panic_on: Mutex::new(None),
+                decode_panic_on: Mutex::new(None),
                 lane_log_pause_ms: AtomicU64::new(0),
                 lane_hold_budget_ms: AtomicU64::new(0),
                 lane_log_hook: Mutex::new(None),
@@ -1259,6 +1296,7 @@ impl Engine {
                 pending_jobs: Mutex::new(HashMap::new()),
                 replay: Mutex::new(None),
                 replay_expected: std::sync::atomic::AtomicBool::new(false),
+                updates_look_owed: std::sync::atomic::AtomicBool::new(false),
                 repairing: Mutex::new(std::collections::HashSet::new()),
                 repair_audit: Mutex::new(repair::AuditList::default()),
                 opts,
@@ -1794,6 +1832,8 @@ impl Engine {
         self.send(Work::Reconcile { car: None });
         // the bad records an older server stored of Tesla's stream, once per car
         self.send(Work::StreamCheck);
+        // the updates the TeslaFi files imported before told of, once per car
+        self.send(Work::UpdatesLook);
         // the places' prices from invoices, as the sessions and charges kept now give them
         self.invoice_prices_soon();
         // and past charges without a cost, imported ones too, their place's price
@@ -1807,6 +1847,8 @@ impl Engine {
         handle.spawn(query::pack_logs::passes(self.clone()));
         // the runtime's blocking threads, watched: a task that waits long for one is told of
         handle.spawn(pool_watch());
+        // the memory the db's opened days may take, looked at though nobody reads
+        handle.spawn(cache_watch(Arc::downgrade(&self.inner)));
         Ok(())
     }
 
@@ -2035,6 +2077,7 @@ impl Engine {
                     Work::InvoicePrices => invoice_prices::run(&e),
                     Work::PlaceCosts => place_costs::run(&e).map(|_| ()),
                     Work::StreamCheck => e.work_stream_check(),
+                    Work::UpdatesLook => offers::fill_from_uploads(&e),
                 });
                 if let Err(err) = r {
                     e.failed(&err);
@@ -2374,6 +2417,7 @@ impl WorkingGuard {
             Work::InvoicePrices => ("the places' prices from invoices".to_string(), None),
             Work::PlaceCosts => ("the costs of past charges at their places' prices".to_string(), None),
             Work::StreamCheck => ("the stored records of Tesla's stream checked".to_string(), None),
+            Work::UpdatesLook => ("the updates the imports' files told of".to_string(), None),
         };
         let id = e.inner.next_working.fetch_add(1, Ordering::SeqCst);
         let now = now_ms();
@@ -2666,6 +2710,12 @@ impl Engine {
         query::dayparts::held_now(self)
     }
 
+    /// How many days' parts of long periods were made since the engine began (tests: one kept is not made again).
+    #[doc(hidden)]
+    pub fn day_parts_made_for_tests(&self) -> u64 {
+        query::dayparts::made(self)
+    }
+
     /// Holds the look at every car (the start's, [`Engine::reconcile`] of no car) after its quick hand-off of the
     /// cars' new logs, until called with `false` (tests: what shows before that look comes to a car).
     #[doc(hidden)]
@@ -2699,6 +2749,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn rebuild_log_pause_for_tests(&self, ms: u64) {
         self.inner.job_log_pause_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Makes the decoding of the log named `name` panic in every look at the stored logs and every rebuild, read ahead
+    /// or in place (tests).
+    #[doc(hidden)]
+    pub fn decode_panic_on_for_tests(&self, name: Option<String>) {
+        *lock(&self.inner.decode_panic_on) = name;
     }
 
     /// Keeps the wheel setting's look-backs asked for from starting (`hold`), or starts those kept and lets the next
@@ -3548,7 +3605,7 @@ mod now_again_tests {
 
     /// An API input's samples into the Now as the live path takes them (normalized first).
     fn api_now(e: &Engine, car: CarId, input: model::Input, samples: Vec<model::Sample>) {
-        let samples = tesla_in::normalized(samples);
+        let samples = tesla_in::normalized(input, samples);
         e.note_now_from(car, &samples, input).unwrap();
     }
 
@@ -3655,7 +3712,7 @@ mod now_again_tests {
         };
         api_now(&e, car, model::Input::TeslafiApi, vec![blank.clone()]);
         charges_on_every_reader(&e, car);
-        assert_eq!(tesla_in::normalized(vec![blank])[0].gear, Some(model::Gear::P));
+        assert_eq!(tesla_in::normalized(model::Input::TeslafiApi, vec![blank])[0].gear, Some(model::Gear::P));
         let v = query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap();
         assert!(v.charge.to_full_kwh.is_some(), "{:?}", v.charge);
     }
@@ -3743,7 +3800,7 @@ mod now_again_tests {
             charging: Some(charging),
             ..model::Sample::default()
         };
-        assert_eq!(tesla_in::normalized(vec![s(t, true)])[0].gear, None);
+        assert_eq!(tesla_in::normalized(model::Input::TeslamateLocal, vec![s(t, true)])[0].gear, None);
         api_now(&e, car, model::Input::TeslamateLocal, vec![s(t, true)]);
         api_now(&e, car, model::Input::TeslamateLocal, vec![s(t + 15_000, false)]);
         assert_eq!(drives_everywhere(&e, car), (true, true, "driving".into(), "driving".into()));
@@ -3781,7 +3838,8 @@ mod now_again_tests {
     #[test]
     fn a_drive_that_ran_out_leaves_a_car_in_park_not_driving_by_a_whole_mph() {
         let (e, car, _rt, _dir) = engine();
-        let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+        // (the last reading is 820 s on: none dated ahead of the clock, which the Now would take as of this second)
+        let t0 = now_ms() / 1000 * 1000 - 14 * 60_000;
         smo_drive(&e, car, t0);
         let fi = |t_ms: u64, v: f64| model::Sample {
             t_ms,
@@ -3881,6 +3939,7 @@ mod now_again_tests {
             charging_held: Some(charging),
             time_to_full_since_ms: None,
             doing_since_ms: None,
+            doing_odometer_km: None,
             lv: Default::default(),
         };
         query::now::with_live(&mut v, &live(t0 + 20_000, Some(model::Gear::P), 1.6, true), Some(&h), now);
@@ -3939,6 +3998,7 @@ mod now_again_tests {
             time_to_full_since_ms: None,
             lv: Default::default(),
             doing_since_ms: Some(t_ms),
+            doing_odometer_km: None,
         };
         let shown = |view: &live_can::LiveCanNow, h: Option<&query::now::ChargeHistory>| {
             let mut n = stored.clone();

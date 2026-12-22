@@ -35,7 +35,11 @@ export function errorWords(err) {
   if (isPageFailed(err)) return { title: PAGE_FAILED.title, text: PAGE_FAILED.text };
   if (s === 0) return { title: 'No answer from the server', text: 'Check that Sentry Mate is running and this computer is on the same network, then try again.' };
   if (s === 429) return { title: 'Too many requests', text: 'Wait a moment, then try again.' };
-  if (s >= 500) return { title: 'The server had a problem', text: 'Try again. If it keeps happening, look at Data health.' };
+  if (s >= 500) {
+    // what the server says of it itself (it is busy, starting, out of space) helps more than words for any fault
+    const said = err.sentCode && err.sentCode !== 'server_error' ? err.detail?.message : null;
+    return { title: 'The server had a problem', text: typeof said === 'string' && said ? said : 'Try again. If it keeps happening, look at Data health.' };
+  }
   return { title: 'Could not load this', text: err?.message || 'Something went wrong. Try again.' };
 }
 

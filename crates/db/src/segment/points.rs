@@ -368,6 +368,51 @@ mod tests {
     }
 
     #[test]
+    fn some_columns_alone_are_those_of_the_whole_points() {
+        // values that come and go from one second to the next, each at its own pace
+        let some = |i: u64, n: u64, v: f64| (!i.is_multiple_of(n)).then_some(v);
+        let pts: Vec<Sample> = (0..500u64)
+            .map(|i| {
+                let (v, a) = (some(i, 4, 400.0 + (i % 9) as f64), some(i, 6, (i % 50) as f64 * 0.1 - 2.0));
+                Sample {
+                    t_ms: i * 1000,
+                    soc: some(i, 3, 80.0 - (i / 60) as f64),
+                    speed_kmh: some(i, 2, (i % 130) as f64),
+                    gear: (i % 5 < 2).then_some(Gear::D),
+                    charging: i.is_multiple_of(7).then_some(i % 4 < 2),
+                    battery_voltage_v: v,
+                    battery_current_a: a,
+                    battery_power_kw: v.zip(a).map(|(v, a)| v * a / 1000.0),
+                    ..Sample::default()
+                }
+            })
+            .collect();
+        let body = encode(&pts);
+        assert_eq!(decode::<Sample>(&body).unwrap(), pts);
+        let same = |names: &[&str]| {
+            let f = decode_fields::<Sample>(&body, names).unwrap();
+            assert_eq!(f.t_ms, pts.iter().map(|p| p.t_ms).collect::<Vec<_>>());
+            assert_eq!(f.values.len(), names.len());
+            for (name, got) in &f.values {
+                let c = Sample::columns().iter().find(|c| c.name() == name).unwrap();
+                assert_eq!(*got, pts.iter().map(|p| c.value(p)).collect::<Vec<_>>(), "{name} of {names:?}");
+            }
+        };
+        let every: Vec<&str> = Sample::columns().iter().map(|c| c.name()).collect();
+        same(&every);
+        for name in &every {
+            same(&[*name]);
+        }
+        same(&["battery_power_kw", "gear"]);
+        // no field: the times alone, of a day with none too, and of a damaged day an error as ever
+        same(&[]);
+        assert!(decode_fields::<Sample>(&encode::<Sample>(&[]), &[]).unwrap().is_empty());
+        for cut in 0..body.len() {
+            assert!(decode_fields::<Sample>(&body[..cut], &[]).is_err(), "cut at {cut}");
+        }
+    }
+
+    #[test]
     fn damaged_columns_are_refused() {
         let pts: Vec<ChargePoint> = (0..50)
             .map(|i| ChargePoint { t_ms: 1000 * i, power_kw: Some(i as f64 * 0.1), ..ChargePoint::default() })

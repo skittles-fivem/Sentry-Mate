@@ -26,7 +26,7 @@ pub use api::{Lifetime, Market, Read, Version, Vitals, Wifi};
 pub use http::{Http, HttpError, Timeouts};
 pub use poller::{ErrorInfo, Pace, ReadError, Reading, State, Status, now_ms};
 pub use session::{EnergySource, Said, Session};
-pub use store::{Connector, Identity, Store, StoreError};
+pub use store::{Connector, Foldbacks, Identity, Store, StoreError};
 
 use model::{CarId, PlaceId};
 use poller::{Poller, Shared, lock};
@@ -41,6 +41,13 @@ pub const HANDLE_HOT_C: f64 = 60.0;
 
 /// Vitals older than this are not shown as live (ms).
 pub const LIVE_MS: u64 = 120_000;
+
+/// Vitals older than this no longer say that an alert is on or the handle hot (ms): the connector has not answered
+/// since, which is a notice of its own from then on.
+pub const ALERT_MS: u64 = 600_000;
+
+/// A notice of new thermal foldbacks stays this long after the last one was seen (ms).
+pub const FOLDBACK_NOTICE_MS: u64 = 7 * 86_400_000;
 
 /// A charge and a session must overlap this long to be the same (ms).
 pub const MIN_OVERLAP_MS: u64 = 60_000;
@@ -220,7 +227,7 @@ pub enum ProblemKind {
     NoApi,
     /// It reports an alert now.
     Alert,
-    /// It reported a thermal foldback (charging slowed for heat) since it was added.
+    /// It reported a thermal foldback (charging slowed for heat) in the last days ([`FOLDBACK_NOTICE_MS`]).
     ThermalFoldback,
     /// Its handle is above [`HANDLE_HOT_C`].
     HandleHot,
@@ -726,6 +733,7 @@ impl Service {
     /// What an admin should know about every connector now.
     pub fn problems(&self) -> Vec<Problem> {
         let mut out = Vec::new();
+        let now = now_ms();
         for (c, st) in self.list() {
             if c.paused {
                 continue;
@@ -741,14 +749,15 @@ impl Service {
                 State::NoApi => out.push(p(ProblemKind::NoApi, st.failing_since_ms, "no_api".into())),
                 // one failed read is no problem: one that lasts 10 minutes is
                 State::Unreachable | State::Error
-                    if st.failing_since_ms.is_some_and(|t| now_ms().saturating_sub(t) >= 600_000) =>
+                    if st.failing_since_ms.is_some_and(|t| now.saturating_sub(t) >= 600_000) =>
                 {
                     let code = st.last_error.as_ref().map_or("error".to_string(), |e| e.code.clone());
                     out.push(p(ProblemKind::Unreachable, st.failing_since_ms, code));
                 }
                 _ => {}
             }
-            if let Some(v) = &st.vitals {
+            let fresh = st.vitals_ms.is_some_and(|t| now.abs_diff(t) < ALERT_MS);
+            if let Some(v) = st.vitals.as_ref().filter(|_| fresh) {
                 for a in &v.current_alerts {
                     out.push(p(ProblemKind::Alert, st.vitals_ms, a.clone()));
                 }
@@ -758,10 +767,8 @@ impl Service {
                     out.push(p(ProblemKind::HandleHot, st.vitals_ms, format!("{t:.0}")));
                 }
             }
-            if let (Some(l), Some(seen)) = (st.lifetime.as_ref().and_then(|l| l.thermal_foldbacks), c.foldbacks_seen)
-                && l > seen
-            {
-                out.push(p(ProblemKind::ThermalFoldback, st.lifetime_ms, (l - seen).to_string()));
+            if let Some(f) = c.identity.foldbacks.filter(|f| f.rose_within(now, FOLDBACK_NOTICE_MS)) {
+                out.push(p(ProblemKind::ThermalFoldback, f.rose_ms, f.rose_by.to_string()));
             }
         }
         out
@@ -843,6 +850,33 @@ mod tests {
         x.last_ms = 901_000;
         x.energy_wh = Some(3750.0);
         x
+    }
+
+    /// An alert and a hot handle are said while the vitals that told them are fresh, not until the connector answers
+    /// again.
+    #[test]
+    fn an_old_reading_is_no_alert_of_now() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = Vault::create(&data, &t.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let svc = Service::new(&data, Arc::new(v), Options::default());
+        let c = svc.add(Draft { host: "192.0.2.40".into(), ..Draft::default() }).unwrap();
+        let read_at = |ago: u64| {
+            let shared = svc.shared(&c.id);
+            let mut st = lock(&shared.status);
+            st.vitals = Some(Vitals {
+                current_alerts: vec!["made_up_alert".into()],
+                handle_temp_c: Some(71.0),
+                ..Vitals::default()
+            });
+            st.vitals_ms = Some(now_ms() - ago);
+        };
+        read_at(60_000);
+        let kinds: Vec<ProblemKind> = svc.problems().iter().map(|p| p.kind).collect();
+        assert_eq!(kinds, [ProblemKind::Alert, ProblemKind::HandleHot]);
+        read_at(ALERT_MS + 60_000);
+        assert!(svc.problems().is_empty(), "{:?}", svc.problems());
     }
 
     /// A connector removed while a change of it was about to start its task: no task is left reading it.

@@ -10,7 +10,7 @@ use super::*;
 use std::time::Instant;
 
 /// This process's memory now and at its highest (MB), from `/proc/self/status`.
-fn memory_mb() -> (f64, f64) {
+pub(super) fn memory_mb() -> (f64, f64) {
     let text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let kb = |key: &str| {
         text.lines()

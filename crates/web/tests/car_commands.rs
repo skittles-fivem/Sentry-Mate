@@ -1891,9 +1891,11 @@ async fn the_current_is_that_of_the_last_ac_charge() {
     let v = ok(admin.get(&url).await);
     assert_eq!(v["amps_max"], Value::Null, "no charge is stored yet: {v}");
 
+    // (the car's own logs cover the first two: they are its own, as an import's copy of that time is not shown)
     let charge = |id, start_ms: u64, kind| {
+        let source = if start_ms < LOGS_FROM + 6 * HOUR { "can" } else { "teslamate" };
         let mut c: Charge = serde_json::from_value(json!({ "id": id, "car": k.car, "start_ms": start_ms,
-                "end_ms": start_ms + 50_000, "source": "teslamate", "rules_version": 0 }))
+                "end_ms": start_ms + 50_000, "source": source, "rules_version": 0 }))
         .unwrap();
         c.kind = Some(kind);
         c

@@ -111,7 +111,10 @@ async function withServer(f) {
 test('Battery: a change that comes while it loads is on the page once it is ready', { skip, timeout: 120000 }, () => withServer(async (browser, origin) => {
   const { page, errors, close } = await open(browser);
   const asked = gate(), held = gate();
-  await answer(page, '/api/v1/cars/c1/battery', (b) => { b.soc_pct = 63; b.usable_soc_pct = null; }, { asked, held });
+  await answer(page, '/api/v1/cars/c1/battery', (b) => {
+    Object.assign(b, { soc_pct: 63, usable_soc_pct: null, energy_now_kwh: 50 });
+    b.capacity.buffer_kwh = 3;
+  }, { asked, held });
   await page.goto(`${origin}/cars/c1/battery`);
   await asked.done;
   // sent once, in two events
@@ -120,7 +123,8 @@ test('Battery: a change that comes while it loads is on the page once it is read
   held.settle();
   await ready(page, 'battery');
   await showsPct(page, 42);
-  assert.match(await page.locator('.bat-now-side').innerText(), /\b31(?!\d)/);
+  // (the 31 kWh heard, less the 3 kWh the car keeps back; the answer alone would give 47)
+  assert.match(await page.locator('.bat-now-side').innerText(), /\b28(\.0)?\s?kWh/);
   // and the live part goes on from there
   await send(page, 'now', { car: 'c1', now: { soc_pct: pair(41) } });
   await showsPct(page, 41);

@@ -80,6 +80,8 @@ pub enum FleetChange {
     Inputs,
     /// An admin marked the car sold, or not sold any more.
     Sold,
+    /// An admin typed a fact of the car's build (its trim, model, year ...) or its time zone, or had one forgotten.
+    Config,
 }
 
 /// Something the open pages should hear about.

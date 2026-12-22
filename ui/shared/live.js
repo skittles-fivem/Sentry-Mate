@@ -17,7 +17,8 @@
 // follow() keeps one figure up to date: it reads the status endpoint once at the start and once after every
 // reconnect of the stream (what changed while it was down), then takes each matching event as it comes. Only while
 // the stream is down (connecting, reconnecting, signed out, no EventSource) does it read the endpoint every
-// pollMs, the fallback; never while the stream is open. A page paints what it is given into the elements it built
+// pollMs, the fallback; never while the stream is open, but for a read that failed: that one is made again (after 5 s,
+// 10 s ... a minute) until it is answered. A page paints what it is given into the elements it built
 // once, changing only the text that changed (setText, setNumber), so nothing on the page moves. While the stream is
 // `paused` (a tab nobody looks at, api.js) nothing is read; the read after it opens again brings what was missed.
 //
@@ -31,6 +32,12 @@ export const LIVE_TYPES = Object.freeze(['job', 'health', 'connections', 'storag
 
 /** How often a figure is read while the stream is down, by default. */
 export const FALLBACK_POLL_MS = 5000;
+
+/** A read that failed while the stream is open is made again this long after, then twice as long, up to a minute. */
+export const RETRY_MS = 5000;
+const RETRY_MAX_MS = 60000;
+// an answer that stays as it is: signed out, not allowed, not there
+const isFinal = (e) => [401, 403, 404].includes(e?.status);
 
 /** How long follow() waits for its `settle` event after the stream opened before it reads anyway, by default. */
 export const SETTLE_MS = 10000;
@@ -80,6 +87,7 @@ export function follow(api, opts = {}) {
   let timer = null;
   let reading = null;
   let again = false;
+  let misses = 0; // reads that failed since one was answered
   let applied = 0; // events applied so far: a read that began before one is older than it
   const settle = opts.settle || null;
   let settling = null; // the wait for `settle` after the stream opened (its timer)
@@ -90,9 +98,10 @@ export function follow(api, opts = {}) {
     try { onValue(v, how); } catch (e) { console.error(e); }
   };
   function schedule() {
+    if (live && misses && timer) return; // (events come all the time: the read planned after a failed one keeps its time)
     if (timer) { clearT(timer); timer = null; }
-    if (stopped || live || paused || !load) return;
-    const ms = pollOf(value);
+    if (stopped || paused || !load || (live && !misses)) return;
+    const ms = live ? Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** (misses - 1)) : pollOf(value);
     if (ms == null || !Number.isFinite(ms)) return;
     timer = setT(() => { timer = null; read(); }, Math.max(250, ms));
   }
@@ -103,6 +112,7 @@ export function follow(api, opts = {}) {
       try {
         const began = applied;
         const v = await load();
+        misses = 0;
         if (!stopped) {
           if (began === applied) give(v, 'load');
           // an event came in while the read was under way: it is the newer word on what it carries, but it may carry
@@ -111,7 +121,10 @@ export function follow(api, opts = {}) {
           else if (opts.overtaken) give(opts.overtaken(v, value), 'load');
         }
       } catch (e) {
-        if (!stopped && e?.name !== 'AbortError') onError?.(e);
+        if (e?.name !== 'AbortError') {
+          misses = isFinal(e) ? 0 : misses + 1;
+          if (!stopped) onError?.(e);
+        }
       }
     })();
     try { await reading; } finally { reading = null; }
@@ -139,6 +152,7 @@ export function follow(api, opts = {}) {
     // back up: what changed while it was down, read once (with `settle`, once what the stream sends as it opens
     // is in, and only when that held nothing of the figure); down: the fallback reads start
     if (up) {
+      misses = 0;
       if (timer) { clearT(timer); timer = null; }
       if (given) return;
       if (!settle || !load) { read(); return; }

@@ -28,6 +28,8 @@ import { loadOrient, saveOrient } from './pack-orient.js';
 export * from './battery-pack-math.js';
 
 const IDLE = 'Point at, tap or focus a brick for its voltage.';
+// the brick kept by a tap or click, per car: a live refresh builds the page again, and the brick stays kept
+const KEPT = new Map();
 const NO_PACK = 'No brick voltages yet: the car sends them on its CAN bus (SMO) while it is awake.';
 
 const v4 = (v) => formatNumber(v, { minimumFractionDigits: 4, maximumFractionDigits: 4 });
@@ -54,7 +56,7 @@ export function packCard(ctx, nowP) {
   let loaded = false;
   let pending = []; // `now` events that came before the read
   let failed = false; // the read failed and nothing has asked again: the events are not kept
-  let hovered = null, focused = null, selected = null, rover = 1, timer = 0;
+  let hovered = null, focused = null, selected = KEPT.get(cid) ?? null, rover = 1, timer = 0;
   let dirty = true, drawnFresh = null, staleKey = null; // what the card drew: again only when the bricks, the state or the age changed
   let orient = loadOrient(cid); // how this car's bricks are numbered (this browser's choice)
   let built = null; // { count, key, tiles, order }: the tiles by brick (index = number - 1) and the bricks in the order drawn
@@ -67,7 +69,7 @@ export function packCard(ctx, nowP) {
   const pack = h('div', { class: 'pk-pack', role: 'group' });
   const loText = h('span'), hiText = h('span');
   const key = h('div', { class: 'pk-key' },
-    h('span', { class: 'pk-scale' }, loText, h('i', { class: 'pk-ramp', 'aria-hidden': 'true' }), h('span', { class: 'pk-mid' }, '0'), hiText),
+    h('span', { class: 'pk-scale' }, loText, h('i', { class: 'pk-ramp', 'aria-hidden': 'true' }), hiText),
     h('span', { class: 'pk-sw' }, h('i', { class: 'pk-swatch is-min' }), 'Lowest'),
     h('span', { class: 'pk-sw' }, h('i', { class: 'pk-swatch is-max' }), 'Highest'),
     h('span', { class: 'pk-sw' }, h('i', { class: 'pk-swatch is-empty' }), 'No reading'));
@@ -265,6 +267,7 @@ export function packCard(ctx, nowP) {
     };
     if (selected != null) mark(selected, false);
     selected = selected === n ? null : n;
+    if (selected == null) KEPT.delete(cid); else KEPT.set(cid, selected);
     hovered = focused = null;
     if (selected != null) mark(selected, true);
     showReadout();

@@ -88,6 +88,68 @@ async fn world() -> World {
     World { s, svc, car, seen, engine: engine.clone(), _dir: dir }
 }
 
+/// Settings the database can't read are never taken as the defaults: they are not shown nor saved over, and an input
+/// made meanwhile (a start of the server) gets them once they can be read, with no save in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_that_cannot_be_read_are_read_again() {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    let (tesla_path, teslafi_key) = ("/api/v1/integrations/tesla", web::resources::teslafi::SETTING);
+    let r = admin
+        .patch(tesla_path, json!({ "version": 1, "poll": { "idle_ms": 120_000 }, "confirm_password": ADMIN_PASSWORD }))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let db = w.engine.db().clone();
+    db.set_setting(teslafi_key, json!({ "poll": "gentle", "version": 2 })).unwrap();
+
+    // a disk that fails: a folder in the snapshot's place, so the next fold of the changes fails and every read then
+    let dir = w._dir.path().join("data").join("db");
+    let (snap, aside) = (dir.join("settings.snap"), dir.join("aside.snap"));
+    let had = snap.exists();
+    if had {
+        std::fs::rename(&snap, &aside).unwrap();
+    }
+    std::fs::create_dir(&snap).unwrap();
+    std::fs::write(snap.join("x"), b"x").unwrap();
+    // (text that hardly packs, so it takes few of them)
+    let mut seed = 1u64;
+    let mut filler = || -> String {
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            format!("{:08x}", seed >> 32)
+        };
+        (0..3_000).map(|_| next()).collect()
+    };
+    assert!((0..50).any(|n| db.set_setting(&format!("filler{n}"), json!(filler())).is_err()));
+    assert!(db.setting("tesla").is_err());
+
+    assert_eq!(admin.get(tesla_path).await.status, 500, "not the defaults");
+    let other = tempfile::tempdir().unwrap();
+    let (data, keys) = (other.path().join("data"), other.path().join("keys"));
+    std::fs::create_dir_all(&data).unwrap();
+    let v = Arc::new(vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap().0);
+    let audit = w.s.app.accounts.audit().clone();
+    let (events, writes) = (web::Events::new(), web::WebWrites::default());
+    let (e, a, ev, wr) = (&w.engine, audit.clone(), events.clone(), writes.clone());
+    let tesla = web::resources::tesla::service(&data, v.clone(), e, a, ev, wr);
+    let teslafi = web::resources::teslafi::service(&data, v, e, audit, events, writes);
+    assert_eq!(tesla.cadence(), tesla::Intervals::DEFAULT.cadence());
+
+    std::fs::remove_dir_all(&snap).unwrap();
+    if had {
+        std::fs::rename(&aside, &snap).unwrap();
+    }
+    let want = tesla::Intervals { idle_ms: 120_000, ..tesla::Intervals::DEFAULT }.cadence();
+    let gentle = teslafi::Pace::Gentle.cadence();
+    let start = std::time::Instant::now();
+    while tesla.cadence() != want || teslafi.cadence() != gentle {
+        assert!(start.elapsed() < std::time::Duration::from_secs(30), "the saved settings never came");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let o = admin.get(tesla_path).await.json();
+    assert_eq!((o["poll"]["idle_ms"].clone(), o["version"].clone()), (json!(120_000), json!(2)));
+}
+
 /// An account as if it had been added and checked: one vehicle, not matched yet.
 fn seed(w: &World) -> Account {
     let account = Account {

@@ -43,7 +43,8 @@ export async function refreshAccess({ fresh = false } = {}) {
     const d = await api.get('account/car-control', null, fresh ? { fresh: true } : { maxAgeMs: FRESH_MS });
     next = Object.fromEntries((d?.cars || []).map((c) => [String(c.car), { role: c.role || null, sched: c.sched || 'none', paired: c.paired !== false }]));
   } catch (e) {
-    if (!(e?.status >= 400 && e.status < 500)) return false; // no answer: what was heard last stays
+    // no answer, or one that says nothing of the account (too slow, too many requests): what was heard last stays
+    if (!(e?.status >= 400 && e.status < 500) || e.status === 408 || e.status === 429) return false;
     next = {};
   }
   const was = JSON.stringify(cars), now = JSON.stringify(next);

@@ -1059,10 +1059,10 @@ fn a_dc_charges_efficiency_is_over_the_kwh_measured_at_the_charger_or_billed_whe
     assert_eq!(eff(192), (json!(94.1), json!("billed"), json!(1.9), json!(null)));
     let (pct, basis, _, note) = eff(193);
     assert_eq!((pct, basis), (json!(null), json!(null)));
-    assert!(note.as_str().unwrap().contains("102 %"), "{note}");
+    assert!(note.as_str().unwrap().contains("102%"), "{note}");
     let (pct, _, _, note) = eff(194);
     assert_eq!(pct, json!(null));
-    assert!(note.as_str().unwrap().contains("31 %"), "{note}");
+    assert!(note.as_str().unwrap().contains("31%"), "{note}");
     assert_eq!(eff(195), (json!(null), json!(null), json!(null), json!(null)));
     // the list shows the same, and nothing stored changed (worked out when read)
     let page =

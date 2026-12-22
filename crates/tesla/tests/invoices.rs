@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use tesla::invoices::{Found, Page};
 use tesla::stream::{StreamHandle, Streamer};
 use tesla::{
-    Account, AccountCar, AccountState, ApiError, AuthError, CarState, Credentials, FullVin, Match, Poller, Secret,
-    Store, Tesla, Tokens, Vehicle,
+    Account, AccountCar, AccountState, ApiError, AuthError, CarState, Credentials, FullVin, HttpError, Match, Poller,
+    Secret, Store, Tesla, Tokens, Vehicle,
 };
 
 const T0: u64 = 1_800_000_000_000;
@@ -29,6 +29,12 @@ struct World {
     pdf_calls: Vec<String>,
     /// Ids Tesla gives no PDF for.
     no_pdf: Vec<String>,
+    /// Ids whose request breaks each time, and ids whose PDF is too large.
+    broken: Vec<String>,
+    too_large: Vec<String>,
+    /// Ids answered with a 401 each time, and whether a new access token is given.
+    refused: Vec<String>,
+    renews: bool,
 }
 
 #[derive(Clone, Default)]
@@ -76,7 +82,10 @@ impl Tesla for FakeTesla {
     }
 
     async fn refresh(&self, _refresh: &Secret) -> Result<Tokens, AuthError> {
-        Err(AuthError::Refused)
+        if !self.0.lock().unwrap().renews {
+            return Err(AuthError::Refused);
+        }
+        Ok(Tokens { access: Secret::new("at-1"), refresh: None, expires_in_s: 300 * 86_400 })
     }
 
     async fn charging_history(&self, _access: &Secret, vin: &FullVin, page: u32) -> Result<Page, ApiError> {
@@ -97,6 +106,15 @@ impl Tesla for FakeTesla {
         w.pdf_calls.push(id.to_string());
         if w.no_pdf.iter().any(|x| x == id) {
             return Err(ApiError::NotFound);
+        }
+        if w.broken.iter().any(|x| x == id) {
+            return Err(ApiError::Http(HttpError::Timeout));
+        }
+        if w.refused.iter().any(|x| x == id) {
+            return Err(ApiError::Unauthorized);
+        }
+        if w.too_large.iter().any(|x| x == id) {
+            return Err(ApiError::Http(HttpError::TooLarge));
         }
         Ok(format!("%PDF-1.4\n% made-up invoice {id}\n").into_bytes())
     }
@@ -311,6 +329,101 @@ async fn pages_numbered_from_one_are_found_and_a_missing_pdf_is_not_asked_foreve
     assert_eq!(r.sink.sessions.lock().unwrap().len(), 60);
     assert_eq!(r.sink.pdfs.lock().unwrap().len(), 59);
     r.run(10 * DAY).await;
-    let tries = r.tesla.0.lock().unwrap().pdf_calls.iter().filter(|c| *c == "made-up-3").count();
-    assert_eq!(tries as u32, tesla::invoices::PDF_TRIES);
+    assert_eq!(tries(&r, "made-up-3"), tesla::invoices::PDF_TRIES);
+    // Tesla has it a month later: it comes by itself
+    r.tesla.0.lock().unwrap().no_pdf.clear();
+    r.run(30 * DAY).await;
+    assert_eq!(tries(&r, "made-up-3"), tesla::invoices::PDF_TRIES + 1);
+    assert_eq!(r.sink.pdfs.lock().unwrap().len(), 60);
+}
+
+fn tries(r: &Rig, id: &str) -> u32 {
+    r.tesla.0.lock().unwrap().pdf_calls.iter().filter(|c| *c == id).count() as u32
+}
+
+/// A PDF an older server gave up for good is asked for again after the update.
+#[tokio::test]
+async fn a_pdf_given_up_by_an_older_server_is_asked_for_again() {
+    let mut r = rig(3, on());
+    r.tesla.0.lock().unwrap().no_pdf = vec!["made-up-1".into()];
+    r.run(60 * 60_000).await;
+    let mut p = r.store.invoice_progress("ta1").unwrap();
+    let key = p.pdf_failed.keys().next().unwrap().clone();
+    p.pdf_failed.insert(key, (u64::MAX, tesla::invoices::PDF_TRIES));
+    r.store.set_invoice_progress("ta1", &p).unwrap();
+    r.tesla.0.lock().unwrap().no_pdf.clear();
+    r.restart();
+    r.run(60 * 60_000).await;
+    assert_eq!(r.sink.pdfs.lock().unwrap().len(), 3);
+}
+
+/// The oldest PDF's request breaks each time, and another is too large: the others all come.
+#[tokio::test]
+async fn one_pdf_that_fails_holds_up_no_other() {
+    let mut r = rig(12, on());
+    {
+        let mut w = r.tesla.0.lock().unwrap();
+        w.broken = vec!["made-up-11".into()];
+        w.too_large = vec!["made-up-10".into()];
+    }
+    r.run(2 * DAY).await;
+    assert_eq!(r.sink.pdfs.lock().unwrap().len(), 10);
+    assert!(tries(&r, "made-up-10") <= 3, "a PDF that is too large is tried once a day");
+    let p = r.store.invoice_progress("ta1").unwrap();
+    assert!(p.pdf_failed.values().any(|(_, n)| *n == 0), "a broken connection is no try of the PDF: {p:?}");
+}
+
+/// Tesla answers 401 for the oldest PDF alone, also with a new access token: the others all come.
+#[tokio::test]
+async fn a_pdf_refused_with_a_401_holds_up_no_other() {
+    let mut r = rig(12, on());
+    {
+        let mut w = r.tesla.0.lock().unwrap();
+        w.refused = vec!["made-up-11".into()];
+        w.renews = true;
+    }
+    r.run(2 * DAY).await;
+    assert_eq!(r.sink.pdfs.lock().unwrap().len(), 11);
+}
+
+/// Page 0 refused once in passing: the newest page is not left out for good.
+#[tokio::test]
+async fn a_page_refused_in_passing_is_read_at_the_next_check() {
+    let mut r = rig(60, on());
+    r.tesla.0.lock().unwrap().first_page = 1;
+    r.run(60 * 60_000).await;
+    assert_eq!(r.store.invoice_progress("ta1").unwrap().first_page, Some(1));
+    // Tesla numbers its pages from 0 after all: what was read as page 1 was the second one
+    {
+        let mut w = r.tesla.0.lock().unwrap();
+        w.first_page = 0;
+        w.history_calls.clear();
+    }
+    let newest: Vec<String> = r.sink.sessions.lock().unwrap().keys().cloned().collect();
+    for k in newest.iter().take(50) {
+        r.sink.sessions.lock().unwrap().remove(k);
+    }
+    r.run(DAY + 60 * 60_000).await;
+    assert_eq!(r.sink.sessions.lock().unwrap().len(), 60);
+    assert_eq!(r.store.invoice_progress("ta1").unwrap().first_page, Some(0));
+}
+
+/// The server's clock ran a year ahead, then is put right (while it runs, and while it is stopped): the daily check
+/// goes on.
+#[tokio::test]
+async fn a_clock_set_back_does_not_stop_the_daily_check() {
+    for stopped in [false, true] {
+        let mut r = rig(3, on());
+        r.run(60 * 60_000).await;
+        r.now += 300 * DAY;
+        r.run(2 * DAY).await;
+        let n = r.history().len();
+        assert!(n > 1);
+        r.now -= 300 * DAY;
+        if stopped {
+            r.restart();
+        }
+        r.run(2 * DAY + 60 * 60_000).await;
+        assert!(r.history().len() >= n + 2, "no check after the clock went back (stopped: {stopped})");
+    }
 }

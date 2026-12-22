@@ -408,7 +408,8 @@ impl Reading {
     fn since(&self, old: &Reading) -> (u64, u64) {
         let mut count = grown(old.count, self.count, self.totals);
         let mut errors = grown(old.errors, self.errors, self.totals);
-        if newer(old.error_at, self.error_at) {
+        // (a source that counts its errors has the newest one among them)
+        if self.errors.is_none() && newer(old.error_at, self.error_at) {
             errors += 1;
             if self.count.is_none() {
                 count += 1;
@@ -1122,6 +1123,9 @@ struct St {
     dirty: bool,
 }
 
+/// The file's version. Below 2, a look that found a Wall Connector's failed read counted one more than there were.
+const SAVED_V: u32 = 2;
+
 /// One hour's errors by kind in the file: the hour and the counts.
 type HourKinds = (u64, BTreeMap<String, u64>);
 
@@ -1203,6 +1207,15 @@ impl Tracker {
                     }
                     st.cleared =
                         s.cleared.into_iter().map(|(id, [at_ms, arrived])| (id, Cleared { at_ms, arrived })).collect();
+                    if s.v < 2 {
+                        // the Wall Connectors' hours with errors hold errors that never were, by how many is not known:
+                        // their counts go, once (that it was on stays: the uptime is worked out from it)
+                        let theirs = st.counters.iter_mut().filter(|(id, _)| id.starts_with("wall_connector:"));
+                        for b in theirs.flat_map(|(_, m)| m.values_mut()).filter(|b| b.errors > 0) {
+                            *b = Bucket { on: b.on, ..Bucket::default() };
+                        }
+                        st.dirty = true;
+                    }
                 }
                 Err(e) => tracing::warn!("connections overview: {FILE} can't be read ({e}); the counters start empty"),
             },
@@ -1554,8 +1567,8 @@ impl Tracker {
                 }
             }
             let cleared = st.cleared.iter().map(|(id, c)| (id.clone(), [c.at_ms, c.arrived])).collect();
-            let saved =
-                Saved { v: 1, seq: st.seq, counters, problems: st.problems.clone(), expected, kinds, extra, cleared };
+            let (v, seq, problems) = (SAVED_V, st.seq, st.problems.clone());
+            let saved = Saved { v, seq, counters, problems, expected, kinds, extra, cleared };
             st.saved_ms = now;
             st.dirty = false;
             serde_json::to_vec(&saved).map_err(std::io::Error::other)?
@@ -1671,6 +1684,37 @@ mod tests {
         // a look at the rows afterwards brings none of them back
         t.observe(&[], now);
         assert!(t.problems_json(now).iter().all(|p| p["connection"] == "mqtt"));
+    }
+
+    /// The hours a Wall Connector's failed reads were counted too often in start again, once: a file of an older server
+    /// loses those counts and keeps the other hours, the other connections and that it was on; one saved since does not.
+    #[test]
+    fn a_wall_connectors_miscounted_hours_are_put_right_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let now = 1_000 * WEEK_MS;
+        let hour = now / HOUR_MS;
+        let saved = Saved {
+            v: 1,
+            counters: BTreeMap::from([
+                ("wall_connector:wc1".to_string(), vec![[hour - 1, 60, 56, 4, 1], [hour, 60, 60, 0, 1]]),
+                ("tesla:ta1".to_string(), vec![[hour, 9, 7, 2, 1]]),
+            ]),
+            ..Saved::default()
+        };
+        v.write_file(&data.join(FILE), LABEL, &serde_json::to_vec(&saved).unwrap()).unwrap();
+        let t = Tracker::open(&data, v.clone());
+        assert_eq!(t.sum("wall_connector:wc1", 0, now), (60, 60, 0), "the hour with errors starts again");
+        assert_eq!(t.sum("tesla:ta1", 0, now), (9, 7, 2));
+        assert!(t.lock().counters["wall_connector:wc1"][&(hour - 1)].on, "it was on: the uptime stands");
+        // an error of now, saved: kept at the next start
+        t.record("wall_connector:wc1", now, 1, 1);
+        t.save_if_due(now).unwrap();
+        let again = Tracker::open(&data, v);
+        assert_eq!(again.sum("wall_connector:wc1", 0, now), (61, 60, 1));
     }
 
     /// A CAN Bridge row as one look sees it: the logs that arrived (hour, how many), and the logs worked on, left out and
@@ -1797,6 +1841,10 @@ mod tests {
         // a new day starts the counter again
         let new = Reading { count: Some(3), error_at: Some(5), ..Reading::default() };
         assert_eq!(new.since(&old), (3, 0));
+        // errors counted by the source: the newest one is among them, not one more
+        let old = Reading { count: Some(10), errors: Some(0), ..Reading::default() };
+        let new = Reading { count: Some(11), errors: Some(1), error_at: Some(7), ..Reading::default() };
+        assert_eq!(new.since(&old), (1, 1));
         // no counter: each new success or error is one try
         let old = Reading { ok_at: Some(1), ..Reading::default() };
         assert_eq!(Reading { ok_at: Some(2), ..Reading::default() }.since(&old), (1, 0));

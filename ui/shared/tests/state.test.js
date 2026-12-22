@@ -138,6 +138,21 @@ test('links carry the car and the chosen period; the car switcher keeps the page
   assert.equal(S.linkTo('drives'), '/', 'no car known: Fleet');
 });
 
+test('with no car picked, a link leads to the only one the account sees; a car picked goes before it', () => {
+  S.navigate('/places');
+  S.setOnlyCar('c5');
+  assert.equal(S.lastCar(), null, 'it is no pick of the person');
+  assert.equal(S.linkCar(), 'c5');
+  assert.equal(S.linkTo('drives'), '/cars/c5/drives');
+  S.navigate('/cars/c7/drives');
+  S.navigate('/places');
+  assert.equal(S.linkTo('drives'), '/cars/c7/drives');
+  S.forgetCar('c7');
+  S.store.set({ car: null });
+  S.setOnlyCar(null);
+  assert.equal(S.linkTo('drives'), '/', 'a choice again: All cars, where the switcher asks');
+});
+
 test('the car overview has its own period: none carried in, none remembered, deep links kept', () => {
   // a custom period picked on a list page stays with the tab for the list pages only
   S.navigate('/cars/c1/drives');

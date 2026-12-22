@@ -9,6 +9,14 @@
 
 import { kindOf } from '../shared/units.js';
 
+/**
+ * Every signal of the car's newest log, as rows of /signals/latest. In one page (5000, the server's largest for this
+ * list): each page has the server decode the whole log again. base: `cars/<id>`.
+ */
+// (some signal files spell the unit "KWh": it is the same one)
+export const allSignals = async (ctx, base) => (await ctx.api.list(`${base}/signals/latest`, {}, { limit: 5000 }).all({ max: 20000 }))
+  .map((s) => (s.unit === 'KWh' ? { ...s, unit: 'kWh' } : s));
+
 // a signal's DBC unit -> the unit kind of shared/units.js (so it follows the person's units)
 export const UNIT_KIND = { km: 'distance', 'km/h': 'speed', '°C': 'temperature', kPa: 'pressure', kWh: 'energy', kW: 'power', '%': 'percent', V: 'voltage', A: 'current', m: 'length' };
 export const signalKind = (s) => (s.series === 'odometer' ? 'odometer' : UNIT_KIND[s.unit] || null);
@@ -32,7 +40,7 @@ export const unknownSignalLane = (name, i = 0) => signalLane({ series: name, com
 const SERIES_LANES = {
   soc_pct: { label: 'Battery %', color: '--c-soc', range: [0, 100] },
   power_kw: { label: 'Pack power', color: '--c-power' },
-  battery_c: { label: 'Battery temperature', color: '--warm' },
+  battery_c: { label: 'Battery temperature', color: '--c-regen' }, // (not --warm: that is the charging power's orange)
   charge_power_kw: { label: 'Charging power', color: '--c-charge' },
 };
 export const DEFAULT_FIELDS = Object.freeze(['soc_pct', 'power_kw', 'battery_c', 'charge_power_kw']);
@@ -101,6 +109,16 @@ export async function dataBounds(ctx, base, now) {
     if (e?.name === 'AbortError') throw e;
     return fallback;
   }
+}
+
+/**
+ * What a timeline shows first: the last 6 hours, or, for a car that sent nothing in them, the 6 hours up to a little past
+ * its newest value (`newest_ms`, its Now's `at_ms`; null: not known), never an empty stretch after it.
+ */
+export function firstView(bounds, newest_ms = null) {
+  const SIX = 6 * 3600000;
+  const end = Number.isFinite(newest_ms) && bounds[1] - newest_ms > SIX ? newest_ms + SIX / 12 : bounds[1];
+  return [end - SIX, end];
 }
 
 export { enc };

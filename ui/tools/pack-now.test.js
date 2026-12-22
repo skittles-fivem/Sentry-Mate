@@ -46,6 +46,14 @@ test('the 12 V battery in the Battery panel: its voltage to 0.1 V and its state,
   assert.equal(sp(m.lvVolts(12)), '12.0 V');
   assert.equal(m.lvState(0.1), 'resting');
   assert.equal(m.lvState(-0.19), 'resting');
+  // a full battery held at its voltage takes next to nothing: with the DC-DC converter feeding it, it does not rest
+  assert.equal(m.lvState(0.07, 13.4), 'kept charged by the car');
+  assert.equal(m.lvState(-0.07, 1), 'kept charged by the car');
+  assert.equal(m.lvState(0.07, 0), 'resting');
+  assert.equal(m.lvState(0.07, null), 'resting');
+  assert.equal(m.lvState(3.4, 13.4), 'charging');
+  assert.equal(m.lvState(-3.4, 13.4), 'discharging');
+  assert.equal(sp(m.lvWords(15.7, 0.07, 13.4)), '15.7 V · kept charged by the car');
   assert.equal(m.lvState(3.4), 'charging');
   assert.equal(m.lvState(-1.2), 'discharging');
   assert.equal(m.lvState(null), null);
@@ -64,8 +72,8 @@ test('the Overview draws the 12 V battery beside the pack and in the Car status 
   // it ("low-voltage battery · resting"), so it keeps to its column on a wide screen
   assert.match(car, /metric\('12 V battery', lv == null \? null : aged\(n\.lv_v, lvVolts\(lv\), n\.at_ms\)/);
   assert.match(car, /explain: lv != null && lvNow \? `low-voltage battery · \$\{lvNow\}` : 'low-voltage battery'/);
-  assert.match(car, /const lv = val\(n\.lv_v\), lvNow = lvStateOf\(val\(n\.lv_battery_a\)\);/);
+  assert.match(car, /const lv = val\(n\.lv_v\), lvNow = lvStateOf\(val\(n\.lv_battery_a\), val\(n\.lv_dcdc_a\)\);/);
   // the Car status row kept, with the same voltage and state
   assert.match(car, /\['12 V battery', aged\(n\.lv_v, h\('span', null, lvVolts\(val\(n\.lv_v\)\)/);
-  assert.match(car, /const lvState = lvStateOf\(lvA\);/);
+  assert.match(car, /const lvState = lvStateOf\(lvA, lvDcdc\);/);
 });

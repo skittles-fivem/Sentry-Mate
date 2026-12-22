@@ -5,8 +5,9 @@
 // A CAN export's import says how it runs and ends: one under way (`--can-import running`) what it does now, the logs it
 // stored and that it went on after a restart, and, left open while it makes no progress (no event comes: nothing in it
 // changes), that it made none once 5 minutes went by; one done after a restart that it resumed; one the watchdog
-// stopped that it made no progress for 20 minutes; one the server could not start again after a restart that it could
-// not, never that it resumed; the list of imports says each in short; on a 390 px phone nothing runs off the side.
+// stopped that it made no progress for 20 minutes; the one done also how big the uploaded file is that is kept, that its
+// logs are in the history and that the refused ones are only in that file, as does the question before it is removed;
+// one the server could not start again after a restart that it could not, never that it resumed; the list of imports says each in short; on a 390 px phone nothing runs off the side.
 // None of these endings blames the file: the page says to import the same file again, never to "upload a good file",
 // and for a TeslaMate import left unfinished (its job rewritten in the browser) never that nothing was stored; a CAN
 // export left unfinished after its check says to wait for the import that took its place and that any logs it stored
@@ -186,6 +187,20 @@ for (const pack of BUILTIN_PACKS) {
       assert.ok(resumed.text.includes('Resumed after a restart. It went on by itself and finished.'), `${pack}: resumed: ${resumed.text.slice(0, 2000)}`);
       assert.ok(resumed.progress && !resumed.progress.includes('Logs stored'), `${pack}: resumed: no run figures once done`);
       assert.deepEqual(resumed.errors, []);
+      // the uploaded zip it keeps: its size, that its logs are in the history, and what only the zip has
+      assert.match(resumed.progress, /The uploaded file \([\d.,]+ [A-Za-z]+\) is kept too, though its logs are stored in the history, until this import is removed from the list\. The 3 logs it refused are only in that file\./,
+        `${pack}: the kept file: ${resumed.progress}`);
+      const ask = await desk.newPage();
+      await ask.goto(`${server.origin}/settings/import?import=im5`);
+      await ask.waitForFunction(() => document.documentElement.dataset.ready === 'import', null, { timeout: 30000 });
+      await ask.getByRole('button', { name: 'Remove from list' }).click();
+      const asked = (await ask.locator('dialog[open]').textContent()).replace(/\s+/g, ' ');
+      assert.match(asked, /Remove can-export-atlas-2026-08\.zip from the list of imports\? The uploaded file \([\d.,]+ [A-Za-z]+\) is deleted\. Its logs are stored in the history and stay\. The 3 logs it refused are only in that file\./,
+        `${pack}: the question: ${asked}`);
+      await ask.locator('dialog[open]').getByRole('button', { name: 'Cancel' }).click();
+      await ask.locator('dialog[open]').waitFor({ state: 'detached' });
+      assert.match(await ask.locator('.im-top').textContent(), /can-export-atlas-2026-08\.zip/, `${pack}: Cancel leaves it in the list`);
+      await ask.close();
       // jobs rewritten in the browser: im6 a TeslaMate backup left `ready` after a restart cut it off, then abandoned 2
       // hours later (it may have stored rows); im7 finishing, with logs still to be taken in; im5 a checked TeslaMate
       // backup whose import filled the disk; im8 a CAN export whose check found it damaged

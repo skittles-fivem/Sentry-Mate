@@ -119,6 +119,51 @@ impl World {
         self.db.upsert(self.car, &[ch]).unwrap();
     }
 
+    /// An AC charge at home from `start` for `hours` that `source` has as `id`, with its position or without one.
+    fn charge_of(&self, source: model::Source, id: u64, start: u64, hours: u64, pack_kwh: f64, placed: bool) {
+        let ch = Charge {
+            id,
+            car: self.car,
+            start_ms: start,
+            end_ms: start + hours * H,
+            position: placed.then(|| model::Position { lat: 10.0, lon: -30.0, ..model::Position::default() }),
+            place: None,
+            address: None,
+            kind: Some(model::ChargeKind::Ac),
+            energy_added_kwh: Some(pack_kwh),
+            energy_used_kwh: None,
+            energy_spans: None,
+            start_soc: None,
+            end_soc: None,
+            start_range_km: None,
+            end_range_km: None,
+            power_max_kw: Some(5.0),
+            outside_temp_avg_c: None,
+            battery_temp_avg_c: None,
+            cost: None,
+            source,
+            inputs: Default::default(),
+            charger_phases_max: None,
+            charger_voltage_max_v: None,
+            rules_version: 0,
+        };
+        self.db.upsert(self.car, &[ch]).unwrap();
+    }
+
+    /// The car logged from `start` for `hours`, awake: an import's rows of that time are its copies.
+    fn logged(&self, start: u64, hours: u64) {
+        let span = model::StateSpan {
+            car: self.car,
+            state: model::State::Online,
+            start_ms: start,
+            end_ms: start + hours * H,
+            buses: Vec::new(),
+            source: model::Source::Live,
+            inputs: Default::default(),
+        };
+        self.db.upsert(self.car, &[db::StateRow { id: start, span }]).unwrap();
+    }
+
     /// What a charge at home took into the pack from `start` for `hours`, a point a minute: a steady `kw`.
     fn curve(&self, start: u64, hours: u64, kw: f64) {
         let end = start + hours * H;
@@ -253,6 +298,124 @@ async fn a_charges_minutes_and_session_fee_are_paid_once() {
     assert_eq!(pages, [24.5, 18.5, 12.5]);
     assert_eq!(in_report(&mut admin, cut, MIDNIGHT).await, (vec![12.5, 12.0, 31.0], 55.5));
     assert_eq!(in_report(&mut admin, cut + H, split).await, (vec![12.0], 12.0));
+    w.svc.stop();
+}
+
+/// A charge both the car's own data and an import have is one charge: its pack energy counts once, so the session has an
+/// efficiency, and the charge's page has all of its energy from the wall. A logged charge without a position takes the
+/// import's: its session keeps its car and its cost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_imports_copy_of_a_charge_is_not_counted_again() {
+    let w = world().await;
+    let (first, second) = (MIDNIGHT - 5 * 24 * H, MIDNIGHT - 3 * 24 * H);
+    for (start, placed) in [(first, true), (second, false)] {
+        w.session(start, 2, 10.0);
+        w.logged(start - H, 4);
+        w.charge_of(model::Source::Live, start, start, 2, 9.0, placed);
+        w.charge_of(model::Source::Teslamate, start + 1, start, 2, 9.0, true);
+    }
+    // the import's samples of the second, which its position is filled from
+    let points: Vec<model::Sample> = (second..=second + 2 * H)
+        .step_by(60_000)
+        .map(|t_ms| model::Sample { t_ms, lat: Some(10.0), lon: Some(-30.0), ..Default::default() })
+        .collect();
+    w.db.write_points(w.car, model::Stream::Teslamate, second, second + 2 * H + 1, &points).unwrap();
+    let mut admin = w.s.admin().await;
+    let r = admin.get(&format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", first - 24 * H, MIDNIGHT)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let rep = r.json();
+    let items = rep["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{rep}");
+    for x in items {
+        assert_eq!(
+            (x["car"].clone(), x["pack_kwh"].clone(), x["efficiency"].clone(), x["cost"].clone()),
+            (json!(format!("c{}", w.car)), json!(9.0), json!(0.9), json!(2.5)),
+            "{x}"
+        );
+    }
+    assert_eq!((rep["cars"][0]["pack_kwh"].clone(), rep["cars"][0]["efficiency"].clone()), (json!(18.0), json!(0.9)));
+    for start in [first, second] {
+        let r = admin.get(&format!("/api/v1/cars/c{}/charges/{start}", w.car)).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let wall = r.json()["wall_connector"].clone();
+        assert_eq!((wall["energy_kwh"].clone(), wall["cost"].clone()), (json!(10.0), json!(2.5)), "{wall}");
+    }
+    w.svc.stop();
+}
+
+/// Without a start the report is of all time, from its first session on, by week where that is more days than it has
+/// bars: a session of weeks ago is in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_without_a_start_has_every_session() {
+    let w = world().await;
+    let old = MIDNIGHT - 60 * 24 * H;
+    let ask = format!("/api/v1/wall-connector-report?to_ms={}", MIDNIGHT + 24 * H);
+    let mut admin = w.s.admin().await;
+    // (no session yet: nothing to begin with)
+    let rep = admin.get(&ask).await.json();
+    assert_eq!((rep["from_ms"].clone(), rep["totals"]["sessions"].clone()), (rep["to_ms"].clone(), json!(0)));
+    for start in [old, MIDNIGHT] {
+        w.session(start, 1, 7.0);
+        w.charge(start, 1, Some(6.3));
+    }
+    let rep = admin.get(&ask).await.json();
+    let bars =
+        |rep: &Value| rep["buckets"].as_array().unwrap().iter().map(|b| b["energy_kwh"].as_f64().unwrap()).sum::<f64>();
+    assert_eq!((rep["from_ms"].clone(), rep["group"].clone()), (json!(old), json!("day")));
+    assert_eq!((rep["totals"]["sessions"].clone(), rep["totals"]["energy_kwh"].clone()), (json!(2), json!(14.0)));
+    assert_eq!((rep["items"].as_array().unwrap().len(), bars(&rep)), (2, 14.0));
+    // years of days: by week, though days were asked
+    w.session(MIDNIGHT - 1100 * 24 * H, 1, 7.0);
+    let rep = admin.get(&format!("{ask}&group=day")).await.json();
+    assert_eq!((rep["group"].clone(), rep["totals"]["sessions"].clone()), (json!("week"), json!(3)));
+    assert_eq!(bars(&rep), 21.0);
+    w.svc.stop();
+}
+
+/// Sessions paid in two currencies: a total of each, and no sum of the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn costs_in_two_currencies_are_never_added() {
+    let w = world().await;
+    let (first, second) = (MIDNIGHT - 5 * 24 * H, MIDNIGHT - 3 * 24 * H);
+    w.session(first, 2, 10.0);
+    w.charge(first, 2, Some(9.0));
+    // the second session is on a connector at a place with a price in another currency, with no charge of a car
+    let price = model::PricePlan { currency: "CAD".into(), per_kwh: 0.4, rates: vec![], session_fee: None };
+    let other =
+        w.db.add_place(model::Place {
+            id: 0,
+            name: "Made-up cabin".into(),
+            kind: model::PlaceKind::Other,
+            lat: 12.0,
+            lon: -32.0,
+            radius_m: 200.0,
+            price: Some(price),
+        })
+        .unwrap()
+        .id;
+    let draft =
+        wallconnector::Draft { name: "Cabin".into(), host: "127.0.0.2".into(), cars: vec![w.car], place: Some(other) };
+    let cabin = w.svc.add(draft).unwrap().id;
+    let mut s = wallconnector::Session::start(&cabin, second);
+    let v = wallconnector::Vitals {
+        contactor_closed: Some(true),
+        vehicle_connected: Some(true),
+        vehicle_current_a: Some(32.0),
+        grid_v: Some(240.0),
+        ..Default::default()
+    };
+    s.add(second, &wallconnector::Vitals { session_energy_wh: Some(0.0), session_s: Some(0), ..v.clone() });
+    let end = wallconnector::Vitals { session_energy_wh: Some(5_000.0), session_s: Some(3_540), ..v };
+    s.add(second + H - 60_000, &end);
+    s.end(second + H);
+    w.svc.store().put_session(&s).unwrap();
+    let mut admin = w.s.admin().await;
+    let r = admin.get(&format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", first - 24 * H, MIDNIGHT)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let t = r.json()["totals"].clone();
+    assert_eq!((t["sessions"].clone(), t["cost"].clone(), t["currency"].clone()), (json!(2), Value::Null, Value::Null));
+    let both = json!([{ "currency": "CAD", "amount": 2.0 }, { "currency": "USD", "amount": 2.5 }]);
+    assert_eq!(t["cost_by_currency"], both);
     w.svc.stop();
 }
 

@@ -81,13 +81,18 @@ fn per_km(e: &Engine, car: CarId) -> QResult<Option<f64>> {
             }
             Ok(true)
         })?;
-        if let Some(k) = median(all) {
-            return Ok::<_, QueryError>(Some(k));
-        }
-        let c = super::car_of(e, car)?;
-        Ok(super::battery::rated_for_drives(e, &c)?.0.map(|w| w / 1000.0).filter(|k| PER_KM.contains(k)))
+        Ok::<_, QueryError>(median(all))
     })?;
-    Ok(*kept)
+    if kept.is_some() {
+        return Ok(*kept);
+    }
+    // (that one rests on the car's samples: a day of them written again moves it, with no charge changed)
+    let own = e.memo(car, "charge-per-km-own", On::All, 0, || {
+        let c = super::car_of(e, car)?;
+        let rated = super::battery::rated_for_drives(e, &c)?.0;
+        Ok::<_, QueryError>(rated.map(|w| w / 1000.0).filter(|k| PER_KM.contains(k)))
+    })?;
+    Ok(*own)
 }
 
 /// `ch` with its energy added worked out from the range it gained where the row's own is missing or not the charge's,

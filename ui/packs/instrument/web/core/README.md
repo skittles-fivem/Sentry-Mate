@@ -100,12 +100,13 @@ code in it. Nothing of a page is read before the session is known (`session.pend
 what the account may see are in the addresses. The chart library is preloaded the same way for the pages in the router's
 `CHARTS`. A page whose `mount` asks for one
 answer after another also exports `readsAhead = true`: the router then calls `prefetch` as it mounts the page too, so
-Back, Forward and another period send its first reads side by side as well (they stop when the page is left). The router also loads the page's
+Back, Forward and another period send its first reads side by side as well (they stop when the page is left). A table that is made only once other answers
+are in can have its first read sent beside them (`warmTable` in `core/table.js`, with what the table itself gets). The router also loads the page's
 module and style sheet then, side by side (so every page needs its `pages/<id>.css`, and `css = true`); a page opened
 without a warmed link has both asked for while its car is read, the first page while the session is checked. Once the
 first page is drawn the main sections' modules and style sheets load while the browser is idle (then those of the other pages opened most; the largest one, Integrations, is only fetched, for an admin). A page (not the settings forms) takes kept answers at once for the reads it makes before `ready()`; each is
 checked at the same time, `<html data-stale>` dims the page while one is on screen, and a page whose answers
-changed is built again in place, like a live refresh. On the first page after a reload the service worker's kept
+changed is built again in place, like a live refresh; so is one whose check failed, once the server answers again. On the first page after a reload the service worker's kept
 answers can come first the same way.
 
 Fonts: the light display face (`LIGHT`) and the mono face (`MONO`) are loaded by the router for the pages that draw with
@@ -123,12 +124,12 @@ them, and fetched on idle for the others. A page that starts to use `.mono`, `.k
 | `tz` | The time zone for days: the car's, else the last car's, else the browser's. |
 | `period`, `params` | The period resolved in `tz`: `{ preset, from_ms, to_ms, label }` (the address's, else this tab's, else the page's default), and `{ from_ms, to_ms }` for the API. `null` on pages without a period. |
 | `periodNow()`, `movePeriod(p)` | A period that ends now ("Last 24 hours") is worked out when the page is built: on a page left open, call `movePeriod()` before reading its lists again (it updates `period`, `params` and the top bar), so read `ctx.params` at each load, never a copy. `periodNow()` only works it out (`null`: it ends at a fixed time). The router builds a page again by itself once it is open into another day. |
-| `api` | A scoped API client (`shared/api.js` `scope()`): `get, page, list, pager, post, put, patch, del, events, csvUrl, url, now`. Everything it started is cancelled when the page is left. |
-| `lists`, `leftLists` | A long list keeps its length and order when the reader comes back to it (Back, Forward) and when a live refresh builds the page again. A `dataTable` with a title and a `path` (no `box`) does this by itself. A list the page draws itself registers `lists.set(name, { count() })` and starts with `takeLeftList(ctx, name, pageSize)` of `core/first-reads.js` (`first`: the limit of its first read, as `pager`'s `first`; `sort`; `count()`), as Timeline does. The page's `prefetch` must ask for the same first read (`leftList`, see `tableRead` there). The router keeps the lists of the last 20 addresses with their period and filters, in memory only, until sign-out. |
+| `api` | A scoped API client (`shared/api.js` `scope()`): `get, page, list, pager, post, put, patch, del, events, csvUrl, url, now`. What it reads is cancelled when the page is left. What it writes (`post, put, patch, del, send`) is not: it goes on, one that is refused is told in a note there, and the page itself gets an `AbortError` then (so a page's own note skips that one); the page open by then is built again with what was saved. Signing out waits up to 3 s for it, then ends it, and nothing that still waits is sent. `api.untilLeft` has the writes that do end with the page: a command to the car, a part of an upload, a test or a preview. Saves of one object go through `saveQueue(ctx)` of `core/saves.js`, one at a time; for a queue of your own `api.saving(promise)` keeps the page from being built again until the promise is settled (a write does by itself). |
+| `lists`, `leftLists` | A long list keeps its length and order when the reader comes back to it (Back, Forward) and when a live refresh builds the page again. A `dataTable` with a title and a `path` (no `box`) does this by itself. A list the page draws itself registers `lists.set(name, { count() })` and starts with `takeLeftList(ctx, name, pageSize)` of `core/first-reads.js` (`first`: the limit of its first read, as `pager`'s `first`; `sort`; `count()`), as Timeline does. A `windowTable` keeps its order and, with a `path`, its search and the row at the top of its box (`keep()` of its entry). The page's `prefetch` must ask for the same first read (`leftList`, see `tableRead` there). The router keeps the lists of the last 20 addresses with their period and filters, in memory only, until sign-out. |
 | `me`, `prefs`, `admin` | The account (`/me`), the preferences, and whether it is an admin. |
 | `alive()` | False once the page was left. Check it after every `await`. |
 | `ready()` | Sets `<html data-ready="<id>">`. Call once, after the first render with data. |
-| `fail(err, { retry })` | Shows the error state (cause and a way out) and sets `data-ready="error:<id>"`. `retry: null` hides Try again. |
+| `fail(err, { retry })` | Shows the error state (cause and a way out) and sets `data-ready="error:<id>"`. `retry: null` hides Try again. The router builds the page again over its error once the live stream opens (the server is back), the browser is online again or the page calls `refresh()`, and after no answer, a 429 or a 5xx by itself after 2 s, 4 s ... a minute; not after a 401, 403 or 404. In a live refresh that is not on screen yet nothing is shown: see `refresh()`. |
 | `onCleanup(fn)`, `on(target, type, fn)`, `every(ms, fn)`, `events(types, fn)` | Clean-up, listeners, timers and live events that end with the page. |
 | `dropCleanup(fn)`, `onDay(fn)` | Takes a clean-up back once its part is gone (a chart taken down). `onDay`: `fn` runs just before a page left open into another day is built again, to keep what the reader put on it for the new one (Data health's chart). |
 | `setTitle(...parts)` | The tab title: `setTitle('Drive Nov 15, 12:17 PM')` gives `Drive Nov 15, 12:17 PM · Comet · Sentry Mate`. |
@@ -138,7 +139,7 @@ them, and fetched on idle for the others. A page that starts to use `.mono`, `.k
 | `setQuery(patch)` | Puts filters in the address (`null` removes one) without rebuilding the page. |
 | `navigate(href)`, `reload()` | Go somewhere; build this page again (keeps the scroll). |
 | `beforeLeave(fn)` | `fn` is asked before the reader moves to another page (a link, the menu, `navigate()`, Back): `true` goes on, a promise says whether to (a question about unsaved edits; asked again while it is open, give the same promise). A move that replaces the address (a session that ended) is not asked about. |
-| `refresh()` | Live data changed (a `rows` event): build the page again off screen, in an invisible box of the view's size, and swap it in whole once it is ready, drawn and its requests are done. The page on screen stays until then, so nothing goes away, shows a skeleton and comes back. While the page on screen is scrolled (and for half a second after) its snap and the swap wait: a new page puts its maps and charts on screen in one task, longer than a frame on a big screen. It waits, too, for a dialog whose request is running and for the place price editor: it ends the requests of the page on screen. Asked before `ready()`, or before this page itself is on screen, it waits for that: a finished page is always shown before the next one is built. A page a refresh put on screen then stays at least as long as it took to come (at most 10 s), so its controls work in between. |
+| `refresh()` | Live data changed (a `rows` event): build the page again off screen, in an invisible box of the view's size, and swap it in whole once it is ready, drawn and its requests are done. The page on screen stays until then, so nothing goes away, shows a skeleton and comes back. While the page on screen is scrolled (and for half a second after) its snap and the swap wait: a new page puts its maps and charts on screen in one task, longer than a frame on a big screen. It waits, too, for what the page is saving, for a dialog whose request is running and for the place price editor: it ends the requests of the page on screen. Asked before `ready()`, or before this page itself is on screen, it waits for that: a finished page is always shown before the next one is built. A page a refresh put on screen then stays at least as long as it took to come (at most 10 s), so its controls work in between. A refresh that fails (`fail()` before it is on screen, or the car's read; not a 401, 403 or 404) leaves the page on screen and is tried again after 2 s, 4 s ... a minute, and at once when the live stream opens. |
 | `#id` in a link | After the page mounts, the router scrolls to the element with that id in the view (below the top bar): `/cars/c1/charges?…#habits`. Give a section an `id` for links to land on it. |
 
 Live data: `ctx.events('now', (ev) => ...)` gets `now` deltas (`ev.data = { car, now }`, merge field by field); a
@@ -251,7 +252,7 @@ share a cursor with `cursor.sync.key`; a legend that hides series is a row of `.
 ```js
 const m = await createMap(el, ctx, { center: [lon, lat], zoom: 15 });   // or { bounds }
 if (!m) return; await m.ready;
-addRoute(m, coords);  routePin(m, coords[0], 'A');  carMarker(m, [lon, lat], { tone: 'live', heading });
+addRoute(m, coords);  routeEnds(m, coords[0], coords[coords.length - 1], bounds);  carMarker(m, [lon, lat], { tone: 'live', heading });
 m.addLayer({ id, type: 'circle', source, paint }, { 'circle-radius': () => rpx(4) });   // sizes follow the root size
 m.frame(() => m.map.fitBounds(boundsOf(coords), { padding: padClear(el, card), duration: 0 }));
 ```
@@ -281,7 +282,7 @@ its field (`path` is the API's field path, `units.distance`) and the rest in the
 | `errorState(err, { retry, home, compact })`, `errorWords(err)`, `statePanel(child)` | Errors: the cause in words and a way out. Prefer `ctx.fail(err)` for a page that cannot load. |
 | `core/flash.js` `flash(text, { kind: 'ok' \| 'info' \| 'error', next })` | A short note after an action. `next: true` shows it on the page you navigate to. |
 | `core/morph.js` `morphChildren(slot, nodes)`, `morph(el, to)`, `keepEl(el, name)` | Live figures in place: build the part again from new data and only the texts and attributes that changed are written (nothing moves). With `shared/live.js` `follow()`: live events, polling only while the live stream is down. |
-| `core/dialog.js` `openDialog({ title, body, actions })`, `confirmDialog(text, { danger, ok })` | Native `<dialog>`: focus moves in and back, Esc closes. |
+| `core/dialog.js` `openDialog({ title, body, actions })`, `confirmDialog(text, { danger, ok })` | Native `<dialog>`: focus moves in and back, Esc closes. It goes with the page it was opened on, also while it saves: the save goes on, and one that is refused is told in a note. For an answer shown only once, wait for the form too: `await openDialog(...); await f.running;`. |
 
 ### Formatting: `core/fmt.js` (on `shared/units.js` and `shared/time.js`)
 
@@ -295,6 +296,10 @@ Every number shows its unit: use `format(value, kind)` from `shared/units.js` (t
 `shared/dom.js` (an element) with the kind
 named in the API field (`distance`, `energy`, `efficiency`, `pressure`, ...). The API is metric; never convert by hand.
 To read a typed value back (a filter in the person's units) use `toMetric(value, kind)`.
+Units and the account's time zone chosen in another tab build the open page again (`core/router.js`, `unitsChange`), a page
+does nothing for it; while something is typed in a form or a dialog is open the tab keeps the units it shows, so a number
+is always read in the unit it was typed in. A control that saves by itself is typed in until the page says it is saved:
+`settled(input)` of `shared/dom.js`, or `settled(input, value)` where the page puts a value in it. A filter an address keeps in the person's unit goes into the router's `TYPED`.
 
 Times are in `ctx.tz` (the car's zone), days are the car's days, weeks are ISO weeks; use `shared/time.js` for
 buckets and ranges, and `ctx.api.now()` for "now" (the server's clock, not the browser's).
@@ -465,6 +470,8 @@ Pages are checked with `node ui/tools/check.js --pixel` (see `ui/tools/README.md
   What a page or a part of one draws off screen (`view-stage` of a live refresh, `data-offstage` of `offstage()`) is
   not snapped there, only once it is swapped in: each change inside the box was a run over the whole page.
 - Mark a box the snap must leave alone with `data-nosnap` (maps and charts are left alone already).
+- A grid of many plain coloured cells (a heat map) whose rows are whole px high: `data-snap-cells`. On a phone the snap
+  then looks at the grid but not at its cells; on a computer it is a grid like any other.
 - A box laid over the page (absolute or fixed, taking no room) that comes and goes: `data-snap-over` as well, so adding
   or taking it away does not snap the page again (the router's copy of the loading skeleton).
 - A box that sits in a line of text (an inline-flex pill or button) is a source of half pixels: in a table cell
@@ -478,4 +485,4 @@ axis (one canvas): `bands` for a signal with named values, `line` for a number (
 wheel, pinch and buttons move and zoom it from what is loaded; `load(from, to, points, signal)` is called again only
 when the view leaves the loaded window or its buckets get coarse. Returns `{ ready, getView, setView, setLanes,
 setBounds, reload, destroy }`. `core/scrubmath.js` is its pure arithmetic; `core/signals.js` makes lanes from `/signals/latest`
-rows or `/series` fields and the `load` for them (`laneLoader`). Used by `pages/signals-chart.js` and Data health.
+rows (`allSignals` reads them all, in one page) or `/series` fields and the `load` for them (`laneLoader`). Used by `pages/signals-chart.js` and Data health.

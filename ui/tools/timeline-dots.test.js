@@ -107,7 +107,8 @@ test('instrument: the Timeline\'s dots and line share one middle at every Interf
         const { route, viewport, within, dpr, size } = one;
         const context = await browser.newContext({ viewport, deviceScaleFactor: dpr });
         const page = await context.newPage();
-        // (nothing behind the line and the dots, so what stands out is them)
+        // (nothing behind the line and the dots, so what stands out is them. Both sheets are asked for on either page: its
+        // own, and the other main page's once the browser is idle, which may still be on its way at the end)
         await page.route(/\/(car|timeline)\.css/, async (route) => {
           const res = await route.fetch();
           await route.fulfill({ response: res, body: `${await res.text()}\n.tl-item.tl-item.tl-item { background: var(--panel-solid) !important; }` });
@@ -154,6 +155,7 @@ test('instrument: the Timeline\'s dots and line share one middle at every Interf
           return [a.left + a.width / 2 - m.left - m.width / 2, a.top + a.height / 2 - m.top - m.height / 2];
         }));
         for (const [x, y] of heading) assert.ok(Math.abs(x) < 0.1 && Math.abs(y) < 0.1, `${at}: the heading arrow is ${x.toFixed(2)}, ${y.toFixed(2)} px off its marker's middle`);
+        await page.unrouteAll({ behavior: 'wait' }); // (a handler still reading an answer fails when its context goes)
         await context.close();
       }
     }));

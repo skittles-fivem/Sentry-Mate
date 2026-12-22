@@ -16,7 +16,7 @@
 // API: GET/PUT/DELETE integrations/mqtt-broker, POST integrations/mqtt-broker/logins, POST
 // integrations/mqtt-broker/logins/{id}/password, DELETE integrations/mqtt-broker/logins/{id}.
 
-import { h, replace } from '../shared/dom.js';
+import { h, replace, keepFocus } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
 import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbCarPrefixProblem, mbNewReaders, mbManaged, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint } from '../shared/mqttbroker.js';
 import { icon } from '../core/icons.js';
@@ -30,10 +30,9 @@ import { addressPart, readNetwork } from '../core/address.js';
 import { rhUrl } from '../shared/reach.js';
 import { dateTime, ago, num, tzName, clockZone } from '../core/fmt.js';
 import { askPassword, STAY } from './settings-server-move.js';
+import { quietly, inUse } from './pull-now.js';
 
 const enc = encodeURIComponent;
-/** The status figures are read again this often while the page is open. */
-const REFRESH_MS = 10_000;
 const withPw = (cred, body = {}) => ({ ...body, confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) });
 const code = (t) => h('code', { class: 'si-code' }, t);
 const faint = (t) => h('span', { class: 'faint' }, t);
@@ -53,16 +52,19 @@ function passwordDialog(login, password) {
 
 /**
  * The built-in MQTT broker's section: brokerSection(ctx, { cars, add, onAdded, onGone }) -> { parts: { status,
- * settings, activity }, load(), fix(row), gone(), titles }. With `add`: the page to turn it on (?add=mqtt_broker),
- * `onAdded()` once it is on. `onGone` after Remove.
+ * settings, activity }, load(), refresh(), fix(row), gone(), titles }. With `add`: the page to turn it on
+ * (?add=mqtt_broker), `onAdded()` once it is on. `onGone` after Remove. refresh() is called every few seconds while the
+ * page is on screen (conn-detail.js).
  */
 export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onGone = null } = {}) {
   const parts = { status: h('div', { class: 'cd-part mb-status' }), settings: h('div', { class: 'cd-part mb-settings' }), activity: h('div', { class: 'cd-part' }) };
   const every = ctx.admin && ctx.me?.cars === 'all';
   let b = null, network = null;
   let gone = false;
-  let refreshing = null;
   let busy = false;
+  // loads begun, and what the settings drawn now were drawn from (all but the figures, who is connected and what streams)
+  let loads = 0, failed = false, drawn = '';
+  const settingsOf = (x) => JSON.stringify([x.version, x.enabled, x.logins, x.topics, x.paste, x.certificate, x.limits], (k, v) => (['connected', 'live', 'stream_on'].includes(k) ? undefined : v));
   const carName = (id) => cars.find((c) => c.id === id)?.name || id;
   const tz = clockZone(cars, ctx.tz);
   const at = (ms) => `${dateTime(ms, tz)} ${tzName(tz)}`;
@@ -79,10 +81,12 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
       replace(parts.settings, h('div', { class: 'panel panel-pad' }, note(icon('lock', 'ico--sm'), ' Only an admin who sees every car can read or change the built-in MQTT broker: its logins read every car\'s topics.')));
       return;
     }
+    loads++;
     try {
       [b, network] = await Promise.all([ctx.api.get(MB_BASE), readNetwork(ctx)]);
     } catch (e) {
       if (e?.name === 'AbortError') return;
+      failed = true;
       replace(parts.status, h('p', { class: 'warn' }, icon('warn', 'ico--sm'), ' The built-in MQTT broker could not be read: ', errorWords(e).text));
       return;
     }
@@ -91,19 +95,32 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
     if (add && b.set_up && onAdded) { onAdded(); return; }
     gone = !add && !b.set_up;
     paint();
-    // the figures and the clients follow while the page is open (the status line above follows the overview)
-    if (!add && !refreshing) refreshing = ctx.every?.(REFRESH_MS, refresh) ?? true;
   }
 
-  /** The status figures and the client table read again (the rest stays as drawn: a dialog or a pick open is kept). */
-  async function refresh() {
-    if (!b?.set_up || busy) return;
-    let fresh;
-    try { fresh = await ctx.api.get(MB_BASE); } catch { return; }
-    if (!ctx.alive() || !b?.set_up || busy || !fresh?.set_up) return;
+  /** Read again: the figures, the clients, which logins are connected and which cars stream, in place. What was changed
+   * elsewhere is drawn too, but not over a prefix being typed, a pick or an open dialog. */
+  const refresh = quietly(async () => {
+    // (the first read failed: tried again)
+    if (!add && !b && failed) { await load(); return; }
+    if (add || !b?.set_up || busy) return;
+    const began = loads;
+    const fresh = await ctx.api.get(MB_BASE);
+    if (!ctx.alive() || !b?.set_up || busy || began !== loads || !fresh?.set_up) return;
+    if (settingsOf(fresh) !== drawn && !inUse(parts.settings)) { b = fresh; keepFocus(document.body, paint); return; }
+    // (the version stays the one of what is drawn: a change made elsewhere is never written over unseen)
     b = { ...b, status: fresh.status };
     paintStatus();
-  }
+    const put = (key, id, el) => {
+      const now = [...parts.settings.querySelectorAll(`[data-${key}]`)].find((x) => x.dataset[key] === id)?.querySelector('.mb-now');
+      if (now && !now.isEqualNode(el)) now.replaceWith(el);
+    };
+    for (const l of fresh.logins || []) put('login', l.id, loginNow(l));
+    for (const c of fresh.topics?.cars || []) put('car', c.car, carNow(c));
+  });
+  // whether a login is connected and whether a car streams, now
+  const marked = (el) => { el.classList.add('mb-now'); return el; };
+  const loginNow = (l) => marked(l.connected ? pill(mbClientsText(l.connected), { tone: 'live' }) : faint('not connected'));
+  const carNow = (c) => marked(c.live ? pill('Publishing', { tone: 'live' }) : c.stream_on ? faint('waiting for frames') : faint('its live stream is off (Settings: Cars, CAN Bridge)'));
 
   /** A change with the password asked; the answer (the broker, or a login and its password) or null if cancelled. */
   async function change({ title, intro, submit, danger = false, run }) {
@@ -118,7 +135,7 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
         try { return await run(cred); } catch (e) {
           if (e.code === 'password_needed') e.code = 'wrong_password';
           if (e.code === 'wrong_code') e.code = 'wrong_two_step';
-          if (['wrong_password', 'wrong_two_step'].includes(e.code) || e.status === 429) throw e;
+          if (e?.name === 'AbortError' || ['wrong_password', 'wrong_two_step'].includes(e.code) || e.status === 429) throw e;
           flash(mbErrorText(e), { kind: 'error' });
           return { failed: e };
         }
@@ -253,7 +270,7 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
       h('div', { class: 'panel-head' }, h('h3', { class: 'panel-title' }, icon('lock'), 'Logins'),
         h('button', { class: 'btn btn--sm', type: 'button', onclick: () => addLogin(), disabled: rows.length >= (b.limits?.logins ?? 16) || undefined }, icon('plus', 'ico--sm'), 'Add login')),
       rows.length ? h('ul', { class: 'mb-login-list' }, rows.map((l) => h('li', { class: 'mb-login', dataset: { login: l.id } },
-        h('div', { class: 'mb-login-name' }, h('b', null, l.name), ' ', code(l.username), ' ', l.connected ? pill(mbClientsText(l.connected), { tone: 'live' }) : faint('not connected')),
+        h('div', { class: 'mb-login-name' }, h('b', null, l.name), ' ', code(l.username), ' ', loginNow(l)),
         h('div', { class: 'faint' }, mbAccessText(l, l.car ? carName(l.car) : null), ` · added ${at(l.created_ms)}`, l.made_by ? ` · made by ${l.made_by}` : ''),
         l.maker_gone ? h('div', { class: 'warn' }, `${l.made_by} is no longer an admin who sees every car. The login still works: give it a new password if you use it, or remove it.`) : null,
         // (car control's own login: made and removed where the Sentry USB is paired)
@@ -325,8 +342,7 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
       note('While a chosen car\'s live stream is on, Sentry Mate publishes its CAN signals here in the CAN Bridge app\'s layout: each signal when it changes (at most twice a second) and again every 30 s, and a status every 10 s ("offline" once the stream stops, and as the broker or the server stops). The pack\'s lowest and highest temperatures (BMSminPackTemperature, BMSmaxPackTemperature), the gear (DI_gear) and the charge cable (CP_chargeCablePresent, CP_chargeCableState) are among them, for Sentry USB. Only CAN values, never a position.'),
       t.cars.length ? h('ul', { class: 'mb-car-list' }, t.cars.map((c) => h('li', { class: 'mb-car', dataset: { car: c.car } },
         h('b', null, carName(c.car)), ' ', ...prefixEdit(c), ' ',
-        c.live ? pill('Publishing', { tone: 'live' }) : c.stream_on ? faint('waiting for frames') : faint('its live stream is off (Settings: Cars, CAN Bridge)'),
-        ' ', copyBtn(c.prefix, 'Copy prefix'),
+        carNow(c), ' ', copyBtn(c.prefix, 'Copy prefix'),
         h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => setTopics({ cars: keep().filter((x) => x.car !== c.car) }, `${carName(c.car)} no longer publishes.`) }, icon('x', 'ico--sm'), 'Take out'))))
         : note('No car chosen yet.'),
       free.length ? h('div', { class: 'mb-car-add' }, pick,
@@ -340,6 +356,7 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
   }
 
   function paint() {
+    drawn = settingsOf(b);
     if (add || !b.set_up) {
       replace(parts.status, b.set_up ? pill(b.enabled ? 'On' : 'Off') : pill('Not turned on'));
       replace(parts.settings, h('div', { class: 'panel panel-pad mb-add' },
@@ -355,5 +372,5 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
   const fix = (row) => (b && b.set_up && !b.enabled && row?.status_reason === 'turned_off'
     ? h('button', { class: 'btn btn--sm', type: 'button', onclick: () => turn(true) }, icon('live', 'ico--sm'), 'Turn on') : null);
 
-  return { parts, load, fix, gone: () => gone, titles: { activity: 'Sign-ins' } };
+  return { parts, load, refresh, fix, gone: () => gone, titles: { activity: 'Sign-ins' } };
 }

@@ -139,3 +139,41 @@ test('an address that was refused stays with its reason when a choice is saved',
     await page.locator('main .form-error', { hasText: 'An https:// address, or empty.' }).waitFor({ timeout: 5000 });
   });
 });
+
+test('Display and units: the map note is true of the maps there are, and a pack\'s name is whole', { skip, timeout: 120000 }, async () => {
+  await withPage([], async ({ origin, page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    let tiles = null;
+    await page.route((u) => u.pathname === '/api/v1/maps/config', (route) => (tiles
+      ? route.fulfill({ json: { tiles, geocode: { mode: 'offline' } } }) : route.fulfill({ status: 503, json: { error: { code: 'busy', message: 'The made-up server is busy.' } } })));
+    const note = async () => {
+      await page.goto(`${origin}/settings/display`);
+      await isReady(page, 'settings-display');
+      return page.locator('.setting', { has: page.locator('h3', { hasText: /^Map style$/ }) }).innerText();
+    };
+    assert.match(await note(), /map settings could not be read/);
+    tiles = { mode: 'offline', offline_present: false, offline_data_present: false, styles: [] };
+    const none = await note();
+    assert.match(none, /no map yet/);
+    assert.doesNotMatch(none, /one map to show/);
+    tiles = { ...tiles, offline_present: true, offline_data_present: true };
+    assert.match(await note(), /offline map, so there is one map to show/);
+    // the picker names the pack; what it is stands under it
+    assert.equal(await page.locator('#set-pack option:checked').innerText(), 'Instrument');
+    assert.ok((await page.locator('#set-pack-note').innerText()).length > 5);
+  });
+});
+
+test('on a phone the sign of the line at the top is beside its words, not on a line of its own', { skip, timeout: 120000 }, async () => {
+  await withPage([], async ({ origin, page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await open(page, origin);
+    const [sign, words] = await page.locator('.saving-note').evaluate((el) => {
+      const r = document.createRange();
+      r.selectNodeContents([...el.firstElementChild.childNodes].find((n) => n.nodeType === 3 && n.data.trim()));
+      const box = (x) => ({ top: x.top, bottom: x.bottom });
+      return [box(el.querySelector('svg').getBoundingClientRect()), box(r.getClientRects()[0])];
+    });
+    assert.ok(sign.top < words.bottom && sign.bottom > words.top, JSON.stringify([sign, words]));
+  });
+});

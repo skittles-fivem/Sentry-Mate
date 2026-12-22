@@ -76,6 +76,8 @@ async function routes(page, origin) {
     }
     await route.fulfill({ response: res, json: d });
   });
+  // (a live event would bring the dev server's own counts over the made-up ones)
+  await page.route((u) => u.pathname === '/api/v1/events', (route) => route.abort());
 }
 
 async function pickZone(page, origin, zone) {
@@ -182,7 +184,7 @@ const skip = !playwright && 'Playwright is not installed';
 test('Statistics: the mileage charts name the months and days the table does', { skip, timeout: 180000 }, () => onPage(async (page, origin) => {
   // Auckland is ahead of the car's zone: its November began on Oct 31 in Los Angeles
   await setZone(page, origin, 'Pacific/Auckland');
-  for (const [group, preset, newest, label] of [['month', '30d', /^November 2026$/, 'Nov 26'], ['day', '7d', /Nov 17, 2026$/, 'Nov 17']]) {
+  for (const [group, preset, newest, label] of [['month', '30d', /^November 2026$/, 'Nov 2026'], ['day', '7d', /Nov 17, 2026$/, 'Nov 17']]) {
     await page.goto(`${origin}/cars/c1/statistics?preset=${preset}&group=${group}`);
     await ready(page, 'statistics');
     const row = (await page.locator('.st-table a.main').first().innerText()).trim();
@@ -296,3 +298,39 @@ test('the account\'s own time zone: the clock, Connections\' Today and build dat
     await server.stop();
   }
 });
+
+test('Places: the last visit is in the viewer’s own zone, as the other times are', { skip, timeout: 120000 }, () => onPage(async (page, origin) => {
+  await setZone(page, origin, 'Pacific/Auckland');
+  // 2026-11-15 12:00 UTC: 1:00 on Nov 16 in Auckland, 4:00 on Nov 15 at a place in Los Angeles
+  await edited(page, '/api/v1/places', (d) => { for (const p of d.items) Object.assign(p, { last_visit_ms: 1794744000000, time_zone: 'America/Los_Angeles' }); });
+  await page.goto(`${origin}/places`);
+  await ready(page, 'places');
+  const row = page.locator('tr', { has: page.locator('.pl-name') }).first();
+  await row.waitFor({ timeout: 20000 });
+  const text = await row.innerText();
+  assert.match(text, /\b0?1:00/, text);
+  assert.doesNotMatch(text, /\b0?4:00/, text);
+}));
+
+test('Places opened first shows its times in the zone the clock shows, and the same after Back from a page of a car', { skip, timeout: 120000 }, () => onPage(async (page, origin) => {
+  await setZone(page, origin, null);
+  // 2026-11-15 12:00 UTC: 4:00 on Nov 15 for the cars (Pacific time), 12:00 in this browser; no place has a zone of its own
+  await edited(page, '/api/v1/places', (d) => { for (const p of d.items) Object.assign(p, { last_visit_ms: 1794744000000, time_zone: null }); });
+  const visit = async () => {
+    await ready(page, 'places');
+    const row = page.locator('tr', { has: page.locator('.pl-name') }).first();
+    await row.waitFor({ timeout: 20000 });
+    return row.innerText();
+  };
+  await page.goto(`${origin}/places`);
+  const first = await visit();
+  assert.match(await page.locator('.clock').innerText(), /9:30\s?AM PST/);
+  assert.match(first, /\b0?4:00/, first);
+  assert.doesNotMatch(first, /\b12:00/, first);
+  // no car was opened in this browser yet, so a page of one car asks for which: the car switcher opens, and a car picked there opens Drives
+  await page.evaluate(() => { document.querySelector('.nav-link[data-page="drives"]').click(); });
+  await page.locator('.switcher .sw-opt').first().click();
+  await ready(page, 'drives');
+  await page.goBack();
+  assert.match(await visit(), /\b0?4:00/);
+}));

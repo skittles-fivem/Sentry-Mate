@@ -125,7 +125,7 @@
 
 /* surfaces that are not plain glass: the frame's bars, menus, inputs, cards on maps */
 :root {
-  --surface-bar: rgba(7, 11, 21, 0.94);
+  --surface-bar: #070B15;
   --surface-side: rgba(8, 13, 25, 0.88);
   --surface-side-solid: #080D19;
   --surface-side-top: rgba(20, 30, 54, 0.35);
@@ -232,7 +232,7 @@
   --scrub-1: #0E9F94; --scrub-2: #3A6FE0; --scrub-3: #C9820F; --scrub-4: #7A5CE0; --scrub-5: #1F9D5A; --scrub-6: #D63C52; --scrub-7: #B63C9F; --scrub-8: #5D6F8E;
   --shadow: inset 0 1px 0 var(--hi), 0 round(1.125rem, var(--e)) round(2.25rem, var(--e)) round(-1.5rem, var(--e)) rgba(20, 40, 80, 0.28);
 
-  --surface-bar: rgba(244, 247, 251, 0.95);
+  --surface-bar: #F4F7FB;
   --surface-side: rgba(255, 255, 255, 0.78);
   --surface-side-solid: #F7F9FC;
   --surface-side-top: rgba(220, 232, 250, 0.6);
@@ -385,8 +385,8 @@ ul { margin: 0; padding: 0; list-style: none; }
 .topbar {
   position: sticky; top: 0; z-index: 30; height: var(--topbar-h);
   display: flex; align-items: center; justify-content: space-between; gap: round(1.25rem, var(--e)); padding: 0 var(--gutter);
-  background: var(--surface-bar); /* nearly solid instead of blurred: the bar stays put while the page scrolls under
-     it, and blurring what passes under it on every frame of a scroll was most of what slowed scrolling at 4K */
+  background: var(--surface-bar); /* solid, so no words show through behind the bar's own (and nothing is blurred: that was
+     most of what slowed scrolling at 4K) */
   border-bottom: 1px solid var(--line);
 }
 .crumbs { display: flex; align-items: center; gap: round(0.5rem, var(--e)); min-width: 0; font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-3); }
@@ -404,7 +404,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .clock { font-size: max(0.78125rem, var(--fs-floor)); color: var(--text-2); padding-left: round(1rem, var(--e)); border-left: 1px solid var(--line); }
 .live-dot { position: relative; width: round(0.5rem, var(--e)); height: round(0.5rem, var(--e)); border-radius: 50%; background: var(--live); box-shadow: 0 0 round(0.625rem, var(--e)) var(--live-glow); }
 .live-dot::after { content: ""; position: absolute; will-change: transform, opacity; inset: round(-0.25rem, var(--e)); border-radius: 50%; border: 1px solid var(--live-line); animation: pulse 2.4s ease-out infinite; }
-@keyframes pulse { 0% { transform: scale(0.6); opacity: 1; } 100% { transform: scale(1.8); opacity: 0; } }
+@keyframes pulse { 0% { transform: scale(0.6); opacity: 1; } 100% { transform: scale(1.4); opacity: 0; } } /* (it ends before the word beside it) */
 
 /* no max-width: wide screens get more columns and side panels (see "xwide"), not a narrow column in the middle */
 /* at least a screen high (the small one: a phone's toolbars shown), so the footer starts below the fold and is never
@@ -508,7 +508,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   --LH: round(calc(1.2 * 1em), 2px);
 }
 /* (six tabs on a narrow phone: a short name leaves its room to a long one) */
-@media (max-width: 400px) { .tab { flex: 1 1 auto; } }
+@container page (max-width: 25rem) { .tab { flex: 1 1 auto; } }
 .tab .ico { width: round(1.375rem, var(--e)); height: round(1.375rem, var(--e)); }
 .tab-label { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tab[aria-current="page"], .tab.is-current { color: var(--live-ink); }

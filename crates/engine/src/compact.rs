@@ -220,6 +220,8 @@ pub(crate) struct Running {
     /// When the last pass of this run ended, and whether it gave way before its end (or failed).
     finished: Option<Instant>,
     gave_way: bool,
+    /// How the last pass went while that is not written down ([`Engine::keep_compaction`]).
+    unwritten: Option<Kept>,
 }
 
 /// Bytes on disk of everything under `dir`.
@@ -315,7 +317,25 @@ impl Turns<'_> {
 
 impl Engine {
     fn kept_compaction(&self) -> Kept {
-        records::kept(self.db(), records::NS, KEY).ok().flatten().unwrap_or_default()
+        let stored: Option<Kept> = records::kept(self.db(), records::NS, KEY).ok().flatten();
+        stored.or_else(|| lock(&self.inner.compaction).unwritten.clone()).unwrap_or_default()
+    }
+
+    /// Keeps how a pass went (`packed`: it packed something): written down once the server has a car, had something
+    /// to pack or wrote one down before, else in memory only. A server nobody set up writes nothing of its own: a
+    /// record here would make it one with data, and an import or a move into it would be refused.
+    fn keep_compaction(&self, kept: Kept, packed: bool) {
+        let write = packed
+            || self.db().car_ids().is_ok_and(|c| !c.is_empty())
+            || matches!(self.db().kv().get(records::NS, KEY), Ok(Some(_)));
+        if !write {
+            lock(&self.inner.compaction).unwritten = Some(kept);
+            return;
+        }
+        match records::put(self.db(), records::NS, KEY, &kept) {
+            Ok(()) => lock(&self.inner.compaction).unwritten = None,
+            Err(e) => tracing::warn!("compaction: its result was not written down: {e}"),
+        }
     }
 
     /// Compaction as it is now.
@@ -652,9 +672,7 @@ impl Engine {
                 kept.error = Some(e.to_string());
             }
         }
-        if let Err(e) = records::put(self.db(), records::NS, KEY, &kept) {
-            tracing::warn!("compaction: its result was not written down: {e}");
-        }
+        self.keep_compaction(kept, r.as_ref().is_ok_and(|c| c.log_files + c.days + c.records + c.others > 0));
         r.ok()
     }
 
@@ -1236,6 +1254,30 @@ mod tests {
             (2, Some("the logs of 2026-01-02 of a car: damaged"))
         );
         assert_eq!(c.status, Status::Idle, "a pass with units left as they were did not fail: {c:?}");
+    }
+
+    /// A pass on a server with no car and nothing to pack writes nothing (a server nobody set up stays a new one,
+    /// which takes an import or a move), and still says how it went; with a car it is written down.
+    #[test]
+    fn a_pass_with_nothing_to_pack_and_no_car_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let e = open(&data, &Arc::new(v));
+        lock(&e.inner.compaction).started_ms = 5;
+        for _ in 0..2 {
+            assert!(e.compact_and_keep(true).is_some());
+            assert!(files_of(&data.join("db"), ".kv").is_empty(), "a pass with nothing to do wrote a record");
+            assert!(files_of(&data.join("db"), ".kvb").is_empty());
+        }
+        let c = e.compaction();
+        assert_eq!((c.status, c.started_ms, c.last_saved_bytes), (Status::Idle, Some(5), Some(0)), "{c:?}");
+        assert!(c.finished_ms.is_some(), "{c:?}");
+        made_up(&e);
+        assert!(e.compact_and_keep(false).is_some());
+        assert!(e.db().kv().get(records::NS, KEY).unwrap().is_some(), "written down once there is a car");
+        assert!(lock(&e.inner.compaction).unwritten.is_none());
     }
 
     /// A step of another part of the server: files `f0`, `f1` ... in a folder, each "packed" by cutting it short.

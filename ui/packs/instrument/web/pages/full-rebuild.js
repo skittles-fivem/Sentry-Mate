@@ -4,7 +4,8 @@
 // panel of fixed size: the bar, the eight lines of shared/fullrebuild.js (the last says why it runs, with a link to
 // the change while release-notes links are allowed), three lines for problems and the recent rebuilds; beside the
 // button, Start now, Tonight and Pause while one runs (Start again when its worker is gone). Built once and changed in place on every value (only the
-// texts that changed are written), so nothing on the page moves.
+// texts that changed are written), so nothing on the page moves while one runs. While there is no run to tell of, the
+// State line and the recent rebuilds are all there is: a list of labels with nothing beside them says nothing.
 // API: GET cars/{car}/full-rebuild or system/full-rebuild, then `job` events of kind full_rebuild (live events,
 // polling only while the live stream is down: every POLL_MS while one runs, IDLE_POLL_MS otherwise); POST the
 // same with the password asked again, PATCH system/full-rebuild { when } to start it now, put it off or pause it,
@@ -25,6 +26,13 @@ import { askPassword } from './settings-server-move.js';
 
 const enc = encodeURIComponent;
 const ERRORS_SHOWN = 3;
+// what the page says once a cancel was answered: a run asked to stop during a car's switch ends after it, and the cars
+// switched before keep their new history
+const cancelWords = (s) => (fr.cancelling(s)
+  ? s.phase === 'switching' ? 'Cancelling the full rebuild: it stops once the car under way is switched. That car keeps its new history.'
+    : 'Cancelling the full rebuild. Cars not switched yet keep their old history.'
+  : s?.state === 'cancelled' && !(s.cars_done > 0) ? 'Full rebuild cancelled. The old history was kept.'
+    : 'Full rebuild stopped. Cars already switched keep their new history; the others keep their old one.');
 const TONE_BAR = { warn: 'bar--warm', error: 'bar--low', off: 'bar--muted' };
 
 /**
@@ -47,7 +55,7 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
   const stale = h('p', { class: 'fr-stale', hidden: true });
   const limited = h('p', { class: 'fr-limited faint', hidden: true }, icon('lock', 'ico--sm'), ' ', fr.EVERY_CAR_ONLY);
 
-  // the panel: every row is there from the start, an empty one keeps its room
+  // the panel: every row is made at the start; during a run and after it an empty one keeps its room
   const bar = h('div', { class: 'bar fr-bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-label': 'Full rebuild progress' }, h('i'));
   const pct = h('span', { class: 'fr-pct' });
   // the why line: its words, and the change explained (a link, only while release-notes links are allowed)
@@ -62,12 +70,16 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
   const whenBtns = fr.WHEN.map((w) => h('button', { class: 'btn btn--sm', type: 'button', hidden: true, title: w.title, onclick: () => defer(w.when) }, w.label));
   const hist = Array.from({ length: fr.HISTORY_ROWS }, () => h('li', null));
   const errs = Array.from({ length: ERRORS_SHOWN }, () => h('li', null));
+  const barRow = h('div', { class: 'fr-bar-row' }, bar, pct);
+  const errBox = h('div', { class: 'fr-errors-box' },
+    h('p', { class: 'fr-errors-head' }, 'Problems'),
+    h('ul', { class: 'fr-errors' }, errs));
+  // what only a run fills: hidden while there is none
+  const ofRun = [barRow, errBox, ...rows.filter((r) => r.key !== 'state').map((r) => r.el)];
   const panelEl = h('div', { class: 'fr-panel', 'aria-live': 'polite' },
-    h('div', { class: 'fr-bar-row' }, bar, pct),
+    barRow,
     h('dl', { class: 'fr-lines' }, rows.map((r) => r.el)),
-    h('div', { class: 'fr-errors-box' },
-      h('p', { class: 'fr-errors-head' }, 'Problems'),
-      h('ul', { class: 'fr-errors' }, errs)),
+    errBox,
     h('div', { class: 'fr-errors-box fr-history-box' },
       h('p', { class: 'fr-errors-head' }, fr.HISTORY_TITLE),
       h('ul', { class: 'fr-history' }, hist)));
@@ -111,13 +123,15 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
     const tb = TONE_BAR[tone];
     for (const c of Object.values(TONE_BAR)) if (c !== tb && bar.classList.contains(c)) bar.classList.remove(c);
     if (tb && !bar.classList.contains(tb)) bar.classList.add(tb);
-    setText(pct, p == null ? '' : `${p} %`);
+    setText(pct, p == null ? '' : `${p}%`);
 
     fr.WHEN.forEach((w, i) => {
       const show = every && fr.whenShown(S, w.when);
       if (whenBtns[i].hidden !== !show) whenBtns[i].hidden = !show;
       setText(whenBtns[i], fr.whenLabel(S, w.when));
     });
+    const none = !fr.hasRun(S);
+    for (const x of ofRun) if (x.hidden !== none) x.hidden = none;
     const ls = fr.lines(S, now, carName);
     ls.forEach((l, i) => {
       const r = rows[i];
@@ -217,11 +231,12 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
     if (!ok || !ctx.alive()) return;
     btn.disabled = true;
     try {
-      answered(await ctx.api.send('DELETE', 'system/full-rebuild', {}));
-      flash('Full rebuild cancelled. The old history was kept.', { kind: 'info' });
+      const s = await ctx.api.send('DELETE', 'system/full-rebuild', {});
+      answered(s);
+      flash(cancelWords(s), { kind: 'info' });
     } catch (e) {
       if (ctx.alive()) flash(e?.code ? fr.errorText(e) : errorWords(e).text, { kind: 'error' });
-    } finally { btn.disabled = false; }
+    } finally { btnOn = null; paint(); } // (off still while the run is stopping)
     if (ctx.alive()) refresh();
   }
 

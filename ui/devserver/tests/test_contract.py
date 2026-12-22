@@ -440,6 +440,8 @@ class Contract(ServerCase):
             ("POST", "/api/v1/imports/{import}/start",
              lambda: (self.advance(7000) or self.fill("/api/v1/imports/{import}/start", **{"import": ctx["import"]}),
                       None, None)),
+            # (the seeded import, done and told its currency already)
+            ("POST", "/api/v1/imports/{import}/currency", lambda: (None, {"currency": "USD"}, None)),
             ("DELETE", "/api/v1/imports/{import}",
              lambda: (self.fill("/api/v1/imports/{import}", **{"import": ctx["import"]}), None, None)),
             ("POST", "/api/v1/import-holds/{hold}", lambda: (None, {"match": "c2"}, None)),
@@ -681,7 +683,8 @@ class Contract(ServerCase):
                      "drive-purpose-set", "purpose-rule-created", "trip-saved", "charge-cost-entered", "update-version",
                      "place-created", "place-changed", "place-deleted", "mqtt-changed", "mqtt-rediscovered",
                      "settings-changed",
-                     "car-rebuild", "car-overlap", "import-created", "import-started", "import-discarded",
+                     "car-rebuild", "car-overlap", "import-created", "import-started", "import-currency",
+                     "import-discarded",
                      "export-made", "export-removed", "move-code-made", "move-undone", "recovery-key-new",
                      "recovery-key-shown", "recovery-key-saved",
                      "tesla-poll-changed", "tesla-account-added", "tesla-account-changed", "tesla-car-matched",

@@ -1134,6 +1134,96 @@ async fn a_month_an_older_server_forgot_is_remembered_again_at_the_start() {
     assert_eq!(kept(&k), now);
 }
 
+/// The update between two months an older server took away (a month read again in other units) or left with the start
+/// it had before a month came between: put back at the start from what the car's import state keeps, once, and never
+/// where the car's rows of those months are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_between_months_an_older_server_lost_is_put_back_at_the_start() {
+    use engine::importer::TESLAFI_UPDATES;
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let (march, april) = march_and_april();
+    import_month(&mut admin, "TeslaFi32023.csv", &march).await;
+    import_month(&mut admin, "TeslaFi42023.csv", &april).await;
+    let now = kept(&k);
+    assert_eq!((now.2.len(), now.3), (1, 2));
+    let db = k.engine.db();
+    let again = || db.kv().delete("engine", &format!("rehome/{TESLAFI_UPDATES}")).unwrap();
+    let update = now.2[0].clone();
+    // lost
+    db.delete::<db::UpdateRow>(k.car, &[update.id]).unwrap();
+    again();
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    assert_eq!(kept(&k), now);
+    assert!(engine::rehome::done_once(db, TESLAFI_UPDATES).unwrap());
+    assert!(!k.imports.repairing());
+    // an old start
+    let mut old = update.clone();
+    old.update.start_ms -= 3_600_000;
+    db.upsert(k.car, &[old]).unwrap();
+    again();
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    assert_eq!(kept(&k), now);
+    // the months' rows moved off the car: their update is not its own any more
+    db.delete_imported_window(k.car, model::Source::Teslafi, 1_680_000_000_000, 1_681_000_000_000).unwrap();
+    again();
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    assert!(kept(&k).2.is_empty());
+}
+
+/// Waits until the car's import state remembers `n` TeslaFi stretches and nothing holds imports back.
+async fn remembers(k: &Kit, n: usize) {
+    for _ in 0..600 {
+        if kept(k).3 == n && !k.imports.repairing() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{} stretches remembered, not {n}", kept(k).3);
+}
+
+/// Rows that waited for a car and were given this one are its own from then on: their months are remembered (one an
+/// older server gave it, at the next start), and a repair of its drives table finds them in the kept upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lot_given_a_car_is_remembered_and_put_back_by_a_repair() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let (_, holds) = two_waiting_lots(&k, &mut admin).await;
+    let car = k.car;
+    assert_eq!(kept(&k).3, 1, "the car's own month");
+    let without = engine::importer::import_state(k.engine.db(), car).unwrap().unwrap().teslafi;
+    let r = admin.post(&format!("/api/v1/import-holds/{}", holds[0]), json!({ "match": format!("c{car}") })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    remembers(&k, 2).await;
+    let now = kept(&k);
+    assert_eq!(now.0.len(), 8, "its own two drives and the lot's six");
+
+    // what a repair of the drives table finds: every drive of the car, none of the lot that still waits
+    let sorted = |mut d: Vec<model::Drive>| {
+        d.sort_by_key(|d| d.id);
+        d
+    };
+    let replay = web::resources::imports::replay(&k.s.app);
+    let e = k.engine.clone();
+    let got = tokio::task::spawn_blocking(move || replay.drives(&e, car).unwrap()).await.unwrap();
+    assert_eq!(sorted(got.drives), sorted(now.0.clone()));
+    assert!(got.gone.is_empty() && got.held_out.is_empty(), "{:?} {:?}", got.gone, got.held_out);
+
+    // as an older server left it: the rows on the car, their months not known; the next start finds them
+    engine::importer::teslafi_state_lost_for_tests(&k.engine, car, without).unwrap();
+    assert_eq!(kept(&k).3, 1);
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    let again = kept(&k);
+    assert_eq!((again.0, again.3), (now.0, 2));
+    assert!(engine::rehome::done_once(k.engine.db(), engine::importer::TESLAFI_STRETCHES).unwrap());
+
+    // the other lot, given with others at once
+    let r = admin.post("/api/v1/import-holds", json!({ "holds": [holds[1]], "match": format!("c{car}") })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    remembers(&k, 3).await;
+    assert_eq!(kept(&k).0.len(), 14);
+}
+
 /// A forgotten month some rows of which were taken away since is left as it is: its files would bring them back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forgotten_month_with_rows_taken_away_is_left_as_it_is() {

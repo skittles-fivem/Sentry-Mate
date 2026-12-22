@@ -26,12 +26,14 @@
 //! same VIN prefix), or a new one ([`Engine::api_new_car`]). Restart-safe: what is stored and not built yet is built on the
 //! next start.
 
+use crate::guarding::not_ahead;
 use crate::pipeline::{MOVING_KMH, NEW_CAR_NAME, merge_points, name_from_vin};
 use crate::records;
 use crate::{Engine, Event, Result, Work, lock, now_ms};
 use db::UpdateRow;
 use model::{Car, CarId, Gear, Input, Inputs, Sample, Source, Stream, Update, VinInfo};
 use std::collections::BTreeMap;
+use timeline::streamed::is_record;
 use timeline::{ApiSpan, ApiState};
 
 /// API samples this close are one stretch the car was seen awake in (ms): polled every minute while parked.
@@ -45,7 +47,7 @@ pub const SMO_LIVE_MS: u64 = 5 * 60_000;
 const NEW_CARS_KEY: &str = "source/new_cars";
 
 /// How far before a read of the local TeslaMate's samples the newest battery % stored is looked for
-/// ([`Engine::teslamate_points`]): a % carried after a longer quiet than this is judged within the read alone.
+/// ([`Engine::teslamate_judged`]): a % carried after a longer quiet than this is judged within the read alone.
 pub const TESLAMATE_LOOK_BACK_MS: u64 = 2 * 86_400_000;
 
 /// What the poller saw of the car's state, as the timeline takes it.
@@ -66,23 +68,24 @@ pub fn span_of(f: &tesla::ApiFact) -> ApiSpan {
 }
 
 /// The API's samples as the timeline takes them: without the values no car can have
-/// ([`timeline::streamed::drop_impossible`]), on whole seconds, one per second, and parked when the car answered
+/// ([`timeline::guard::drop_impossible`]), on whole seconds, one per second, and parked when the car answered
 /// with no gear and no speed (the API sends no gear while parked), or with no gear while charging and not clearly
-/// moving.
-/// [`normalize`] for the live fast path.
-pub(crate) fn normalized(samples: Vec<Sample>) -> Vec<Sample> {
-    normalize(samples)
-}
-
-fn normalize(mut samples: Vec<Sample>) -> Vec<Sample> {
+/// moving. A record of Tesla's driving stream with neither says nothing of the gear (one is left out now and then
+/// while the car drives); nor does one take the place of an answer of its second, which has the temperatures, tyres and
+/// charge beside. Nor does a sample of local TeslaMate's whose speed's age is not known (`Car::take` of `tmlocal`).
+pub(crate) fn normalized(input: Input, mut samples: Vec<Sample>) -> Vec<Sample> {
+    let record = |s: &Sample| input == Input::TeslaApi && is_record(s);
     for s in &mut samples {
         s.t_ms -= s.t_ms % 1000;
         // (first: what is left of a sample says whether the car stands)
-        timeline::streamed::drop_impossible(s);
+        timeline::guard::drop_impossible(s);
         // (a Tesla can't leave P while it charges: a charging sample with no gear is in P when its speed says the car
         // is not clearly moving, a TeslaFi blank shift with a whole mph, or TeslaMate's empty shift beside its last
         // speed carried; one clearly moving is a sample made between two messages, a new speed beside the old charge)
-        let still = s.speed_kmh.is_none() && (s.lat.is_some() || s.odometer_km.is_some());
+        let still = !record(s)
+            && !s.extra.signal_ms.contains_key("speed_kmh")
+            && s.speed_kmh.is_none()
+            && (s.lat.is_some() || s.odometer_km.is_some());
         let parked_charging = s.charging == Some(true) && s.speed_kmh.is_none_or(|v| v.abs() <= MOVING_KMH);
         if s.gear.is_none() && (still || parked_charging) {
             s.gear = Some(Gear::P);
@@ -92,7 +95,11 @@ fn normalize(mut samples: Vec<Sample>) -> Vec<Sample> {
     let mut out: Vec<Sample> = Vec::with_capacity(samples.len());
     for s in samples {
         match out.last_mut() {
-            Some(l) if l.t_ms == s.t_ms => *l = s,
+            Some(l) if l.t_ms == s.t_ms => {
+                if record(l) || !record(&s) {
+                    *l = s;
+                }
+            }
             _ => out.push(s),
         }
     }
@@ -214,8 +221,15 @@ impl tesla::Sink for TeslaSink {
         samples: &[Sample],
         facts: &[tesla::ApiFact],
     ) -> std::result::Result<(), tesla::SinkError> {
-        self.engine.api_points(car, samples.to_vec(), facts.iter().map(span_of).collect());
+        self.engine.api_points(car, not_ahead(Input::TeslaApi, samples), facts.iter().map(span_of).collect());
         Ok(())
+    }
+
+    /// Records of the driving stream the poller refused before they came here.
+    fn left_out(&self, car: CarId, readings: u64) {
+        if let Err(e) = self.engine.note_left_out(car, Input::TeslaApi, readings) {
+            tracing::debug!(car, "readings left out not counted: {e}");
+        }
     }
 
     fn meta(&self, car: CarId, meta: &tesla::ApiMeta) -> std::result::Result<(), tesla::SinkError> {
@@ -419,7 +433,12 @@ impl teslafi::Sink for TeslafiSink {
         samples: &[Sample],
         facts: &[tesla::ApiFact],
     ) -> std::result::Result<(), tesla::SinkError> {
-        self.engine.feed_points(Input::TeslafiApi, car, samples.to_vec(), facts.iter().map(span_of).collect());
+        self.engine.feed_points(
+            Input::TeslafiApi,
+            car,
+            not_ahead(Input::TeslafiApi, samples),
+            facts.iter().map(span_of).collect(),
+        );
         Ok(())
     }
 
@@ -487,8 +506,19 @@ impl tmlocal::Sink for TeslamateLocalSink {
         samples: &[Sample],
         facts: &[tesla::ApiFact],
     ) -> std::result::Result<(), tesla::SinkError> {
-        self.engine.feed_points(Input::TeslamateLocal, car, samples.to_vec(), facts.iter().map(span_of).collect());
+        self.engine.feed_points(
+            Input::TeslamateLocal,
+            car,
+            not_ahead(Input::TeslamateLocal, samples),
+            facts.iter().map(span_of).collect(),
+        );
         Ok(())
+    }
+
+    /// Into the car's Now alone, where it fills in what is not known ([`Engine::kept_copy`]): the history has each
+    /// value from when it was sent.
+    fn kept_copy(&self, car: CarId, sample: &Sample) {
+        self.engine.kept_copy(Input::TeslamateLocal, car, sample);
     }
 
     fn catch_up(
@@ -546,6 +576,8 @@ pub(crate) struct ApiEnd {
     /// or put back, its journal folded, its folder switched after a full rebuild), what is known here no longer
     /// counts.
     stamp: u64,
+    /// The newest one is an answer of the Tesla API: a record of its stream of the same second does not replace it.
+    answer: bool,
 }
 
 /// The ends known, in memory only (a start knows none), and how many times samples were stored after a read of what
@@ -644,6 +676,7 @@ impl Engine {
         if (samples.is_empty() && facts.is_empty()) || input == Input::Smo || crate::query::fleet::is_sold(self, car) {
             return;
         }
+        self.note_impossible(car, input, &samples);
         // the car's Now at once (the fast path), the history in the background
         self.live_points(input, car, &samples);
         // (queued before the work goes out, in the order fed, for the car's work queued that has not taken its data
@@ -656,6 +689,14 @@ impl Engine {
         };
         if send {
             self.send(Work::ApiData { input, car });
+        }
+    }
+
+    /// What an API input's broker kept of the car's values ([`Sample::is_kept_copy`]), into the car's Now alone, in the
+    /// background; returns at once.
+    pub fn kept_copy(&self, input: Input, car: CarId, sample: &Sample) {
+        if input != Input::Smo && !crate::query::fleet::is_sold(self, car) {
+            self.live_points(input, car, std::slice::from_ref(sample));
         }
     }
 
@@ -781,6 +822,7 @@ impl Engine {
         if let Some(v) = values.version.as_deref() {
             records::note_input_version(db, car, input, v, at_ms)?;
         }
+        self.update_heard(input, car, (kept.at_ms, &kept.values), (at_ms, &values));
         records::put_off_can_of(db, car, input, &records::TeslafiOffCan { at_ms, values })?;
         Ok(true)
     }
@@ -798,6 +840,7 @@ impl Engine {
         if meta.at_ms <= rec.meta.at_ms {
             return Ok(false);
         }
+        self.update_heard(input, car, (rec.meta.at_ms, &rec.meta.off_can), (meta.at_ms, &meta.off_can));
         rec.meta = meta;
         records::put_api_meta(db, car, input, &rec)?;
         Ok(true)
@@ -1096,7 +1139,7 @@ impl Engine {
     fn api_store(&self, input: Input, car: CarId, samples: Vec<Sample>, facts: Vec<ApiSpan>) -> Result<()> {
         let db = &self.inner.db;
         let Some(c) = db.car(car)? else { return Ok(()) };
-        let samples = normalize(samples);
+        let samples = normalized(input, samples);
         let mut spans: Vec<ApiSpan> = facts.into_iter().filter(|f| f.end_ms > f.start_ms).collect();
         spans.extend(seen(&samples));
         // (a span that ends where it starts covers no day: never laid, and never a day loop to the end of time)
@@ -1107,12 +1150,14 @@ impl Engine {
         let a = spans.iter().map(|s| s.start_ms).chain(samples.first().map(|s| s.t_ms)).min().unwrap_or(0);
         let b = spans.iter().map(|s| s.end_ms).chain(samples.last().map(|s| s.t_ms + 1000)).max().unwrap_or(a + 1);
         self.put_api_samples(input, car, &samples)?;
+        // (stored as they are; the Now and the fix known take what can be right)
+        let told = self.guarded(car, &samples, input)?;
         self.api_stored_told(car, false);
         // (the newest fix an API stored, known should a merge not be able to read the store's: noted once the store
         // finds it, the input's newest time in its small records put down, never before: a merge reading the store's
         // newest fix in between reads around the time before, and its read, made after the note, would step the fix
         // known back to an older one, or to none for an input's first data)
-        let stored_fix = crate::live_gps::newest_fix_in(&samples, input);
+        let stored_fix = crate::live_gps::newest_fix_in(&told, input);
         let mut meta = records::meta(db, car)?;
         // (SMO is not an API input: its data never comes this way)
         let Some(track) = meta.api_track(input) else {
@@ -1148,19 +1193,21 @@ impl Engine {
                 self.emit(Event::Fleet { car, change: "inputs", name: None });
             }
         }
-        if !samples.is_empty() {
-            self.note_now_from(car, &samples, input)?;
+        if !told.is_empty() {
+            self.note_now_from(car, &told, input)?;
         }
         Ok(())
     }
 
-    /// An API input's samples ([`normalize`]d) merged into what is stored of them (a second sent again is stored as
+    /// An API input's samples ([`normalized`]) merged into what is stored of them (a second sent again is stored as
     /// the newer). What is stored in their time is read first, but for the live readings that go on from the newest
     /// one stored ([`ApiEnd`]): nothing stored can be in their time then but the newest second itself, which they
     /// replace. The read opens the whole day, with every reading written to it since it was last folded. The car's
-    /// lock is held.
+    /// lock is held. (Of the Tesla API, a second's answer stays when a record of its stream comes for the same second,
+    /// as in [`normalized`].)
     fn put_api_samples(&self, input: Input, car: CarId, samples: &[Sample]) -> Result<()> {
         let (Some(first), Some(last)) = (samples.first(), samples.last()) else { return Ok(()) };
+        let answer = |s: &Sample| input == Input::TeslaApi && !is_record(s);
         let db = &self.inner.db;
         let stream = Stream::from(input);
         let (x, y) = (first.t_ms, last.t_ms + 1000);
@@ -1171,24 +1218,36 @@ impl Engine {
         let goes_on = end.is_some_and(|e| {
             e.day_ms == day_ms
                 && x >= e.last_ms
+                && !(e.answer && x == e.last_ms && !answer(first))
                 && db.days_stamp::<Sample>(car, stream, day_ms, day_end).is_ok_and(|s| s == e.stamp)
         });
-        let newest = if goes_on {
+        let (newest, answered) = if goes_on {
             #[cfg(debug_assertions)]
             {
                 let there = db.read_points::<Sample>(car, stream, x, day_end)?;
                 assert!(there.iter().all(|p| p.t_ms == x), "nothing is stored after the newest second known");
             }
             db.write_points(car, stream, x, y, samples)?;
-            last.t_ms
+            (last.t_ms, answer(last))
         } else {
             lock(&self.inner.api_ends).reads += 1;
             // (to the end of the last sample's day, which is opened whole anyway: its newest sample is then known,
             // whatever stored it, a server before this one too)
             let mut old = db.read_points::<Sample>(car, stream, x, y.max(day_end))?;
-            let newest = old.last().map_or(last.t_ms, |o| o.t_ms.max(last.t_ms));
+            // (an answer stored in the newest second stays there, whatever comes for it)
+            let mut newest = (last.t_ms, answer(last));
+            if let Some(o) = old.last().filter(|o| o.t_ms >= last.t_ms) {
+                newest = (o.t_ms, answer(o) || (o.t_ms == last.t_ms && answer(last)));
+            }
             old.truncate(old.partition_point(|p| p.t_ms < y));
-            db.write_points(car, stream, x, y, &merge_points(old, samples))?;
+            let stays =
+                |s: &Sample| !answer(s) && old.binary_search_by_key(&s.t_ms, |o| o.t_ms).is_ok_and(|i| answer(&old[i]));
+            if samples.iter().any(stays) {
+                let new: Vec<Sample> = samples.iter().filter(|&s| !stays(s)).cloned().collect();
+                db.write_points(car, stream, x, y, &merge_points(old, &new))?;
+            } else {
+                db.write_points(car, stream, x, y, &merge_points(old, samples))?;
+            }
             newest
         };
         // (TeslaFi's are always read: its stored samples are dated again now and then, and it is polled about once a
@@ -1196,7 +1255,8 @@ impl Engine {
         if input != Input::TeslafiApi
             && let Ok(stamp) = db.days_stamp::<Sample>(car, stream, day_ms, day_end)
         {
-            lock(&self.inner.api_ends).ends.insert((car, input), ApiEnd { day_ms, last_ms: newest, stamp });
+            let end = ApiEnd { day_ms, last_ms: newest, stamp, answer: answered };
+            lock(&self.inner.api_ends).ends.insert((car, input), end);
         }
         Ok(())
     }
@@ -1248,6 +1308,11 @@ impl Engine {
     pub(crate) fn work_api_build(&self, car: CarId) -> Result<()> {
         lock(&self.inner.api_pending).remove(&car);
         lock(&self.inner.api_built).insert(car, now_ms());
+        // (first: what is found is left out of what is built)
+        // (one that fails, a day of another input that does not read, does not keep the car's data from its build)
+        if let Err(e) = self.check_new_records(car) {
+            tracing::warn!(car, error = %e, "the new records of Tesla's stream could not be looked through");
+        }
         // (a piece at a time, the car's lock let go between them)
         self.rebuild_noted(car, crate::pipeline::Noted::Api)
     }
@@ -1359,6 +1424,9 @@ impl Engine {
             }
             // (values the fast path kept meanwhile that are newer stay)
             if meta.at_ms >= rec.meta.at_ms {
+                if meta.at_ms > rec.meta.at_ms {
+                    self.update_heard(input, car, (rec.meta.at_ms, &rec.meta.off_can), (meta.at_ms, &meta.off_can));
+                }
                 rec.meta = meta;
             }
             records::put_api_meta(db, car, input, &rec)?;
@@ -1423,12 +1491,12 @@ impl Engine {
         Ok(())
     }
 
-    /// The local TeslaMate's samples in `[lo, hi)` without a battery % it had sent before
-    /// ([`timeline::sample::drop_carried_soc`], rules-8), judged after the newest % stored before `lo` (looked for up
-    /// to [`TESLAMATE_LOOK_BACK_MS`] back, nearest first), so a read's first sample with a % is judged as in a longer
-    /// one.
-    pub(crate) fn teslamate_points(db: &db::Db, car: CarId, lo: u64, hi: u64) -> db::Result<Vec<Sample>> {
-        let mut pts = db.read_points::<Sample>(car, Stream::from(Input::TeslamateLocal), lo, hi)?;
+    /// The local TeslaMate's samples `pts`, read from `lo` on, without a battery % it had sent before
+    /// ([`timeline::sample::drop_carried_soc`], rules-8), and without an odometer or range sent before while the car is
+    /// not in use ([`timeline::sample::drop_repeated`], rules-14), judged after the newest of each stored before `lo`
+    /// (looked for up to [`TESLAMATE_LOOK_BACK_MS`] back, nearest first), so a read's first sample with one is judged
+    /// as in a longer one.
+    pub(crate) fn teslamate_judged(db: &db::Db, car: CarId, lo: u64, mut pts: Vec<Sample>) -> db::Result<Vec<Sample>> {
         // (whenever a sample of the read carries a %: the first that does is judged against the one stored before,
         // whatever the samples before it in the read carry)
         let (soc, usable) = if pts.iter().any(|p| p.soc.is_some() || p.extra.usable_soc.is_some()) {
@@ -1437,35 +1505,84 @@ impl Engine {
             (None, None)
         };
         timeline::sample::drop_carried_soc_after(&mut pts, soc, usable);
+        // (only those the read has: a car that never sends an ideal range costs no look for one)
+        let has = |f: fn(&Sample) -> Option<f64>| pts.iter().any(|p| f(p).is_some());
+        let wanted = [has(|p| p.odometer_km), has(|p| p.range_km), has(|p| p.ideal_range_km)];
+        if wanted.contains(&true) {
+            let last = Self::teslamate_newest(db, car, lo, timeline::sample::REPEATED, wanted)?;
+            timeline::sample::drop_repeated(&mut pts, last);
+        }
         Ok(pts)
     }
 
-    /// The newest battery % and usable % the local TeslaMate's stream holds before `before_ms` (each looked for up to
-    /// [`TESLAMATE_LOOK_BACK_MS`] back, nearest first).
+    #[cfg(test)]
+    fn teslamate_points(db: &db::Db, car: CarId, lo: u64, hi: u64) -> db::Result<Vec<Sample>> {
+        let pts = db.read_points::<Sample>(car, Stream::from(Input::TeslamateLocal), lo, hi)?;
+        Self::teslamate_judged(db, car, lo, pts)
+    }
+
+    /// The newest battery % the local TeslaMate's stream holds before `before_ms` (looked for up to
+    /// [`TESLAMATE_LOOK_BACK_MS`] back, nearest first) and its usable %, which no stored sample has (it is kept in the
+    /// Now alone, so none is known here).
     pub(crate) fn teslamate_newest_soc(
         db: &db::Db,
         car: CarId,
         before_ms: u64,
     ) -> db::Result<(Option<f64>, Option<f64>)> {
-        let (mut soc, mut usable) = (None, None);
+        let [soc] = Self::teslamate_newest(db, car, before_ms, ["soc"], [true])?;
+        Ok((soc, None))
+    }
+
+    /// The newest value of each of `fields` the local TeslaMate's stream holds before `before_ms` (looked for up to
+    /// [`TESLAMATE_LOOK_BACK_MS`] back). Read a UTC day at a time, nearest first, until each `wanted` is found (the
+    /// others may be left `None`): a day's file is decoded whole however little of it is asked for.
+    fn teslamate_newest<const N: usize>(
+        db: &db::Db,
+        car: CarId,
+        before_ms: u64,
+        fields: [&str; N],
+        wanted: [bool; N],
+    ) -> db::Result<[Option<f64>; N]> {
         let floor = before_ms.saturating_sub(TESLAMATE_LOOK_BACK_MS);
+        let mut newest = [None; N];
         let mut to = before_ms;
-        let mut step = 3_600_000;
-        while to > floor && (soc.is_none() || usable.is_none()) {
-            let from = to.saturating_sub(step).max(floor);
-            let before = db.read_points::<Sample>(car, Stream::from(Input::TeslamateLocal), from, to)?;
-            soc = soc.or_else(|| before.iter().rev().find_map(|p| p.soc));
-            usable = usable.or_else(|| before.iter().rev().find_map(|p| p.extra.usable_soc));
+        while to > floor && newest.iter().zip(wanted).any(|(v, wanted)| wanted && v.is_none()) {
+            let from = ((to - 1) / records::DAY_MS * records::DAY_MS).max(floor);
+            let f = match db.read_fields::<Sample>(car, Stream::from(Input::TeslamateLocal), from, to, &fields) {
+                // (a damaged day before the read has nothing to judge by, and costs the read none of its own)
+                Err(err) if err.is_damage() => db::Fields::default(),
+                f => f?,
+            };
+            for (name, column) in &f.values {
+                if let Some(k) = fields.iter().position(|n| n == name)
+                    && newest[k].is_none()
+                {
+                    newest[k] = column.iter().rev().find_map(|v| *v);
+                }
+            }
             to = from;
-            step *= 4;
         }
-        Ok((soc, usable))
+        Ok(newest)
     }
 
     /// A drive's or a stretch's live samples, as the timeline was built from them (SMO's, the Tesla API's, TeslaFi's
     /// API's and the local TeslaMate's, fused in the car's order), and the seconds that are not SMO's alone
-    /// ([`timeline::Fused::marks`]).
+    /// ([`timeline::Fused::marks`]). A damaged day around the stretch costs what it would have filled; one of the
+    /// stretch itself fails.
     pub(crate) fn live_fused(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<LiveFused> {
+        let db = &self.inner.db;
+        let met = db.damage_met(car);
+        let fused = self.live_fused_past_damage(car, from_ms, to_ms)?;
+        if db.damage_met(car) != met {
+            for input in self.source_order(car).iter() {
+                db.read_points::<Sample>(car, Stream::from(input), from_ms, to_ms)?;
+            }
+        }
+        Ok(fused)
+    }
+
+    /// [`Engine::live_fused`] without the days that do not read, also the stretch's own.
+    pub(crate) fn live_fused_past_damage(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<LiveFused> {
         let p = &self.inner.opts.fuse;
         let order = self.source_order(car);
         // each input's samples, read as far around the window as its place in the car's order fills seconds
@@ -1473,7 +1590,7 @@ impl Engine {
         for (rank, input) in order.iter().enumerate() {
             let m = p.read_margin_ms(input, rank);
             let (lo, hi) = (from_ms.saturating_sub(m), to_ms.saturating_add(m));
-            by.push((self.input_points(car, input, lo, hi)?, input));
+            by.push((self.input_points_past_damage(car, input, lo, hi)?, input));
         }
         let by: Vec<(&[Sample], Input)> = by.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
         let mut f = timeline::fuse_ordered(&by, &order, p);
@@ -1546,6 +1663,100 @@ mod teslamate_points_tests {
         .unwrap();
         let read = Engine::teslamate_points(&db, car, day + 4 * h, day + 7 * h).unwrap();
         assert_eq!(read.iter().map(|p| p.soc).collect::<Vec<_>>(), [None, None, Some(81.0)]);
+        // a stored sample keeps no usable % (`teslamate_newest_soc` stops at the % for that reason)
+        let mut usable = at(day + 7 * h, Some(82.0), 103.0);
+        usable.extra.usable_soc = Some(80.5);
+        db.write_points(car, Stream::from(Input::TeslamateLocal), day + 7 * h, day + 8 * h, &[usable]).unwrap();
+        assert_eq!(Engine::teslamate_newest_soc(&db, car, day + 8 * h).unwrap(), (Some(82.0), None));
+    }
+
+    /// The odometer in a read of a parked car: judged against the one stored before the read, as in a longer one.
+    #[test]
+    fn an_odometer_sent_before_the_read_is_left_out_of_it() {
+        let (db, _dir) = db();
+        let car = db
+            .create_car(Car {
+                id: 0,
+                name: "Made-up".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        let (h, day) = (3_600_000, 1_780_000_000_000);
+        let stored = [at(day, None, 100.0), at(day + 5 * h, None, 100.0), at(day + 30 * h, None, 101.0)];
+        db.write_points(car, Stream::from(Input::TeslamateLocal), day, day + 31 * h, &stored).unwrap();
+        let odo = |lo: u64| -> Vec<Option<f64>> {
+            let read = Engine::teslamate_points(&db, car, lo, day + 31 * h).unwrap();
+            read.iter().map(|p| p.odometer_km).collect()
+        };
+        assert_eq!(odo(day), [Some(100.0), None, Some(101.0)]);
+        assert_eq!(odo(day + 4 * h), [None, Some(101.0)]);
+    }
+
+    /// The newest % stored before a moment, read by days and as a column, is the one whole samples give; and no usable
+    /// % is looked for, as no stored sample has one (this fails once samples store it: then it must be looked for).
+    #[test]
+    fn the_newest_percent_stored_is_the_one_the_whole_samples_give() {
+        let (db, _dir) = db();
+        let car = db
+            .create_car(Car {
+                id: 0,
+                name: "Made-up".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        let stream = Stream::from(Input::TeslamateLocal);
+        let (min, h) = (60_000, 3_600_000);
+        let midnight = 20_600 * records::DAY_MS;
+        // asked for at midnight, just after it, by day and just before the next
+        for before in [midnight, midnight + 5 * min, midnight + 13 * h, midnight + 24 * h - 1000] {
+            let edge = TESLAMATE_LOOK_BACK_MS;
+            for (age, found) in [
+                (Some(30 * min), true),
+                (Some(5 * h), true),
+                (Some(30 * h), true),
+                (Some(edge), true),
+                (Some(edge + 1000), false),
+                (None, false),
+            ] {
+                let mut pts = Vec::new();
+                if let Some(age) = age {
+                    pts.push(at(before - age - 10 * h, Some(61.0), 1.0));
+                    pts.push(at(before - age, Some(62.0), 2.0));
+                }
+                // samples without a % since, and one of the very moment, which is not before it
+                pts.push(at(before - 20 * min, None, 3.0));
+                pts.push(at(before - 1000, None, 4.0));
+                pts.push(at(before, Some(63.0), 5.0));
+                db.write_points(car, stream, before - 96 * h, before + h, &pts).unwrap();
+                let whole = db.read_points::<Sample>(car, stream, before - edge, before).unwrap();
+                let want = whole.iter().rev().find_map(|p| p.soc);
+                assert_eq!(want, found.then_some(62.0), "{before} {age:?}");
+                assert_eq!(Engine::teslamate_newest_soc(&db, car, before).unwrap(), (want, None), "{before} {age:?}");
+            }
+        }
+        let mut usable = at(midnight, Some(70.0), 6.0);
+        usable.extra.usable_soc = Some(68.0);
+        db.write_points(car, stream, midnight, midnight + h, &[usable]).unwrap();
+        let back = db.read_points::<Sample>(car, stream, midnight, midnight + h).unwrap();
+        assert_eq!(back.iter().map(|p| (p.soc, p.extra.usable_soc)).collect::<Vec<_>>(), [(Some(70.0), None)]);
     }
 }
 
@@ -1699,11 +1910,11 @@ mod api_order_tests {
     }
 
     /// Batch `i` of a made-up stream from `t`: seconds `2i` and `2i + 1` (speed `i`), and the second before them sent
-    /// again with a newer value (speed `1000 + i`), as a stream sends a second it had sent part of.
+    /// again with a newer value (speed `200 + i`), as a stream sends a second it had sent part of.
     fn batch(t: u64, i: u64) -> Vec<Sample> {
         let mut b = Vec::new();
         if i > 0 {
-            b.push(speed_at(t + (2 * i - 1) * 1000, (1000 + i) as f64));
+            b.push(speed_at(t + (2 * i - 1) * 1000, (200 + i) as f64));
         }
         b.push(speed_at(t + 2 * i * 1000, i as f64));
         b.push(speed_at(t + (2 * i + 1) * 1000, i as f64));
@@ -1715,7 +1926,7 @@ mod api_order_tests {
         (0..2 * n)
             .map(|s| {
                 let i = s / 2;
-                let v = if s % 2 == 1 && i + 1 < n { 1000 + i + 1 } else { i };
+                let v = if s % 2 == 1 && i + 1 < n { 200 + i + 1 } else { i };
                 (t + s * 1000, Some(v as f64))
             })
             .collect()

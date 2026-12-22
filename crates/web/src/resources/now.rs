@@ -169,7 +169,7 @@ pub(crate) async fn pack_list_answer<T: Serialize + Send + 'static>(
     for tries in 0..2 {
         let needed = Arc::new(AtomicBool::new(false));
         let g = light(f.clone(), needed.clone());
-        let r = list_answer_as(app, None, p, name, move |e, pg| g(e, pg)).await;
+        let r = list_answer_as(app, None, p, name, q::MAX_LIMIT, move |e, pg| g(e, pg)).await;
         if !needed.load(Ordering::Relaxed) {
             return r;
         }
@@ -177,7 +177,7 @@ pub(crate) async fn pack_list_answer<T: Serialize + Send + 'static>(
             pack_fill(app, car).await?;
         }
     }
-    list_answer_as(app, Some(v), p, name, move |e, pg| f(e, pg)).await
+    list_answer_as(app, Some(v), p, name, q::MAX_LIMIT, move |e, pg| f(e, pg)).await
 }
 
 /// [`answer`] of a query that decodes stored logs ([`crate::heavy`]).
@@ -230,37 +230,43 @@ pub(crate) async fn list_answer<T: Serialize + Send + 'static>(
     name: &str,
     f: impl Fn(&Engine, &q::Paging) -> q::QResult<T> + Send + 'static,
 ) -> ApiResult<Response> {
-    list_answer_as(app, None, p, name, f).await
+    list_answer_as(app, None, p, name, q::MAX_LIMIT, f).await
 }
 
-/// [`list_answer`] of a query that decodes stored logs ([`crate::heavy`]).
+/// [`list_answer`] of a query that decodes stored logs ([`crate::heavy`]), with pages of up to `most` rows: each page
+/// decodes again.
 pub(crate) async fn heavy_list_answer<T: Serialize + Send + 'static>(
     app: &AppState,
     v: &Viewer,
     p: &Params,
     name: &str,
+    most: usize,
     f: impl Fn(&Engine, &q::Paging) -> q::QResult<T> + Send + 'static,
 ) -> ApiResult<Response> {
-    list_answer_as(app, Some(v), p, name, f).await
+    list_answer_as(app, Some(v), p, name, most, f).await
 }
 
+/// `most`: the rows a page may have, and the size of the pages a CSV is read in.
 async fn list_answer_as<T: Serialize + Send + 'static>(
     app: &AppState,
     heavy: Option<&Viewer>,
     p: &Params,
     name: &str,
+    most: usize,
     f: impl Fn(&Engine, &q::Paging) -> q::QResult<T> + Send + 'static,
 ) -> ApiResult<Response> {
     if !p.wants_csv()? {
-        let pg = paging(p)?;
+        let w = p.paging_up_to(most)?;
+        let pg = q::Paging { limit: Some(w.limit), after: w.after };
         let value = run_as(app, heavy, move |e| f(e, &pg)).await?;
         return crate::csv::answer(p, name, value);
     }
     let e = app.service::<Engine>()?;
     let all_pages = move || {
         let mut all: Vec<Value> = Vec::new();
-        let mut pg = q::Paging { limit: Some(q::MAX_LIMIT), after: None };
-        for _ in 0..CSV_MAX_PAGES {
+        let mut pg = q::Paging { limit: Some(most), after: None };
+        // (as many rows at most, whatever the size of the pages)
+        for _ in 0..CSV_MAX_PAGES * q::MAX_LIMIT / most {
             let mut v = serde_json::to_value(f(&e, &pg).map_err(failed)?).map_err(ApiError::server)?;
             if let Some(Value::Array(rows)) = v.get_mut("items") {
                 all.append(rows);
@@ -406,7 +412,10 @@ async fn signals_latest(
     p: Params,
 ) -> ApiResult<Response> {
     let search = text(&p, "search")?;
-    heavy_list_answer(&app, &v, &p, "signals", move |e, pg| q::signals::latest(e, car, search.as_deref(), pg)).await
+    heavy_list_answer(&app, &v, &p, "signals", q::signals::MAX_ROWS, move |e, pg| {
+        q::signals::latest(e, car, search.as_deref(), pg)
+    })
+    .await
 }
 
 async fn signals(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {

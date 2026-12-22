@@ -368,10 +368,12 @@ impl Opened {
         let Some(first) = run.first() else {
             return Err(damaged(&self.label, format!("the day {} in it is in no run", day_name(e.day))));
         };
-        let mut all = codec::decompress(self.body(first)?).map_err(|err| err.in_file(&self.label))?;
+        let all = codec::decompress(self.body(first)?).map_err(|err| err.in_file(&self.label))?;
         if run.len() == 1 {
             return Ok(vec![(*first, all)]);
         }
+        // (wiped once each day has its own copy)
+        let mut all = Zeroizing::new(all);
         // the first day's columns are what the others leave
         let others: u64 = run[1..].iter().map(|d| d.len).sum();
         let Some(first_len) = (all.len() as u64).checked_sub(others) else {
@@ -381,8 +383,8 @@ impl Opened {
         let mut out = Vec::with_capacity(run.len());
         for d in run.iter().rev() {
             let len = if d.day == first.day { first_len } else { d.len } as usize;
-            let plain = all.split_off(all.len() - len);
-            out.push((*d, plain));
+            let at = all.len() - len;
+            out.push((*d, all.split_off(at)));
         }
         out.reverse();
         Ok(out)

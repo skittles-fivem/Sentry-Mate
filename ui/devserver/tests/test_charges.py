@@ -230,6 +230,9 @@ class Charges(ServerCase):
         self.assertEqual(len(s["heatmap"]["start"]), 7)
         self.assertEqual(len(s["heatmap"]["start"][0]), 24)
         self.assertEqual(sum(b["count"] for b in s["start_bands"]), s["count"])
+        # the bands above 80 % hold what ended above it, not what stopped at it
+        above = sum(b["count"] for b in s["end_bands"] if b["band"] in ("80-90", "90-100"))
+        self.assertAlmostEqual(100 * above / s["count"], s["share_above_80_pct"], delta=0.06)
         self.assertTrue(s["runs"])
         one = self.c.get("/api/v1/cars/c2/charging-stats")
         self.assertEqual(one["cars"], ["c2"])

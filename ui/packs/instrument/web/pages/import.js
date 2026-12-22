@@ -20,9 +20,10 @@
 // so (`resumes`), and one that ended early says how in one line (stopped for no progress, too many restarts, gave
 // way to the server's own work).
 
-import { h, replace, setVars } from '../shared/dom.js';
+import { h, replace, setVars, settled } from '../shared/dom.js';
+import { saveQueue } from '../core/saves.js';
 import { buildUrl, preferredCar } from '../shared/state.js';
-import { toIsoZoned } from '../shared/time.js';
+import { isValidZone, toIsoZoned } from '../shared/time.js';
 import { format } from '../shared/units.js';
 import { icon } from '../core/icons.js';
 import { tip } from '../core/tip.js';
@@ -50,6 +51,7 @@ const CAN = 'sentry_manager_can';
 const isCan = (j) => j?.kind === CAN || j?.report?.kind === CAN;
 const TF = 'teslafi';
 const isTf = (j) => j?.kind === TF || j?.report?.kind === TF;
+const isTm = (j) => !!j && !isCan(j) && !isTf(j) && (j.kind === 'teslamate' || !!j.report?.tables);
 const KIND_WORDS = { teslamate: 'TeslaMate backup', teslafi: 'TeslaFi data download', [CAN]: 'Sentry Six Manager CAN export' };
 // IANA zones this browser knows (for the TeslaFi time zone box); the server takes any IANA name
 const ZONES = (() => { try { return Intl.supportedValuesOf('timeZone'); } catch { return []; } })();
@@ -76,6 +78,20 @@ const STORED_STAYS = 'Anything it stored before stays (running the same file aga
 // the same of a CAN export left unfinished (`abandoned`): the server abandons one only while `ready`, so most never
 // stored a log; one a restart put back to `ready` may have
 const CAN_LEFT_STAYS = 'Any logs it stored before stay, checked and signed (a new import of the same zip skips them).';
+// a finished CAN import: the uploaded zip is kept beside the logs it brought in. How big it is, and what only it has:
+// the refused logs (one the CAN Bridge was uploading itself then is told apart: that upload may have brought it in)
+const zipSize = (j) => (j.bytes_total == null ? '' : ` (${bytes(j.bytes_total)})`);
+function onlyInZip(j) {
+  const r = j.report;
+  if (r?.logs?.refused == null) return 'Logs it refused are only in that file.';
+  const up = r.refused?.being_uploaded || 0, n = r.logs.refused - up;
+  return [
+    n === 1 ? 'The log it refused is only in that file.' : n > 1 ? `The ${num(n)} logs it refused are only in that file.` : '',
+    up ? `It left out ${up === 1 ? 'a log' : `${num(up)} logs`} the CAN Bridge was uploading then: only in that file too if that upload did not finish.` : '',
+  ].filter(Boolean).join(' ');
+}
+const zipKept = (j) => ['The uploaded file', zipSize(j), ' is kept too, though its logs are stored in the history, until this import is removed from the list. ', onlyInZip(j)].join('').trim();
+const zipGoes = (j) => ['The uploaded file', zipSize(j), ' is deleted. Its logs are stored in the history and stay. ', onlyInZip(j)].join('').trim();
 // a failed check (no `checked_ms`, a CAN export's too) stored nothing; a failed import may have stored rows, for any code
 function statusText(j) {
   if (j.status === 'failed') {
@@ -83,6 +99,7 @@ function statusText(j) {
     if (j.error?.code === 'abandoned') return `It was left unfinished. ${isCan(j) ? CAN_LEFT_STAYS : STORED_STAYS}`;
     return isCan(j) ? CAN_STATUS.failed : `The import stopped. ${STORED_STAYS}`;
   }
+  if (isCan(j) && j.status === 'done') return `${CAN_STATUS.done} ${zipKept(j)}`;
   return (isCan(j) && CAN_STATUS[j.status]) || STATUS[j.status]?.text || '';
 }
 
@@ -165,7 +182,7 @@ const FAILURES = {
   no_car: 'The file holds no car. A backup made before TeslaMate saw a car has nothing to import.',
   truncated: 'The file ends part-way through. It was cut short when it was copied; copy it again.',
   one_file_only: 'A TeslaMate backup / CAN export is imported on its own: upload it alone. Several files at once are for TeslaFi\'s CSVs only: if the others are TeslaFi\'s, upload them again without the file the server names below.',
-  not_all_teslafi: 'Several files go up as one TeslaFi import, and one of them is not a TeslaFi export (the server names it below). Discard this import and upload only TeslaFi\'s CSVs (.csv, .csv.gz or a .zip of them), or that other file on its own.',
+  not_all_teslafi: 'Several files go up as one TeslaFi import, and one of them is not a TeslaFi export (the server names it below). Remove this import from the list and upload only TeslaFi\'s CSVs (.csv, .csv.gz or a .zip of them), or that other file on its own.',
   not_a_can_export: 'This zip is not a Sentry Six Manager CAN export. In Sentry Six Manager, download the CAN export bundle (Nerd panel, Logs + ids.csv, the car\'s key, From before its first log to now) and upload that .zip as it is. A TeslaMate backup is uploaded as the .sql file itself (or .sql.gz, .sql.xz), not zipped.',
   unreadable: 'The file cannot be read as a zip (it is damaged, cut short, encrypted or packed with a method other than deflate). Download it again and upload it as it is.',
   read_failed: 'The server could not read the uploaded file back. Upload it again.',
@@ -178,7 +195,7 @@ const FAILURES = {
   engine_busy: 'It gave way to the server\'s own work: the server had too much waiting to be decoded for too long, so the import stopped to let it catch up.',
   writes_paused: 'It gave way: the data folder\'s writes stayed paused (compaction, a backup or a move) for too long.',
   resume_failed: 'The server could not start it again after a restart (for example its record could not be saved: the disk may be full).',
-  abandoned: 'It was left unfinished for 2 hours, so a new import took its place. Its upload is kept until you discard it.',
+  abandoned: 'It was left unfinished for 2 hours, so a new import took its place. Its upload is kept until you remove it from the list.',
 };
 // a CAN import's end in one line, where it is more than "failed" (the header of the box that says why)
 function endHead(j) {
@@ -213,7 +230,7 @@ function failTail(j) {
     const when = code === 'abandoned' ? ', once the import that took its place has finished' : '';
     return `This was not caused by the file. ${kept} Upload the same file again to start a new import${when}.`;
   }
-  return `${kept} Discard it, then upload a good file.`;
+  return `${kept} Remove it from the list, then upload a good file.`;
 }
 // the same, short, for the list of imports
 const END_SHORT = { stalled: 'Stopped: no progress', too_many_interruptions: 'Stopped: restarts', engine_busy: 'Gave way', writes_paused: 'Gave way', resume_failed: 'Could not go on', abandoned: 'Left unfinished' };
@@ -262,7 +279,7 @@ const pct = (a, b) => (b > 0 ? Math.max(0, Math.min(100, (a / b) * 100)) : 0);
 
 export async function mount(ctx) {
   const tz = ctx.tz;
-  ctx.setCrumbs([{ label: 'All cars', href: '/' }, { label: 'Data health', href: ctx.link('health') }, { label: 'Import' }]);
+  ctx.setCrumbs([{ label: 'Set-up' }, { label: 'Data health', href: ctx.link('health') }, { label: 'Import' }]);
 
   const trail = h('nav', { class: 'im-trail', 'aria-label': 'Where this page is', cover: 'web.import.breadcrumb' },
     h('a', { href: '/' }, 'All cars'), icon('chev-r', 'ico--sm'),
@@ -276,7 +293,7 @@ export async function mount(ctx) {
 
   if (!ctx.admin) {
     replace(ctx.view, head, panel({ title: 'Import', icon: 'lock' },
-      emptyState({ icon: 'lock', title: 'Only an admin can import', text: 'Importing adds history to cars, so it needs an admin account. Ask an admin to upload the TeslaMate backup; the imported history then shows on every page, marked as imported.' })));
+      emptyState({ icon: 'lock', title: 'Only an admin can import', text: 'Importing adds history to cars, so it needs an admin account. Ask an admin to upload the TeslaMate backup, TeslaFi\'s data download or the CAN export; the imported history then shows on every page, marked as imported.' })));
     ctx.ready();
     return;
   }
@@ -365,7 +382,7 @@ export async function mount(ctx) {
     }
     if (j && UNFINISHED.includes(j.status)) { showUpErr('An import is not finished yet. Wait for it, or discard it, before you upload another file.'); return; }
     try {
-      const created = await ctx.api.post('imports', { files: files.map((f) => ({ name: f.name, bytes_total: f.size })) });
+      const created = await ctx.api.untilLeft.post('imports', { files: files.map((f) => ({ name: f.name, bytes_total: f.size })) });
       if (!ctx.alive()) return;
       up.files = new Map(); up.sent = new Map();
       jobFiles(created).forEach((f, i) => { if (files[i]) up.files.set(f.index ?? i, files[i]); });
@@ -390,7 +407,7 @@ export async function mount(ctx) {
       try {
         const buf = await file.slice(off, Math.min(file.size, off + max)).arrayBuffer();
         const sum = hex(await crypto.subtle.digest('SHA-256', buf));
-        const r = await ctx.api.patch(fileUrl(job, f), buf, { headers: {
+        const r = await ctx.api.untilLeft.patch(fileUrl(job, f), buf, { headers: {
           'Content-Type': 'application/offset+octet-stream', 'Upload-Offset': String(off), 'Upload-Length': String(file.size), 'Upload-SHA256': sum } });
         if (!ctx.alive()) return;
         tries = 0;
@@ -459,13 +476,13 @@ export async function mount(ctx) {
     setVars(upBar, { '--w': `${pct(done, j.bytes_total).toFixed(1)}%` });
     const secs = (Date.now() - up.startedAt) / 1000;
     const rate = up.active && secs > 1 ? (done - up.sentAt0) / secs : null;
-    morphChildren(upText, [h('b', null, bytes(done)), ` of ${bytes(j.bytes_total)} uploaded (${num(pct(done, j.bytes_total), 0)} %)`,
+    morphChildren(upText, [h('b', null, bytes(done)), ` of ${bytes(j.bytes_total)} uploaded (${num(pct(done, j.bytes_total), 0)}%)`,
       rate ? ` · ${bytes(rate)} per second · about ${dur(((j.bytes_total - done) / rate) * 1000)} to go` : null]);
     // a line per file once there are several: name, bytes, percent, done
     const fs = jobFiles(j);
     replace(upFiles, fs.length < 2 ? null : fs.map((f) => {
       const n = Math.min(sentOf(f), f.bytes_total), whole = n >= f.bytes_total;
-      return h('p', { class: 'im-bar-text', role: 'listitem' }, h('span', { class: 'mono' }, f.name), ` · ${bytes(n)} of ${bytes(f.bytes_total)} (${num(pct(n, f.bytes_total), 0)} %) `,
+      return h('p', { class: 'im-bar-text', role: 'listitem' }, h('span', { class: 'mono' }, f.name), ` · ${bytes(n)} of ${bytes(f.bytes_total)} (${num(pct(n, f.bytes_total), 0)}%) `,
         whole ? tag('done', 'live') : up.active && up.files.has(f.index) ? (up.sent.has(f.index) ? tag('sending', 'live') : tag('waiting', 'plain')) : null);
     }));
   }
@@ -480,7 +497,7 @@ export async function mount(ctx) {
     const j = S.job;
     replace(startErr); startErr.hidden = true;
     if (!j) return;
-    const body = isTf(j) ? tfChoice() : {};
+    const body = isTf(j) ? tfChoice() : isTm(j) ? curChoice() : {};
     if (body == null) return;
     // until it is answered nothing else is sent for it: not a second start, nor a match (refused once it runs)
     S.starting = true;
@@ -490,11 +507,13 @@ export async function mount(ctx) {
       S.starting = false;
       if (!ctx.alive()) return;
       setJob(r);
+      // (what was typed for it is used now)
+      for (const x of [tfZone, tfDist, tfTemp, curInput]) settled(x);
       flash('Import started. You can leave this page; it goes on without it.');
     } catch (e) {
       S.starting = false;
       if (!ctx.alive()) return;
-      replace(startErr, icon('warn', 'ico--sm'), e?.fields ? Object.entries(e.fields).map(([k, v]) => `${k === 'time_zone' ? 'Time zone' : k === 'distance_unit' ? 'Distance' : k === 'temperature_unit' ? 'Temperature' : k}: ${v}`).join(' ') : startWords(e));
+      replace(startErr, icon('warn', 'ico--sm'), e?.fields ? Object.entries(e.fields).map(([k, v]) => `${k === 'time_zone' ? 'Time zone' : k === 'distance_unit' ? 'Distance' : k === 'temperature_unit' ? 'Temperature' : k === 'currency' ? 'Currency' : k}: ${v}`).join(' ') : startWords(e));
       startErr.hidden = false;
       paintUpload(); paintMatch();   // a failed start can be tried again (refreshJob below sets it right if the job moved on)
       await refreshJob();
@@ -508,8 +527,12 @@ export async function mount(ctx) {
     if (!j) return;
     const unfinished = UNFINISHED.includes(j.status);
     const ok = await confirmDialog(
-      j.status === 'done' ? `Remove ${j.name} from the list of imports? The history it brought in stays; only this record and its report go.`
-        : j.status === 'importing' ? `Stop and discard ${j.name}? Rows stored so far stay (running the same file again later skips them); the rest is not imported.`
+      j.status === 'done' && isCan(j) ? `Remove ${j.name} from the list of imports? ${zipGoes(j)}`
+        : j.status === 'done' ? `Remove ${j.name} from the list of imports? The history it brought in stays; only this record, its report and the uploaded file${zipSize(j)} go.`
+        : j.status === 'failed' ? `Remove ${j.name} from the list of imports? ${!j.checked_ms ? 'Nothing from it was stored.' : isCan(j) ? CAN_LEFT_STAYS : STORED_STAYS} The uploaded file${zipSize(j)} is deleted.`
+        : j.status === 'importing' ? `Stop and discard ${j.name}? ${isCan(j) ? 'Logs stored so far stay (running the same file again later skips them)' : 'Rows stored so far stay (running the same file again later replaces them, not doubles them)'}; the rest is not imported.`
+        // (cut off by a restart: it had begun to store)
+        : j.error?.code === 'interrupted' ? `Discard ${j.name}? ${isCan(j) ? CAN_LEFT_STAYS : STORED_STAYS} The rest is not imported.`
           : `Discard ${j.name}? Nothing from it has been stored, so nothing changes in your history. You can upload it again later.`,
       { title: unfinished ? 'Discard this import?' : 'Remove this import?', ok: unfinished ? 'Discard' : 'Remove', danger: true });
     if (!ok || !ctx.alive()) return;
@@ -520,8 +543,8 @@ export async function mount(ctx) {
       flash(unfinished ? 'Import discarded.' : 'Import removed from the list.');
     } catch (e) {
       if (!ctx.alive()) return;
-      if (e?.code !== 'no_such_import') { flash(`Could not discard: ${errorWords(e).text}`, { kind: 'error' }); return; }
-      flash('This import was already discarded.', { kind: 'info' });
+      if (e?.code !== 'no_such_import') { flash(`Could not ${unfinished ? 'discard' : 'remove'} it: ${errorWords(e).text}`, { kind: 'error' }); return; }
+      flash(`This import was already ${unfinished ? 'discarded' : 'removed'}.`, { kind: 'info' });
     }
     S.jobs = S.jobs.filter((x) => x.id !== j.id);
     S.job = null; S.match = [];
@@ -583,7 +606,7 @@ export async function mount(ctx) {
         : j.status === 'uploading' || j.status === 'checking' ? 'Possible once the whole file is uploaded and checked.'
           : j.status === 'importing' ? 'Running now.' : j.status === 'done' ? 'This import is done. Upload a file to import again.'
             : SAME_FILE.has(j.error?.code) || (isCan(j) && j.checked_ms) ? 'This import ended early; upload the same file again to start a new one.'
-              : 'This import failed; discard it and upload a good file.');
+              : 'This import failed; remove it from the list and upload a good file.');
     discardBtn.disabled = !j;
     replace(discardBtn, icon('x', 'ico--sm'), j && !UNFINISHED.includes(j.status) ? 'Remove from list' : 'Discard');
     discardBtn.title = j ? null : 'There is no import to discard';
@@ -605,27 +628,27 @@ export async function mount(ctx) {
   }
   // what a restart or a closed page does to an import: shown before one starts too
   const restartNote = () => h('p', { class: 'note im-restart', cover: 'web.import.restart-note' }, icon('info', 'ico--sm'),
-    ' Safe to leave: you can close this page or the browser while it runs. If the server restarts, an upload goes on from the last chunk it has once you choose the file again; a check starts over (nothing was stored); an import is run again from the file, and rows that are already in are recognised by their TeslaMate id (a CAN export\'s logs by their name and SHA-256), so nothing is stored twice.');
+    ' Safe to leave: you can close this page or the browser while it runs. If the server restarts, an upload goes on from the last chunk it has once you choose the file again; a check starts over (nothing was stored); a CAN export\'s import goes on by itself and skips the logs it has (by name and SHA-256); a TeslaMate or TeslaFi import waits for you to start it again, and what it had stored is replaced. So nothing is stored twice.');
   function paintProgress() {
     const j = S.job;
     if (!j) {
-      replace(progBox, emptyState({ icon: 'upload', title: 'No import yet', text: 'Choose a TeslaMate backup file or a Sentry Six Manager CAN export under Upload. Its upload, check and import show here as they run.' }), restartNote());
+      replace(progBox, emptyState({ icon: 'upload', title: 'No import yet', text: 'Choose a TeslaMate backup file, TeslaFi\'s data download or a Sentry Six Manager CAN export under Upload. Its upload, check and import show here as they run.' }), restartNote());
       return;
     }
     const s = j.status, failedAt = s === 'failed' ? (j.checked_ms ? 'import' : 'check') : null;
     const up1 = s === 'uploading' ? 'now' : 'done';
     const ck = s === 'uploading' ? 'waiting' : s === 'checking' ? 'now' : failedAt === 'check' ? 'failed' : 'done';
     const im = ['uploading', 'checking', 'ready'].includes(s) ? 'waiting' : s === 'importing' ? 'now' : s === 'done' ? 'done' : failedAt === 'import' ? 'failed' : 'skipped';
-    const read = (st) => (st === 'now' ? `${bytes(j.bytes_read)} of ${bytes(j.bytes_total)} read (${num(pct(j.bytes_read, j.bytes_total))} %)` : null);
+    const read = (st) => (st === 'now' ? `${bytes(j.bytes_read)} of ${bytes(j.bytes_total)} read (${num(pct(j.bytes_read, j.bytes_total))}%)` : null);
     const S1 = STATUS[s] || { label: s, tone: 'plain', text: '' };
     // in place: only the figures that changed are written (an event can come twice a second)
     morphChildren(progBox, [
       h('div', { class: 'im-status' }, pill(S1.label, { tone: S1.tone === 'ok' ? 'live' : S1.tone === 'danger' ? 'warm' : S1.tone, lg: true }), h('p', null, statusText(j))),
       kv([
-        ['File', h('span', { class: 'mono im-name' }, j.name), { icon: 'logs' }],
+        ['File', h('span', { class: 'mono im-name' }, j.name)],
         ['Kind', KIND_WORDS[j.kind] || KIND_WORDS[j.report?.kind] || 'known once checked'],
         ['Size', `${bytes(j.bytes_total)}${j.compression && j.compression !== 'plain' ? ` (${j.compression})` : ''}`],
-        ['Started', dateTime(j.started_ms, tz), { icon: 'clock' }],
+        ['Started', dateTime(j.started_ms, tz)],
         ['Checked', j.checked_ms ? dateTime(j.checked_ms, tz) : DASH],
         ['Finished', j.finished_ms ? h('span', null, dateTime(j.finished_ms, tz), ' · took ', dur(j.finished_ms - j.started_ms)) : DASH],
       ]),
@@ -664,7 +687,7 @@ export async function mount(ctx) {
   // The matches are read and sent one at a time, each once the one before it is answered. Side by side, the server
   // could take two in the other order, and an older answer drawn last would show a choice that no longer holds.
   let matchTurn = Promise.resolve();
-  const inTurn = (fn) => { const p = matchTurn.then(fn); matchTurn = p.catch(() => {}); return p; };
+  const inTurn = (fn) => { const p = matchTurn.then(fn); matchTurn = p.catch(() => {}); ctx.api.saving(p); return p; };
   async function loadMatch() {
     S.matchErr = null;
     const j = S.job;
@@ -706,9 +729,9 @@ export async function mount(ctx) {
   }
   const matchTable = dataTable(ctx, {
     title: 'Match the imported cars', icon: 'car', rows: [], label: 'Cars in the file and where their history goes', csvName: 'import-cars',
-    note: 'Each car in the backup goes to a car here, becomes a new car, or is left out. A car here with the same VIN prefix (the first 11 characters, the same for every car of a model and factory year) is chosen at first. One car here takes at most one imported car.',
+    note: 'Each car in the file goes to a car here, becomes a new car, or is left out. A car here with the same VIN prefix (the first 11 characters, the same for every car of a model and factory year) is chosen at first. One car here takes at most one imported car.',
     columns: [
-      { key: 'name', label: 'In the backup', sort: true, render: (c) => h('span', { class: 'row im-car' }, h('b', null, c.name), h('span', { class: 'mono faint' }, `#${c.tm_car}`)), csv: (c) => c.name },
+      { key: 'name', label: 'In the file', sort: true, render: (c) => h('span', { class: 'row im-car' }, h('b', null, c.name), h('span', { class: 'mono faint' }, `#${c.tm_car}`)), csv: (c) => c.name },
       { key: 'vin_prefix', label: 'VIN prefix', sort: true, render: (c) => h('span', { class: 'mono' }, c.vin_prefix) },
       { key: 'drives', label: 'Drives', num: true, sort: true, render: (c) => cnt(c.drives) },
       { key: 'charges', label: 'Charges', num: true, sort: true, render: (c) => cnt(c.charges) },
@@ -732,8 +755,8 @@ export async function mount(ctx) {
       } },
     ],
     csv: { columns: [
-      { label: 'TeslaMate car number', value: (c) => c.tm_car },
-      { label: 'In the backup', value: (c) => c.name },
+      { label: 'Car number in the file', value: (c) => c.tm_car },
+      { label: 'In the file', value: (c) => c.name },
       { label: 'VIN prefix', value: (c) => c.vin_prefix },
       { label: 'Drives (count)', value: (c) => c.drives },
       { label: 'Charges (count)', value: (c) => c.charges },
@@ -750,6 +773,7 @@ export async function mount(ctx) {
     matchWrap.hidden = !show;
     if (show) matchTable.setRows(chosenMatch());
     paintTfStep();
+    paintCurrency();
   }
 
   /* ---------------------------------------------------------------- TeslaFi: the time zone and units */
@@ -785,9 +809,9 @@ export async function mount(ctx) {
     if (tfFor !== j.id) {
       tfFor = j.id;
       const car = S.match.find((c) => c.match && c.match !== 'new' && c.match !== 'leave_out');
-      tfZone.value = zone.from === 'default' && car ? (S.cars.find((c) => c.id === car.match)?.time_zone || zone.name || '') : zone.name || '';
-      tfDist.value = u.distance === 'km' ? 'km' : 'mi';
-      tfTemp.value = u.temperature === 'f' ? 'f' : 'c';
+      settled(tfZone, zone.from === 'default' && car ? (S.cars.find((c) => c.id === car.match)?.time_zone || zone.name || '') : zone.name || '');
+      settled(tfDist, u.distance === 'km' ? 'km' : 'mi');
+      settled(tfTemp, u.temperature === 'f' ? 'f' : 'c');
     }
     replace(tfFound, h('p', { class: 'im-tf-said' }, 'The check read it in ', h('b', null, zone.name || 'the server\'s zone'), ` (${FROM_WORDS[zone.from] || zone.from || 'not said'}), distances in `,
       h('b', null, u.distance === 'km' ? 'kilometres' : 'miles'), ` (${FROM_WORDS[u.distance_from] || 'not said'}), temperatures in `, h('b', null, u.temperature === 'f' ? '°F' : '°C'), ` (${FROM_WORDS[u.temperature_from] || 'not said'}).`,
@@ -796,12 +820,90 @@ export async function mount(ctx) {
   /** Start's body for a TeslaFi import, or null (and the reason shown) when the zone is not one. */
   function tfChoice() {
     const z = tfZone.value.trim();
-    if (!z || (ZONES.length && !ZONES.includes(z) && z !== 'UTC')) {
+    // (the list is the browser's own names only: another name of a zone, such as Asia/Kolkata or Etc/UTC, is one too)
+    if (!isValidZone(z)) {
       tfErr.hidden = false; replace(tfErr, icon('warn'), z ? `${z} is not a time zone this browser knows. Pick one from the list, such as America/Chicago.` : 'Choose the time zone TeslaFi shows its times in.');
       tfZone.setAttribute('aria-invalid', 'true'); tfZone.focus();
       return null;
     }
     return { time_zone: z, distance_unit: tfDist.value, temperature_unit: tfTemp.value };
+  }
+
+  /* ---------------------------------------------------------------- TeslaMate: the currency of its costs */
+  // TeslaMate keeps amounts without a currency: asked before Start, and once more of an import that is done and was
+  // started without one (its charges keep the amounts, the kept upload has the prices of its places)
+  const curInput = h('input', { class: 'input', id: 'im-cur', type: 'text', maxlength: '3', autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false', 'aria-describedby': 'im-cur-hint im-cur-err' });
+  const curErr = h('p', { class: 'form-error', id: 'im-cur-err', role: 'alert', hidden: true });
+  const curNote = h('p', { class: 'note' });
+  const curHint = h('p', { class: 'form-hint', id: 'im-cur-hint' });
+  const curBtn = h('button', { class: 'btn btn--primary', type: 'button', hidden: true, onclick: () => tellCurrency() }, 'Save the currency');
+  const curBox = h('section', { class: 'panel panel-pad im-tf', id: 'teslamate-currency', 'aria-label': 'Currency of TeslaMate\'s costs', hidden: true },
+    h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('bolt'), 'Currency of TeslaMate\'s costs')),
+    curNote,
+    h('div', { class: 'im-tf-fields' }, h('div', { class: 'form-row' }, h('label', { class: 'form-label', for: 'im-cur' }, 'Currency'), curInput, curHint)),
+    curErr, curBtn);
+  let curFor = null, curTyped = false, curAsked = null, curCar = null, curWaits = null;
+  curInput.addEventListener('input', () => { curTyped = true; curErr.hidden = true; curInput.removeAttribute('aria-invalid'); });
+  function paintCurrency() {
+    const j = S.job, done = j?.status === 'done';
+    if (isTm(j) && done && j.currency === null) askCurrency(j);
+    const waits = done && curWaits?.id === j.id ? curWaits : null;
+    const show = isTm(j) && (j.status === 'ready' || (!!waits && j.currency === null));
+    curBox.hidden = !show;
+    if (!show) return;
+    if (curFor !== j.id) { curFor = j.id; curTyped = false; curCar = null; settled(curInput, ''); curErr.hidden = true; curInput.removeAttribute('aria-invalid'); }
+    curBtn.hidden = !done;
+    replace(curNote, done
+      ? `TeslaMate keeps its costs without a currency, and this import was not told one. ${waits.charges ? `${nOf(waits.charges, 'charge')} came with a cost that is not shown for want of it. ` : ''}Say it once: the charges get the costs TeslaMate had, and its places their prices. A cost or a price you typed here stays.`
+      : 'TeslaMate keeps the costs of your charges and the prices of your places without a currency. Say which one they are in, and they come with the import.');
+    replace(curHint, done ? 'Three letters, such as USD or EUR.' : 'Three letters, such as USD or EUR. Left empty, the costs and the place prices are not imported; you can say the currency later.');
+    prefillCurrency(j);
+  }
+  // the currency of the default price of a car the backup goes to, while nothing was typed
+  async function prefillCurrency(j) {
+    const to = [...S.match, ...(j.report?.cars || [])].map((c) => c.match).find((m) => S.cars.some((c) => c.id === m));
+    if (!to || to === curCar || curTyped) return;
+    curCar = to;
+    const s = await ctx.api.get(`cars/${enc(to)}/settings`).catch(() => null);
+    const cur = s?.default_price_per_kwh?.currency;
+    if (ctx.alive() && cur && !curTyped && curFor === j.id && curCar === to) settled(curInput, cur);
+  }
+  /** Asks once per import whether a done one lacks its currency (costs not shown, or places it may have a price for). */
+  async function askCurrency(j) {
+    if (curAsked === j.id) return;
+    curAsked = j.id;
+    const r = await ctx.api.get(`imports/${enc(j.id)}/currency`).catch(() => null);
+    if (!r || !ctx.alive() || S.job?.id !== j.id) return;
+    if (r.charges || (!r.currency && j.report?.tables?.geofences?.read)) { curWaits = { id: j.id, charges: r.charges }; paintCurrency(); }
+  }
+  /** The currency typed as Start takes it: `{}` when left empty, null (and the reason shown) when it is not one. */
+  function curChoice() {
+    const c = curInput.value.trim().toUpperCase();
+    if (!c) return {};
+    if (/^[A-Z]{3}$/.test(c)) return { currency: c };
+    curError('A currency has three letters, such as USD or EUR.');
+    return null;
+  }
+  function curError(why) {
+    curErr.hidden = false; replace(curErr, icon('warn'), why);
+    curInput.setAttribute('aria-invalid', 'true'); curInput.focus();
+  }
+  async function tellCurrency() {
+    const j = S.job, body = curChoice();
+    if (!j || !body) return;
+    if (!body.currency) { curError('Type the currency, such as USD or EUR.'); return; }
+    curBtn.disabled = true;
+    try {
+      const r = await ctx.api.post(`imports/${enc(j.id)}/currency`, body);
+      if (!ctx.alive()) return;
+      setJob({ id: j.id, currency: r.currency });
+      settled(curInput);
+      flash(`Saved. The costs and place prices of ${j.name} go in now, in ${r.currency}.`);
+    } catch (e) {
+      if (!ctx.alive()) return;
+      curError(e?.fields?.currency || errorWords(e).text);
+    } finally { curBtn.disabled = false; }
+    paintCurrency();
   }
 
   /* ---------------------------------------------------------------- report */
@@ -854,7 +956,7 @@ export async function mount(ctx) {
     cover: 'web.import.rejected.col-reason', sort: { key: 'n', dir: 'desc' },
     columns: [
       { key: 'table', label: 'Table', sort: true, render: (r) => (r.table === 'polls' ? 'TeslaFi polls' : tableName(r.table)), csv: (r) => r.table },
-      { key: 'reason', label: 'Reason', sort: true, render: (r) => h('span', { class: 'im-tname' }, h('b', null, reasonWords(r.reason)[0]), reasonWords(r.reason)[1] ? tip(reasonWords(r.reason)[1], reasonWords(r.reason)[0]) : null), csv: (r) => reasonWords(r.reason)[0] },
+      { key: 'reason', label: 'Reason', cls: 'card-wide', sort: true, render: (r) => h('span', { class: 'im-tname' }, h('b', null, reasonWords(r.reason)[0]), reasonWords(r.reason)[1] ? tip(reasonWords(r.reason)[1], reasonWords(r.reason)[0]) : null), csv: (r) => reasonWords(r.reason)[0] },
       { key: 'code', label: 'Code', render: (r) => h('span', { class: 'mono faint' }, r.reason), csv: (r) => r.reason },
       { key: 'n', label: 'Rows', num: true, sort: true, render: (r) => num(r.n), csv: { label: 'Skipped (rows)', value: (r) => r.n } },
     ],
@@ -868,7 +970,7 @@ export async function mount(ctx) {
     note: 'Each car\'s rows over every table. Places (geofences) belong to no car, so they count only in Rows per table.',
     sort: { key: 'tm_car', dir: 'asc' },
     columns: [
-      { key: 'tm_car', label: 'In the backup', sort: true, render: (c) => h('span', { class: 'row im-car' }, h('b', null, c.name || `Car ${c.tm_car}`), h('span', { class: 'mono faint' }, `#${c.tm_car}`)) },
+      { key: 'tm_car', label: 'In the file', sort: true, render: (c) => h('span', { class: 'row im-car' }, h('b', null, c.name || `Car ${c.tm_car}`), h('span', { class: 'mono faint' }, `#${c.tm_car}`)) },
       { key: 'match', label: 'Went to', sort: true, value: (c) => goesTo(c.match), render: (c) => (c.match && c.match !== 'new'
         ? h('a', { class: 'link', href: buildUrl('car', { car: c.match }) }, carName(c.match))
         : h('span', { class: c.match ? null : 'warn' }, goesTo(c.match))) },
@@ -887,8 +989,8 @@ export async function mount(ctx) {
     csv: { get columns() {
       const done = !!S.report?.imported;
       return [
-        { label: 'TeslaMate car number', value: (c) => c.tm_car },
-        { label: 'In the backup', value: (c) => c.name || '' },
+        { label: 'Car number in the file', value: (c) => c.tm_car },
+        { label: 'In the file', value: (c) => c.name || '' },
         { label: 'Went to', value: (c) => goesTo(c.match) },
         { label: 'Went to (car id)', value: (c) => (c.match && c.match !== 'new' ? c.match : '') },
         { label: 'Read (rows; empty when the file has none)', value: (c) => c.read },
@@ -899,7 +1001,7 @@ export async function mount(ctx) {
         { label: 'Charges (count)', value: (c) => c.charges },
       ];
     } },
-    empty: () => emptyState({ icon: 'car', title: 'No cars in the report', text: 'The report lists each car of the backup once the whole file has been checked.' }),
+    empty: () => emptyState({ icon: 'car', title: 'No cars in the report', text: 'The report lists each car of the file once the whole file has been checked.' }),
   });
   // several files in one import (TeslaFi): what each one gave
   const filesTable = dataTable(ctx, {
@@ -914,6 +1016,9 @@ export async function mount(ctx) {
     ],
     empty: () => emptyState({ icon: 'logs', title: 'One file', text: 'The import was one file; Rows per table counts it.' }),
   });
+  // what became of the rows skipped and of the others: after an import, and after a check, which has stored nothing
+  const skippedText = (n, one, many, done) => `${num(n)} ${n === 1 ? one : many} ${done ? (n === 1 ? 'was' : 'were') : 'will be'} skipped.`;
+  const skipRest = (one, done) => (done ? ` Skipping a ${one} did not stop the import; every other ${one} is in.` : ` Skipping a ${one} does not stop the import; every other ${one} goes in.`);
   function paintReport() {
     const j = S.job, rep = j?.report || null;
     S.report = rep;
@@ -956,7 +1061,7 @@ export async function mount(ctx) {
       ], 'im-figs'));
     skipBox.hidden = !tot.sk;
     replace(skipBox, icon('warn', 'ico--sm'), h('div', null,
-      h('p', null, h('b', null, `${num(tot.sk)} rows ${rep.imported ? 'were' : 'will be'} skipped.`), ' Skipping a row did not stop the import; every other row is in.'),
+      h('p', null, h('b', null, skippedText(tot.sk, 'row', 'rows', rep.imported)), skipRest('row', rep.imported)),
       h('p', null, 'A drive or charge built around a skipped row can come out a little short (fewer track points, no energy figure). The report keeps only how many rows were skipped and why, never what they held, so it is still here after a restart.')));
     setTableRows(rows);
     reasonsTable.setRows(reasons);
@@ -990,7 +1095,7 @@ export async function mount(ctx) {
       rep.missing_columns?.length ? h('p', { class: 'setting-note' }, 'Columns not in the files (read as empty): ', rep.missing_columns.join(', '), '.') : null);
     skipBox.hidden = !sk;
     replace(skipBox, icon('warn', 'ico--sm'), h('div', null,
-      h('p', null, h('b', null, `${num(sk)} polls ${rep.imported ? 'were' : 'will be'} skipped.`), ' Skipping a poll did not stop the import; every other poll is in.'),
+      h('p', null, h('b', null, skippedText(sk, 'poll', 'polls', rep.imported)), skipRest('poll', rep.imported)),
       h('p', null, 'The report keeps only how many polls were skipped and why, never what they held.')));
     setTableRows(rows);
     reasonsTable.setRows(reasons);
@@ -1033,7 +1138,7 @@ export async function mount(ctx) {
     sort: { key: 'name', dir: 'asc' },
     columns: [
       { key: 'name', label: 'Log', sort: true, render: (r) => h('span', { class: 'mono im-name' }, r.name) },
-      { key: 'reason', label: 'Why', sort: true, render: (r) => h('span', { class: 'im-tname' }, h('b', null, canReason(r.reason)[0]), canReason(r.reason)[1] ? tip(canReason(r.reason)[1], canReason(r.reason)[0]) : null), csv: (r) => canReason(r.reason)[0] },
+      { key: 'reason', label: 'Why', cls: 'card-wide', sort: true, render: (r) => h('span', { class: 'im-tname' }, h('b', null, canReason(r.reason)[0]), canReason(r.reason)[1] ? tip(canReason(r.reason)[1], canReason(r.reason)[0]) : null), csv: (r) => canReason(r.reason)[0] },
       { key: 'code', label: 'Code', render: (r) => h('span', { class: 'mono faint' }, r.reason), csv: (r) => r.reason },
     ],
     empty: () => emptyState({ icon: 'check', title: 'No log was refused', text: 'Every log of the zip is signed by its car\'s CAN Bridge and unchanged since.' }),
@@ -1056,7 +1161,7 @@ export async function mount(ctx) {
     skipBox.hidden = !L.refused;
     const by = Object.entries(rep.refused || {}).filter(([, n]) => n);
     replace(skipBox, icon('warn', 'ico--sm'), h('div', null,
-      h('p', null, h('b', null, `${num(L.refused)} log${L.refused === 1 ? '' : 's'} ${rep.imported ? 'were' : 'will be'} refused`), ': ', by.map(([k, n]) => `${canReason(k)[0]} ${num(n)}`).join(', '), '.'),
+      h('p', null, h('b', null, `${num(L.refused)} log${L.refused === 1 ? '' : 's'} ${rep.imported ? (L.refused === 1 ? 'was' : 'were') : 'will be'} refused`), ': ', by.map(([k, n]) => `${canReason(k)[0]} ${num(n)}`).join(', '), '.'),
       h('p', null, 'A refused log is never stored, so it cannot make up history. Every other log is imported.')));
     keysTable.setRows(rep.cars || []);
     refusedTable.setRows(rep.refused_logs || []);
@@ -1099,14 +1204,18 @@ export async function mount(ctx) {
   }
   const isShown = (o, v) => shownOf(o) === v || (v.startsWith('import') && shownOf(o).startsWith('import') && kindOf(o) === 'live');
   const REASON = { more_drives_and_charges: 'it has more drives and charges there', more_samples: 'the same drives and charges, more positions', tie: 'the same, so TeslaMate\'s (the older format)' };
-  async function flip(o, shown) {
+  // (one at a time, each from the list the one before it gave: two quick switches of one car do not clash)
+  const flips = saveQueue(ctx);
+  const flip = (o, shown) => flips.run(() => flipNow(S.overlaps.find((x) => x.car === o.car && x.id === o.id) || o, shown));
+  async function flipNow(o, shown) {
     if (isShown(o, shown)) return;
     try {
       const r = await ctx.api.patch(`cars/${enc(o.car)}/overlaps`, { id: o.id, shown, version: o.version });
-      if (!ctx.alive()) return;
+      // (also when the page was left: a switch of this car that waits sends the version of this answer)
       const items = (r.items || []).map((x) => ({ ...x, car: o.car }));
       S.overlaps = items.length ? [...S.overlaps.filter((x) => x.car !== o.car), ...items].sort((a, b) => b.start_ms - a.start_ms)
         : S.overlaps.map((x) => (x.car === o.car && x.id === o.id ? { ...x, ...(r.changed || { shown_source: shown }), car: o.car } : x));
+      if (!ctx.alive()) return;
       flash(`${carName(o.car)}: ${shownWord(o, shown)} is shown for that span on every page.`);
     } catch (e) {
       if (!ctx.alive()) return;
@@ -1165,7 +1274,7 @@ export async function mount(ctx) {
         'A TeslaMate backup holds its own addresses and heights, so imported drives have them at once. A stop without an address gets one from the server\'s offline address lookup in the minutes after the import; it shows its coordinates until then.')),
       h('li', { cover: 'faq.no-backfill' }, icon('info', 'ico--sm'), h('div', null, h('b', null, 'Time nobody recorded cannot be fetched later. '),
         'Tesla keeps no history to download. The CAN Bridge keeps its logs and uploads them when it can, so its own gaps fill themselves; time before it, or a spell when nothing recorded, shows as unknown on the ',
-        timelineSlot, '. Only an import from another logger, such as TeslaMate, fills it.'))),
+        timelineSlot, '. Only an import from another logger, such as TeslaMate or TeslaFi, fills it.'))),
     overlapTable.el);
 
   /* ---------------------------------------------------------------- every import */
@@ -1175,8 +1284,8 @@ export async function mount(ctx) {
     sort: { key: 'started_ms', dir: 'desc' },
     rowHref: (j) => buildUrl('import', { query: { import: j.id } }),
     columns: [
-      { key: 'name', label: 'File', sort: true, render: (j) => h('span', { class: 'row im-car' }, h('span', { class: 'mono im-name' }, j.name), j.id === S.job?.id ? tag('shown above', 'live') : null), csv: (j) => j.name },
-      { key: 'status', label: 'State', sort: true, render: (j) => { const st = h('span', { class: ['im-st', `im-st--${STATUS[j.status]?.tone || 'plain'}`] }, STATUS[j.status]?.label || j.status); return stateSub(j) ? h('span', { class: 'cell-text' }, st, h('span', { class: 'sub' }, stateSub(j))) : st; }, csv: { label: 'State', value: (j) => [STATUS[j.status]?.label || j.status, stateSub(j)].filter(Boolean).join(': ') } },
+      { key: 'name', label: 'File', sort: true, render: (j) => h('div', null, h('span', { class: 'mono im-name' }, j.name), j.id === S.job?.id ? h('div', null, tag('chosen', 'live')) : null), csv: (j) => j.name },
+      { key: 'status', label: 'State', sort: true, render: (j) => { const st = h('span', { class: ['im-st', `im-st--${STATUS[j.status]?.tone || 'plain'}`] }, STATUS[j.status]?.label || j.status); return stateSub(j) ? h('span', { class: 'cell-text im-state' }, st, h('span', { class: 'sub' }, stateSub(j))) : st; }, csv: { label: 'State', value: (j) => [STATUS[j.status]?.label || j.status, stateSub(j)].filter(Boolean).join(': ') } },
       { key: 'bytes_total', label: 'Size', num: true, sort: true, render: (j) => bytes(j.bytes_total), csv: { label: 'Size (bytes)', value: (j) => j.bytes_total } },
       { key: 'started_ms', label: 'Started', sort: true, render: (j) => dateTime(j.started_ms, tz), csv: { label: `Started (ISO 8601, ${tz})`, value: (j) => toIsoZoned(j.started_ms, tz) } },
       { key: 'finished_ms', label: 'Finished', sort: true, render: (j) => (j.finished_ms ? agoEl(j.finished_ms, tz) : h('span', { class: 'faint' }, UNFINISHED.includes(j.status) ? 'not yet' : DASH)), csv: { label: `Finished (ISO 8601, ${tz}; empty if not yet)`, value: (j) => toIsoZoned(j.finished_ms, tz) } },
@@ -1255,8 +1364,8 @@ export async function mount(ctx) {
       } catch (err) {
         return { outs, err };
       }
-      if (!ctx.alive()) return { outs, err: null };
-      if (ids.length > MOST_LOTS) await loadHolds().catch(() => {});
+      // (the page was left: the rest is sent all the same, as the question said)
+      if (ids.length > MOST_LOTS && ctx.alive()) await loadHolds().catch(() => {});
     }
     return { outs, err: null };
   }
@@ -1380,7 +1489,6 @@ export async function mount(ctx) {
       for (const [i, s] of by.entries()) {
         const r = await sendLots(s.lots.map((x) => x.hold), s.car, { suggested: true });
         results.push(r);
-        if (!ctx.alive()) return;
         if (r.err) {
           err = r.err;
           // what the confirm said: sending stops at the first failure, the cars after it get nothing
@@ -1493,8 +1601,8 @@ export async function mount(ctx) {
     if (open) { const t = lotTable(g.key); t.setRows(g.lots); body.append(t.el); }
     return h('li', { class: ['im-grp', g.run && 'im-grp--run', open && 'is-open'], 'data-key': g.key },
       h('div', { class: 'im-grp-head' }, toggle,
-        fits ? h('span', { class: 'tag tag--live im-fits' }, icon('check', 'ico--sm'), `Odometer fits ${carName(fits)}`) : null,
-        part ? h('span', { class: 'tag tag--plain im-fits' }, `${num(part[1])} of ${num(n)} fit ${carName(part[0])}`) : null,
+        fits ? h('span', { class: 'tag tag--live im-fits has-name' }, icon('check', 'ico--sm'), `Odometer fits ${carName(fits)}`) : null,
+        part ? h('span', { class: 'tag tag--plain im-fits has-name' }, `${num(part[1])} of ${num(n)} fit ${carName(part[0])}`) : null,
         // a run has one short tip of its own (on a phone a tip is a paragraph): what the line is, and how many fit now
         g.run ? tip(`Lots moved off ${carName(g.from_car)} one after another, shown as one line.${
           fits ? ` By their odometer they all fit ${carName(fits)} now.` : part ? ` By their odometer ${num(part[1])} of them fit ${carName(part[0])} now: "Apply every suggestion" gives only those.` : ''} Open the line to give each lot its own car.`, 'lots in one line')
@@ -1596,7 +1704,15 @@ export async function mount(ctx) {
       return await ctx.api.get(`imports/${enc(j.id)}`);
     } catch (e) {
       if (!ctx.alive()) return null;
-      if (e?.code === 'no_such_import' && S.job?.id === j.id) { S.jobs = S.jobs.filter((x) => x.id !== j.id); S.job = null; pick(); paintAll(); return null; }
+      if (e?.code === 'no_such_import' && S.job?.id === j.id) {
+        // removed elsewhere: the next one is shown, with the cars it matches
+        S.jobs = S.jobs.filter((x) => x.id !== j.id);
+        S.job = null; S.match = [];
+        pick();
+        await loadMatch();
+        if (ctx.alive()) paintAll();
+        return null;
+      }
       throw e;
     }
   }
@@ -1653,6 +1769,7 @@ export async function mount(ctx) {
       h('div', { class: 'im-col' }, progressPanel)),
     matchWrap,
     tfBox,
+    curBox,
     reportPanel,
     filesWrap,
     carsWrap,

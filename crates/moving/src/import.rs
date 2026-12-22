@@ -485,6 +485,9 @@ pub(crate) struct State {
     /// A plain export's restore ([`crate::plain_import`]): where it is. `None`: a sealed export's.
     #[serde(default)]
     pub(crate) plain: Option<crate::plain_import::PlainState>,
+    /// Why the last [`switch`] to it did not begin (for the web pages: the server it was tried by starts again).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) refused: Option<String>,
 }
 
 /// How far an import is.
@@ -806,6 +809,7 @@ fn stage<'a>(data: &Path, keys: &Path, file: &ExportFile, vault: Vault, opts: Op
         first_start_also: opts.first_start_also.clone(),
         aside: None,
         plain: None,
+        refused: None,
     };
     save_state(&vault, &made, &state)?;
     std::fs::rename(&made_keys, keys.join(STAGING))?;
@@ -1270,6 +1274,8 @@ pub struct Staged {
     /// Bytes of the file read and saved: the last sealed-chunk boundary reached.
     pub received: u64,
     pub started_ms: u64,
+    /// Ready, and why the last [`switch`] to it did not begin.
+    pub refused: Option<String>,
 }
 
 /// The import staged here, if any (`None` too when its state can't be read: [`pending`] says so).
@@ -1290,7 +1296,15 @@ pub fn staged(data: &Path, keys: &Path) -> Option<Staged> {
         files: st.files,
         received,
         started_ms: st.started_ms,
+        refused: st.refused.filter(|_| st.phase == Phase::Ready),
     })
+}
+
+/// Whether the server would now take the ready import staged here as far as its data and keys folders go (they are
+/// a new server's): what a switch refused before is tried again for.
+pub fn may_switch(data: &Path, keys: &Path) -> bool {
+    let Ok(Some((_, st))) = open_state(data, keys) else { return false };
+    st.phase == Phase::Ready && unused_but(data, keys, &st.first_start_also).is_ok()
 }
 
 impl Progress {
@@ -1352,9 +1366,19 @@ fn bring_in(staged: &Path, live: &Path, aside: &Path) -> io::Result<bool> {
 
 /// Switches the data folder to a ready import (or carries on a switch a crash stopped). The caller holds the data
 /// folder: no server runs on it, or the server running it has stopped its writes. Checks again that the data folder
-/// is new before the first step.
+/// is new before the first step. Why one did not begin is kept with the import ([`Staged::refused`]).
 pub fn switch(data: &Path, keys: &Path) -> Result<Switched, Error> {
-    switch_steps(data, keys, u32::MAX)
+    let r = switch_steps(data, keys, u32::MAX);
+    if let Err(e) = &r
+        && let Ok(Some((v, mut st))) = open_state(data, keys)
+        && st.phase == Phase::Ready
+    {
+        st.refused = Some(e.to_string());
+        if let Err(e) = save_state(&v, &data.join(STAGING), &st) {
+            tracing::warn!("import: why the switch didn't happen was not kept with it: {e}");
+        }
+    }
+    r
 }
 
 /// [`switch`], stopping (as a crash would) after `steps` steps: for tests.
@@ -1374,6 +1398,7 @@ pub fn switch_steps(data: &Path, keys: &Path, steps: u32) -> Result<Switched, Er
         Phase::Ready => {
             unused_but(data, keys, &st.first_start_also)?;
             st.aside = Some(to_set_aside(data, keys, STAGING, &st.first_start_also, &v)?);
+            st.refused = None;
             st.phase = Phase::Switching;
             save_state(&v, &data.join(STAGING), &st)?;
             step()?;

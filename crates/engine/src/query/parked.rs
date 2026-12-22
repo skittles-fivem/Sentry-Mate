@@ -8,15 +8,16 @@
 //! either side, or at a clipped edge from the sample nearest to it; only the days that hold those samples are read
 //! (each once), and the page's spells alone are read whole (for their temperatures and awake power). What is read
 //! is kept in memory with a stamp of the days it came from ([`Kept`]), so a day is read again only once its data
-//! changed. `/statistics` takes the spells without reading any whole ([`spells`]). The summary counts the known time
-//! of the spells whose energy is known: unknown time (no data) is not time the drain is known for.
+//! changed. `/statistics` takes the spells without reading any whole ([`spells`]), and shares each out over the periods
+//! it lies in ([`shared_out`]). The summary counts the time of the spells whose energy is known. Their energy is
+//! measured from end to end, so unknown time between the two counts; the silent time after the car's newest data does
+//! not, as nothing was measured in it. The last spell of a car an import alone knows ends with the imported history.
 
 use super::system::Shown;
 use super::workers::Ended;
 use super::{Paging, Period, PlaceBrief, QResult, Scoped, car_of, paginate, place_ref, r, scoped};
 use crate::Engine;
-use crate::pipeline::all_rows;
-use db::StateRow;
+use crate::placing::{Places, PriceSource};
 use model::{Car, CarId, Charge, Drive, Sample, Source};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -66,13 +67,25 @@ pub struct Spell {
     pub from: super::Sources,
 }
 
+/// What the known energy lost while parked costs at home, an estimate.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Cost {
+    pub amount: f64,
+    pub currency: String,
+    /// `home price per kWh`.
+    pub basis: &'static str,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Summary {
     pub spells: usize,
     pub energy_kwh: Option<f64>,
+    /// How long the energy was measured over; null, as the energy, with spells none of whose energy is known.
     pub hours: Option<f64>,
     pub kwh_per_day: Option<f64>,
-    pub cost: Option<serde_json::Value>,
+    pub cost: Option<Cost>,
+    /// Why there is no cost: `energy_unknown`, `no_home_price` or `several_currencies`; null with one.
+    pub cost_missing: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -194,7 +207,7 @@ fn busy_around(e: &Engine, c: &Car, a: u64, b: u64) -> QResult<(Vec<Busy>, Optio
 }
 
 /// Some fields of the car's samples in `[a, b)`, a day at a time and only the days that have samples; `f` gets each
-/// sample's time and values.
+/// sample's time and values. A damaged day has none.
 fn each(
     e: &Engine,
     car: CarId,
@@ -205,12 +218,12 @@ fn each(
     mut f: impl FnMut(u64, &[Option<f64>]),
 ) -> QResult<()> {
     let mut row = vec![None; names.len()];
-    for d in e.db().days::<Sample>(car, source)? {
+    for d in e.db().days_past_damage::<Sample>(car, source)? {
         let (x, y) = (d.start_ms.max(a), d.start_ms.saturating_add(DAY).min(b));
         if y <= x {
             continue;
         }
-        let cols = e.db().read_fields::<Sample>(car, source, x, y, names)?;
+        let cols = e.fields_read_past_damage(car, source, x, y, names)?;
         for (i, &t) in cols.t_ms.iter().enumerate() {
             for (k, (_, col)) in cols.values.iter().enumerate() {
                 row[k] = col.get(i).copied().flatten().filter(|v| v.is_finite());
@@ -239,13 +252,18 @@ pub(crate) struct Sampler<'a> {
     names: &'static [&'static str],
     days: Vec<u64>,
     cache: Vec<(u64, Cols)>,
+    /// A day looked at is damaged: it counts as one with no samples, so what was found may be there again, or nearer,
+    /// once it is mended.
+    met_damage: bool,
 }
 
 impl<'a> Sampler<'a> {
     pub(crate) fn new(e: &'a Engine, car: CarId, source: Source, names: &'static [&'static str]) -> QResult<Self> {
-        let mut days: Vec<u64> = e.db().days::<Sample>(car, source)?.into_iter().map(|d| d.start_ms).collect();
+        // (a day only a damaged month's pack has is one without samples too)
+        let mut days: Vec<u64> =
+            e.db().days_past_damage::<Sample>(car, source)?.into_iter().map(|d| d.start_ms).collect();
         days.sort_unstable();
-        Ok(Sampler { e, car, source, names, days, cache: Vec::new() })
+        Ok(Sampler { e, car, source, names, days, cache: Vec::new(), met_damage: false })
     }
 
     fn cols(&mut self, day: u64) -> QResult<usize> {
@@ -259,7 +277,13 @@ impl<'a> Sampler<'a> {
         if soc.is_some() {
             read.push("soc_basis");
         }
-        let f = self.e.db().read_fields::<Sample>(self.car, self.source, day, day.saturating_add(DAY), &read)?;
+        let met = self.e.db().damage_met(self.car);
+        let f = match self.e.fields_read(self.car, self.source, day, day.saturating_add(DAY), &read) {
+            Err(err) if err.is_damage() => db::Fields::default(),
+            f => f?,
+        };
+        // (also in a day beside it, which it was judged without)
+        self.met_damage |= self.e.db().damage_met(self.car) != met;
         let mut v: Vec<Vec<Option<f64>>> = f
             .values
             .into_iter()
@@ -379,6 +403,134 @@ pub(crate) fn energy_of(
     (lost.zip(rated_wh_km).map(|(km, wh)| km * wh / 1000.0), "range")
 }
 
+/// [`energy_of`] at the car's rated consumption, which is worked out only once a stretch needs it (one only the range
+/// tells the loss of): an imported or typed factor, else the one of the car's own charges.
+pub(crate) struct Rated<'a> {
+    e: &'a Engine,
+    car: &'a Car,
+    wh_km: Option<Option<f64>>,
+}
+
+impl<'a> Rated<'a> {
+    pub(crate) fn new(e: &'a Engine, car: &'a Car) -> Rated<'a> {
+        Rated { e, car, wh_km: None }
+    }
+
+    pub(crate) fn energy(
+        &mut self,
+        first: Option<&Row>,
+        last: Option<&Row>,
+        range0: Option<f64>,
+        range1: Option<f64>,
+    ) -> QResult<(Option<f64>, &'static str)> {
+        let found = energy_of(first, last, range0, range1, None);
+        if found.0.is_some() || range0.is_none() || range1.is_none() {
+            return Ok(found);
+        }
+        let wh_km = match self.wh_km {
+            Some(w) => w,
+            None => *self.wh_km.insert(super::battery::rated_for_drives(self.e, self.car)?.0),
+        };
+        Ok(energy_of(None, None, range0, range1, wh_km))
+    }
+}
+
+/// What a kWh costs at home, for the energy lost while parked (the car takes it back there).
+struct HomePrices<'a> {
+    places: &'a Places,
+    /// The home this car was at most often in the period first: another household's may be saved too.
+    homes: Vec<&'a model::Place>,
+    car_tz: &'a str,
+}
+
+impl<'a> HomePrices<'a> {
+    fn new(places: &'a Places, car_tz: &'a str, busy: &[Busy]) -> HomePrices<'a> {
+        let mut homes: Vec<(&model::Place, usize)> =
+            places.all().iter().filter(|p| places.kind_word(p) == "home").map(|p| (p, 0)).collect();
+        if homes.len() > 1 {
+            for at in busy.iter().filter_map(|b| b.at.as_ref()) {
+                let here = places.place_at(at.lat, at.lon).map(|p| p.id);
+                if let Some(h) = homes.iter_mut().find(|h| here == Some(h.0.id)) {
+                    h.1 += 1;
+                }
+            }
+            homes.sort_by_key(|h| std::cmp::Reverse(h.1));
+        }
+        HomePrices { places, homes: homes.into_iter().map(|h| h.0).collect(), car_tz }
+    }
+
+    /// The price per kWh in force at `t` at the home `at` (a spell parked at one), else at the first home that has one.
+    fn at(&self, at: Option<&model::Place>, t: u64) -> Option<(String, f64)> {
+        let own = self.homes.iter().filter(|p| at.is_some_and(|a| a.id == p.id));
+        own.chain(self.homes.iter()).find_map(|p| {
+            let tz = self.places.extra(p.id).and_then(|x| x.time_zone.as_deref()).unwrap_or(self.car_tz);
+            let day = crate::tz::date_str(t, crate::tz::zone(tz));
+            let price = self.places.price_on(p.id, &day).filter(|d| d.source == PriceSource::Typed)?;
+            Some((price.price.currency.clone(), typical_kwh(&price.price)?))
+        })
+    }
+}
+
+/// A price's cost per kWh where nothing says when the energy is taken: its own price per kWh, else the mean of its
+/// rates', else its first step's.
+fn typical_kwh(p: &super::places::Price) -> Option<f64> {
+    let rates: Vec<f64> = p.rates.iter().filter_map(|x| x.per_kwh).collect();
+    let mean = (!rates.is_empty()).then(|| rates.iter().sum::<f64>() / rates.len() as f64);
+    let step = || p.tiers.as_ref().and_then(|t| t.steps.first()).map(|s| s.per_kwh);
+    p.per_kwh.or(mean).or_else(step)
+}
+
+/// Each spell's energy shared out over the stretches `next_edge` cuts it into (the next edge after a time): the start
+/// of each stretch and its kWh. They add up to the spell's energy, by what was measured nearest to each edge (as the
+/// spell's own ends are), else by time.
+pub(crate) fn shared_out(
+    e: &Engine,
+    car: CarId,
+    spells: &[Spell],
+    next_edge: impl Fn(u64) -> Option<u64>,
+) -> QResult<Vec<(u64, f64)>> {
+    // each spell's energy, end and the starts of its stretches
+    let mut cut: Vec<(&Spell, f64, u64, Vec<u64>)> = Vec::with_capacity(spells.len());
+    for s in spells {
+        let Some(kwh) = s.energy_kwh else { continue };
+        let end = s.start_ms + s.duration_ms;
+        let mut starts = vec![s.start_ms];
+        let mut t = s.start_ms;
+        while let Some(x) = next_edge(t).filter(|x| *x > t && *x < end) {
+            starts.push(x);
+            t = x;
+        }
+        cut.push((s, kwh, end, starts));
+    }
+    // (only a live spell's samples tell it: an import's has its energy from the range at its two ends)
+    let asks: Vec<(u64, u64, u64)> = cut
+        .iter()
+        .filter(|(s, _, _, starts)| starts.len() > 1 && s.energy_method != "range")
+        .flat_map(|(s, _, end, starts)| starts.iter().chain([end]).map(move |&t| (t, s.start_ms, *end)))
+        .collect();
+    let near = nearest(e, car, &asks)?;
+    let mut out = Vec::with_capacity(cut.len());
+    for (s, kwh, end, starts) in cut {
+        if starts.len() == 1 {
+            out.push((s.start_ms, kwh));
+            continue;
+        }
+        let field = if s.energy_method == "counter" { 0 } else { 1 };
+        let read = |t: u64| near.get(&(t, s.start_ms, end)).and_then(|row| row.get(field).copied().flatten());
+        let ends = starts.iter().skip(1).chain([&end]);
+        let measured: Option<Vec<f64>> =
+            starts.iter().zip(ends.clone()).map(|(&x, &y)| Some((read(y)? - read(x)?).abs())).collect();
+        let parts = measured
+            .filter(|v| v.iter().sum::<f64>() > 0.0)
+            .unwrap_or_else(|| starts.iter().zip(ends).map(|(&x, &y)| y.saturating_sub(x) as f64).collect());
+        let whole: f64 = parts.iter().sum();
+        if whole > 0.0 {
+            out.extend(starts.iter().zip(&parts).map(|(&x, part)| (x, kwh * part / whole)));
+        }
+    }
+    Ok(out)
+}
+
 /// `/cars/{car}/parked`: `min_hours` leaves out shorter spells (as clipped).
 pub fn parked(
     e: &Engine,
@@ -405,16 +557,16 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
     let now = crate::now_ms();
     let b = b.min(now);
     let (busy, next) = busy_around(e, c, a, b)?;
-    let states: Vec<model::StateSpan> = if a < b {
-        all_rows::<StateRow>(e.db(), car, a, b, Some(Source::Live))?.into_iter().map(|s| s.span).collect()
-    } else {
-        Vec::new()
-    };
-    let now_soc = e.db().entry(car)?.and_then(|x| x.summary.now).map(|n| n.sample);
+    let states = super::timeline::states_once(e, car, a, b, &Shown::new(e, car, None)?)?;
+    // where the last spell ends: now, or where the history of a car that an import alone knows ends
+    let history_end = super::timeline::imported_history_end(e, car)?;
+    let last_end = history_end.map_or(now, |t| t.min(now));
+    let now_soc = e.db().entry(car)?.and_then(super::possible::now_of).map(|n| n.sample);
     let now_reasons = super::now::parked_reasons_now(e, car)?;
     let places = e.places();
     let towns = super::towns::Towns::new(e);
-    let rated = c.efficiency_wh_km;
+    let mut rated = Rated::new(e, c);
+    let home = HomePrices::new(&places, &c.time_zone, &busy);
     // the spells' bounds first: (the drive or charge before it, its start and end, clipped)
     let mut found: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
     for i in 0..busy.len() {
@@ -424,7 +576,7 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
             Some(n) => (p.end, n.start),
             // no spell starts after a drive or charge still going
             None if p.live => continue,
-            None => (p.end, now),
+            None => (p.end, last_end),
         };
         if s1 <= s0 || s1 <= a || s0 >= b {
             continue;
@@ -443,16 +595,25 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
         .flat_map(|&(i, _, _, x, y)| [(x, busy[i].start, y), (y, x, hi_of(i))])
         .collect();
     let near = nearest(e, car, &asks)?;
+    // the last spell has no data after this
+    let heard = match found.last() {
+        Some(f) if busy.get(f.0 + 1).or(next.as_ref()).is_none() => {
+            super::timeline::known_until(e, car)?.max(Some(busy[f.0].end))
+        }
+        _ => None,
+    };
     let mut items = Vec::new();
-    // what known time the summary counts: that of the spells whose energy is known
+    // what the summary counts: the measured time of the spells whose energy is known
     let (mut known_ms, mut known_kwh, mut known) = (0u64, 0.0, false);
+    // what their energy costs at home, by currency, and whether some of it has no price
+    let (mut costs, mut unpriced): (Vec<(String, f64)>, bool) = (Vec::new(), false);
     for &(i, s0, s1, x, y) in &found {
         let p = &busy[i];
         let n = busy.get(i + 1).or(next.as_ref());
         let dur = y - x;
         // going: nothing follows it, and the period does not end before it does
-        let going = n.is_none() && y == s1;
-        let sp = super::timeline::split(&states, x, y);
+        let going = n.is_none() && y == s1 && history_end.is_none();
+        let sp = super::timeline::split(super::timeline::meeting(&states, x, y), x, y);
         let source = p.source;
         // the ends: the drive or charge either side, the car's values now for the spell still going, else (at a
         // clipped edge) the sample nearest to it
@@ -467,15 +628,27 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
             None if going => (now_soc.as_ref().and_then(Sample::car_soc), now_soc.as_ref().and_then(|s| s.range_km)),
             _ => (edge(&last, 2), edge(&last, 3)),
         };
-        let (energy, method) = energy_of(first.as_ref(), last.as_ref(), range0, range1, rated);
+        let (energy, method) = rated.energy(first.as_ref(), last.as_ref(), range0, range1)?;
         let lost = range0.zip(range1).map(|(r0, r1)| r0 - r1);
-        let hours = dur as f64 / 3_600_000.0;
+        // the time its figures were measured over: up to the drive or charge after it, else to the car's newest data
+        let measured = match (n, heard) {
+            (None, Some(t)) => y.min(t).saturating_sub(x),
+            _ => dur,
+        };
+        let hours = measured as f64 / 3_600_000.0;
+        let place = p.at.as_ref().and_then(|pos| places.place_at(pos.lat, pos.lon));
         if let Some(k) = energy {
-            known_ms += dur - sp.unknown.min(dur);
+            known_ms += measured;
             known_kwh += k;
             known = true;
+            match home.at(place, x) {
+                Some((currency, per_kwh)) => match costs.iter_mut().find(|c| c.0 == currency) {
+                    Some(c) => c.1 += k * per_kwh,
+                    None => costs.push((currency, k * per_kwh)),
+                },
+                None => unpriced = true,
+            }
         }
-        let place = p.at.as_ref().and_then(|pos| places.place_at(pos.lat, pos.lon));
         // at no saved place with no address of its own: named as the charge list names it (a Supercharger's invoice,
         // else the town), worked out when read and never stored
         let address = match (&p.address, place, &p.at) {
@@ -502,10 +675,10 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
             range_start_km: r(range0, 1),
             range_end_km: r(range1, 1),
             range_lost_km: r(lost, 1),
-            range_lost_per_hour_km: r(lost.filter(|_| dur > 60_000).map(|l| l / hours), 2),
+            range_lost_per_hour_km: r(lost.filter(|_| measured > 60_000).map(|l| l / hours), 2),
             energy_kwh: r(energy, 3),
             energy_method: method,
-            avg_power_w: r(energy.filter(|_| dur > 60_000).map(|k| k * 1000.0 / hours), 0),
+            avg_power_w: r(energy.filter(|_| measured > 60_000).map(|k| k * 1000.0 / hours), 0),
             awake_avg_power_w: None,
             battery_min_c: None,
             outside_avg_c: None,
@@ -519,20 +692,33 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
         });
     }
     let hours = known_ms as f64 / 3_600_000.0;
+    // (one sum: energy without a price, or prices in two currencies, give none)
+    let cost_missing = match (known, unpriced, costs.len()) {
+        (false, _, _) => Some("energy_unknown"),
+        (true, false, 1) => None,
+        (true, false, n) if n > 1 => Some("several_currencies"),
+        _ => Some("no_home_price"),
+    };
+    let cost = match costs.pop() {
+        Some((currency, amount)) if cost_missing.is_none() => {
+            r(Some(amount), 2).map(|amount| Cost { amount, currency, basis: "home price per kWh" })
+        }
+        _ => None,
+    };
     let summary = Summary {
         spells: items.len(),
         // (spells none of whose energy is known: not known, rather than 0 kWh)
         energy_kwh: r((known || items.is_empty()).then_some(known_kwh), 3),
-        hours: r(Some(hours), 1),
+        hours: r((known || items.is_empty()).then_some(hours), 1),
         kwh_per_day: r((known_ms > 3_600_000).then(|| known_kwh / hours * 24.0), 3),
-        cost: None,
+        cost,
+        cost_missing,
     };
     Ok((items, summary))
 }
 
-/// What was read of a car's live samples lately, each kept with a stamp of the days it was read from (their starts and
-/// sizes on disk, as the battery's days are kept: a day's points change its files' size), so that new data on other
-/// days leaves it be.
+/// What was read of a car's live samples lately, each kept with a stamp of the days it was read from ([`stamp`]), so
+/// that new data on other days leaves it be.
 #[derive(Default)]
 struct Kept {
     /// The fields of [`END_FIELDS`] nearest to a time ([`Sampler::at`]): (time, from, to, stamp) → the row.
@@ -552,17 +738,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The live sample days (start, bytes), oldest first.
+/// The live sample days (start, stamp of its files), oldest first, without those only a damaged month's pack has (once
+/// it is mended they are in the stamps again).
 fn live_days(e: &Engine, car: CarId) -> QResult<Vec<(u64, u64)>> {
-    let mut days: Vec<(u64, u64)> =
-        e.db().days::<Sample>(car, Source::Live)?.into_iter().map(|d| (d.start_ms, d.bytes)).collect();
+    let mut days = e.db().day_stamps_past_damage::<Sample>(car, Source::Live)?;
     days.sort_unstable();
     Ok(days)
 }
 
-/// A stamp of the days whose samples reach into `(lo, hi]`: their starts and sizes.
+/// A stamp of the days whose samples reach into `(lo, hi]`, or are what those there are judged by
+/// ([`crate::guarding::AROUND_MS`]): their starts and files' stamps.
 fn stamp(days: &[(u64, u64)], lo: u64, hi: u64) -> u64 {
     use std::hash::{Hash, Hasher};
+    let around = crate::guarding::AROUND_MS;
+    let (lo, hi) = (lo.saturating_sub(around), hi.saturating_add(around));
     let i = days.partition_point(|d| d.0.saturating_add(DAY) <= lo);
     let j = days.partition_point(|d| d.0 <= hi);
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -624,7 +813,8 @@ fn nearest(e: &Engine, car: CarId, asks: &[(u64, u64, u64)]) -> QResult<HashMap<
         let mut s = Sampler::new(e, car, Source::Live, &END_FIELDS)?;
         let mut one = |k: &(u64, u64, u64, u64)| {
             super::decoding::go_on()?;
-            Ok((*k, s.at(k.0, k.1, k.2)?))
+            let row = s.at(k.0, k.1, k.2)?;
+            Ok((*k, row, s.met_damage))
         };
         part.iter().map(&mut one).collect()
     })?;
@@ -632,9 +822,11 @@ fn nearest(e: &Engine, car: CarId, asks: &[(u64, u64, u64)]) -> QResult<HashMap<
     if m.len() >= KEPT_MAX {
         m.clear();
     }
-    for (k, row) in found {
+    for (k, row, met_damage) in found {
         out.insert((k.0, k.1, k.2), row.clone());
-        m.insert(k, row);
+        if !met_damage {
+            m.insert(k, row);
+        }
     }
     Ok(out)
 }
@@ -643,7 +835,8 @@ fn nearest(e: &Engine, car: CarId, asks: &[(u64, u64, u64)]) -> QResult<HashMap<
 /// power (samples come only while the car is awake).
 type Whole = (Option<f64>, Option<f64>, Option<f64>);
 
-/// The page's live spells read whole ([`read_whole`]), kept while the days they cover stay the same.
+/// The page's live spells read whole ([`read_whole`]), kept while the days they cover stay the same; one read past a
+/// damaged day is not kept.
 fn read_all_whole(e: &Engine, car: CarId, spells: &mut [Spell]) -> QResult<()> {
     let live: Vec<usize> = (0..spells.len()).filter(|&i| !spells[i].from.is_imported()).collect();
     if live.is_empty() {
@@ -672,11 +865,16 @@ fn read_all_whole(e: &Engine, car: CarId, spells: &mut [Spell]) -> QResult<()> {
     }
     let one = |k: &(u64, u64, u64)| {
         super::decoding::go_on()?;
-        Ok((*k, read_whole(e, car, k.0, k.1)?))
+        let met = e.db().damage_met(car);
+        let whole = read_whole(e, car, k.0, k.1)?;
+        Ok((*k, whole, e.db().damage_met(car) == met))
     };
     let found = spread(&todo, |part| part.iter().map(one).collect())?;
-    for (k, w) in found {
+    for (k, w, whole) in found {
         got.insert(k, w);
+        if !whole {
+            continue;
+        }
         let mut m = lock(&kept.whole);
         if m.len() >= KEPT_MAX {
             m.clear();
@@ -743,6 +941,20 @@ mod tests {
         let gone = Arc::new(AtomicBool::new(true));
         assert!(workers::in_places(p, || decoding::with_cancel(gone, || spread(&jobs, twice))).is_err());
         assert_eq!(p.pieces_begun(), begun);
+    }
+
+    /// A spell's stamp follows its own days, and the one beside them only where the spell comes near it.
+    #[test]
+    fn a_spells_stamp_follows_the_days_its_samples_are_judged_by() {
+        let days = |first: u64, last: u64| [(DAY, first), (2 * DAY, 7), (3 * DAY, last)];
+        let near = 5 * 60_000;
+        let (from, to) = (2 * DAY + near, 3 * DAY - near);
+        assert_eq!(stamp(&days(1, 1), from, to), stamp(&days(1, 1), from, to));
+        assert_ne!(stamp(&days(1, 1), from, to), stamp(&days(2, 1), from, to));
+        assert_ne!(stamp(&days(1, 1), from, to), stamp(&days(1, 2), from, to));
+        let hour = 3_600_000;
+        let (from, to) = (2 * DAY + hour, 3 * DAY - hour);
+        assert_eq!(stamp(&days(1, 1), from, to), stamp(&days(2, 2), from, to));
     }
 
     #[test]

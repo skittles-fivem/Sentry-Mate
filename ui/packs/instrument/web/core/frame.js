@@ -21,7 +21,7 @@ import { periodPicker, setPeriodShown } from './period.js';
 import { openFinder } from './finder.js';
 import { openCarSwitcher, carLink, SWITCH_KEYS } from './carswitch.js';
 import { accountMenu, toggleAccountMenu, roleText } from './account.js';
-import { initNotices, loadNotices, onNotices, noticesPage } from './notices.js';
+import { initNotices, loadNotices, noticesUnread, forgetNotices, onNotices, noticesPage } from './notices.js';
 import { initFlash } from './flash.js';
 import { applyPrefs, getMe, getPrefs, isAdmin, onPrefs } from './prefs.js';
 import { onSession } from './session.js';
@@ -126,7 +126,8 @@ function showCarIn(b, car) {
   b.dataset.state = n.state || 'unknown';
   name.textContent = car.name;
   const sold = state.isSold(car);
-  sub.textContent = [carMeta(car), sold ? 'Sold' : n.stale ? 'last known: ' + stateLabel(n.state).toLowerCase() : stateLabel(n.state)].join(' · ');
+  // (the state first: it is the part that changes, and the end of the line is what a narrow menu cuts)
+  sub.textContent = [sold ? 'Sold' : n.stale ? `Last known: ${stateLabel(n.state).toLowerCase()}` : stateLabel(n.state), carMeta(car)].filter(Boolean).join(' · ');
   dot.classList.toggle('is-stale', !!n.stale || sold);
   b.setAttribute('aria-label', `Car: ${car.name}, ${stateLabel(n.state)}. Switch car`);
 }
@@ -280,12 +281,15 @@ export function defaultCrumbs(s, info, car) {
   const group = GROUPS.find((g) => g.id === info.group);
   const carCrumb = car ? { label: car.name, href: state.linkTo('car', { car: car.id }) } : null;
   if (info.id === 'car') return [fleet, { label: car?.name || 'Car' }];
+  // (named as in the menu, and the tabs of one page under the same start of the path)
+  const name = (p) => p.nav || p.title;
+  const root = (g) => (g && g.id !== 'cars' ? { label: g.title } : fleet);
   if (info.parent) {
     const parent = pageInfo(info.parent);
-    return [fleet, carCrumb, { label: parent.title, href: state.linkTo(info.parent) }, { label: info.title }];
+    return [...(car ? [fleet, carCrumb] : [root(GROUPS.find((g) => g.id === parent.group))]), { label: name(parent), href: state.linkTo(info.parent) }, { label: name(info) }];
   }
-  if (car) return [fleet, carCrumb, { label: info.nav || info.title }];
-  return [group && group.id !== 'cars' ? { label: group.title } : fleet, { label: info.title }];
+  if (car) return [fleet, carCrumb, { label: name(info) }];
+  return [root(group), { label: name(info) }];
 }
 
 /* ------------------------------------------------------------------ footer */
@@ -317,11 +321,14 @@ function paintVersion() {
   if (els.version.title !== title) els.version.title = title;
 }
 
-async function loadAbout() {
+// the frame's own reads that failed: asked for once more when the server is heard to be there again (frameAgain)
+const unread = new Set();
+async function loadAbout(maxAgeMs = 600000) {
   try {
-    aboutRead = await api.get('about', null, { maxAgeMs: 600000 });
+    aboutRead = await api.get('about', null, { maxAgeMs });
+    unread.delete('about');
     paintVersion();
-  } catch { /* the footer keeps the plain name */ }
+  } catch { unread.add('about'); /* the footer keeps the plain name */ }
 }
 
 // the opt-in release notice: also a link in the footer (the bar shows it too, until dismissed)
@@ -353,18 +360,28 @@ async function loadCarCount() {
     const p = await api.get('fleet/summary', null, { maxAgeMs: 30000 });
     const el = document.getElementById('nav-fleet-count');
     if (el) el.textContent = format(p.cars, 'count');
-  } catch { /* the count is a convenience */ }
+    unread.delete('count');
+  } catch { unread.add('count'); /* the count is a convenience */ }
 }
 
 // the car shown in the sidebar on pages without a car: the person's preferred car (Main car, else the last one opened)
-async function lastCarForSidebar() {
+// (the list also says whether there is a choice at all: with one car not sold the menu's links lead to it, onlyCarIs)
+async function lastCarForSidebar(maxAgeMs = 30000) {
   try {
-    const p = await api.page('cars', { sort: 'custom', limit: 50 }, { maxAgeMs: 30000 });
+    const p = await api.page('cars', { sort: 'custom', limit: 50 }, { maxAgeMs });
+    const { active } = state.splitSold(p.items);
+    onlyCarIs(!p.next && active.length === 1 ? active[0].id : null);
     const id = state.preferredCar(p.items);
     return p.items.find((c) => c.id === id) || null;
   } catch {
     return null;
   }
+}
+
+// the car the menu's links lead to while none was ever opened (null: the car switcher asks): the links follow it
+function onlyCarIs(id) {
+  state.setOnlyCar(id);
+  for (const links of [els.navLinks, els.tabs]) for (const [page, a] of links || []) carLink(a, page);
 }
 
 /* ------------------------------------------------------------------ live events */
@@ -383,10 +400,13 @@ export function withHeard(car) {
   return { ...car, now: { ...car.now, ...word } };
 }
 
-// Looked at again after a pause (api.js): what the stream would have told the frame meanwhile is read once.
-async function afterPause() {
+// Back after a pause or an outage (api.js): what the stream would have told the frame meanwhile is read once.
+const OUTAGE_WAIT_MS = 2000, OUTAGE_SPREAD_MS = 3000;
+// outage: the server itself may have been restarted, with another version
+async function afterPause(outage = false) {
   loadNotices();
   loadCarCount();
+  if (outage || unread.has('about')) loadAbout(outage ? 0 : undefined);
   if (shown.car) refreshCar(); // (renamed, or taken from the account)
   const before = getPrefs();
   try {
@@ -396,10 +416,25 @@ async function afterPause() {
   } catch { /* the ones in effect stay */ }
 }
 
+// (a read that can never be answered, one a browser add-on blocks, fails beside others that are: not again at each of them)
+const AGAIN_REST_MS = 10000;
+let againAt = -Infinity;
+/** The server answers again: what the frame asked for in vain. Nothing is sent when nothing failed. */
+function frameAgain() {
+  if (!started || !(unread.size || noticesUnread())) return; // (signing in reads it all)
+  if (performance.now() - againAt < AGAIN_REST_MS) return;
+  againAt = performance.now();
+  if (unread.has('about')) loadAbout();
+  if (unread.has('count')) loadCarCount();
+  if (noticesUnread()) loadNotices();
+}
+
 function startEvents() {
   stopEvents?.();
-  let paused = false;
-  stopEvents = api.events((ev) => {
+  // was: the stream was open before. gone: it was, and is not any more. (Not by the name of a state: a silent stream goes
+  // from open to 'connecting' without 'reconnecting'.)
+  let paused = false, was = false, gone = false, wait = 0;
+  const off = api.events((ev) => {
     if (ev.type === 'prefs' && ev.data) applyPrefs(ev.data);
     else if (ev.type === 'notice') loadNotices();
     else if (ev.type === 'fleet') {
@@ -409,14 +444,27 @@ function startEvents() {
         if (shown.car?.id === ev.data.car) { shown.car = null; showCarInSidebar(null); }
       }
       if (ev.data?.change === 'removed' || ev.data?.change === 'list_changed') api.invalidate('cars');
+      // (which cars there are changed: whether there is only one is looked up again, where a link needs to know)
+      if (['added', 'removed', 'list_changed', 'sold'].includes(ev.data?.change)) {
+        onlyCarIs(null);
+        if (!state.lastCar()) lastCarForSidebar(0);
+      }
       loadCarCount();
       if (shown.car) refreshCar();
     } else if (ev.type === 'now' && ev.data?.now) liveCar(ev.data.car, ev.data.now);
   }, { types: ['prefs', 'notice', 'fleet', 'now'], onStatus: (info) => {
-    if (info.state !== 'open') heard.clear();
+    if (info.state !== 'open') { heard.clear(); clearTimeout(wait); gone = was; }
     if (info.state === 'paused') paused = true;
-    else if (info.state === 'open' && paused) { paused = false; afterPause(); }
+    else if (info.state === 'open') {
+      // at once for the person who looks at the tab again; after an outage every open tab comes back in the same moment,
+      // so they spread their reads over a few seconds
+      if (paused) afterPause();
+      else if (gone) wait = setTimeout(() => afterPause(true), OUTAGE_WAIT_MS + Math.random() * OUTAGE_SPREAD_MS);
+      else frameAgain();
+      was = true; paused = false; gone = false;
+    }
   } });
+  stopEvents = () => { clearTimeout(wait); off(); };
 }
 // A live `now` delta carries what the side bar shows of the car (its state, and whether it is stale): take it from
 // the event instead of asking for the car again, which would repeat the router's GET of the page being loaded.
@@ -481,6 +529,9 @@ export function initFrame() {
   api.on('events', showFreshness);
   showFreshness(api.eventsState());
   document.addEventListener('keydown', onKey);
+  // (a read that got no answer is followed by one that did; the stream may have missed it all)
+  let answered = true;
+  api.on('network', (net) => { if (net.ok && !answered) frameAgain(); answered = net.ok; });
   setInterval(() => { tickClock(); refreshAgo(); }, 15000);
   onPrefs(() => tickClock()); // the account's own time zone changed: the clock and the footer say it at once
   // a browser signed in last time asks for the frame's first reads with the session check, not after it: the first
@@ -495,9 +546,12 @@ export function initFrame() {
     } else {
       early = false;
       started = false;
+      unread.clear();
       stopEvents?.(); stopEvents = null;
+      forgetNotices();
       // the next person to sign in here may not see this car
       heard.clear();
+      onlyCarIs(null);
       shown.car = null;
       showCarInSidebar(null);
     }

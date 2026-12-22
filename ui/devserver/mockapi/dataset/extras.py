@@ -228,6 +228,7 @@ def imports(now, h=None):
                 "status": "done", "pass": 2,
                 "bytes_read": 412_000_000, "bytes_total": 412_000_000, "uploaded_bytes": 412_000_000,
                 "started_ms": t0, "checked_ms": t0 + 9 * MIN, "finished_ms": t0 + 40 * MIN, "error": None,
+                "currency": "USD",
                 "cars": cars, "report": import_report(cars, imported=True)},
     }
 

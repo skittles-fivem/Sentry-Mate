@@ -72,7 +72,34 @@ impl Default for TeslafiSettings {
 
 /// The saved settings (the defaults when none are saved or they don't read).
 pub fn load_settings(e: &Engine) -> TeslafiSettings {
-    e.db().setting(SETTING).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+    saved_settings(e).unwrap_or_default()
+}
+
+/// The saved settings: the defaults when none are saved, an error when the database can't be read (never the
+/// defaults then: a change would write them over what was saved).
+fn saved_settings(e: &Engine) -> ApiResult<TeslafiSettings> {
+    let saved =
+        e.db().setting(SETTING).map_err(|err| ApiError::server(format!("reading the TeslaFi settings: {err}")))?;
+    Ok(saved.map_or_else(TeslafiSettings::default, |v| {
+        serde_json::from_value(v).unwrap_or_else(|err| {
+            tracing::error!("the TeslaFi settings can't be read ({err}); the defaults apply until they are saved");
+            TeslafiSettings::default()
+        })
+    }))
+}
+
+/// The owner's proxy, the pollers' cadence and the server's default time zone as saved, for
+/// [`super::tesla::follow_saved`].
+fn saved_options(e: &Engine) -> ApiResult<(Option<tesla::Proxy>, teslafi::Cadence, String)> {
+    let server = super::settings::load(e, &[])?;
+    let proxy = server.outbound.proxy.as_deref().and_then(tesla::Proxy::parse);
+    Ok((proxy, saved_settings(e)?.cadence(), e.default_time_zone()))
+}
+
+/// When an account last answered: as saved (every few minutes at most), or as its running poller says, whichever is
+/// later.
+fn last_ok(a: &Account, st: Option<&AccountStatus>) -> Option<u64> {
+    a.last_ok_ms.max(st.and_then(|s| s.last_ok_ms))
 }
 
 /// The options the service starts with: the saved pace, the owner's proxy and the server's default time zone.
@@ -159,6 +186,12 @@ pub fn service(
         on_auto_match: Some(auto_match_hook(&engine4, audit4, writes4)),
     };
     let svc = teslafi::Service::new(data, vault, Arc::new(sink), options(engine));
+    let s = svc.clone();
+    super::tesla::follow_saved(engine, "TeslaFi", saved_options, move |(proxy, cadence, zone)| {
+        s.reconfigure(proxy);
+        s.set_cadence(cadence);
+        s.set_default_time_zone(&zone);
+    });
     // a re-dating done with no ask waiting for it (a restart or the end of a full rebuild carried it on): what
     // follows it is done here, in the server's name
     let (e, s, a) = (engine.clone(), svc.clone(), audit3);
@@ -450,7 +483,8 @@ pub fn network_rows(app: &AppState) -> Vec<Value> {
         return vec![json!({ "purpose": "teslafi", "host": teslafi::HOST, "enabled": false, "last_used_ms": null })];
     }
     let reading = accounts.iter().any(|a| !a.paused && a.state != AccountState::Refused && svc.running(&a.id));
-    let last = accounts.iter().filter_map(|a| a.last_ok_ms).max();
+    let status = svc.status();
+    let last = accounts.iter().filter_map(|a| last_ok(a, status.iter().find(|s| s.account == a.id))).max();
     svc.hosts()
         .into_iter()
         .map(|h| json!({ "purpose": "teslafi", "host": h, "enabled": reading, "last_used_ms": last }))
@@ -642,7 +676,7 @@ fn account_json(app: &AppState, day: &Today, e: &Engine, svc: &TeslafiService, a
         "time_zone": a.time_zone,
         "running": svc.running(&a.id),
         "mode": st.as_ref().map_or(json!("off"), |s| word(&s.mode)),
-        "last_ok_ms": a.last_ok_ms,
+        "last_ok_ms": last_ok(a, st.as_ref()),
         "last_error": a.last_error.as_ref().map(error_json),
         "polls_today": day.count(app, &format!("teslafi:{}", a.id), st.as_ref().map_or(0, |s| s.polls_today)),
         "polls_today_zone": day.zone(),
@@ -720,7 +754,7 @@ async fn overview(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Jso
     let day = Today::of(&app, &v);
     app.blocking(move |app| {
         let c = s.cadence();
-        let settings = load_settings(&e);
+        let settings = saved_settings(&e)?;
         let polls = json!({
             "driving_s": c.driving_ms / 1000,
             "charging_s": c.charging_ms / 1000,
@@ -794,7 +828,7 @@ async fn change_settings(
     let (old, new) = app
         .blocking(move |_| {
             let _one = super::settings::CHANGES.lock().unwrap_or_else(|p| p.into_inner());
-            let old = load_settings(&e);
+            let old = saved_settings(&e)?;
             if old.version != version {
                 return Err(ApiError::stale_version(old.version));
             }

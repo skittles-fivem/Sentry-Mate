@@ -276,7 +276,7 @@ It only reads, and it works while the server is busy (a full rebuild, a compacti
 - **With the server running** (it holds the data folder's `.lock`), the command asks the server to run the fit
   (through a request file in the data folder's `.gps-fit` folder: the command has no sign-in) and shows how far it is,
   with what else the server is busy with, on standard error every few seconds:
-  `waiting for the server: reading the logs' GPS frames, 120 of 400 (48 %); the server is also busy: rebuild 34 %…`.
+  `waiting for the server: reading the logs' GPS frames, 120 of 400 (48 %); the server is also busy: rebuild 34%…`.
   It waits at most `--wait` minutes (default 30, up to 1440); after that it stops waiting (exit 1) and says so, and
   the server carries on: run it again later, or see **Find GPS layout** on Data health. A server from before this
   version never answers; after 15 s the command reads the folder itself, as below.
@@ -460,7 +460,7 @@ Sentry Six Manager's [docs/can-bridge-api.md](https://github.com/skittles-fivem/
 | A sidecar | 1 MiB |
 | Names in one status request | 2000 |
 | Unfinished uploads per car key | 16, dropped after 2 days |
-| Logs per car key | 200,000, then `507 car_full` (no command deletes logs yet) |
+| Logs per car key | 5,000,000, then `507 car_full` (no command deletes logs yet) |
 | Free disk | a new upload needs twice its size plus 2 GiB free, else `507 no_space` |
 | Wrong tokens | 20 per address per 10 minutes (IPv6: per /64), then `429` |
 | SMO app log | 120 requests per token per 10 minutes, counted apart from the uploads, then `429`; 256 KiB a request; 30 days or 50 MB kept per car key; not stored with less than 4.25 GiB free ([The SMO app's own log](cars-and-bridge.md#the-smo-apps-own-log)) |

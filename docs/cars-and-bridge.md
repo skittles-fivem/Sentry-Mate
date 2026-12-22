@@ -10,6 +10,8 @@
 - [Running next to TeslaMate and Sentry Six Manager](#running-next-to-teslamate-and-sentry-six-manager)
 - [Bringing in TeslaFi's history](#bringing-in-teslafis-history)
 - [Data sources](#data-sources)
+- [Readings that can not be right](#readings-that-can-not-be-right)
+- [The updates a car was offered](#the-updates-a-car-was-offered)
 - [Bringing in the logs Sentry Six Manager already has](#bringing-in-the-logs-sentry-six-manager-already-has)
 
 ## Supported cars
@@ -184,7 +186,9 @@ one gets `401 bad_token` and has to use the car's upload token.)
   (`idleSeconds`) and after 5 minutes (`maxSeconds`, `{ "ended": "again" }`: open the next at once). A new stream
   of the car's upload tokens ends the older (`"replaced"`). It may begin with the newest frame of each message and
   page again, each with its own time: a frame sent already, or older than the newest of its message and page, changes
-  nothing.
+  nothing. While the bridge's logs name another car's VIN (it was moved to that car), its stream stays open but is not
+  read, until ten minutes after the last such log. What it sends is judged like every other input's
+  ([Readings that can not be right](#readings-that-can-not-be-right)).
 - Answers: `404 live_off` (an upload token while its car's live stream is off; a stream running when it is turned
   off ends at its next frames, `"live_off"`; one whose upload token is revoked ends within a second of the next data,
   `"bad_token"`), `401 bad_token` (not an upload token in use),
@@ -377,10 +381,12 @@ app ran all the while. **Logs** shows it on top of the SMO app log, with the las
 - **Sentry Six Manager** uses ports 9000 (web) and 10000 (CAN uploads). Sentry Mate uses 10100, and 10101 for its web
   UI, so both run on one server. Sentry Six Manager needs no change: the bridge sends to each on its
   own.
-- **TeslaMate**: Sentry Mate doesn't talk to TeslaMate, its database, Tesla or the car. Keep TeslaMate running as
-  long as you like. Its history comes in from TeslaMate's own backup file: Settings → Import in the web UI.
+- **TeslaMate**: Sentry Mate changes nothing in TeslaMate or its database. Keep TeslaMate running as
+  long as you like. Its history comes in from TeslaMate's own backup file: Settings → Import in the web UI. A running
+  one can be a live input too, once an admin connects it ([Data sources](#data-sources)).
 - **TeslaFi**: the same for TeslaFi's history, from the data TeslaFi lets you download
-  ([Bringing in TeslaFi's history](#bringing-in-teslafis-history)). Sentry Mate never contacts TeslaFi.
+  ([Bringing in TeslaFi's history](#bringing-in-teslafis-history)). Sentry Mate contacts TeslaFi
+  only once an admin adds a TeslaFi token.
 
 ## Bringing in TeslaFi's history
 
@@ -409,7 +415,8 @@ only what is new, and a drive over the end of a month becomes one drive once bot
 wrong time zone or units?** Upload the same files again and name the right ones at Start: each month imported before
 in another zone or other units is read again, and what it stored is replaced, never doubled (the report's
 `read_again` counts them, with a warning). Upload all the months at once (the whole download) so a drive or charge
-over the end of a month is rebuilt whole on both sides. TeslaFi's own
+over the end of a month is rebuilt whole on both sides. A value in the files that no car can have is left out as the
+history is read ([Readings that can not be right](#readings-that-can-not-be-right)). TeslaFi's own
 drive and charge lists (Drives → Drive Search And Download) are refused: they have no positions. TeslaFi's costs,
 tags and notes are not in its monthly files, so they don't come over.
 
@@ -433,7 +440,8 @@ seconds, and a value it did not send that second comes from the next one down th
 Tesla API, TeslaFi, local TeslaMate; any order of the four can be set (SMO need not be first), and "default" goes
 back to it. The same order picks the car's newest values on the car page and which input's lock, windows and
 update state are shown. A change rebuilds the car's history; the car shows "rebuild pending" until it is done.
-Imports always come after every live input.
+Imports always come after every live input. Whatever its place in the order, no input is believed blindly: see
+[Readings that can not be right](#readings-that-can-not-be-right).
 
 **Gap filling** (Settings → Cars: `import_gap_fill`): where no live input has a value at a time, the imported
 history shown for that span fills it, labelled "Imported from TeslaMate" (or TeslaFi). The car follows the server's
@@ -442,6 +450,78 @@ setting (Settings → Server: `import_gap_fill`, on by default) until it sets it
 **Overlaps:** where live and imported history, or two imports, cover the same span, which side is shown is chosen per
 span (`GET /cars/{car}/overlaps`, from the Import page or the Timeline). See [Which history is
 shown](#which-history-is-shown).
+
+## Readings that can not be right
+
+An input can send a wrong value: a record whose values came in the wrong places, a 0 from a car that is just waking up,
+a jump that no car can make. One failsafe stands behind every input, SMO's logs and live stream, the Tesla API and its
+driving stream, TeslaFi, local TeslaMate and the imports, with the same rules for all.
+
+**What is judged:**
+
+- **What a car can have.** A battery % outside 0 to 100, a place off the globe, and a range, odometer, speed, power,
+  elevation, temperature, tyre pressure or charger figure past what there is, is no reading, whoever sent it.
+- **What can follow from the last good reading.** The battery %, the range, the odometer and the place are held against
+  the car's last good ones and the time since: a fast charge or a quick drive fits, a jump does not. A speed is held
+  against the last few seconds, and a % against the range beside it.
+- **Records of Tesla's driving stream.** They don't name their values, so one that is out of place leaves the whole
+  record out, however often it comes.
+
+**When a changed value is believed.** What does not follow is held back, and the last good value stays with its own
+time. A real change is never locked out. It is believed once
+
+- the same input says it 3 times over 10 seconds, or twice 45 seconds apart, or
+- another input says it too, or
+- the car was not heard of for an hour. (A 0, and a place or an odometer from a car that is driving, still have to be
+  said again.)
+
+A 0 has to stay for a minute, and a second input that says 0 too does not count. A %, a range or an
+odometer that an earlier input goes on contradicting (always in the order SMO, Tesla API, TeslaFi, local TeslaMate,
+whatever order is set), or a % that the battery's own figure contradicts, has to stay for 10 minutes. A new place of a
+car that drives has to move as the car does. An input whose value is wrong 5 times in a row over half a minute has
+that one value set aside for 10 minutes, or until it is right again; its other values still count.
+
+**Nothing stored is deleted.** The CAN logs stay as they came, and so do the imports and what the APIs sent. The history
+leaves a wrong reading out as it reads it, so data stored long ago is covered too, with nothing to import again. It
+also knows what came after: a value that jumps away and comes back within 10 minutes is left out. Two things are not
+stored at all: a value of an API that no car can have, and an API's reading dated ahead of the server's clock (by more
+than 2 minutes; 26 hours for TeslaFi, whose times have no zone).
+
+**Data health tells of it:** a line per input that had any, such as "14 readings from the Tesla API were left out
+because they could not be right", with when the last one came. They are no fault of the car's health, and nothing is to
+be done. The count is of live readings since the server first left one out; what is left out of an import or of older
+data is not in it. Many from one input, again and again, mean that this input has a problem.
+
+**What it can not know:**
+
+- A wrong value that a car could have, said steadily by the only input there is, looks like a real change and is
+  believed. So is one that stays longer than 10 minutes in the history.
+- After an hour of silence the first reading is taken as it is, if a car can have it. If it is wrong, it shows until the
+  next good ones, a few seconds or two polls later.
+- A real jump is shown a little later than it was sent, for the times above.
+- It does not say why a reading was wrong.
+
+The rules are in `crates/timeline/src/guard.rs`, and made-up drives with wrong readings are played through the live
+inputs in `crates/engine/tests/drive_sim_bad_data.rs`.
+
+## The updates a car was offered
+
+The Tesla API, TeslaFi and local TeslaMate only say whether a software update waits now. The server keeps what they
+said, so an update that waited and then went leaves a trace: when it was first seen, its download and its planned
+install, and how it ended, **installed**, **replaced** by another version, or **gone** without installing. The Software
+page lists them, the Timeline has an entry for each, the Overview says for 7 days that one went, and MQTT sends the
+events `update_offered` and `update_gone` ([Home Assistant](home-assistant.md#events-and-automations)).
+
+- **Gone is said once it is sure:** an input that had told of the update says at two readings, at least 5 minutes apart
+  (an hour when its install was planned or going on), that none waits, or a second such input says so, and no other
+  still says it waits (that holds it back for up to 6 hours). An input that says nothing (a car asleep) ends nothing.
+- **When it went is a window:** between the last reading that saw it waiting and the first that did not. Why it went is
+  not known, and nothing says so. When the car said it was in service mode in that time, that is said beside it.
+- **From before:** TeslaFi's imported files tell of offers too. Of the other inputs the history begins with the update
+  that waited when the server was updated.
+
+The newest 200 are kept per car, and 400 from imports. The fields are in [ui-api.md](ui-api.md#reports)
+(`/update-offers`).
 
 ## When the history is wrong: a full rebuild
 

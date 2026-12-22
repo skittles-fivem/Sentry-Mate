@@ -527,6 +527,10 @@ impl Engine {
         let settle_until = if settle { now_ms().saturating_add(self.inner.opts.rebuild_settle_ms) } else { 0 };
         let st = {
             let _asks = lock(&ASKS);
+            // (asked again while it runs, a page that gave up waiting say: the one under way does it)
+            if let Some(st) = self.owners_job_running(scope.car, (from_ms, to_ms), what, &cause) {
+                return Ok(st.view());
+            }
             if what.whole {
                 self.note_asked(scope.car, (from_ms, to_ms))?;
             }
@@ -552,11 +556,16 @@ impl Engine {
         let job = st.clone();
         Engine::background(&handle, "engine-rebuild", writer, move || {
             // (the engine stopping ends it at its next safe step, and stops a decoding of a stored log under way)
-            let r = crate::query::decoding::with_cancel(e.inner.stopping.clone(), || match e.job_wait(&st) {
-                Wait::Start => e.run_rebuild(&st),
-                Wait::Cancelled => Ok(()),
-                Wait::Stopped => Err(crate::Error::Other(crate::STOPPED_HERE.into())),
+            // (a panic ends the job as failed: one still said to run would keep every later rebuild of the car waiting)
+            let run = std::panic::AssertUnwindSafe(|| {
+                crate::query::decoding::with_cancel(e.inner.stopping.clone(), || match e.job_wait(&st) {
+                    Wait::Start => e.run_rebuild(&st),
+                    Wait::Cancelled => Ok(()),
+                    Wait::Stopped => Err(crate::Error::Other(crate::STOPPED_HERE.into())),
+                })
             });
+            let r = std::panic::catch_unwind(run)
+                .unwrap_or_else(|_| Err(crate::Error::Other("the rebuild stopped on an error of the server's".into())));
             // ended by the stop: what it did not do is left marked for the next start (no failure)
             let stopped = r.as_ref().is_err_and(Engine::stopped_here);
             let r = if stopped { e.rebuild_left_for_next_start(&st) } else { r };
@@ -602,9 +611,52 @@ impl Engine {
             *lock(&st.status) = status;
             *lock(&st.finished_ms) = Some(finished);
             e.emit(Event::Job { job: v.id, car: v.car, status, done: v.done, total: v.total });
+            // (failed part way: what it cleared, or was noted for it, is made by a look a little later)
+            if let Err(err) = &r {
+                for car in e.rebuild_cars(st.car).unwrap_or_default() {
+                    e.rebuild_owed_later(car, err);
+                }
+            }
             e.inner.outstanding_sub();
         });
         Ok(job.view())
+    }
+
+    /// The rebuild under way that an ask by the owner (a whole one of `span`, of the same car or of every car) is
+    /// covered by: one the owner asked for too, holding all of the span. `None` for any other ask: a change stored
+    /// since the job began (a preferred key, rows moved) is not in what it has made already.
+    fn owners_job_running(
+        &self,
+        car: Option<CarId>,
+        span: (u64, u64),
+        what: What,
+        cause: &Cause,
+    ) -> Option<Arc<JobState>> {
+        let owner = |c: &Cause| c.code == "owner";
+        if !what.whole || !owner(cause) {
+            return None;
+        }
+        lock(&self.inner.jobs)
+            .values()
+            .find(|j| {
+                j.car == car
+                    && j.started.load(Ordering::SeqCst)
+                    && *lock(&j.status) == JobStatus::Running
+                    && !j.cancelled()
+                    && lock(&j.what).whole
+                    && holds_all(j.period(), span)
+                    && lock(&j.causes).iter().any(owner)
+            })
+            .cloned()
+    }
+
+    /// Whether a rebuild of the car is left to do: its mark there, a narrow one noted, or a whole one asked for.
+    pub(crate) fn rebuild_owed(&self, car: CarId) -> bool {
+        let db = &self.inner.db;
+        records::rebuild_mark(db, car).ok().flatten().is_some()
+            || records::redo(db, car, Redo::Positions).unwrap_or(None).is_some()
+            || records::redo(db, car, Redo::Inputs).unwrap_or(None).is_some()
+            || !records::rebuild_asked(db, car).unwrap_or_default().is_empty()
     }
 
     /// Waits until the job may start (its settle time passed, no job of its cars under way), then takes it out of
@@ -1481,12 +1533,8 @@ impl Engine {
 
     /// Whether a car has a rebuild under way (or one asked for, or one a restart cut off).
     pub fn rebuild_pending(&self, car: CarId) -> bool {
-        let db = &self.inner.db;
-        records::rebuild_mark(db, car).ok().flatten().is_some()
-            || !records::dirty(db, car).unwrap_or_default().is_empty()
-            || records::redo(db, car, Redo::Positions).unwrap_or(None).is_some()
-            || records::redo(db, car, Redo::Inputs).unwrap_or(None).is_some()
-            || !records::rebuild_asked(db, car).unwrap_or_default().is_empty()
+        self.rebuild_owed(car)
+            || !records::dirty(&self.inner.db, car).unwrap_or_default().is_empty()
             || lock(&self.inner.pending_jobs).keys().any(|k| k.is_none() || *k == Some(car))
     }
 }

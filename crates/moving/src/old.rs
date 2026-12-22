@@ -1486,7 +1486,7 @@ impl Offer {
                 let (done, all) = (crate::size(s.sent.min(total)), crate::size(total));
                 drop(s);
                 tracing::info!("move: {to} has copied {} % ({done} of {all})", tenths * 10);
-                self.note(&format!("Sent {} % to the new server ({done} of {all}).", tenths * 10));
+                self.note(&format!("Sent {}% to the new server ({done} of {all}).", tenths * 10));
             }
         }
     }

@@ -166,6 +166,9 @@ pub struct Bundle {
     /// The kinds of charger set on the charges.
     #[serde(default)]
     pub charger_types: Vec<crate::charger_types::Set>,
+    /// The updates the rows said waited to be installed (TeslaFi's).
+    #[serde(default)]
+    pub update_offers: Vec<crate::offers::Offer>,
 }
 
 impl Bundle {
@@ -183,6 +186,7 @@ impl Bundle {
             purposes: Vec::new(),
             costs_before: Vec::new(),
             charger_types: Vec::new(),
+            update_offers: Vec::new(),
         }
     }
 
@@ -297,6 +301,9 @@ pub fn collect(db: &Db, car: CarId, source: Source, spans: &[(u64, u64)]) -> Res
     let drives: Vec<(u64, u64)> = b.drives.iter().map(|d| (d.id, d.start_ms)).collect();
     b.purposes = logbook::read_purposes(db, car, &drives)?;
     b.charger_types = crate::charger_types::on(db, car, b.source, &b.charges)?;
+    if source == Source::Teslafi {
+        b.update_offers = crate::offers::imported_in(db, car, spans)?;
+    }
     b.samples.sort_by_key(|p| p.t_ms);
     b.samples.dedup_by_key(|p| p.t_ms);
     b.points.sort_by_key(|p| p.t_ms);
@@ -342,6 +349,7 @@ pub(crate) fn detach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
     let drives: Vec<(u64, u64)> = b.purposes.iter().map(|(id, s, _)| (*id, *s)).collect();
     logbook::take_purposes(db, car, &drives)?;
     crate::charger_types::take(db, car, &b.charger_types)?;
+    crate::offers::take_imported(db, car, &b.update_offers)?;
     Ok(())
 }
 
@@ -409,6 +417,7 @@ pub(crate) fn attach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
         b.purposes.iter().map(|(did, s, p)| (id(*did), *s, p.clone())).collect();
     logbook::put_purposes(db, car, &purposes)?;
     crate::charger_types::add(db, car, &b.charger_types)?;
+    crate::offers::add_imported(db, car, &b.update_offers)?;
     Ok(())
 }
 
@@ -624,7 +633,7 @@ pub fn open_lot(db: &Db, source: Source, how: &HoldAs, fresh: bool) -> Result<St
 
 /// Adds rows to a lot.
 pub fn hold(db: &Db, id: &str, b: Bundle) -> Result<()> {
-    if b.is_empty() && b.costs.is_empty() && b.purposes.is_empty() {
+    if b.is_empty() && b.costs.is_empty() && b.purposes.is_empty() && b.update_offers.is_empty() {
         return Ok(());
     }
     let _h = holding();

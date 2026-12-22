@@ -83,6 +83,12 @@ class PlacesRead(ServerCase):
                                 {"name": "Night", "per_kwh": 0.1, "days": "someday", "from": "25:00", "to": "06:00"}]}})
         self.assertIn("price.rates.0.days", e["fields"])
         self.assertIn("price.rates.0.from", e["fields"])
+        # the server's limit: up to 100,000 per kWh, for the place's own price and a rate's
+        for own, rate, wrong in ((100001, 2500, ["price.per_kwh"]), (2500, 100001, ["price.rates.0.per_kwh"])):
+            e, _ = self.c.error("POST", "/api/v1/places", 422, "invalid",
+                                body={"name": "x", "lat": 1, "lon": 1, "price": {"currency": "JPY", "per_kwh": own, "rates": [
+                                    {"name": "Night", "per_kwh": rate, "days": "all", "from": "22:00", "to": "06:00"}]}})
+            self.assertEqual(list(e["fields"]), wrong)
         self.c.error("POST", "/api/v1/places/preview", 422, "invalid", body={"place": "p999", "delete": True})
 
 

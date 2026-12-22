@@ -948,6 +948,9 @@ impl Engine {
                                 "car {car}: log {name} names another car's VIN than the car's; it is left out"
                             );
                             let (a, b) = side_span(&side, start);
+                            if b.saturating_add(crate::live_can::OTHER_CAR_MS) > now_ms() {
+                                self.live_can_other_car(car);
+                            }
                             Outcome::Hole { from_ms: a, to_ms: b, reason: "other_vin".into() }
                         }
                         Ok(r) => {
@@ -967,7 +970,7 @@ impl Engine {
                             }
                             let n = u32::try_from(r.samples.len()).unwrap_or(u32::MAX);
                             let t = Instant::now();
-                            self.note_now_from_log(car, &r.samples)?;
+                            self.note_now_from_log(car, &self.guarded(car, &r.samples, Input::Smo)?)?;
                             self.inner.counters.now_us.fetch_add(us(t), Ordering::Relaxed);
                             if !c.inputs.contains(Input::Smo) {
                                 let _record = lock(&self.inner.car_record);
@@ -1210,8 +1213,14 @@ impl Engine {
         self.note_now_with(car, samples, input, true).map(drop)
     }
 
-    /// The merge into the car's Now: what it did ([`NowMerged`]).
+    /// The merge into the car's Now: what it did ([`NowMerged`]). Of samples dated ahead of the server's clock, by the
+    /// rule of [`by_the_clock`].
     fn note_now_with(&self, car: CarId, samples: &[Sample], input: Input, live: bool) -> Result<NowMerged> {
+        let samples = by_the_clock(samples, input, crate::now_ms());
+        let samples: &[Sample] = &samples;
+        if samples.is_empty() {
+            return Ok(NowMerged::NOTHING);
+        }
         // (an API's fix merged: the newest known, should a merge not be able to read the store's)
         if input != Input::Smo {
             self.inner.live.note_api_fix(car, live_gps::newest_fix_in(samples, input), false);
@@ -1351,7 +1360,11 @@ impl Engine {
                 overlay(&mut merged, s, &mut at, &mut from, input, &order);
             }
         }
-        let at_ms = kept.as_ref().map_or(last.t_ms, |n| n.at_ms.max(last.t_ms));
+        // (when the car was last read by these samples: a broker's kept copies say nothing of that)
+        let read_ms = samples.iter().rev().find(|s| !s.is_kept_copy()).map(|s| s.t_ms);
+        let at_ms = kept.as_ref().map_or(last.t_ms, |n| n.at_ms.max(read_ms.unwrap_or(0)));
+        // (an old log come late, or kept copies alone, leave the car's state as it is: a car asleep since stays so)
+        let state = kept.as_ref().filter(|k| read_ms.is_none_or(|t| t < k.at_ms)).and_then(|k| k.state);
         // (these samples are newer than all SMO's logs put in the Now before: SMO's newest)
         let newest = smo_newest.is_none_or(|t| t < last.t_ms);
         merged.t_ms = at_ms;
@@ -1445,7 +1458,7 @@ impl Engine {
             software: None,
             car,
             at_ms,
-            state: Some(model::State::Online),
+            state: state.or(Some(model::State::Online)),
             driving,
             sample: merged,
             place,
@@ -1484,7 +1497,9 @@ impl Engine {
             self.inner.live.note_spent(Spend::SetNow, t);
         }
         // the drive or charge going on, for the Now until the history has it
-        self.inner.live.note_activity(car, input, samples, at_ms, now_gear, now_charging, now_doing);
+        if read_ms.is_some() {
+            self.inner.live.note_activity(car, input, samples, at_ms, now_gear, now_charging, now_doing);
+        }
         Ok(Some(NowMerged { changed: now_moved || times_moved, newest }))
     }
 
@@ -1666,6 +1681,85 @@ impl Engine {
         self.now_written(car);
         db.set_now(n)?;
         Ok(true)
+    }
+
+    /// Puts right what an older server stored wrong in the car's Now: one dated ahead of the server's clock
+    /// ([`Engine::now_back_to_the_clock`]), and a car asleep whose Now says online since an old log of it came late:
+    /// the state is the newest span's again where that reaches the Now, as a build of the timeline puts it.
+    pub(crate) fn mend_now(&self, car: CarId) -> Result<()> {
+        let db = &self.inner.db;
+        let kept = || Ok::<_, Error>(db.entry(car)?.and_then(|e| e.summary.now));
+        let Some(n) = kept()? else { return Ok(()) };
+        if n.at_ms > now_ms().saturating_add(AHEAD_MS) {
+            return self.now_back_to_the_clock(car);
+        }
+        let from = n.at_ms.saturating_sub(1);
+        let Some(last) = all_rows::<StateRow>(db, car, from, u64::MAX, Some(Source::Live))?.pop() else {
+            return Ok(());
+        };
+        let l = self.now_lock(car);
+        let _now = lock(&l);
+        if let Some(mut n) = kept()?
+            && last.span.end_ms >= n.at_ms
+            && n.state != Some(last.span.state)
+        {
+            n.state = Some(last.span.state);
+            self.now_written(car);
+            db.set_now(n)?;
+        }
+        Ok(())
+    }
+
+    /// Takes a car's Now dated ahead of the server's clock back to its newest data that is not: the values dated ahead
+    /// stay, as old as can be, and the seconds stored in the hour before now go over them. Until then no true value
+    /// was new enough for it, and no log either.
+    fn now_back_to_the_clock(&self, car: CarId) -> Result<()> {
+        let db = &self.inner.db;
+        let now = now_ms();
+        let limit = now.saturating_add(AHEAD_MS);
+        let order = self.source_order(car);
+        let mut read = Vec::new();
+        for input in order.iter() {
+            let points = self.input_points(car, input, now.saturating_sub(NOW_AGAIN_MS), now.saturating_add(1000))?;
+            read.push((input, points));
+        }
+        let l = self.now_lock(car);
+        let _now = lock(&l);
+        let Some(mut n) = db.entry(car)?.and_then(|e| e.summary.now).filter(|n| n.at_ms > limit) else {
+            return Ok(());
+        };
+        let (mut at, mut from) = (records::now_at(db, car)?, records::now_from(db, car)?);
+        let newest = read.iter().filter_map(|(_, p)| p.last()).map(|s| s.t_ms);
+        let at_ms = newest.chain(at.values().copied().filter(|&t| t <= limit)).max().unwrap_or(now);
+        for t in at.values_mut().filter(|t| **t > limit) {
+            *t = at_ms.saturating_sub(NOW_AGAIN_MS);
+        }
+        let extra = &mut n.sample.extra;
+        if extra.bricks.as_deref().and_then(model::PackBricks::newest_ms).is_some_and(|t| t > limit) {
+            extra.bricks = None;
+        }
+        if extra.thermal.as_deref().and_then(model::Thermal::newest_ms).is_some_and(|t| t > limit) {
+            extra.thermal = None;
+        }
+        n.sample.t_ms = at_ms;
+        for (input, points) in &read {
+            for s in points {
+                // (the car's place stays the one it has: SMO's fixes are judged against another input's where one goes
+                // in, by the next log)
+                let s = if *input == Input::Smo { live_gps::without_position(s) } else { s.clone() };
+                overlay(&mut n.sample, &s, &mut at, &mut from, *input, &order);
+            }
+        }
+        stands_in_park(&mut n.sample, &mut at, &mut from);
+        n.at_ms = at_ms;
+        n.driving = crate::live::drives(n.sample.gear, n.sample.speed_kmh, n.sample.charging);
+        self.now_written(car);
+        // (the times only with the Now they are of)
+        if db.set_now(n)? {
+            records::put_now_times_through(db, car, &at, &from)?;
+            tracing::info!("car {car}: its newest values were dated ahead of the server's clock, now worked out again");
+        }
+        Ok(())
     }
 
     pub(crate) fn now_hold(&self, on: bool) {
@@ -2048,7 +2142,7 @@ impl Engine {
             let (lo, hi) = (from.saturating_sub(m), to.saturating_add(m));
             let points = match input {
                 // (the day the log's samples were just written to: from memory when it is kept there)
-                Input::Smo => self.smo_points(car, lo, hi)?,
+                Input::Smo => self.smo_settled(car, lo, hi)?,
                 Input::TeslaApi | Input::TeslafiApi | Input::TeslamateLocal => self.input_points(car, input, lo, hi)?,
                 // in no car's order
                 Input::WallConnector => Vec::new(),
@@ -2126,7 +2220,7 @@ impl Engine {
             let hi = to.map_or(hi, |e| hi.min(e.saturating_add(m)));
             let points = match input {
                 _ if lo >= hi => Vec::new(),
-                Input::Smo => self.smo_points(car, lo, hi)?,
+                Input::Smo => self.smo_settled(car, lo, hi)?,
                 Input::TeslaApi | Input::TeslafiApi | Input::TeslamateLocal => self.input_points(car, input, lo, hi)?,
                 // in no car's order
                 Input::WallConnector => Vec::new(),
@@ -2476,10 +2570,16 @@ impl Engine {
             if self.is_stopping() {
                 break;
             }
-            if let Err(e) = self.reconcile_car(c, None)
+            // (a panic in one car's look ends that look alone, as an error does)
+            let look = std::panic::AssertUnwindSafe(|| self.reconcile_car(c, None));
+            let r = std::panic::catch_unwind(look)
+                .unwrap_or_else(|_| Err(Error::Other(format!("car {c}: the look at its stored logs panicked"))));
+            if let Err(e) = r
                 && !self.is_stopping()
             {
                 self.failed(&e);
+                // (a rebuild of the car it did not get done, its period cleared maybe: tried again a little later)
+                self.rebuild_owed_later(c, &e);
             }
         }
         Ok(())
@@ -2955,6 +3055,10 @@ impl Engine {
         if db.car(car)?.is_none() {
             return Ok(());
         }
+        // (a Now that cannot be put right keeps no look from the car's logs)
+        if let Err(e) = self.mend_now(car) {
+            tracing::warn!("car {car}: its newest values as an older server stored them: {e}");
+        }
         // a car a full rebuild is switching: left to it (the switch asks for this look once it is done, on the new
         // history; done now on the old one it would only keep the switch waiting for the car), all but the logs the
         // history in use has no record of and the windows left to rebuild, which the car's lane takes now: a log
@@ -3082,7 +3186,10 @@ impl Engine {
         self.finish_dropped_keys(car, false)
             .and_then(|()| self.rebuild_dirty(car))
             .inspect_err(|_| self.reconcile_later(car))?;
-        self.look_retry_ok(car);
+        // (with a rebuild left to do, the look went through only once that is done, at its end)
+        if !self.rebuild_owed(car) {
+            self.look_retry_ok(car);
+        }
         // logs judged before their length was kept: their size as stored (a job's bytes then add up to its logs')
         if job.is_some() {
             let unknown: Vec<String> = wanted.iter().filter(|w| w.2 == 0).map(|w| w.1.clone()).collect();
@@ -3303,8 +3410,15 @@ impl Engine {
                 let l = self.car_lock(car);
                 let held = lock(&l);
                 let by = self.held_by(car, "the look at its stored logs (a log decoded again)");
-                // (decoded under this hold, its window left noted: rebuilt after it, below)
-                let r = self.log_read(car, &key, &name, false, false, read);
+                // (decoded under this hold, its window left noted: rebuilt after it, below; a log the decoder panics
+                // on is one that could not be worked on, the logs after it go on)
+                let one = std::panic::AssertUnwindSafe(|| {
+                    if read.is_none() {
+                        self.decode_panic_point(&name);
+                    }
+                    self.log_read(car, &key, &name, false, false, read)
+                });
+                let r = std::panic::catch_unwind(one).unwrap_or_else(|_| Err(crate::ahead::panicked_on(&name)));
                 drop(by);
                 drop(held);
                 if let Err(e) = r {
@@ -3415,6 +3529,7 @@ impl Engine {
             }
             self.redo_inputs(car, None)?;
         }
+        self.look_retry_ok(car);
         Ok(())
     }
 
@@ -4218,6 +4333,38 @@ const CHARGE_FIELDS: &[&str] = &[
     "extra.charge_limit_source",
 ];
 
+/// A sample dated further ahead of the server's clock than this is not merged into a car's Now with its own time (ms):
+/// a logger's clock that runs ahead, or an API's times read in another time zone. The Now's newest time would be then,
+/// and every true value of the car since older than it, left out until the clock got there. (A clock a few seconds
+/// off, and a log whose minute is not over, are within it.)
+pub(crate) const AHEAD_MS: u64 = 60_000;
+
+/// A log's sample dated further ahead than this is not merged into the Now at all (ms): a log sent by a logger whose
+/// clock runs a little ahead is of about now, but one dated far ahead stays ahead however often it is read again, and
+/// it is not known when it is from.
+pub(crate) const AHEAD_LOG_MS: u64 = 600_000;
+
+/// `samples` of `input` (by time) as the car's Now takes them at the server's time `now`: those dated ahead of it
+/// ([`AHEAD_MS`]) are of the server's now, but for a log's dated far ahead ([`AHEAD_LOG_MS`]), left out. Only for the
+/// Now: the history keeps the times the car's data has.
+fn by_the_clock(samples: &[Sample], input: Input, now: u64) -> std::borrow::Cow<'_, [Sample]> {
+    let ahead = |t: u64| t > now.saturating_add(AHEAD_MS);
+    if !samples.iter().any(|s| ahead(s.t_ms)) {
+        return std::borrow::Cow::Borrowed(samples);
+    }
+    let far = |t: u64| input == Input::Smo && t > now.saturating_add(AHEAD_LOG_MS);
+    let here = now - now % 1000;
+    let mut out: Vec<Sample> = samples.iter().filter(|s| !far(s.t_ms)).cloned().collect();
+    for s in out.iter_mut().filter(|s| ahead(s.t_ms)) {
+        s.t_ms = here;
+        for t in s.extra.signal_ms.values_mut() {
+            *t = (*t).min(here);
+        }
+    }
+    out.sort_by_key(|s| s.t_ms);
+    std::borrow::Cow::Owned(out)
+}
+
 /// How far before the car's Now its values are looked for again ([`Engine::now_without`]), ms.
 const NOW_AGAIN_MS: u64 = 3_600_000;
 
@@ -4390,11 +4537,36 @@ fn overlay(
     let note = |field: &str,
                 at: &mut std::collections::BTreeMap<String, u64>,
                 from: &mut std::collections::BTreeMap<String, Input>| note_at(field, s.t_ms, at, from);
+    // the time `s`'s value of a field is taken with, `None`: the one there stays (`held`: there is one, `same`: it is
+    // the same). An API input's value that has a time of its own ([`model::SampleExtra::signal_ms`]) was sent then: it
+    // is no newer than that, however new the sample made for another value is. One of an age not known (a broker's kept
+    // copy) is taken only where there is none, or in the place of the same input's other one, which it follows, and is
+    // as old as the Now it is put in
+    let to_ms = to.t_ms;
+    let when = |field: &str,
+                held: bool,
+                same: bool,
+                at: &std::collections::BTreeMap<String, u64>,
+                from: &std::collections::BTreeMap<String, Input>|
+     -> Option<u64> {
+        let sent = s.extra.signal_ms.get(field).or_else(|| s.extra.signal_ms.get(model::EVERY_VALUE));
+        let sent = sent.copied().filter(|_| input != Input::Smo);
+        let own = from.get(field) == Some(&input);
+        let t = match sent {
+            Some(0) if held && (!own || same) => return None,
+            Some(0) if to_ms > 0 => to_ms,
+            Some(t) if t > 0 => t,
+            _ => s.t_ms,
+        };
+        newer(field, t, input, at, from, order).then_some(t)
+    };
     macro_rules! take {
         ($($f:ident),*) => { $(
-            if s.$f.is_some() && newer(stringify!($f), s.t_ms, input, at, from, order) {
+            if s.$f.is_some()
+                && let Some(t) = when(stringify!($f), to.$f.is_some(), to.$f == s.$f, at, from)
+            {
                 to.$f = s.$f;
-                note(stringify!($f), at, from);
+                note_at(stringify!($f), t, at, from);
             }
         )* };
     }
@@ -4480,10 +4652,12 @@ fn overlay(
         at.remove(&old);
         from.remove(&old);
     }
-    if s.tpms_bar.iter().any(Option::is_some) && newer("tpms_bar", s.t_ms, input, at, from, order) {
+    if s.tpms_bar.iter().any(Option::is_some)
+        && let Some(t) = when("tpms_bar", to.tpms_bar.iter().any(Option::is_some), to.tpms_bar == s.tpms_bar, at, from)
+    {
         to.tpms_bar = s.tpms_bar;
         to.extra.tires_mapped = s.extra.tires_mapped;
-        note("tpms_bar", at, from);
+        note_at("tpms_bar", t, at, from);
         // the temperatures are the pressures' own, in their order and from their input: they are replaced with them,
         // so an all-SNA frame, a frame without them (0x31F's pressures, in wheel order) or an API's pressures leave
         // none of the earlier ones (in the slots' order, maybe) beside them
@@ -4501,18 +4675,22 @@ fn overlay(
     macro_rules! take_extra {
         ($($f:ident),*) => { $(
             let field = concat!("extra.", stringify!($f));
-            if s.extra.$f.is_some() && newer(field, s.t_ms, input, at, from, order) {
+            if s.extra.$f.is_some()
+                && let Some(t) = when(field, to.extra.$f.is_some(), to.extra.$f == s.extra.$f, at, from)
+            {
                 to.extra.$f = s.extra.$f;
-                note(field, at, from);
+                note_at(field, t, at, from);
             }
         )* };
     }
     macro_rules! take_extra_text {
         ($($f:ident),*) => { $(
             let field = concat!("extra.", stringify!($f));
-            if s.extra.$f.is_some() && newer(field, s.t_ms, input, at, from, order) {
+            if s.extra.$f.is_some()
+                && let Some(t) = when(field, to.extra.$f.is_some(), to.extra.$f == s.extra.$f, at, from)
+            {
                 to.extra.$f.clone_from(&s.extra.$f);
-                note(field, at, from);
+                note_at(field, t, at, from);
             }
         )* };
     }
@@ -4947,6 +5125,24 @@ mod plan_tests {
             .id;
         let store = ingest::Store::new(data.join("can"), v);
         (Engine::new(db, store, Options::default()), car, dir)
+    }
+
+    /// A Now an older server dated ahead of the clock goes back to the car's newest data at its next look.
+    #[test]
+    fn a_now_stored_ahead_of_the_clock_goes_back_to_it() {
+        let (e, car, _dir) = engine();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        *crate::lock(&e.inner.handle) = Some(rt.handle().clone());
+        let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
+        let s = model::Sample { t_ms: t, outside_temp_c: Some(12.0), ..Default::default() };
+        e.note_now_live(car, &[s], model::Input::Smo).unwrap();
+        let stored = || e.inner.db.entry(car).unwrap().and_then(|x| x.summary.now).unwrap();
+        let mut n = stored();
+        assert_eq!(n.at_ms, t);
+        n.at_ms = crate::now_ms() + 3 * 3_600_000;
+        e.inner.db.set_now(n).unwrap();
+        e.mend_now(car).unwrap();
+        assert_eq!((stored().at_ms, stored().sample.outside_temp_c), (t, Some(12.0)));
     }
 
     /// A window noted to the end of time (an input's data that came during a full rebuild) is planned a slice at a

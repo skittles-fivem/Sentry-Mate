@@ -150,12 +150,24 @@ test('Server and access: no access panel, sessions and audit log side by side, e
     const frp = page.locator('#full-rebuild');
     assert.equal(await frp.locator('.panel-head #ss-fr-auto').count(), 1, 'Rebuild automatically in the head');
     assert.match(await frp.locator('.fr-explain .tip-text').textContent(), /never changes the stored logs/i);
+    // no run to tell of: the State line alone, no labels with nothing beside them, no bar at nothing
+    assert.deepEqual(await frp.locator('.fr-line:visible dt').allInnerTexts(), ['State']);
+    assert.equal(await frp.locator('.fr-line:visible dd').innerText(), 'Not running');
+    assert.ok(await frp.locator('.fr-bar-row').isHidden() && await frp.locator('.fr-errors-box').first().isHidden(), 'no bar and no problems without a run');
+    assert.ok(await frp.locator('.fr-history li').first().isVisible(), 'the recent rebuilds stay');
+    // as during a run: every line there
+    await frp.evaluate((el) => { for (const x of el.querySelectorAll('.fr-panel [hidden]')) if (!x.matches('a')) x.hidden = false; });
     const lineXs = await frp.locator('.fr-line').evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().left)));
     assert.ok(new Set(lineXs).size >= 2, `the lines in columns: ${lineXs}`);
     const gap = await frp.evaluate((el) => el.querySelector('.fr-errors-box').getBoundingClientRect().top - el.querySelector('.fr-lines').getBoundingClientRect().bottom);
     assert.ok(gap < 24, `the problems right under the lines, not ${gap} px below`);
     const sha2 = await page.locator('.ss-safety .ss-sha').evaluate((e) => e.getBoundingClientRect().height < 2 * parseFloat(getComputedStyle(e).lineHeight));
     assert.ok(sha2, 'the SHA-256 on one line');
+    // a 1440 px window: the sessions have room for their Sign out buttons, nothing is cut at the edge of their box
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(300);
+    const cut = await page.locator('.ss-sessions .tbl-box').evaluate((e) => e.scrollWidth - e.clientWidth);
+    assert.ok(cut <= 1, `the sessions fit their box, not ${cut} px wider`);
   });
 });
 

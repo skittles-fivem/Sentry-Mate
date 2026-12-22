@@ -520,13 +520,14 @@ fn stopped_drive(db: &db::Db, car: CarId) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_drive_whose_data_stopped_keeps_its_end_unfilled() {
+async fn a_drive_with_no_position_at_its_end_keeps_it_unfilled_and_unknown() {
     let k = kit_with(stopped_drive).await;
     let car = k.car.clone();
     let mut admin = k.s.admin().await;
     let d = ok(&mut admin, &format!("/api/v1/cars/{car}/drives/88")).await;
     assert!(d["end"]["lat"].is_null() && d["end"]["lon"].is_null(), "{d}");
-    assert_eq!(d["end"]["label"], "Data stopped here", "{d}");
+    // (a finished drive: only one the car's newest values say is going on is one whose data stopped)
+    assert!(d["end"]["label"].is_null(), "{d}");
     assert!(d["value_sources"].get("end").is_none(), "{d}");
     assert_eq!(d["start"]["lat"].as_f64(), Some(37.0), "the start the drive lacks is filled: {d}");
     assert_eq!(kinds(&d["value_sources"]["start"]), ["import:teslamate"], "{d}");

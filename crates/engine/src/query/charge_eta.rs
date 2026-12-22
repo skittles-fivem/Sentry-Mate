@@ -6,7 +6,7 @@
 //! else from this car's own charge curve learned from its stored charges of the same kind (the share of the plateau
 //! power it keeps at each battery %, so the taper above about 80 % counts), else from the power now alone.
 
-use super::QResult;
+use super::{QResult, QueryError};
 use crate::{Engine, memo::On};
 use model::{CarId, Charge, ChargeId, ChargeKind, ChargePoint};
 use std::sync::Arc;
@@ -120,8 +120,15 @@ pub fn learn(charges: &[Vec<ChargePoint>]) -> Option<Curve> {
 
 /// What a car's stored charges teach (`now_ms`: the charge under way, `current`, is left out).
 fn learn_from(e: &Engine, car: CarId, current: Option<ChargeId>) -> QResult<Learned> {
-    let page = e.db().list::<Charge>(car, &db::Query::default().limit(LISTED))?;
-    let past: Vec<Charge> = page.items.into_iter().filter(|c| Some(c.id) != current).collect();
+    // (the charges the lists show: an import's copy of a live charge would count that charge twice)
+    let shown = super::system::Shown::new(e, car, None)?;
+    let mut past: Vec<Charge> = Vec::new();
+    super::drives::each_by::<Charge>(e, car, 0, u64::MAX, None, &shown, true, LISTED, |c| {
+        if Some(c.id) != current {
+            past.push(c);
+        }
+        Ok(past.len() < LISTED)
+    })?;
     let mut out = Learned::default();
     let mut usable: Vec<f64> = Vec::new();
     for c in &past {
@@ -140,7 +147,11 @@ fn learn_from(e: &Engine, car: CarId, current: Option<ChargeId>) -> QResult<Lear
     for kind in [ChargeKind::Ac, ChargeKind::Dc] {
         let mut curves = Vec::new();
         for c in past.iter().filter(|c| c.kind == Some(kind) && c.end_ms > c.start_ms).take(CURVES) {
-            curves.push(crate::costs::curve_of(e, car, c)?);
+            // (a damaged one teaches nothing, the others what they have)
+            match crate::costs::curve_of(e, car, c).map_err(QueryError::from) {
+                Err(err) if err.is_damage() => {}
+                curve => curves.push(curve?),
+            }
         }
         let learned = learn(&curves);
         match kind {

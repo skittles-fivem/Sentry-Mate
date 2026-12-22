@@ -219,9 +219,11 @@ async fn health_storage_and_the_servers_figures() {
             "logs_waiting",
             "rebuild_pending",
             "gps_disagreement",
+            "left_out",
             "uploads_enabled",
         ],
     );
+    assert_eq!(h["left_out"], json!([]), "nothing that could not be right: {h}");
     assert_eq!(h["gps_disagreement"], Value::Null, "SMO alone: nothing to compare: {h}");
     assert_eq!(h["car"], json!(car));
     assert_eq!(h["uploads_enabled"], json!(false), "no upload token: {h}");
@@ -606,13 +608,12 @@ async fn bounds_streamed_pages_arrival_times_and_local_days() {
         assert!(n <= t && n <= engine::query::system::HEALTH_LIST_MAX as u64, "{list}: {h}");
     }
     assert!(h["unknown_spans_total"].as_u64().unwrap() > 0, "the seed's trouble leaves unknown spans: {h}");
-    let sum: u64 = h["unknown_spans"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|u| u["end_ms"].as_u64().unwrap() - u["start_ms"].as_u64().unwrap())
-        .sum();
-    assert_eq!(h["unknown_ms"].as_u64().unwrap(), sum, "{h}");
+    // (only spans of a minute or more are listed, and one still going on has no end)
+    let spans = h["unknown_spans"].as_array().unwrap();
+    let length = |u: &Value| Some(u["end_ms"].as_u64()? - u["start_ms"].as_u64().unwrap());
+    let lengths: Vec<u64> = spans.iter().filter_map(length).collect();
+    assert!(lengths.iter().all(|l| *l >= 60_000), "{h}");
+    assert!(h["unknown_ms"].as_u64().unwrap() >= lengths.iter().sum::<u64>(), "{h}");
 
     // an overlap is flipped by its start, and the rows event is sent once (by the engine; the handler adds none)
     let o = ok(&mut admin, &format!("/api/v1/cars/{car}/overlaps")).await;

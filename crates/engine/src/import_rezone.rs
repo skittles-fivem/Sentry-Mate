@@ -329,6 +329,7 @@ fn dated(car: CarId, b: &Bundle, f: &dyn Fn(u64) -> u64) -> Bundle {
     for t in &mut n.charger_types {
         (t.start_ms, t.end_ms) = span(t.start_ms, t.end_ms);
     }
+    crate::offers::dated(&mut n.update_offers, f);
     n.spans = n.spans.iter().map(|&(a, z)| span(a, z)).collect();
     n
 }
@@ -812,6 +813,7 @@ impl Engine {
             b.costs_before.retain(|x| charges.contains(&x.0));
             b.purposes.retain(|x| drives.contains(&x.0));
             b.charger_types = crate::charger_types::on(db, car, SRC, &b.charges)?;
+            b.update_offers.retain(|o| inside(o.first_ms));
             b.spans = vec![w];
             let mut kept_none = Vec::new();
             for &c in &charges {

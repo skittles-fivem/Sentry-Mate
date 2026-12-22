@@ -178,21 +178,24 @@ class Req:
             a = max(0, min(b, self.now) - window_ms) if window_ms else 0
         return (a, b)
 
-    def limit(self):
-        return self.int_param("limit", DEFAULT_LIMIT, 1, MAX_LIMIT)
+    def limit(self, most=MAX_LIMIT):
+        return self.int_param("limit", DEFAULT_LIMIT, 1, most)
 
     def cars(self):
         """Car ids for a report resource: those `cars=` and `car=` name (the server checked them before the handler
-        ran), in the cars' order; cars=all, or neither, for every car the account sees."""
+        ran), in the cars' order; cars=all, or neither, for every car the account sees, cars=current for those of them
+        not sold (every one when all are)."""
         st = self.store
         ids = []
         for key in ("cars", "car"):
             v = self.q(key)
-            if v is None or v == "" or (key == "cars" and v == "all"):
+            if v is None or v == "" or (key == "cars" and v in ("all", "current")):
                 continue
             ids += self.list_param(key)
         if not ids:
-            return [c for c in self.ds.car_ids_featured() if st.sees(self.account, c)]
+            seen = [c for c in self.ds.car_ids_featured() if st.sees(self.account, c)]
+            kept = [c for c in seen if not st.car_meta(c)["sold"]] if self.q("cars") == "current" else []
+            return kept or seen
         for c in ids:
             if not self.ds.exists(c) or not st.sees(self.account, c):
                 raise no_such_car()
@@ -229,7 +232,7 @@ class Req:
         days in the viewer's own zone (as the real server's e.zone_sig()), whose cursor is refused in another zone."""
         parts = []
         for k in sorted(self.query):
-            if k in ("after", "limit", "format", "offset", "at_ms"):
+            if k in ("after", "limit", "format", "offset", "at_ms", "summary"):
                 continue
             parts.append(k + "=" + ",".join(self.query[k]))
         parts.append(self.path)

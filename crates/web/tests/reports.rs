@@ -470,6 +470,16 @@ async fn visits_their_groups_days_and_tracks() {
     let all = ok(&mut admin, "/api/v1/visits?limit=500").await;
     assert_eq!(all["cars"], json!([a, b]));
     assert!(all["items"].as_array().unwrap().iter().any(|x| x["car"] == json!(b)));
+    // the second one sold: `current` leaves it out, `all` does not; both sold: `current` is both again
+    for (car, current) in [(&b, json!([a])), (&a, json!([a, b]))] {
+        let detail = ok(&mut admin, &format!("/api/v1/cars/{car}")).await;
+        let body = json!({ "version": detail["version"], "sold": true });
+        assert_eq!(admin.patch(&format!("/api/v1/cars/{car}"), body).await.status, 200);
+        assert_eq!(ok(&mut admin, "/api/v1/visits?cars=current&limit=500").await["cars"], current);
+        assert_eq!(ok(&mut admin, "/api/v1/visits?cars=all&limit=500").await["cars"], json!([a, b]));
+    }
+    let charges = ok(&mut admin, "/api/v1/charges?cars=current&limit=500").await;
+    assert_eq!(charges["items"], ok(&mut admin, "/api/v1/charges?cars=all&limit=500").await["items"]);
 
     // the summary: the same stops counted
     let s = ok(&mut admin, &format!("/api/v1/visits/summary?cars={a}")).await;

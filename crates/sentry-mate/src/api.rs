@@ -21,7 +21,7 @@ use model::CarId;
 use serde::Serialize;
 use std::collections::HashMap;
 use web::ctx::target;
-use web::{ApiError, ApiResult, AppState, CarParam, CarsParam, Fields, JsonBody, Params, Viewer};
+use web::{ApiError, ApiResult, AppState, CarParam, Fields, JsonBody, Params, Viewer};
 
 /// The routes, with their full paths.
 pub fn routes() -> Router<AppState> {
@@ -78,13 +78,9 @@ async fn answer<T: Serialize + Send + 'static>(
     web::csv::answer(params, name, value)
 }
 
-/// The cars an account sees, of those `cars=` names (all it sees when none are named). The guard has checked each
-/// car named.
-fn visible(e: &Engine, v: &accounts::CarAccess, named: &CarsParam) -> q::QResult<Vec<CarId>> {
-    match &named.0 {
-        Some(list) => Ok(list.clone()),
-        None => Ok(q::all_cars(e)?.into_iter().filter(|c| v.allows(*c)).collect()),
-    }
+/// The cars an account sees.
+fn visible(e: &Engine, v: &accounts::CarAccess) -> q::QResult<Vec<CarId>> {
+    Ok(q::all_cars(e)?.into_iter().filter(|c| v.allows(*c)).collect())
 }
 
 fn paging(p: &Params) -> ApiResult<q::Paging> {
@@ -120,7 +116,7 @@ async fn can_keys(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResul
     };
     let (pg, access) = (paging(&p)?, v.cars().clone());
     answer(&app, &p, "can-keys", move |e| {
-        let cars = visible(e, &access, &CarsParam(None))?;
+        let cars = visible(e, &access)?;
         q::keys::can_keys(e, &cars, assigned, car, &pg)
     })
     .await
@@ -157,7 +153,7 @@ async fn patch_key(
     let e = app.service::<Engine>()?;
     let (value, was, now, id, names) = app
         .blocking(move |_| {
-            let cars = visible(&e, &access, &CarsParam(None)).map_err(failed)?;
+            let cars = visible(&e, &access).map_err(failed)?;
             let was = e.db().car_for_key(&key).ok().flatten().filter(|c| cars.contains(c));
             let old_name = e.key_names().map_err(|x| failed(QueryError::Engine(x)))?.remove(&key);
             let row = q::keys::set_key(&e, &cars, &key, &change).map_err(failed)?;
@@ -354,7 +350,7 @@ async fn setup_status(State(app): State<AppState>, v: Viewer, p: Params) -> ApiR
     // an import that is not finished: its cars are still to come
     let import = web::resources::imports::unfinished(&app).await;
     answer(&app, &p, "setup-status", move |e| {
-        let st = q::keys::setup_status(e, &visible(e, &access, &CarsParam(None))?, admin)?;
+        let st = q::keys::setup_status(e, &visible(e, &access)?, admin)?;
         let mut v = serde_json::to_value(st).unwrap_or(serde_json::Value::Null);
         if let serde_json::Value::Object(m) = &mut v {
             m.insert("tesla_accounts".into(), serde_json::json!(tesla));

@@ -486,19 +486,25 @@ def get_parked(req):
             if x is None or x["duration_ms"] < min_h * HOUR:
                 continue
             rows.append(x)
-    energy = sum(x["energy_kwh"] or 0 for x in rows)
-    span_ms = sum(x["duration_ms"] for x in rows)
-    cost = None
-    if h is not None:
+    known = [x for x in rows if x["energy_kwh"] is not None]
+    energy = sum(x["energy_kwh"] for x in known)
+    span_ms = sum(x["duration_ms"] for x in known)
+    said = bool(known) or not rows
+    cost, missing = None, "energy_unknown"
+    if known:
+        missing = "no_home_price"
         home = place_obj(req.app, h.car.home)
         price = (home or {}).get("price")
         if price and price.get("per_kwh") is not None:
+            missing = None
             cost = {"amount": round(energy * price["per_kwh"], 2), "currency": price["currency"],
                     "basis": "home price per kWh"}
     items, nxt = page(req, rows, key=lambda x: (x["start_ms"],), reverse=True)
     return {"car": req.car, "time_zone": req.tz(), "items": items, "next": nxt,
-            "summary": {"spells": len(rows), "energy_kwh": r(energy, 3), "hours": r(span_ms / HOUR, 1),
-                        "kwh_per_day": r(energy / (span_ms / DAY), 3) if span_ms > HOUR else None, "cost": cost}}
+            "summary": {"spells": len(rows), "energy_kwh": r(energy, 3) if said else None,
+                        "hours": r(span_ms / HOUR, 1) if said else None,
+                        "kwh_per_day": r(energy / (span_ms / DAY), 3) if span_ms > HOUR else None, "cost": cost,
+                        "cost_missing": missing}}
 
 
 # ------------------------------------------------------------------ /efficiency

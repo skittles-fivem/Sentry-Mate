@@ -789,11 +789,11 @@ def _car_health(req):
                 "dropped_frames_total": 0, "unknown_spans": [], "unknown_spans_total": 0, "unknown_ms": 0,
                 "logs_waiting": 0, "missing_logs": missing_logs(req, cid), "log_checks": log_checks(req, None, 0),
                 "rebuild_pending": pending, "rebuild_speed": rebuild_speed(pending),
-                "gps_disagreement": gps_disagreement(req, cid), "uploads_enabled": True}
+                "gps_disagreement": gps_disagreement(req, cid), "left_out": [], "uploads_enabled": True}
     n = now_object(req.app, cid, req.now)
     last_upload = n.get("received_ms")
     reasons = []
-    if n.get("stale"):
+    if n.get("stale") and not st.car_meta(cid)["sold"]:  # (nothing new is expected of a sold car)
         reasons.append("upload_silence")
     gs = gap_rows(req, h)
     last_failed = None
@@ -837,6 +837,8 @@ def _car_health(req):
             live = s.open_end and s.end > req.now
             unknown.append({"start_ms": s.start, "end_ms": None if live else s.end, "reason": s.reason})
     cap = req.app.cfg.health_list_max
+    unknown_ms = sum(((u["end_ms"] or req.now) - u["start_ms"]) for u in unknown)
+    unknown = [u for u in unknown if (u["end_ms"] or req.now) - u["start_ms"] >= MIN]  # shorter ones only count
     return {
         "car": cid, "time_zone": req.tz(), "healthy": not reasons, "reasons": reasons, "last_upload_ms": last_upload,
         # the bridge's last request and the newest log's arrival: one and the same here (a log a minute while awake)
@@ -849,11 +851,19 @@ def _car_health(req):
         "chain_gaps": chain[-cap:], "chain_gaps_total": len(chain),
         "dropped_frames": dropped[-cap:], "dropped_frames_total": len(dropped),
         "unknown_spans": unknown[-cap:], "unknown_spans_total": len(unknown),
-        "unknown_ms": sum(((u["end_ms"] or req.now) - u["start_ms"]) for u in unknown),
+        "unknown_ms": unknown_ms,
         "logs_waiting": waiting, "missing_logs": missing, "log_checks": log_checks(req, h, waiting),
         "rebuild_pending": pending, "rebuild_speed": rebuild_speed(pending), "gps_disagreement": disagree,
+        "left_out": left_out(req, cid),
         "uploads_enabled": bool(toks),
     }
+
+
+def left_out(req, cid):
+    """Readings left out because they could not be right, per input: made up for the first featured car."""
+    if cid != "c1":
+        return []
+    return [{"input": "tesla_api", "readings": 14, "since_ms": req.now - 9 * DAY, "last_ms": req.now - 2 * DAY}]
 
 
 def rebuild_speed(pending):
@@ -1073,7 +1083,7 @@ def _fit_status(req, cid, run=None):
     runs = _gps_runs(req).get(cid) or []
     f = run or (runs[-1] if runs else None)
     current = _gps_layouts(req.store).get(cid)
-    busy = "rebuild 34 %" if req.app.cfg.full_rebuild == "running" else None
+    busy = "rebuild 34%" if req.app.cfg.full_rebuild == "running" else None
     if f is None:
         return {"car": cid, "state": "idle", "id": None, "days": None, "phase": None, "done": 0, "total": 0,
                 "positions_total": 0, "logs_total": 0, "percent": 0, "eta_ms": None, "started_ms": None,
@@ -1343,10 +1353,9 @@ def _day_bytes(h, d, tz, kind, base, known, awake):
 
 
 def car_storage_days(req, h):
-    """[(date, source, {kind: bytes})] for every local day of a car's history that has data."""
-    tz = req.day_tz(h.car.id)
-    key = (derive.started(h, req.now), tz)
-    return derive.memo(req.app, f"storage:{h.car.id}", key, lambda: _storage_days(h, tz, req.now))
+    """[(date, source, {kind: bytes})] for every UTC day (as the files are kept) of a car's history that has data."""
+    key = derive.started(h, req.now)
+    return derive.memo(req.app, f"storage:{h.car.id}", key, lambda: _storage_days(h, "UTC", req.now))
 
 
 def car_storage(req):
@@ -1360,8 +1369,8 @@ def car_storage(req):
         for d, src, per in days:
             for kind, b_ in per.items():
                 tot[kind] = tot.get(kind, 0) + b_
-        lo = local_date(max(a, h.first_ms), tz).isoformat()
-        hi = local_date(min(b, req.now) - 1, tz).isoformat()
+        lo = local_date(max(a, h.first_ms), "UTC").isoformat()
+        hi = local_date(min(b, req.now) - 1, "UTC").isoformat()
         for d, src, per in days:
             if lo <= d <= hi:
                 for kind, b_ in per.items():
@@ -1439,7 +1448,7 @@ def system_storage(req):
     for k, v in SYNTHETIC_BYTES.items():
         sums["series" if k == "curves" else k] += v * n_syn
     labels = {"logs": "CAN logs (sealed)", "series": "Time series and charge curves",
-              "rows": "Drives, charges, states", "imported": "Imported from TeslaMate"}
+              "rows": "Drives, charges, states", "imported": "Imported from TeslaMate and TeslaFi"}
     kinds = [{"kind": k, "label": labels[k], "bytes": v} for k, v in sums.items()]
     kinds.append({"kind": "tiles", "label": "Offline map tiles", "bytes": s["tiles_bytes"]})
     today = date_str(req.now, "UTC")

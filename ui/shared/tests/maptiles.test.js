@@ -20,6 +20,20 @@ test('which tiles a map draws', () => {
   assert.deepEqual([on.kind, on.offline, on.template], ['raster', false, presets[0].url]);
 });
 
+test('turning the online map on keeps the map an admin chose, and changes nothing where a map is drawn', () => {
+  const none = { tiles: { mode: 'offline', presets } };
+  const settings = (tiles) => ({ version: 4, tiles: { mode: 'offline', preset: null, online_url: null, ...tiles } });
+  assert.deepEqual(mt.onlineOffer(none, settings()), { source: presets[0], tiles: { mode: 'online', preset: 'osm' }, version: 4 });
+  // never picked: the default preset, whatever address the first set-up left
+  assert.equal(mt.onlineOffer(none, settings({ online_url: 'https://old.example.org/{z}/{x}/{y}.png' })).tiles.preset, 'osm');
+  const own = mt.onlineOffer(none, settings({ preset: 'custom', online_url: 'https://tiles.example.org/{z}/{x}/{y}.png' }));
+  assert.deepEqual([own.tiles, mt.presetHosts(own.source)], [{ mode: 'online' }, ['tiles.example.org']]);
+  assert.equal(mt.onlineOffer({ tiles: { mode: 'online', online_template: presets[0].url, presets } }, settings()), null);
+  // settings that could not be read are told from a server without a map
+  assert.equal(mt.tileChoice(null).unread, true);
+  assert.equal(mt.tileChoice(none).unread, false);
+});
+
 test('dark maps are dimmed, never inverted; light and original colours are left alone', () => {
   const dim = mt.rasterPaint({ dark: true });
   assert.ok(dim['raster-brightness-min'] < dim['raster-brightness-max'], 'min below max: not an inversion');

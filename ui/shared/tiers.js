@@ -131,7 +131,7 @@ export function tierErrors(tiers) {
     if (Number.isFinite(f)) last = i === 0 ? 0 : f;
     const p = s.per_kwh;
     if (p == null || p === '') e[`price.tiers.steps.${i}.per_kwh`] = t('Step {n} needs a price per kWh.', { n });
-    else if (!Number.isFinite(Number(p)) || p < 0 || p > 10) e[`price.tiers.steps.${i}.per_kwh`] = t('Step {n}: a price from 0 to 10 per kWh.', { n });
+    else if (!Number.isFinite(Number(p)) || p < 0 || p > 100000) e[`price.tiers.steps.${i}.per_kwh`] = t('Step {n}: a price from 0 to 100000 per kWh.', { n });
   });
   const d = Number(tiers?.cycle_day ?? 1);
   if (!Number.isInteger(d) || d < 1 || d > MAX_CYCLE_DAY) e['price.tiers.cycle_day'] = t('A start day from 1 to 28.');
@@ -140,10 +140,10 @@ export function tierErrors(tiers) {
   return e;
 }
 
-/** A short summary of a place's tiers for a list: "3 kWh steps from $0.16/kWh". */
+/** A short summary of a place's tiers for a list: "3 price steps from $0.16/kWh". */
 export function tiersSummary(tiers, currency) {
   const steps = tiers?.steps || [];
   if (!steps.length) return '';
   return steps.length === 1 ? t('one step at {p}', { p: priceText(steps[0].per_kwh, currency) })
-    : t('{n} kWh steps from {p}', { n: steps.length, p: priceText(steps[0].per_kwh, currency) });
+    : t('{n} price steps from {p}', { n: steps.length, p: priceText(steps[0].per_kwh, currency) });
 }

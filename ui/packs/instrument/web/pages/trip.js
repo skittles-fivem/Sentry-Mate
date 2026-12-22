@@ -16,18 +16,20 @@ import { trackBounds } from '../shared/tracks.js';
 import { icon } from '../core/icons.js';
 import { spotText, costText, chargerLocation } from '../core/fmt.js';
 import { pageHead, panel, metric, csvButton } from '../core/page.js';
-import { dataTable } from '../core/table.js';
+import { dataTable, warmTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
 import { activityStrip, KINDS as STRIP_KINDS } from '../core/strip.js';
-import { createMap, routePin, boundsOf, padClear, mapFallback } from '../core/map.js';
+import { createMap, routeEnds, boundsOf, padClear, mapFallback } from '../core/map.js';
 import { loadUPlot, mountPlot, timeAxis, valueAxis, colors, areaFill, hexA } from '../core/chart.js';
 import { openCarSwitcher, soldParts, soldOptions } from '../core/carswitch.js';
 import { openDialog, confirmDialog } from '../core/dialog.js';
 import { flash } from '../core/flash.js';
+import { once } from '../core/form.js';
 import { isAdmin } from '../core/prefs.js';
 import { rpx } from '../core/display.js';
 import { srcText, srcTitle } from '../core/source.js';
 import { activityCsv } from './timeline.js';
+import { tooShort, noConsumptionWhy } from './consumption.js';
 
 export const id = 'trip';
 export const css = true;
@@ -40,7 +42,7 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const placeLabel = (p) => p?.place?.name || p?.label || p?.address?.short || spotText(p) || '—';
 const pointHref = (p, lat, lon) => (p?.place?.id ? state.buildUrl('places', { query: { place: p.place.id } })
   : lat != null && lon != null ? state.buildUrl('places', { query: { lat: lat.toFixed(5), lon: lon.toFixed(5), new: 1 } }) : null);
-const COST_SOURCE = { tariff: 'place price', manual: 'typed by hand', free_supercharging: 'free Supercharging', teslamate: 'imported' };
+const COST_SOURCE = { tariff: 'place price', manual: 'typed by hand', free_supercharging: 'free Supercharging', teslamate: 'imported', tesla_invoice: 'Tesla invoice', teslafi: 'TeslaFi' };
 
 // the time split: API key, label, the token it is drawn in (always next to its label)
 const SPLIT = [
@@ -85,7 +87,7 @@ export async function mount(ctx) {
     let d0, c0;
     try {
       [d0, c0] = await Promise.all([
-        ctx.api.page(`cars/${enc(cid)}/drives`, { sort: 'start', dir: 'asc' }, { limit: 1 }),
+        ctx.api.page(`cars/${enc(cid)}/drives`, { sort: 'start', dir: 'asc', summary: 0 }, { limit: 1 }),
         ctx.api.page(`cars/${enc(cid)}/charges`, { sort: 'start', dir: 'asc' }, { limit: 1 }),
       ]);
     } catch (e) { ctx.fail(e); return; }
@@ -99,12 +101,16 @@ export async function mount(ctx) {
   let trip, series, actItems, last3, saved, fleet, vsTrip = null, vsCar = null;
   const lost = {};   // the side reads that failed, by name: each is said where its data would be, never shown as "none"
   const or = (name, p, v) => p.catch((e) => { lost[name] = e; return v; });
+  // the two tables at the end of the page wait for none of these
+  const listParams = { from_ms: from, to_ms: to };
+  warmTable(ctx, 'Drives', `cars/${enc(cid)}/drives`, listParams, 50, { by: 'start', dir: 'asc' });
+  warmTable(ctx, 'Charges', `cars/${enc(cid)}/charges`, listParams, 50, { by: 'start', dir: 'asc' });
   try {
     [trip, series, actItems, last3, saved, fleet] = await Promise.all([
       ctx.api.get(`cars/${enc(cid)}/trip`, win),
       or('series', ctx.api.get(`cars/${enc(cid)}/series`, { fields: `soc_pct,${wantIdeal ? 'ideal_range_km,range_km' : 'range_km'},elevation_m,lat,lon`, ...win, max_points: 1500 }), null),
       or('activity', collect(ctx.api.list(`cars/${enc(cid)}/activity`, win, { limit: 1000 }), 20000), []),
-      or('last3', ctx.api.page(`cars/${enc(cid)}/drives`, { sort: 'start', dir: 'desc' }, { limit: 3 }), { items: [] }),
+      or('last3', ctx.api.page(`cars/${enc(cid)}/drives`, { sort: 'start', dir: 'desc', summary: 0 }, { limit: 3 }), { items: [] }),
       or('saved', ctx.api.list('trips', { car: cid }, { limit: 500 }).all(), []), // every one: an account keeps at most 500
       or('cars', ctx.api.page('cars', { sort: 'name' }, { limit: 100 }), { items: [car], next: null }),
     ]);
@@ -167,12 +173,12 @@ export async function mount(ctx) {
   } }, icon('plus', 'ico--sm'), 'Save as a trip');
   const renameBtn = match ? h('button', { class: 'btn btn--sm', type: 'button', onclick: async () => {
     const ok = await nameDialog('Rename the trip', match.name, (name) => ctx.api.patch(`trips/${enc(match.id)}`, { name }));
-    if (ok && ctx.alive()) { flash('Trip renamed.'); ctx.reload(); }
+    if (ok) { flash('Trip renamed.'); ctx.reload(); }
   } }, 'Rename') : null;
-  const removeBtn = match ? h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: async () => {
+  const removeBtn = match ? h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: once(async () => {
     if (!(await confirmDialog(`Remove the saved trip “${match.name}”? The drives and charges stay; only the saved window goes.`, { title: 'Remove saved trip?', ok: 'Remove', danger: true }))) return;
-    try { await ctx.api.del(`trips/${enc(match.id)}`); flash('Saved trip removed.'); ctx.reload(); } catch (e) { flash(e.message || 'Could not remove the trip.', { kind: 'error' }); }
-  } }, 'Remove') : null;
+    try { await ctx.api.del(`trips/${enc(match.id)}`); flash('Saved trip removed.'); ctx.reload(); } catch (e) { if (e?.name !== 'AbortError') flash(e.message || 'Could not remove the trip.', { kind: 'error' }); }
+  }) }, 'Remove') : null;
 
   // a second car for side by side; the list is searched when there are more cars than it shows
   const others = (fleet.items || []).filter((c) => c.id !== cid);
@@ -203,7 +209,8 @@ export async function mount(ctx) {
   const windowPanel = h('section', { class: 'panel panel-pad trip-window', 'aria-label': 'Window and cars' },
     h('div', { class: 'trip-window-row' }, shortcuts, h('span', { class: 'grow' }), vsBox),
     h('div', { class: 'trip-window-row' },
-      h('span', { class: 'trip-window-text' }, icon('clock', 'ico--sm'), `${rangeText} ${zoneName(from, tz)}`, h('span', { class: 'faint' }, ` · ${formatDuration(span)} · drag across a chart to narrow the window; Back returns to the wider one`)),
+      h('span', { class: 'trip-window-text' }, icon('clock', 'ico--sm'), h('span', null, `${rangeText} ${zoneName(from, tz)}`,
+        h('span', { class: 'faint trip-window-how' }, h('span', { class: 'trip-window-dot' }, ' · '), formatDuration(span), h('span', { class: 'zoom-hint' }, ' · drag across a chart to narrow the window; Back returns to the wider one')))),
       h('span', { class: 'grow' }), savedSel, renameBtn, removeBtn, saveBtn));
 
   /* ---------- trip figures */
@@ -217,6 +224,9 @@ export async function mount(ctx) {
   // an odometer reading the car's own inputs lacked, filled from an import (the drives list marks its rows the same way)
   const odoFill = trip.value_sources?.odometer_km?.length ? srcText({ sources: trip.value_sources.odometer_km }) : '';
   const en = trip.energy_kwh || {};
+  // drives, and none knows its energy (an import without one, say): the figures over it are unknown, never 0
+  const noEnergy = !noDrive && en.drive_net == null;
+  const whyEnergy = noDrive ? whyDrive : noEnergy ? 'No drive here recorded its energy' : 'Too little distance';
   const costWhy = nCharges === 0 ? 'No charge in this window' : 'No charge has a price yet';
   const moneyEl = (list, kind) => (list.length ? h('span', { class: 'money-stack' }, list.map((x) => h('span', null, kind ? format({ amount: x.amount, currency: x.currency }, kind) : formatMoney(x.amount, x.currency), list.length > 1 ? h('small', { class: 'cur' }, ` ${x.currency}`) : null))) : null);
   const figs = panel({ title: 'Trip figures', icon: 'stats', cls: 'trip-figures', cover: 'trip.empty_states', side: csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'trip', dayKey(from, tz), 'figures'), figureRows(trip, car), FIG_COLS) }) },
@@ -224,9 +234,9 @@ export async function mount(ctx) {
       metric('Distance', dist.odometer_km, 'distance', { size: 'lg', cover: 'trip.stat.mileage', why: noDrive ? whyDrive : 'No odometer reading', explain: !noDrive && dist.drives_km != null ? `by odometer${odoFill ? ` (a reading filled in: ${odoFill.charAt(0).toLowerCase()}${odoFill.slice(1)})` : ''}; the ${formatNumber(nDrives)} ${nDrives === 1 ? 'drive adds' : 'drives add'} up to ${format(dist.drives_km, 'distance')}` : 'by odometer' }),
       metric('Average speed, moving', trip.speed_kph?.moving, 'speed', { cover: 'trip.stat.speed_moving', why: whyDrive, explain: noDrive ? 'distance over the time driving' : `distance over ${formatDuration(tm.driving || 0)} of driving` }),
       metric('Average speed, with fast charging', trip.speed_kph?.incl_dc, 'speed', { cover: 'trip.stat.speed_incl_dc', why: whyDrive, explain: tm.charging_dc ? `the ${formatDuration(tm.charging_dc)} at DC chargers counted as travel time` : 'no DC charging in this window, so the same as moving' }),
-      metric('Net consumption', trip.wh_per_km?.net, 'efficiency', { cover: 'trip.stat.consumption_net', why: noDrive ? whyDrive : 'Too little distance', explain: noDrive ? 'energy at the pack per distance, regen taken off' : `${format(en.drive_net, 'energy')} the pack gave while driving, regen taken off` }),
-      metric('Gross consumption', trip.wh_per_km?.gross, 'efficiency', { cover: 'trip.stat.consumption_gross', why: noDrive ? whyDrive : 'Too little distance', explain: `${format(en.gross, 'energy')} used in all, parked time included, from the pack’s own counters; the same method for any window length` }),
-      metric('Charging cost', moneyEl(costList), null, { cover: 'trip.stat.charging_cost', why: costWhy, explain: nCharges ? `${formatNumber(cost.priced ?? 0)} of ${formatNumber(nCharges)} ${nCharges === 1 ? 'charge' : 'charges'} priced${cost.unpriced ? `; ${formatNumber(cost.unpriced)} without a price are not counted` : ''}; per currency, never added across` : 'charges that started in the window' }),
+      metric('Net consumption', trip.wh_per_km?.net, 'efficiency', { cover: 'trip.stat.consumption_net', why: whyEnergy, explain: noDrive || noEnergy ? 'energy at the pack per distance, regen taken off' : `${format(en.drive_net, 'energy')} the pack gave while driving, regen taken off` }),
+      metric('Gross consumption', trip.wh_per_km?.gross, 'efficiency', { cover: 'trip.stat.consumption_gross', why: whyEnergy, explain: en.gross == null ? 'all the energy used per distance, parked time included' : `${format(en.gross, 'energy')} used in all, parked time included, from the pack’s own counters; the same method for any window length` }),
+      metric('Charging cost', moneyEl(costList), null, { cover: 'trip.stat.charging_cost', why: costWhy, explain: nCharges ? `${formatNumber(cost.priced ?? 0)} of ${formatNumber(nCharges)} ${nCharges === 1 ? 'charge' : 'charges'} priced${cost.unpriced ? `; ${formatNumber(cost.unpriced)} without a price ${cost.unpriced === 1 ? 'is' : 'are'} not counted` : ''}; per currency, never added across` : 'charges that started in the window' }),
       metric('Cost per distance', moneyEl(per100, 'money_per_distance'), null, { cover: 'trip.stat.cost_per_100', why: noDrive ? whyDrive : costList.length ? 'Too little distance' : costWhy, explain: 'the charging cost over the distance driven' })),
     noDrive ? h('p', { class: 'note' }, 'Nothing was driven in this window. Pick a wider window or a shortcut above; a blank figure says why it is blank.') : null);
 
@@ -237,7 +247,7 @@ export async function mount(ctx) {
   const timePanel = panel({ title: 'Time spent', icon: 'clock', cover: 'trip.chart.time_spent', side: csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'trip', dayKey(from, tz), 'time'), SPLIT.map(([k, l]) => ({ part: l, minutes: Math.round((tm[k] || 0) / 60000), share: splitTotal ? Math.round(((tm[k] || 0) / splitTotal) * 1000) / 10 : null })), [column('Part', 'part'), column('Minutes', 'minutes'), column('Share (%)', 'share')]) }) },
     splitBar,
     h('ul', { class: 'trip-split-legend' }, SPLIT.map(([k, l, tone]) => h('li', null, h('i', { dataset: { tone }, 'aria-hidden': 'true' }), h('span', null, l),
-      h('b', null, formatDuration(tm[k] || 0)), h('span', { class: 'faint' }, splitTotal ? `${formatNumber(((tm[k] || 0) / splitTotal) * 100, { maximumFractionDigits: 0 })} %` : '—')))),
+      h('b', null, formatDuration(tm[k] || 0)), h('span', { class: 'faint' }, splitTotal ? `${formatNumber(((tm[k] || 0) / splitTotal) * 100, { maximumFractionDigits: 0 })}%` : '—')))),
     h('p', { class: 'note' }, 'Parked time is split into awake and asleep; time with no log (a paused recording, a failed check) is “not recorded” and is never counted as sleep.'));
 
   /* ---------- energy used and put back */
@@ -291,7 +301,7 @@ export async function mount(ctx) {
     [timeColumn('Time', 't', tz), column('State', 'state'), column('Battery', 'soc', 'percent'), column(seriesRangeLabel, 'range', 'range'), ...(wantIdeal ? [column('Range from', 'rangeFrom')] : []), column('Elevation', 'elev', 'length')]);
   const chartsPanel = h('section', { class: 'panel trip-charts', 'aria-label': 'Battery and elevation', cover: 'trip.control.zoom' },
     h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('battery'), 'Battery and elevation'),
-      h('span', { class: 'row', title: series ? srcText(series) || null : null }, steady(chartTime, shapeTimes(series?.t_ms || [], tz).map((i) => series.t_ms[i]).map((v) => `${formatDate(v, tz, { year: false })}, ${formatTime(v, tz)}`)), h('span', { class: 'faint' }, 'Drag across a chart to make that span the trip'), csvButton({ onClick: seriesCsv }))),
+      h('span', { class: 'row', title: series ? srcText(series) || null : null }, steady(chartTime, shapeTimes(series?.t_ms || [], tz).map((i) => series.t_ms[i]).map((v) => `${formatDate(v, tz, { year: false })}, ${formatTime(v, tz)}`)), h('span', { class: 'faint zoom-hint' }, 'Drag across a chart to make that span the trip'), csvButton({ onClick: seriesCsv }))),
     h('div', { class: 'chart-block', dataset: { series: 'batt' }, cover: ['trip.chart.battery.soc', 'trip.chart.battery.range'] },
       h('div', { class: 'chart-label' }, h('span', { class: 'name' }, 'Battery', h('span', { class: 'chart-unit' }, ' · % and ', unitLabel('range'))),
         h('span', { class: 'key' }, h('i', { vars: { '--c': 'var(--c-soc)' } }), 'Battery %'),
@@ -304,7 +314,6 @@ export async function mount(ctx) {
     h('p', { class: 'note' }, 'Shaded blue: asleep (the values hold). Grey: unknown, no log; the lines break there instead of guessing.'));
 
   /* ---------- drives and charges */
-  const listParams = { from_ms: from, to_ms: to };
   const tripDrives = dataTable(ctx, {
     title: 'Drives', icon: 'route', path: `cars/${enc(cid)}/drives`, params: listParams, limit: 50, csvName: 'trip-drives', cls: 'trip-table',
     cover: 'trip.drives.table', sort: { key: 'start', dir: 'asc' },
@@ -316,8 +325,8 @@ export async function mount(ctx) {
       { key: 'start', label: 'Start', sort: 'start', firstDir: 'asc', cover: ['trip.drives.date', 'trip.drives.link.details'], csv: (d) => iso(d.start_ms),
         render: (d) => h('span', { class: 'cell-text' }, h(d.flags?.provisional ? 'span' : 'a', d.flags?.provisional ? { class: 'main' } : { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }), title: 'Open this drive' }, `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`),
           h('span', { class: 'sub' }, d.flags?.in_progress ? 'driving now' : `to ${formatTime(d.end_ms, tz)}`)) },
-      { key: 'from', label: 'From', cls: 'col-place', cover: ['trip.drives.start', 'trip.drives.link.geofence_start'], csv: (d) => placeLabel(d.start), render: (d) => placeCell(d.start, d.start?.lat, d.start?.lon) },
-      { key: 'to', label: 'To', cls: 'col-place', cover: ['trip.drives.destination', 'trip.drives.link.geofence_end'], csv: (d) => placeLabel(d.end), render: (d) => (d.flags?.in_progress ? h('span', { class: 'cell-text' }, h('span', { class: 'main faint' }, 'driving now')) : placeCell(d.end, d.end?.lat, d.end?.lon)) },
+      { key: 'from', label: 'From', cls: 'col-place col-grow', cover: ['trip.drives.start', 'trip.drives.link.geofence_start'], csv: (d) => placeLabel(d.start), render: (d) => placeCell(d.start, d.start?.lat, d.start?.lon) },
+      { key: 'to', label: 'To', cls: 'col-place col-grow', cover: ['trip.drives.destination', 'trip.drives.link.geofence_end'], csv: (d) => placeLabel(d.end), render: (d) => (d.flags?.in_progress ? h('span', { class: 'cell-text' }, h('span', { class: 'main faint' }, 'driving now')) : placeCell(d.end, d.end?.lat, d.end?.lon)) },
       { key: 'duration', label: 'Duration', num: true, sort: 'duration', cover: ['trip.drives.duration', 'trip.drives.link.duration_hint'], csv: (d) => (d.duration_ms == null ? null : Math.round(d.duration_ms / 60000)),
         render: (d) => h('span', { class: 'cell-text cell-num', title: `${hm(d.duration_ms)} (hours:minutes), ${formatTime(d.start_ms, tz)} to ${d.end_ms ? formatTime(d.end_ms, tz) : 'now'}` },
           h('span', { class: 'main' }, formatDuration(d.duration_ms))) },
@@ -340,7 +349,7 @@ export async function mount(ctx) {
       { key: 'start', label: 'Start', sort: 'start', firstDir: 'asc', cover: ['trip.charges.date', 'trip.charges.link.details'], csv: (c) => iso(c.start_ms),
         render: (c) => h('span', { class: 'cell-text' }, h(c.flags?.provisional ? 'span' : 'a', c.flags?.provisional ? { class: 'main' } : { class: 'main', href: state.buildUrl('charge', { car: cid, charge: c.id }), title: 'Open this charge' },`${formatDate(c.start_ms, tz, { year: false })}, ${formatTime(c.start_ms, tz)}`),
           h('span', { class: 'sub' }, c.end_ms ? `${c.kind === 'dc' ? 'DC' : c.kind === 'ac' ? 'AC' : 'AC or DC unknown'}, to ${formatTime(c.end_ms, tz)}` : 'charging now')) },
-      { key: 'place', label: 'Place', cls: 'col-place', cover: ['trip.charges.location', 'trip.charges.link.geofence'], csv: (c) => placeLabel(chargePoint(c)), render: (c) => placeCell(chargePoint(c), c.position?.lat, c.position?.lon) },
+      { key: 'place', label: 'Place', cls: 'col-place col-grow', cover: ['trip.charges.location', 'trip.charges.link.geofence'], csv: (c) => placeLabel(chargePoint(c)), render: (c) => placeCell(chargePoint(c), c.position?.lat, c.position?.lon) },
       { key: 'duration', label: 'Charging', num: true, sort: 'duration', cover: 'trip.charges.duration', csv: (c) => (c.charging_ms == null ? null : Math.round(c.charging_ms / 60000)),
         render: (c) => h('span', { class: 'nowrap', title: `Time actually charging; waiting while plugged in is left out${c.plugged_ms != null ? `. Plugged in ${formatDuration(c.plugged_ms)}` : ''}` }, formatDuration(c.charging_ms)) },
       { key: 'cost', label: 'Cost', num: true, sort: 'cost', cover: ['trip.charges.cost', 'trip.charges.link.cost'], csv: (c) => (c.cost ? `${c.cost.amount} ${c.cost.currency}` : ''), render: (c) => costCell(c, cid, admin) },
@@ -429,13 +438,13 @@ export async function mount(ctx) {
       m.map.on('mouseenter', 'trip-marks', () => { m.map.getCanvas().style.cursor = 'pointer'; });
       m.map.on('mouseleave', 'trip-marks', () => { m.map.getCanvas().style.cursor = ''; });
       const s = marks.find((k) => k.kind === 'start'), e = [...marks].reverse().find((k) => k.kind === 'end');
-      if (s) routePin(m, [s.lon, s.lat], 'A');
-      if (e) routePin(m, [e.lon, e.lat], 'B');
+      routeEnds(m, s ? [s.lon, s.lat] : null, e ? [e.lon, e.lat] : null, fit);
       m.frame(() => {
-        const pad = padClear(mapEl, mapLegend, { left: 40, top: 24, right: 60, bottom: 56, beside: true });
+        const pad = padClear(mapEl, mapLegend, { left: 40, top: 24, right: 72, bottom: 56, beside: true });
         // the route and its End pin stay above the Map / Satellite switch and the credit, at every Interface size
         const foot = mapEl.querySelector('.maplibregl-ctrl-bottom-right')?.offsetHeight || 0;
-        pad.bottom = Math.min(Math.max(pad.bottom, foot + rpx(16)), Math.max(0, mapEl.clientHeight * 0.8 - pad.top));
+        m.clearNote(pad);
+        pad.bottom = Math.min(Math.max(pad.bottom, foot + rpx(16)) + m.noteRoom(), Math.max(0, mapEl.clientHeight * 0.8 - pad.top));
         m.map.fitBounds(fit, { padding: pad, maxZoom: 15, duration: 0 });
       });
     } catch (err) { console.warn(err); replace(mapEl, mapFallback()); }
@@ -485,7 +494,7 @@ export async function mount(ctx) {
     const s = mm(soc), e = mm(elev);
     battVal.textContent = s ? `${pct(s[0])} – ${pct(s[1])}` : 'no data';
     elevVal.textContent = e ? `${formatNumber(e[0], { maximumFractionDigits: 0 })} – ${formatNumber(e[1], { maximumFractionDigits: 0 })} ${unitLabel('length')}` : 'no data';
-    chartTime.textContent = '';
+    chartTime.textContent = 'The whole trip'; // (the room of a time is kept beside the hint: never an empty hole)
   };
   idle();
   const onCursor = (i) => {
@@ -513,7 +522,8 @@ export async function mount(ctx) {
     const c = colors();
     const batt = kind === 'batt';
     return {
-      width, height, padding: [rpx(10), rpx(batt ? 4 : 14), 0, 0], legend: { show: false },
+      // both charts end at one line: the battery chart has its range axis at the right, the elevation keeps that room free
+      width, height, padding: [rpx(10), batt ? rpx(4) : rpx(4) + rpx(52), batt ? rpx(8) : 0, 0], legend: { show: false },
       cursor: { sync: { key: sync, setSeries: false }, drag: { x: true, y: false, setScale: false }, points: { size: rpx(8), width: rpx(2), stroke: c.cursor } },
       select: { show: true },
       scales: batt ? { x: { time: true, min: from / 1000, max: to / 1000 }, pct: { range: [0, 100] }, dist: { auto: true, range: (u, a, b) => [0, Math.max(10, (b || 0) * 1.1)] } }
@@ -582,10 +592,10 @@ function socCell(a, b, ra, rb) {
 function consumptionCell(d) {
   let why = null;
   if (d.flags?.in_progress) why = 'still driving';
+  else if (tooShort(d)) why = 'too short';
   else if (d.wh_per_km == null) why = 'not measured';
-  else if ((d.distance_km ?? 0) < 1) why = 'too short';
   else if (d.flags?.gap_ms > 60000) why = `${formatDuration(d.flags.gap_ms)} without data`;
-  if (why) return h('span', { class: 'cell-text cell-num', title: why === 'too short' ? 'Too short to be reliable' : null }, h('span', { class: 'main faint' }, '—'), h('span', { class: 'sub' }, why));
+  if (why) return h('span', { class: 'cell-text cell-num', title: why === 'too short' ? noConsumptionWhy(d) : null }, h('span', { class: 'main faint' }, '—'), h('span', { class: 'sub' }, why));
   const est = d.energy_basis === 'estimated';
   return h('span', { class: 'cell-text cell-num', title: est ? 'Estimated: from the Tesla API\'s power readings (or an import), not measured at the pack' : 'Energy measured at the pack' }, h('span', { class: 'main' }, format(d.wh_per_km, 'efficiency')),
     h('span', { class: 'sub' }, `${est ? '≈ ' : ''}${format(d.energy_kwh, 'energy')}`));
@@ -597,7 +607,7 @@ function costCell(c, cid, admin) {
   const edit = state.buildUrl('charge', { car: cid, charge: c.id, query: { edit: 'cost' } });
   // unpriced is a quiet "—"; the edit pen shows on hover or focus only; where the cost came from is the title
   const txt = costText(c);
-  const why = c.cost ? `Cost: ${COST_SOURCE[c.cost.source] || c.cost.source}` : c.place ? 'No price: the place has no price' : 'No price: not a saved place';
+  const why = c.cost ? `Cost: ${COST_SOURCE[c.cost.source] || 'kept with the charge'}` : c.place ? 'No price: the place has no price' : 'No price: not a saved place';
   return h('span', { class: 'cell-text cell-num', title: why },
     admin ? h('a', { class: ['main', 'cost-link', !c.cost && 'is-missing'], href: edit, title: c.cost ? 'Change the cost of this charge' : 'Set a cost for this charge', 'aria-label': c.cost ? `${txt}, change the cost` : 'No price, set a cost' }, txt, icon('settings', 'ico--sm cost-pen'))
       : h('span', { class: ['main', !c.cost && 'faint'] }, txt));

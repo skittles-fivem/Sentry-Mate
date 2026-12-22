@@ -43,7 +43,7 @@ const shown = (group, car) => pagesIn(group, { admin: isAdmin() }).filter((p) =>
 
 function render() {
   const q = norm(input.value.trim());
-  const here = state.current().page, car = state.current().car || state.lastCar() || null;
+  const here = state.current().page, car = state.current().car || state.linkCar() || null;
   items = [];
   const groups = GROUPS.map((g) => {
     // (a page that is a tab of another is not listed, and what is typed finds it)

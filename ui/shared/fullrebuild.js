@@ -1,8 +1,8 @@
 // The full rebuild (docs/ui-api.md: /cars/{car}/full-rebuild, /system/full-rebuild), in the same words on every
 // pack: what it does and does not touch, the button's state, the progress panel's fixed lines (phase, logs, days,
 // bytes, rate, time left, last progress with the stall warning, errors) and the POST body with the password asked
-// again. Pure functions: a page renders them in its own look, into a panel of fixed size (every line is always
-// there, an empty one keeps its room). The status comes as `job` events of kind `full_rebuild` on the live stream
+// again. Pure functions: a page renders them in its own look, into a panel of fixed size while a run is there to tell
+// of (`hasRun`: every line is there, an empty one keeps its room). The status comes as `job` events of kind `full_rebuild` on the live stream
 // (shared/live.js); a page reads it again every POLL_MS while one runs only while the stream is down.
 
 /** How often a page reads the status again while a full rebuild runs and the live stream is down. */
@@ -52,7 +52,8 @@ const SWITCH_STEPS = {
 };
 
 const STATES = {
-  idle: 'Never run',
+  // (the runs before are in the recent rebuilds under it: this says only that none is under way)
+  idle: 'Not running',
   running: 'Running',
   done: 'Done',
   failed: 'Failed: the old history was kept',
@@ -272,7 +273,7 @@ export function speedText(speed) {
   const rate = countRate(speed.logs_per_s, 'log', 'logs') || '0 logs/s';
   const stage = STAGES[speed.stage];
   if (!stage || !Number.isFinite(speed.stage_share_pct)) return rate;
-  return `${rate} · most of the time: ${stage} (${Math.round(speed.stage_share_pct)} %)`;
+  return `${rate} · most of the time: ${stage} (${Math.round(speed.stage_share_pct)}%)`;
 }
 
 /** The Rebuild speed line's words, or null when it has none: 'Measuring…' until the server has two readings, for an account
@@ -291,6 +292,7 @@ export function speedLine(speed, every) {
 export function lines(s, nowMs = Date.now(), carName = (id) => id) {
   const st = s?.state || 'idle';
   const r = running(s);
+  if (!s) return lines({ state: 'idle' }, nowMs, carName).map((l) => (l.key === 'state' ? { ...l, text: 'Not known yet' } : l));
   const cars = n(s?.cars_total) > 1 ? ` (car ${Math.min(n(s.cars_done) + 1, n(s.cars_total))} of ${n(s.cars_total)}: ${carName(s.car)})` : '';
   let state = STATES[st] || st;
   if (st === 'done' && s.errors?.length) state = `Done, with ${plural(s.errors.length, 'problem', 'problems')}`;
@@ -341,6 +343,9 @@ export function lines(s, nowMs = Date.now(), carName = (id) => id) {
     { key: 'why', label: 'Why', text: st === 'idle' ? '' : whyText(s), link: st === 'idle' ? '' : whyLink(s) },
   ];
 }
+
+/** Whether the lines after State, the bar and the problems have anything to say: not while no run is there to tell of. */
+export const hasRun = (s) => !!s && (s.state || 'idle') !== 'idle';
 
 /** The recent rebuilds list: its title and how many rows it always has (an empty one keeps its room). */
 export const HISTORY_TITLE = 'Recent rebuilds';

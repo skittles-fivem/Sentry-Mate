@@ -296,6 +296,81 @@ fn a_second_import_adds_nothing_and_a_partial_month_adds_the_rest() {
     assert_eq!(rest.removed, 0, "the night over the cut keeps the id of its start");
 }
 
+/// Three days' files, each a poll a minute for ten minutes from 12:00, seen with the software versions given.
+fn three_days(versions: [&str; 3]) -> [String; 3] {
+    let mut g = Gen::new(VIN1);
+    let mut day = |d: u32, v: &str| {
+        g.version = v.into();
+        for m in 0..10 {
+            g.poll(local(&format!("2023-05-{d:02} 12:{m:02}:00")), Doing::Parked);
+        }
+        g.take_csv()
+    };
+    [day(1, versions[0]), day(2, versions[1]), day(3, versions[2])]
+}
+
+/// The updates stored: when each version was last not and first seen.
+fn updates(s: &Store) -> Vec<(u64, Option<u64>, String)> {
+    let mut v: Vec<_> = s.updates.values().map(|u| (u.start_ms, u.end_ms, u.version.clone())).collect();
+    v.sort();
+    v
+}
+
+/// The update between two files stays when the first of them is read again in other units or another zone, which
+/// takes away all it stored, the update that starts at its end too.
+#[test]
+fn an_update_between_two_files_stays_when_the_first_is_read_again() {
+    let [first, _, last] = three_days(["2023.2.10 a", "2023.2.10 a", "2023.6.9 b"]);
+    let mut s = Store::new(&[(VIN1, 1)]);
+    run(&mut s, first.as_bytes(), &Options::default());
+    run(&mut s, last.as_bytes(), &Options::default());
+    let one = vec![(utc("2023-05-01 12:09:00"), Some(utc("2023-05-03 12:00:00")), "2023.6.9".to_string())];
+    assert_eq!(updates(&s), one);
+    let km = Options { distance: Some(Distance::Km), ..Options::default() };
+    let r = run(&mut s, first.as_bytes(), &km);
+    assert_eq!((r.read_again, r.updates), (1, 1));
+    assert_eq!(updates(&s), one);
+    // both read again in another zone: the one update, where they are now
+    let berlin = Options { time_zone: Some("Europe/Berlin".into()), ..km };
+    run(&mut s, first.as_bytes(), &berlin);
+    run(&mut s, last.as_bytes(), &berlin);
+    let moved = vec![(utc("2023-05-01 10:09:00"), Some(utc("2023-05-03 10:00:00")), "2023.6.9".to_string())];
+    assert_eq!(updates(&s), moved);
+    // and again: nothing
+    run(&mut s, first.as_bytes(), &berlin);
+    assert_eq!(s.handed(), 0);
+}
+
+/// A file read between two others later narrows the update between them: the same row, its start moved.
+#[test]
+fn a_file_between_two_narrows_the_update_between_them() {
+    let [first, mid, last] = three_days(["2023.2.10 a", "2023.2.10 a", "2023.6.9 b"]);
+    let mut s = Store::new(&[(VIN1, 1)]);
+    for f in [&first, &last, &mid] {
+        run(&mut s, f.as_bytes(), &Options::default());
+    }
+    let start = utc("2023-05-02 12:09:00");
+    assert_eq!(updates(&s), [(start, Some(utc("2023-05-03 12:00:00")), "2023.6.9".to_string())]);
+}
+
+/// An update between two files stays once the first of them is one more than are remembered.
+#[test]
+fn an_update_of_a_file_no_longer_remembered_stays() {
+    let [first, mid, last] = three_days(["2023.2.10 a", "2023.6.9 b", "2023.6.9 b"]);
+    let mut g = Gen::new(VIN1);
+    g.version = "2023.6.9 b".into();
+    g.poll(local("2023-05-04 12:00:00"), Doing::Parked);
+    let next = g.take_csv();
+    let o = Options { max_pieces: 2, ..Options::default() };
+    let mut s = Store::new(&[(VIN1, 1)]);
+    for f in [&first, &mid, &last, &next] {
+        run(&mut s, f.as_bytes(), &o);
+        assert!(s.updates.len() <= 1);
+    }
+    let end = Some(utc("2023-05-02 12:00:00"));
+    assert_eq!(updates(&s), [(utc("2023-05-01 12:09:00"), end, "2023.6.9".to_string())]);
+}
+
 /// A drive and a charge over the end of a month: March's file ends while driving, April's starts so.
 fn month_edge() -> (String, String) {
     let mut g = Gen::new(VIN1);
@@ -462,6 +537,36 @@ fn the_dev_servers_made_up_file_reads_as_its_mock_says() {
     assert_eq!((r.drives, r.charges, r.states, r.updates), (2, 2, 3, 0));
     assert_eq!((r.first_ms, r.last_ms), (Some(1_677_888_000_000), Some(1_677_972_600_000)));
     assert_eq!((r.missing_columns.len(), r.unknown_columns), (0, 3));
+}
+
+/// What TeslaFi's columns say of a waiting update is told, also of rows an earlier import took.
+#[test]
+fn updates_the_rows_said_waited_are_told_again_with_rows_already_in() {
+    let mut g = Gen::new(VIN1);
+    for m in (0..30).step_by(5) {
+        g.poll(local(&format!("2023-08-01 10:{m:02}:00")), Doing::Parked);
+    }
+    let said = ["", "2026.44.5,downloading,40", "2026.44.5,downloading,80", "2026.44.5,available,100", "", ""];
+    let mut csv = String::new();
+    for (i, line) in g.take_csv().lines().enumerate() {
+        let more = match i {
+            0 => "newVersion,newVersionStatus,download_perc",
+            _ => said.get(i - 1).copied().filter(|s| !s.is_empty()).unwrap_or(",,"),
+        };
+        csv.push_str(&format!("{line},{more}\n"));
+    }
+    let mut s = Store::new(&[(VIN1, 1)]);
+    let r = run(&mut s, csv.as_bytes(), &Options::default());
+    assert!(r.missing_columns.is_empty(), "{:?}", r.missing_columns);
+    let first = s.offers.clone();
+    assert_eq!(first.len(), 1);
+    let o = &first[0].1;
+    assert_eq!((first[0].0, o.version.as_deref(), o.last_ms - o.first_ms), (1, Some("2026.44.5"), 10 * 60_000));
+    let steps: Vec<(&str, Option<f64>)> = o.steps.iter().map(|s| (s.status.as_str(), s.pct)).collect();
+    assert_eq!(steps, [("downloading", Some(80.0)), ("available", Some(100.0))]);
+    s.clear();
+    let again = run(&mut s, csv.as_bytes(), &Options::default());
+    assert_eq!((again.rows_used, &s.offers), (0, &first));
 }
 
 #[test]

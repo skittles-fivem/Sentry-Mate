@@ -29,7 +29,8 @@
 .gauge-snow { display: inline-flex; vertical-align: middle; margin-right: round(0.375rem, var(--e)); color: var(--snow); }
 .gauge-snow .ico { width: calc(var(--g) * 0.06667); height: calc(var(--g) * 0.06667); stroke-width: 1.7; }
 .gauge-range .unit { font-family: var(--font); font-size: calc(var(--g) * 0.04667); color: var(--text-2); margin-left: round(0.25rem, var(--e)); }
-.gauge-caption { font-size: max(calc(var(--g) * 0.04), var(--fs-floor)); color: var(--text-3); margin-top: round(0.125rem, var(--e)); }
+/* (it stands between the dial's two end ticks: two short lines rather than one that touches them) */
+.gauge-caption { max-width: round(calc(var(--g) * 0.4), 1px); text-wrap: balance; font-size: max(calc(var(--g) * 0.04), var(--fs-floor)); color: var(--text-3); margin-top: round(0.125rem, var(--e)); }
 .gauge-status { display: flex; justify-content: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; margin-bottom: round(1rem, var(--e)); }
 /* the car's Tow mode on: a small blue "TOW" beside the status (blue tint, border and word; the word leans a little
    toward --text so it reads 4.5:1 in both themes) */
@@ -70,17 +71,21 @@
 .lv-cells { margin-top: round(0.75rem, var(--e)); padding-top: round(0.75rem, var(--e)); border-top: 1px solid var(--line); }
 .lv-cells-head { margin: 0 0 round(0.5rem, var(--e)); }
 .lv-cells-head, .lv-cells dt { font-size: max(0.75rem, var(--fs-floor)); font-weight: 500; color: var(--text-3); }
-.lv-cells dl { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 0 round(0.75rem, var(--e)); margin: 0; }
+/* (both lists in the same four columns, so the second one's figures stand under the first one's) */
+.lv-cells dl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: round(0.5rem, var(--e)) round(0.75rem, var(--e)); margin: 0; }
 .lv-cells dl + dl { margin-top: round(0.5rem, var(--e)); }
 .lv-cells dd { margin: round(0.125rem, var(--e)) 0 0; font-size: 0.9375rem; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
 :root[data-phone] :is(.lv-cells-head, .lv-cells dt) { font-size: 0.875rem; }
+:root[data-phone] .lv-cells dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
 .now-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--gap); margin-bottom: var(--gap); }
 .now-row--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 /* (a narrow card: the age and the link go under the title, no word is cut) */
 .temps-card .panel-head { flex-wrap: wrap; gap: round(0.25rem, var(--e)) round(0.75rem, var(--e)); }
 .temps-card .panel-title, .temps-age { white-space: nowrap; }
-.temps-age { margin-left: auto; }
+/* (the link stays beside the title: where all three do not fit, the age goes under them) */
+.temps-card .panel-title { margin-right: auto; }
+.temps-age { order: 1; }
 .temp-rows { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); margin-top: round(0.125rem, var(--e)); }
 .temp-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "label val" "scale scale"; align-items: baseline; row-gap: round(0.4375rem, var(--e)); }
 .temp-row .temp-label { grid-area: label; }
@@ -141,8 +146,6 @@
 .today-tl .tl-time { font-size: max(0.75rem, var(--fs-floor)); white-space: normal; --LH: round(calc(1.3 * 1em), 2px); }
 .tl-time > span { white-space: nowrap; }
 .today-tl .tl-body { padding: round(0.5rem, var(--e)) 0; }
-/* a narrow list: the detail wraps between its parts ("1.3 mi · 238 Wh/mi") instead of being cut short */
-.today-tl .tl-body .detail { white-space: normal; overflow: visible; }
 .tl-when { display: none; }
 .today-tl .tl-dur { font-size: max(0.75rem, var(--fs-floor)); }
 
@@ -161,6 +164,8 @@
 
 /* the map: tools at the bottom left */
 .map-tools { display: flex; gap: round(0.5rem, var(--e)); align-items: center; }
+/* the "No map tiles yet" note takes the right of the foot: the tools stand one above the other in what is left of it */
+:root:not([data-phone]) .now-hero .map-panel:has(.map-empty) > .map-tools { flex-wrap: wrap; max-width: max(round(12rem, var(--e)), calc(100% - round(24.5rem, var(--e)))); }
 .map-btn { background: var(--surface-ctrl); backdrop-filter: blur(round(0.75rem, var(--e))); }
 .map-chip { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); height: round(1.875rem, var(--e)); padding: 0 round(0.625rem, var(--e)); border-radius: round(0.5rem, var(--e)); background: var(--surface-attrib); color: var(--text-3); font-size: max(0.75rem, var(--fs-floor)); }
 .map-panel:fullscreen { border-radius: 0; }
@@ -228,17 +233,18 @@
   .gauge-stats .metric { padding: 0 round(0.5rem, var(--e)); }
   .gauge-stats .metric--sm .metric-value { font-size: 1.0625rem; }
   .gauge-stats .explain { overflow-wrap: anywhere; }
+  .gauge-stats .q-why { flex: 1 0 100%; } /* (why there is no figure: on a line of its own, not after the dash) */
   .gauge-stats .q { display: inline-flex; flex-wrap: wrap; align-items: baseline; } /* the unit goes under the number when both do not fit */
   .map-chip { height: auto; min-height: round(1.875rem, var(--e)); max-width: calc(100% - round(3rem, var(--e))); padding-block: round(0.25rem, var(--e)); }
 }
 
 /* the live inputs line (core/source.js) */
-.now-inputs { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)) round(1.5rem, var(--e)); margin: round(-0.5rem, var(--e)) 0 var(--gap); padding: round(0.5rem, var(--e)) round(0.875rem, var(--e)); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-sunken); }
+.now-inputs { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)) round(1.5rem, var(--e)); margin: 0 0 var(--gap); padding: round(0.5rem, var(--e)) round(0.875rem, var(--e)); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-sunken); }
 .now-inputs:empty { display: none; }
 /* as high as the status pill, so the box keeps its height when its parts share their rows another way */
 .now-inputs .src-inputs { min-height: round(1.5rem, var(--e)); }
 .now-inputs-data { flex: 1 0 100%; margin: 0; font-size: max(0.8125rem, var(--fs-floor)); }
-.now-inputs-hist { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); margin-left: auto; font-size: max(0.75rem, var(--fs-floor)); }
+.now-inputs-hist { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); }
 .now-live { display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: 100%; }
 /* the stopped pill is long: on a phone it wraps inside its own border rather than widen the page */
 .now-live .pill { max-width: 100%; height: auto; min-height: round(1.5rem, var(--e)); padding-top: round(0.1875rem, var(--e)); padding-bottom: round(0.1875rem, var(--e)); white-space: normal; line-height: round(1.3em, 2px); }
@@ -272,6 +278,13 @@
 .vi-value.is-low { color: var(--text-2); font-weight: 400; }
 .vi-q { margin-left: round(0.125rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); }
 .vi-acts { display: inline-flex; align-items: start; gap: round(0.25rem, var(--e)); }
+/* the buttons are taller than the line of text they stand beside: centred on it, over the row's own padding */
+.vi-acts .btn { margin-block: round(calc((round(1.25rem, 2px) - round(1.875rem, var(--e))) / 2), 1px); }
+:root[data-phone] .vi-acts .btn { margin-block: round(calc((round(1.25rem, 2px) - var(--tap)) / 2), 1px); }
+/* (label, value and buttons on one line, a phone on its side: rows as high as the buttons, so two rows' never overlap) */
+@container page (min-width: 50.01rem) {
+  :root[data-phone] .vi-row { padding-block: round(0.75rem, var(--e)); }
+}
 .vi-info { display: none; }
 :root[data-phone] .vi-info { display: inline-flex; }
 @media (hover: none) { .vi-info { display: inline-flex; } }
@@ -305,20 +318,30 @@
 /* phone (<html data-phone>): the place card sits above the map instead of over it (on a phone it would hide
    most of the map and its zoom buttons); the map keeps a screenful's share of height, less in landscape */
 :root[data-phone] .now-hero .map-panel { display: flex; flex-direction: column; min-height: 0; }
-:root[data-phone] .now-hero .map-panel > .map { position: relative; inset: auto; order: 2; height: min(round(22rem, var(--e)), 60dvh); }
+:root[data-phone] .now-hero .map-panel > .map { position: relative; inset: auto; order: 2; height: min(round(22rem, var(--e)), round(down, 60dvh, var(--e))); }
 :root[data-phone] .now-hero .map-panel > .map-overlay--tl { position: static; order: 1; padding: round(0.75rem, var(--e)); }
 :root[data-phone] .now-hero .map-panel > .map-overlay--tl:has(> .place-card:empty) { display: none; }
 :root[data-phone] .now-hero .place-card { min-width: 0; max-width: none; box-shadow: none; }
+/* its tools stand under the map, one height: over it they stood on the map's foot (the style switch and the credit) */
+:root[data-phone] .now-hero .map-panel > .map-tools { position: static; order: 3; flex-wrap: wrap; padding: round(0.75rem, var(--e)); }
+:root[data-phone] .now-hero .map-panel > .map-tools:empty { display: none; }
+:root[data-phone] .map-chip { height: auto; min-height: var(--tap); }
 :root[data-phone] .charge-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :root[data-phone] .flag dd { white-space: normal; overflow-wrap: anywhere; }
 :root[data-phone] .now-hero .map-panel:fullscreen > .map { height: auto; flex: 1 1 auto; }
-/* the status has one line or two as its words change (an age comes and goes): room for both, so what is below stays put */
-:root[data-phone] .now-live { align-items: flex-start; min-height: calc(2 * round(1.3 * max(0.78125rem, var(--fs-floor)), 2px) + 2 * round(0.1875rem, var(--e)) + 2px); }
+/* the status has one line or two as its words change (an age comes and goes): room for both, so what is below stays put
+   (live is always one line: no room kept, or a blank line stood under it) */
+:root[data-phone] .now-live:not([data-state="live"]) { align-items: flex-start; min-height: calc(2 * round(1.3 * max(0.78125rem, var(--fs-floor)), 2px) + 2 * round(0.1875rem, var(--e)) + 2px); }
 :root[data-phone] .now-head .page-sub > span:has(> .trim-src) { display: inline-flex; align-items: baseline; justify-content: space-between; }
 :root[data-phone] .now-head .page-sub .trim-src { width: calc-size(fit-content, round(up, size, 1px)); }
 /* the Firmware row: the fingerprints now and their history (both on Software) */
 .car-fw-links, .vi-fw-links { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: round(0.25rem, var(--e)) round(0.75rem, var(--e)); }
 .vi-fw-links { align-items: center; justify-content: flex-end; }
+@media (pointer: coarse) { /* (44 px to press: into the gaps over and under the row, and half of the one between the two) */
+  .car-fw-links { row-gap: round(1.5rem, var(--e)); } /* (one under the other on a narrow screen, each keeps its own) */
+  .car-fw-links > .link { position: relative; }
+  .car-fw-links > .link::after { content: ""; position: absolute; inset: calc(50% - round(1.375rem, var(--e))) round(-0.375rem, var(--e)); }
+}
 /* Vehicle info: "(from the wheel)" after the size; the Wheels picker's Other (a name and a size) */
 .vi-from { font-weight: 400; color: var(--text-3); }
 .vi-wheel-other[hidden] { display: none; }
@@ -334,4 +357,5 @@
    pieces, never inside one */
 .kv dd:has(.kv-pieces) { white-space: normal; min-width: 0; max-width: 100%; }
 .kv-pieces > span:not(.kv-sep) { white-space: nowrap; }
-.kv-pieces > .steady { justify-items: end; }
+/* (its room for a changing figure stands after it: before it, it would be a hole in the middle of the line) */
+.kv-pieces > .steady { justify-items: start; }

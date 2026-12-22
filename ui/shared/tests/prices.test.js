@@ -31,8 +31,11 @@ test('a place with only `price` has it from the start', () => {
 test('entries are checked before saving, and only the typed ones are sent, with any kind of price kept', () => {
   assert.equal(P.isDay('2026-02-28'), true);
   assert.equal(P.isDay('2026-02-30'), false);
-  const e = P.checkPrices([{ from: '2026-02-30', price: usd(0.1) }, { from: null, price: usd(200) }, { from: null, price: { currency: 'usd' } }]);
+  const e = P.checkPrices([{ from: '2026-02-30', price: usd(0.1) }, { from: null, price: usd(200000) }, { from: null, price: { currency: 'usd' } }]);
   assert.ok(e['prices.0.from'] && e['prices.1.price.per_kwh'] && e['prices.2.from'] && e['prices.2.price.currency'], JSON.stringify(e));
+  // an emptied first day is no price from the start
+  const emptied = P.checkPrices([{ from: null, price: usd(0.2) }, { from: '', price: usd(0.3) }]);
+  assert.deepEqual(emptied, { 'prices.1.from': 'Give the first day, or tick From the start.' });
   // a price of a kind this editor does not show (steps, say) is a price
   assert.deepEqual(P.checkPrices([{ from: null, price: { currency: 'EUR', tiers: [{ up_to_kwh: 10, per_kwh: 0.2 }] } }]), {});
   const body = P.typedBody([
@@ -50,4 +53,12 @@ test('words, days and new places', () => {
   assert.equal(P.usualCurrency([{ price: usd(1) }, { prices: [{ from: null, price: { currency: 'EUR' } }, { from: '2026-01-01', price: { currency: 'EUR' } }] }]), 'EUR');
   assert.deepEqual(P.newPlaceBody({ name: '  Made-up Supercharger ', lat: 1, lon: 2 }), { name: 'Made-up Supercharger', kind: 'charger', lat: 1, lon: 2, radius_m: 100 });
   assert.match(P.priceLine(usd(0.31, { session_fee: 1, rates: [{}] })), /0\.31.*1 time-of-use rate.*a session/);
+});
+
+test('"Save place and set price": the page was left while the place was saved, so no editor opens', async () => {
+  const sent = [];
+  const client = { left: false, post: async (path, body) => { sent.push([path, body.name]); client.left = true; return { id: 'p1', ...body }; } };
+  // (an editor would need a document, which there is none of here)
+  assert.equal(await P.setPrice({ client, spot: { name: 'Made-up stop', lat: 1, lon: 2 } }), null);
+  assert.deepEqual(sent, [['places', 'Made-up stop']]);
 });

@@ -1,7 +1,7 @@
 /* Places (pages/places.js): the list (intro, filters, table, map of every circle, suggestions) and the
    editor (map with the circle, which place wins, effect on history, details, price, reprice). */
 
-.places-page .pl-trail { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: round(0.25rem, var(--e)); }
+.places-page .pl-trail { display: inline-flex; flex-wrap: wrap; align-items: center; gap: round(0.25rem, var(--e)); }
 .places-page .pl-trail a { color: inherit; }
 .places-page .pl-trail a:hover { color: var(--live-ink); }
 .places-page .pl-trail-name { color: var(--text-2); overflow-wrap: anywhere; }
@@ -19,19 +19,21 @@
 .pl-banner p { flex: 1; min-width: 0; }
 .pl-empty { margin-bottom: var(--gap); }
 .pl-empty[hidden] { display: none; }
+/* with no place at all this card says so: the table under it would say it a second time */
+.pl-empty:not([hidden]) + .tbl-panel { display: none; }
 
 /* list: table cells */
 .places-page .tbl-panel { margin-bottom: var(--gap); }
 .places-page .cell-text { display: flex; flex-direction: column; min-width: 0; --LH: round(calc(1.3 * 1em), 2px); }
 .places-page .cell-text > * { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .places-page .cell-text .sub { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); }
-.places-page .col-name .cell-text { max-width: round(13rem, var(--e)); }
-@container page (min-width: 108rem) { .places-page .col-name .cell-text { max-width: round(18rem, var(--e)); } }
+.places-page .col-name { --min: round(11rem, var(--e)); } /* (it takes the room the other columns leave: app.css, col-grow) */
 .places-page .tbl td.col-actions { width: 1%; }
 .pl-name { font-weight: 600; color: var(--text); }
 .pl-name:hover { color: var(--live-ink); }
-.pl-kind { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); white-space: nowrap; color: var(--text-2); }
-.pl-kind .ico { color: var(--kc, var(--text-2)); }
+/* (the words set the baseline, not the icon: the address after it stands on the same line) */
+.pl-kind { display: inline-flex; align-items: baseline; gap: round(0.375rem, var(--e)); white-space: nowrap; color: var(--text-2); }
+.pl-kind .ico { align-self: center; color: var(--kc, var(--text-2)); }
 .pl-kind--home { --kc: var(--live); }
 .pl-kind--work { --kc: var(--live-2); }
 .pl-kind--charger { --kc: var(--c-charge); }
@@ -45,6 +47,7 @@
 /* the Edit and Delete buttons stay in view when the table scrolls sideways */
 .places-page .tbl .pl-sticky { position: sticky; right: 0; background: var(--panel-solid); box-shadow: inset 1px 0 0 var(--line-2); }
 .places-page .tbl th.pl-sticky { z-index: 2; background: var(--panel-solid); }
+.places-page .tbl-panel:has(> .tbl-foot[hidden]) .tbl tbody tr:last-child .pl-sticky { border-bottom-right-radius: calc(var(--radius) - 1px); }
 
 /* list: map and suggestions */
 .pl-lower { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: var(--gap); align-items: start; }
@@ -52,12 +55,13 @@
 .pl-map-card { display: flex; flex-direction: column; gap: round(0.25rem, var(--e)); max-width: round(20rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); }
 .pl-map-card strong { font-weight: 600; overflow-wrap: anywhere; }
 .pl-sugg { margin-bottom: 0; }
+:root:not([data-phone]) .pl-sugg .col-name-it { width: 1%; text-align: right; }
 .pl-sugg .col-where .cell-text { max-width: round(16rem, var(--e)); }
 /* narrower tables: the saved places lose the circle column (it is in the name's title and on the place's page)
    and Delete keeps its icon; the suggestions lose the centre (in the place's title) */
 .places-page .tbl-panel { container: places-list / inline-size; }
 @container places-list (max-width: 80rem) { :root:not([data-phone]) .places-page .col-circle { display: none; } }
-@container places-list (max-width: 66rem) { :root:not([data-phone]) .places-page .pl-del-word { display: none; } .places-page .col-name .cell-text { max-width: round(11rem, var(--e)); } }
+@container places-list (max-width: 66rem) { :root:not([data-phone]) .places-page .pl-del-word { display: none; } }
 @container places-list (max-width: 60rem) { :root:not([data-phone]) .pl-sugg .col-pos { display: none; } .pl-sugg .col-where .cell-text { max-width: round(13rem, var(--e)); } }
 
 /* editor */
@@ -66,7 +70,7 @@
 .pl-editor { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: var(--gap); align-items: start; }
 .pl-col { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
 .pl-edit-map { min-height: round(30rem, var(--e)); }
-.pl-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(round(11rem, var(--e)), 1fr)); gap: round(0.875rem, var(--e)) round(1rem, var(--e)); align-items: start; }
+.pl-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(11rem, var(--e))), 1fr)); gap: round(0.875rem, var(--e)) round(1rem, var(--e)); align-items: start; }
 .pl-details .panel-head, .pl-price .panel-head { margin-bottom: round(0.25rem, var(--e)); }
 .pl-details, .pl-price { display: flex; flex-direction: column; gap: round(1rem, var(--e)); }
 .pl-addr { display: flex; align-items: center; gap: round(0.5rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); }
@@ -90,7 +94,7 @@
 .pl-rate-name { grid-column: span 2; }
 .pl-rate-days { grid-column: span 3; }
 .pl-rate-x { grid-column: 5; grid-row: 2; }
-.pl-row--price { grid-template-columns: repeat(auto-fit, minmax(round(8.5rem, var(--e)), 1fr)); }
+.pl-row--price { grid-template-columns: repeat(auto-fit, minmax(min(100%, round(8.5rem, var(--e))), 1fr)); }
 .pl-rate .input[aria-invalid="true"] { border-color: var(--danger); }
 .pl-rule { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); padding: round(0.875rem, var(--e)) round(1rem, var(--e)); border-radius: var(--radius-sm); border: 1px solid var(--live-line); background: var(--live-soft); font-size: max(0.8125rem, var(--fs-floor)); --LH: round(calc(1.5 * 1em), 2px); color: var(--text-2); }
 .pl-formula { font-family: var(--font-mono); font-size: max(0.8125rem, var(--fs-floor)); color: var(--text); overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -105,7 +109,7 @@
 .pl-ok .ico { color: var(--live-ink); }
 .pl-overlap-list { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); margin: 0; padding-left: round(1.125rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); }
 .pl-overlap-list .tag { margin-left: round(0.5rem, var(--e)); }
-.pl-effect-figs { display: grid; grid-template-columns: repeat(auto-fill, minmax(round(10rem, var(--e)), 1fr)); gap: round(1rem, var(--e)) round(1.25rem, var(--e)); }
+.pl-effect-figs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(10rem, var(--e))), 1fr)); gap: round(1rem, var(--e)) round(1.25rem, var(--e)); }
 .pl-effect-figs .metric { min-width: 0; }
 .pl-effect-figs .metric-value { overflow-wrap: anywhere; }
 .pl-examples { font-size: max(0.75rem, var(--fs-floor)); overflow-wrap: anywhere; }
@@ -113,6 +117,10 @@
 .pl-example-list { list-style: none; display: flex; flex-direction: column; gap: round(0.1875rem, var(--e)); }
 .pl-example-list li { display: flex; align-items: center; gap: round(0.375rem, var(--e)); flex-wrap: wrap; }
 .pl-example-list .ico { color: var(--text-3); flex: none; }
+@media (pointer: coarse) { /* (the whole line opens its drive or charge) */
+  .pl-example-list li { position: relative; }
+  .pl-example-list .link::after { content: ""; position: absolute; inset: 0; }
+}
 .pl-drill { font-size: max(0.8125rem, var(--fs-floor)); --LH: round(calc(1.7 * 1em), 2px); }
 .pl-reprice-row { align-items: end; }
 .pl-only { font-size: max(0.8125rem, var(--fs-floor)); padding-bottom: round(0.5rem, var(--e)); }
@@ -161,7 +169,6 @@
 :root[data-phone] .pl-banner { flex-wrap: wrap; }
 /* the list as cards: the name heads the card, its actions run across the foot */
 :root[data-phone] .places-page .cell-text > *, :root[data-phone] .pl-hist { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
-:root[data-phone] .places-page .col-name .cell-text { max-width: none; }
 :root[data-phone] .places-page a.pl-name { display: inline-flex; align-items: center; min-height: var(--tap); font-size: max(1rem, var(--fs-floor)); }
 :root[data-phone] .places-page .pl-hist a.link { display: inline-block; --LH: var(--tap); }
 :root[data-phone] .places-page .pl-hist { gap: 0; }
@@ -194,4 +201,4 @@
 .pl-dated-row > * { min-width: 0; overflow-wrap: anywhere; }
 .pl-dated-row.is-now .pl-dated-from { color: var(--live-ink); }
 .pl-dated-from { font-weight: 600; }
-@media (max-width: 40rem) { .pl-dated-row { grid-template-columns: minmax(0, 1fr); gap: 0; } }
+@container page (max-width: 40rem) { .pl-dated-row { grid-template-columns: minmax(0, 1fr); gap: 0; } }

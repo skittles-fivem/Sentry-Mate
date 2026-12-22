@@ -8,7 +8,7 @@
 // (ctx.api.now(), from the server's own time on each answer), so a computer whose clock is off never shows a stream
 // that runs as stopped.
 
-import { formatRelative } from '../shared/time.js';
+import { formatRelative, formatDuration } from '../shared/time.js';
 
 /** A frame this recent (ms) is live, as the server's `live_now_fresh_ms` (engine::LIVE_FRESH_MS: the Stream Deck's
  * window too, so the two screens never disagree; a Rust test checks the two numbers are the same). */
@@ -127,11 +127,20 @@ export function logLagS(n) {
   return Number.isFinite(n?.delay_s) && n.delay_s >= 0 ? n.delay_s : null;
 }
 
-/** How far behind the car the logs are, in words ("11 s", "2 min"), from `logLagS`; null without one. */
+/** How far behind the car the logs are, in words ("11 s", "2 min", from two hours on "3 h 20 min"), from `logLagS`;
+ *  null without one. */
 export function behindWords(delayS) {
   if (!Number.isFinite(delayS) || delayS < 0) return null;
   const s = Math.round(delayS);
+  if (s >= 7200) return formatDuration(s * 1000);
   return s < 120 ? `${s} s` : `${Math.round(s / 60)} min`;
+}
+
+/** The sentence about it: how long logs take, or, when the newest one came over an hour after its values (a bridge that
+ *  caught up later), only what that one log did: it says nothing of how long a log takes. */
+export function lagSentence(delayS) {
+  const words = behindWords(delayS) ?? '75 s';
+  return delayS > 3600 ? `The newest log came ${words} after the car recorded it` : `Logs arrive about ${words} after the car records them`;
 }
 
 // the inputs by name, as the inputs line beside the status names them
@@ -241,11 +250,11 @@ const PANEL_FIELDS = {
   healthTest: ['flags'],
   gauge: ['state', 'stale', 'since_ms', 'soc_pct', 'usable_soc_pct', 'range_km', 'ideal_range_km', 'charge', 'speed_kph', 'gear', 'flags',
     'energy_remaining_kwh', 'pack_v', 'pack_a', 'est_range_km', 'est_basis', 'battery_c'],
-  place: ['state', 'since_ms', 'location', 'drive', 'charge'],
+  place: ['state', 'since_ms', 'here_since_ms', 'location', 'drive', 'charge'],
   marker: ['state', 'location'],
   cold: ['battery_c', 'flags'],
 };
-const NOT_LIVE_PANELS = new Set(['inputs', 'live', 'at_ms', 'received_ms', 'delay_s']);
+const NOT_LIVE_PANELS = new Set(['inputs', 'live', 'at_ms', 'received_ms', 'smo_received_ms', 'delay_s']);
 
 /**
  * The panels to draw for a change of these fields of the Now (the keys of a `now` event's change), drawn between the
@@ -261,7 +270,7 @@ export function panelsFor(keys) {
 
 // the times beside the values: a live Now stamps every value the stream carries with its newest frame's time, so a
 // change of them alone is not a change of what the panels show
-const TIMES = new Set(['at_ms', 'last_ms', 'received_ms', 'arrived_ms', 'age_s', 'last_frame_ms']);
+const TIMES = new Set(['at_ms', 'last_ms', 'received_ms', 'smo_received_ms', 'arrived_ms', 'age_s', 'last_frame_ms']);
 const sameBut = (a, b) => {
   if (a === b) return true;
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;

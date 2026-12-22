@@ -32,6 +32,44 @@ fn sealed_files_round_trip_at_every_size() {
 }
 
 #[test]
+fn a_file_is_read_from_the_middle_with_every_check() {
+    let (_t, data, keys) = dirs();
+    let (v, _) = Vault::create(&data, &keys, Kdf::FAST_FOR_TESTS).unwrap();
+    let cursor = |b: &[u8]| std::io::Cursor::new(b.to_vec());
+    for n in [1usize, 65_535, 65_536, 65_537, 3 * 65_536, 200_000] {
+        let plain: Vec<u8> = (0..n).map(|i| (i * 7 % 251) as u8).collect();
+        let sealed = v.seal("l", &plain).unwrap();
+        let mut r = v.open_reader("l", cursor(&sealed), sealed.len() as u64).unwrap();
+        // forwards, backwards, in the chunk open now, and at both sides of a chunk's edge
+        for at in [n - 1, 0, n / 2, n / 2, 65_535, 65_536, 10, 65_537, 131_072].into_iter().filter(|at| *at < n) {
+            r.go_to(at as u64).unwrap();
+            let mut some = Vec::new();
+            r.by_ref().take(1000).read_to_end(&mut some).unwrap();
+            assert_eq!(some, &plain[at..n.min(at + 1000)], "size {n} at {at}");
+        }
+        r.go_to(0).unwrap();
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).unwrap();
+        assert_eq!(all, plain, "size {n}: on to the end");
+        assert!(r.go_to(n as u64 + 65_536).is_err(), "size {n}: past the end");
+    }
+    // each chunk is checked where it is read: changed, under another name, or no longer the last one
+    let plain = vec![42u8; 200_000];
+    let sealed = v.seal("l", &plain).unwrap();
+    let mut flipped = sealed.clone();
+    flipped[100_000] ^= 1;
+    let mut r = v.open_reader("l", cursor(&flipped), flipped.len() as u64).unwrap();
+    r.go_to(150_000).unwrap();
+    assert!(r.go_to(70_000).is_err(), "the changed chunk");
+    r.go_to(10).unwrap();
+    assert!(v.open_reader("m", cursor(&sealed), sealed.len() as u64).unwrap().go_to(150_000).is_err(), "another name");
+    let cut = &sealed[..22 + 2 * (65_536 + 16)];
+    let mut r = v.open_reader("l", cursor(cut), cut.len() as u64).unwrap();
+    r.go_to(10).unwrap();
+    assert!(r.go_to(131_071).is_err(), "cut at a chunk's edge: the last chunk left was not sealed as the last");
+}
+
+#[test]
 fn changed_moved_or_cut_files_do_not_open() {
     let (_t, data, keys) = dirs();
     let (v, _) = Vault::create(&data, &keys, Kdf::FAST_FOR_TESTS).unwrap();

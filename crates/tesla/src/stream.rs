@@ -177,6 +177,10 @@ pub struct BadRecord {
 /// The items name no field, so a record counts only when it is laid out as asked for: as many items as [`FIELDS`],
 /// each of them empty or a value that field can have. One that is not is no reading at all: a record with an item
 /// too many or too few reads as values of other things (the heading as the latitude, the longitude as the range).
+///
+/// One without its range alone, the items after it one place on, has every value within its field: the estimated range
+/// (by how the car was driven, often far off the range) stands as the range. Its heading then stands as the estimated
+/// range: no range is taken from it, the rest is in its place ([`range_missing`]).
 pub fn parse_record(value: &str) -> Result<Sample, BadRecord> {
     let mut it = value.split(',').map(str::trim);
     let time = it.next().unwrap_or_default();
@@ -198,7 +202,7 @@ pub fn parse_record(value: &str) -> Result<Sample, BadRecord> {
     let odometer = num(1, "odometer", 0.0, 1_000_000.0)?;
     let soc = num(2, "soc", 0.0, 100.0)?;
     let elevation_m = num(3, "elevation", -500.0, 9_000.0)?;
-    num(4, "est_heading", 0.0, 360.0)?;
+    let est_heading = num(4, "est_heading", 0.0, 360.0)?;
     let (lat, lon) = (num(5, "est_lat", -90.0, 90.0)?, num(6, "est_lng", -180.0, 180.0)?);
     match (lat, lon) {
         (None, None) => {}
@@ -212,8 +216,9 @@ pub fn parse_record(value: &str) -> Result<Sample, BadRecord> {
         w => Some(gear(w).ok_or_else(|| bad("shift_state"))?),
     };
     let range = num(9, "range", 0.0, 1_000.0)?;
-    num(10, "est_range", 0.0, 1_000.0)?;
-    num(11, "heading", 0.0, 360.0)?;
+    let est_range = num(10, "est_range", 0.0, 1_000.0)?;
+    let heading = num(11, "heading", 0.0, 360.0)?;
+    let range = range.filter(|_| !range_missing(est_heading, est_range, heading));
     Ok(Sample {
         t_ms: t - t % 1000,
         speed_kmh: speed.map(|v| v * KM_PER_MILE),
@@ -229,8 +234,26 @@ pub fn parse_record(value: &str) -> Result<Sample, BadRecord> {
     })
 }
 
-/// Joins a record into the second being collected: later values win, missing ones keep the earlier.
-fn merge(into: &mut Sample, s: Sample) {
+/// The two headings of a record are at most this far from each other (degrees).
+const SAME_WAY_DEG: f64 = 45.0;
+
+/// Whether the heading stands in the estimated range's place, and another value or none in its own: the estimated
+/// range is then in the range's. (With no `est_heading` to know it by: when its own place is empty.)
+fn range_missing(est_heading: Option<f64>, est_range: Option<f64>, heading: Option<f64>) -> bool {
+    let is_heading = |v: Option<f64>| {
+        v.filter(|v| *v <= 360.0).is_some_and(|v| {
+            est_heading.is_none_or(|h| {
+                let turned = (h - v).abs();
+                turned.min(360.0 - turned) <= SAME_WAY_DEG
+            })
+        })
+    };
+    is_heading(est_range) && !is_heading(heading)
+}
+
+/// Joins a record into the second being collected: later values win, missing ones keep the earlier. Only records that
+/// can be the car's: a refused one leaves nothing in the next.
+pub(crate) fn merge(into: &mut Sample, s: Sample) {
     macro_rules! keep {
         ($($f:ident),*) => { $( if s.$f.is_some() { into.$f = s.$f; } )* };
     }
@@ -274,9 +297,9 @@ async fn run(
     };
     let mut hello = false;
     let mut retries = timing.resubscribe_ms.iter();
-    // the second being collected: each record is sent on at once, as the second so far (the same second again with
-    // the newer values merged in; the car's Now keeps the newest value of each)
-    let mut pending: Option<Sample> = None;
+    // the time of the newest record: each is sent on at once, on its own (whoever drains the stream judges it, then
+    // merges it into its second)
+    let mut newest_ms = 0;
     // when the car was last heard from: a bad record is not hearing from it
     let mut heard = Instant::now();
     let mut bad_run = 0;
@@ -328,15 +351,12 @@ async fn run(
                 };
                 bad_run = 0;
                 retries = timing.resubscribe_ms.iter();
-                match &mut pending {
-                    Some(p) if p.t_ms == s.t_ms => merge(p, s),
-                    // (a record a little late; one far before it says the time of the last was none, and is followed)
-                    Some(p) if s.t_ms < p.t_ms && p.t_ms - s.t_ms < LATE_MS => continue,
-                    _ => pending = Some(s),
+                // (a record a little late; one far before it says the time of the last was none, and is followed)
+                if s.t_ms < newest_ms && newest_ms - s.t_ms < LATE_MS {
+                    continue;
                 }
-                if let Some(p) = &pending {
-                    let _ = tx.send(StreamEvent::Samples(vec![p.clone()]));
-                }
+                newest_ms = s.t_ms;
+                let _ = tx.send(StreamEvent::Samples(vec![s]));
             }
             "data:error" => {
                 let kind = v.get("error_type").and_then(Value::as_str).unwrap_or_default();
@@ -425,6 +445,35 @@ mod tests {
         // without its time: the speed stands there
         assert_eq!(parse_record(&ITEMS.join(",")), Err(BadRecord { items: 11, field: "items" }));
         assert_eq!(parse_record(&format!("27,{}", ITEMS.join(","))), Err(BadRecord { items: 12, field: "time" }));
+    }
+
+    #[test]
+    fn a_record_without_its_range_gives_no_other_ranges() {
+        let with = |f: fn(&mut [&'static str; 12])| {
+            let mut items = ITEMS;
+            f(&mut items);
+            parse(&items).unwrap()
+        };
+        // the estimated range in the range's place, the heading in its, then nothing or another value
+        for last in ["", "3"] {
+            let mut items = ITEMS;
+            (items[9], items[10], items[11]) = ("245", "271", last);
+            let s = parse(&items).unwrap();
+            assert_eq!((s.range_km, s.soc, s.lat), (None, Some(68.0), Some(12.5)), "{last:?} at the end");
+        }
+        let north = with(|r| (r[4], r[9], r[10], r[11]) = ("359", "245", "2", ""));
+        assert_eq!(north.range_km, None, "across north");
+        let unknown = with(|r| (r[4], r[9], r[10], r[11]) = ("", "245", "271", ""));
+        assert_eq!(unknown.range_km, None, "nothing tells the two apart");
+        assert_eq!(with(|r| r[11] = "").range_km, None, "the 245 may be the way the car goes");
+        // laid out as asked for: its range stays, whatever the car's way and whatever is empty
+        let range = Some(235.0 * KM_PER_MILE);
+        assert_eq!(with(|_| {}).range_km, range);
+        assert_eq!(with(|r| (r[4], r[11]) = ("90", "")).range_km, range);
+        assert_eq!(with(|r| (r[4], r[11]) = ("", "245")).range_km, range);
+        assert_eq!(with(|r| (r[4], r[11]) = ("245", "246")).range_km, range);
+        assert_eq!(with(|r| (r[10], r[11]) = ("", "")).range_km, range);
+        assert_eq!(with(|r| (r[4], r[10], r[11]) = ("", "400", "")).range_km, range);
     }
 
     #[test]

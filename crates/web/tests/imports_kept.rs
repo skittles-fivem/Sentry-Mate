@@ -397,6 +397,21 @@ async fn teslafi_files_uploaded_side_by_side_are_each_packed_and_import_as_befor
     assert!(after * 25 < before, "{before} -> {after}");
     let from_packs = check_and_import_again_with(&k, &mut admin, &id, zone).await;
     assert_eq!(from_packs, from_uploads);
+    // an import an older server matched, packed since: its rows are checked again at the start all the same
+    k.compact().await;
+    assert_eq!(k.files(&id), ["backup.1.pack", "backup.pack", "job"]);
+    let car = engine::query::all_cars(&k.engine).unwrap()[0];
+    let (path, label) = (k.folder(&id).join("job"), format!("web/imports/{id}/job"));
+    let job = || -> Value {
+        let raw = k.s.app.vault.read_file(&path, &label).unwrap().unwrap();
+        serde_json::from_slice(&raw).unwrap()
+    };
+    let mut old = job();
+    (old["rehomed"], old["cars"][0]["matched"]) = (json!(0), json!(format!("c{car}")));
+    k.s.app.vault.write_file(&path, &label, &serde_json::to_vec(&old).unwrap()).unwrap();
+    k.imports.forget_jobs();
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    assert_eq!(job()["rehomed"], json!(1), "a packed upload was taken for one not kept");
     let r = admin.delete(&format!("/api/v1/imports/{id}"), json!({})).await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert!(!k.folder(&id).exists());

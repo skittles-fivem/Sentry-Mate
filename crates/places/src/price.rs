@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 
 /// At most this many time-of-use rates in a plan.
 pub const MAX_RATES: usize = 12;
-/// Highest price per kWh accepted (any currency): a typo guard, as in Sentry Six Manager.
-pub const MAX_PER_KWH: f64 = 10.0;
+/// Highest price per kWh accepted (any currency: a kWh costs about 30 yen, or thousands of rupiah): a typo guard.
+pub const MAX_PER_KWH: f64 = 100_000.0;
 /// Highest session fee accepted.
 pub const MAX_SESSION_FEE: f64 = 1000.0;
 /// At most this many steps in tiered prices.
@@ -45,7 +45,7 @@ const HOUR_MS: f64 = 3_600_000.0;
 pub enum PriceError {
     #[error("Use a three-letter currency code like USD, EUR or GBP.")]
     Currency,
-    #[error("{what}: enter a price per kWh between 0 and 10.")]
+    #[error("{what}: enter a price per kWh between 0 and 100000.")]
     Price { what: String },
     #[error("At most {MAX_RATES} rates.")]
     TooManyRates,
@@ -96,7 +96,7 @@ pub struct Tiers {
 }
 
 /// Checks and tidies tiered prices: 1 to 8 steps, the first from 0 kWh, each next higher (up to 1,000,000 kWh),
-/// prices as [`validate_plan`]'s (0 to 10, rounded to 5 decimals); a cycle day 1 to 28; household use 0 to
+/// prices as [`validate_plan`]'s (0 to 100000, rounded to 5 decimals); a cycle day 1 to 28; household use 0 to
 /// 1,000,000 kWh.
 pub fn validate_tiers(t: &Tiers) -> Result<Tiers, PriceError> {
     if t.steps.is_empty() || t.steps.len() > MAX_TIERS {
@@ -150,7 +150,7 @@ pub fn parse_time_zone(name: &str) -> Result<Tz, PriceError> {
     name.trim().parse::<Tz>().map_err(|_| PriceError::TimeZone(name.chars().take(64).collect()))
 }
 
-/// Checks and tidies a plan from Settings: currency code upper case, prices 0 to 10 per kWh (rounded to 5
+/// Checks and tidies a plan from Settings: currency code upper case, prices 0 to 100000 per kWh (rounded to 5
 /// decimals), at most 12 rates, each with a plain name (an empty one becomes `Rate N`, a long one is cut to 24
 /// characters), `HH:MM` times that differ, and at least one day (sorted, each once); a session fee 0 to 1000.
 pub fn validate_plan(plan: &PricePlan) -> Result<PricePlan, PriceError> {

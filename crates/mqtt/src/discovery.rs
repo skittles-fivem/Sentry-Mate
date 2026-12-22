@@ -1,7 +1,7 @@
 //! Home Assistant MQTT discovery: one device per car, with its sensors, binary sensors, a device tracker (only with
-//! location publishing on) and an event entity for drives and charges. Configs are retained, so Home Assistant finds
-//! them again after a restart without the server listening for it; each car's are sent once per connection (again
-//! only if its name changes or it was out of the recent-car cache).
+//! location publishing on) and an event entity (drives, charges, new software, someone in the car). Configs are
+//! retained, so Home Assistant finds them again after a restart without the server listening for it; each car's are
+//! sent once per connection (again only if its name changes or it was out of the recent-car cache).
 //!
 //! Every config is read-only: sensors, binary sensors, a tracker and an event, never a command topic. Each one names
 //! the entity id Home Assistant should give a new entity (`sensor.sentry_mate_c7_soc`), so dashboards and automations
@@ -600,7 +600,18 @@ mod tests {
         assert!(place.get("value_template").is_none(), "an empty place is a value: at no saved place");
         let event = json_of(find(&msgs, "homeassistant/event/sentry-mate_c7/event/config"));
         assert_eq!(event["state_topic"], "sentry-mate/cars/c7/event");
-        assert_eq!(event["event_types"], json!(["drive_started", "drive_ended", "charge_started", "charge_ended"]));
+        // (every type the publisher sends: Home Assistant drops an event of a type it was not told of)
+        let types = [
+            "drive_started",
+            "drive_ended",
+            "charge_started",
+            "charge_ended",
+            "software_changed",
+            "user_present",
+            "update_offered",
+            "update_gone",
+        ];
+        assert_eq!(event["event_types"], json!(types));
     }
 
     #[test]

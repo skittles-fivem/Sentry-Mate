@@ -60,13 +60,18 @@ struct Counts {
     pdfs: u64,
     /// PDFs whose tax was read (the cost is with it).
     pdfs_taxed: u64,
+    /// PDFs still to download.
     waiting: u64,
+    /// PDFs not kept that no check asks for now.
+    unavailable: u64,
 }
 
-fn counts(e: &Engine, source: &str) -> Counts {
+/// `given_up`: whether a session's PDF, not kept, is one no check asks for now.
+fn counts(e: &Engine, source: &str, given_up: &dyn Fn(&Session) -> bool) -> Counts {
     let Ok(all) = e.invoices(None, 0, u64::MAX) else { return Counts::default() };
     let mine: Vec<&Listed> = all.iter().filter(|l| l.session.source == source).collect();
     let n = |f: &dyn Fn(&Listed) -> bool| mine.iter().filter(|l| f(l)).count() as u64;
+    let missing = |l: &Listed| !l.session.pdf && l.session.invoice_id.is_some();
     Counts {
         sessions: mine.len() as u64,
         matched: n(&|l| l.charge.is_some()),
@@ -74,21 +79,28 @@ fn counts(e: &Engine, source: &str) -> Counts {
         unmatched_car: n(&|l| l.charge.is_none() && l.session.car.is_some()),
         pdfs: n(&|l| l.session.pdf),
         pdfs_taxed: n(&|l| l.session.pdf && l.session.taxed_ok().is_some()),
-        waiting: n(&|l| !l.session.pdf && l.session.invoice_id.is_some()),
+        waiting: n(&|l| missing(l) && !given_up(&l.session)),
+        unavailable: n(&|l| missing(l) && given_up(&l.session)),
     }
 }
 
 /// The `invoices` block of `/integrations/tesla`.
 pub fn tesla_block(e: &Engine, svc: &TeslaService, enabled: bool) -> Value {
     let accounts = svc.accounts();
-    let n = counts(e, "tesla");
+    let progress: HashMap<&str, Option<tesla::invoices::Progress>> =
+        accounts.iter().map(|a| (a.id.as_str(), svc.invoice_progress(&a.id).ok())).collect();
+    // (an account removed since: nothing reads its PDFs any more. Progress that can't be read says nothing)
+    let n = counts(e, "tesla", &|s| match progress.get(s.account.as_str()) {
+        None => true,
+        Some(p) => p.as_ref().is_some_and(|p| p.pdf_given_up(&s.key)),
+    });
     let available = accounts.is_empty() || accounts.iter().any(|a| svc.invoices_available(a.region));
     let mut words = Vec::new();
     let (mut last_check, mut next_check, mut requests, mut last_error): (Option<u64>, Option<u64>, u64, Option<Value>) =
         (None, None, 0, None);
     let mut newest_error = 0;
     for a in &accounts {
-        let Ok(p) = svc.invoice_progress(&a.id) else { continue };
+        let Some(Some(p)) = progress.get(a.id.as_str()) else { continue };
         let vehicles: Vec<String> = a.cars.iter().map(|c| c.tesla_id.clone()).collect();
         words.push(p.backfill_word(&vehicles));
         last_check = last_check.max(p.last_check_ms);
@@ -125,6 +137,7 @@ pub fn tesla_block(e: &Engine, svc: &TeslaService, enabled: bool) -> Value {
         "pdfs": n.pdfs,
         "pdfs_taxed": n.pdfs_taxed,
         "pdfs_waiting": n.waiting,
+        "pdfs_unavailable": n.unavailable,
         "backfill": backfill,
         "last_check_ms": last_check,
         "next_check_ms": if enabled { next_check } else { None },
@@ -135,7 +148,7 @@ pub fn tesla_block(e: &Engine, svc: &TeslaService, enabled: bool) -> Value {
 
 /// The `invoices` block of `/integrations/teslafi`.
 pub fn teslafi_block(e: &Engine, svc: &TeslafiService, enabled: bool) -> Value {
-    let n = counts(e, "teslafi");
+    let n = counts(e, "teslafi", &|_| false);
     let mut words = Vec::new();
     let (mut last_check, mut next_check, mut requests, mut last_error): (Option<u64>, Option<u64>, u64, Option<Value>) =
         (None, None, 0, None);
@@ -183,6 +196,7 @@ pub fn teslafi_block(e: &Engine, svc: &TeslafiService, enabled: bool) -> Value {
         "pdfs": 0,
         "pdfs_taxed": 0,
         "pdfs_waiting": 0,
+        "pdfs_unavailable": 0,
         "backfill": backfill,
         "last_check_ms": last_check,
         "next_check_ms": if enabled { next_check } else { None },

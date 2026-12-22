@@ -20,6 +20,8 @@ const TOWN: (f64, f64) = (10.0, -30.0);
 const NEAR: (f64, f64) = (10.01, -30.01);
 /// Far from every town of the list (no name).
 const FAR: (f64, f64) = (-40.0, 100.0);
+/// Some 90 km from the town (a name reaches 50): no name, and near enough to drive there.
+const BEYOND: (f64, f64) = (10.81, -30.01);
 
 struct Kit {
     _dir: tempfile::TempDir,
@@ -290,13 +292,24 @@ fn an_imported_drives_ends_are_named_by_their_town() {
     let rt = rt();
     let _in = rt.enter();
     let k = kit();
-    let tf = drive(k.car, 1, T0, NEAR, FAR, Source::Teslafi);
+    // (95 km in an hour and a quarter)
+    let end = T0 + 75 * MIN;
+    let tf = Drive {
+        end_ms: end,
+        end: Some(pos(end, BEYOND)),
+        end_odometer_km: Some(1095.0),
+        distance_km: Some(95.0),
+        energy_used_kwh: Some(17.0),
+        ..drive(k.car, 1, T0, NEAR, BEYOND, Source::Teslafi)
+    };
     let kept = Drive {
         start_address: Some("1 Made-up Street, Testville".into()),
         end_address: None,
         ..drive(k.car, 2, T0 + 3 * H, NEAR, NEAR, Source::Teslafi)
     };
-    k.db.upsert(k.car, &[tf.clone(), kept.clone()]).unwrap();
+    // (another ocean 20 minutes later: one of its ends is wrong, and nothing says which)
+    let odd = drive(k.car, 3, T0 + 6 * H, NEAR, FAR, Source::Teslafi);
+    k.db.upsert(k.car, &[tf.clone(), kept.clone(), odd.clone()]).unwrap();
     let stored = k.db.get::<Drive>(k.car, tf.id).unwrap();
 
     // no town list: no names
@@ -305,6 +318,7 @@ fn an_imported_drives_ends_are_named_by_their_town() {
     let town = json!("Testville, Made-up Region, XA");
     assert_eq!(drive_labels(&k, tf.id), (town.clone(), Value::Null), "an end far from every town has none");
     assert_eq!(drive_labels(&k, kept.id), (json!("1 Made-up Street, Testville"), town), "a stored address stays");
+    assert_eq!(drive_labels(&k, odd.id), (Value::Null, Value::Null), "ends no car can have both name no place");
     assert_eq!(k.db.get::<Drive>(k.car, tf.id).unwrap(), stored, "nothing written");
 }
 

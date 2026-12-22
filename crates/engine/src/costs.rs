@@ -1188,8 +1188,17 @@ fn take_off_rest(e: &Engine, car: CarId, ch: &Charge) -> Result<()> {
     Ok(())
 }
 
+/// The points of a charge's curve without the values no charge can have, or that jump away and come back: an import's
+/// by the rules of what files brought ([`timeline::guard::imported`]), any other's by [`crate::query::possible::curve`].
 pub(crate) fn curve_of(e: &Engine, car: CarId, ch: &Charge) -> Result<Vec<ChargePoint>> {
-    Ok(e.inner.db.read_points::<ChargePoint>(car, ch.source, ch.start_ms, ch.end_ms.max(ch.start_ms) + 1)?)
+    let mut points =
+        e.inner.db.read_points::<ChargePoint>(car, ch.source, ch.start_ms, ch.end_ms.max(ch.start_ms) + 1)?;
+    if ch.source.is_imported() {
+        timeline::guard::imported::settle_points(&mut points);
+    } else {
+        crate::query::possible::curve(&mut points);
+    }
+    Ok(points)
 }
 
 /// What [`reprice`] did (or would do, `dry_run`).

@@ -807,11 +807,27 @@ impl Engine {
     /// twice as long as the last, at most [`LOOK_RETRY_MAX`]; a look that goes through starts again from
     /// [`RETRY_AFTER`]. Not once the server is stopping (the next start's look does it): the wait ends then.
     pub(crate) fn reconcile_later(&self, car: CarId) {
+        // (counted meanwhile, as the work it is)
+        self.look_later(car, true);
+    }
+
+    /// [`Engine::reconcile_later`] where `err` left a rebuild of the car to do ([`Engine::rebuild_owed`]): the time a
+    /// rebuild cleared, or a layout or order of inputs not followed yet, never waits for a restart. The wait is not
+    /// counted as work: a failure that lasts (a damaged file) is tried again every few minutes for as long as it does.
+    pub(crate) fn rebuild_owed_later(&self, car: CarId, err: &Error) {
+        // (tests: stopped as by a crash, the next start's to do)
+        if !crate::full::left_for_restart(err) && self.rebuild_owed(car) {
+            self.look_later(car, false);
+        }
+    }
+
+    /// Sends a look at the car once its wait is over (`counted`: as work outstanding meanwhile).
+    fn look_later(&self, car: CarId, counted: bool) {
         let Ok(rt) = self.handle() else { return };
         let Some(wait) = self.inner.lanes.look_retry_ask(car) else { return };
         let e = self.clone();
-        // (counted meanwhile, as the work it is)
-        self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
+        let count = u64::from(counted);
+        self.inner.outstanding.fetch_add(count, Ordering::SeqCst);
         // (it waits, then sends a look at the car, which takes its own writer: it writes nothing itself)
         Engine::background_no_writes(&rt, "engine-look-retry", move || {
             let end = std::time::Instant::now() + wait;
@@ -826,7 +842,7 @@ impl Engine {
             if !e.is_stopping() {
                 e.reconcile(Some(car));
             }
-            e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
+            e.inner.outstanding.fetch_sub(count, Ordering::SeqCst);
         });
     }
 

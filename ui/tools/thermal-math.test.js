@@ -46,7 +46,7 @@ test('a valve is open, closed or not known; only known octovalve positions join 
   assert.deepEqual([null, 0, 0.5, 1, 100].map(m.valveOpen), [null, false, false, true, true]);
   const r = m.readingsOf(body({ chiller_pct: 46, recirc_pct: 0 }));
   assert.deepEqual([r.open.chill, r.open.recirc, r.open.lcc, r.open.sol], [true, false, null, null]);
-  assert.deepEqual(['chill', 'recirc', 'lcc', 'sol'].map(r.standing), ['46 % open', 'Closed', 'Unknown', 'Unknown']);
+  assert.deepEqual(['chill', 'recirc', 'lcc', 'sol'].map(r.standing), ['46% open', 'Closed', 'Unknown', 'Unknown']);
   assert.deepEqual([true, false].map((v) => { const s = m.readingsOf(body({ lcc_solenoid: v })); return [s.open.sol, s.standing('sol')]; }), [[true, 'Open'], [false, 'Closed']]);
   assert.deepEqual([95, 125, 96.5, 5, 65, 40, null].map(m.loopOf), ['bypass', 'parallel', 'bypass', 'series', 'ambient', null, null]);
   assert.deepEqual([m.octovalveWords(95), m.octovalveWords(40)], ['Series Radiator Bypass', 'Unknown position (40°)']);

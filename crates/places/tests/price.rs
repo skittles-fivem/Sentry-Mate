@@ -285,11 +285,11 @@ fn plans_are_checked_and_tidied() {
     assert_eq!(with(&|_| {}).map(|_| ()), Ok(()));
     assert_eq!(with(&|p| p.currency = "US".into()), Err(PriceError::Currency));
     assert_eq!(with(&|p| p.currency = "U$D".into()), Err(PriceError::Currency));
-    assert!(matches!(with(&|p| p.per_kwh = 10.5), Err(PriceError::Price { .. })));
+    assert!(matches!(with(&|p| p.per_kwh = 100_000.5), Err(PriceError::Price { .. })));
     assert!(matches!(with(&|p| p.per_kwh = -0.01), Err(PriceError::Price { .. })));
     assert!(matches!(with(&|p| p.per_kwh = f64::NAN), Err(PriceError::Price { .. })));
-    assert_eq!(with(&|p| p.per_kwh = 10.0).map(|p| p.per_kwh), Ok(10.0));
-    assert!(matches!(with(&|p| p.rates[0].per_kwh = 11.0), Err(PriceError::Price { what }) if what == "Peak"));
+    assert_eq!(with(&|p| p.per_kwh = 2500.0).map(|p| p.per_kwh), Ok(2500.0));
+    assert!(matches!(with(&|p| p.rates[0].per_kwh = 100_100.0), Err(PriceError::Price { what }) if what == "Peak"));
     assert_eq!(
         with(&|p| p.rates = vec![rate("R", 0.1, ALL, "01:00", "02:00"); MAX_RATES + 1]),
         Err(PriceError::TooManyRates)
@@ -496,7 +496,7 @@ fn tiers_are_checked() {
     assert_eq!(with(&|t| t.steps[0].from_kwh = 5.0), Err(PriceError::TierFrom { step: 1 }));
     assert_eq!(with(&|t| t.steps[2].from_kwh = 1000.0), Err(PriceError::TierFrom { step: 3 }));
     assert_eq!(with(&|t| t.steps[1].from_kwh = f64::NAN), Err(PriceError::TierFrom { step: 2 }));
-    assert!(matches!(with(&|t| t.steps[1].per_kwh = 12.0), Err(PriceError::Price { what }) if what == "Step 2"));
+    assert!(matches!(with(&|t| t.steps[1].per_kwh = 100_012.0), Err(PriceError::Price { what }) if what == "Step 2"));
     assert_eq!(with(&|t| t.cycle_day = 0), Err(PriceError::CycleDay));
     assert_eq!(with(&|t| t.cycle_day = 29), Err(PriceError::CycleDay));
     assert_eq!(with(&|t| t.base_kwh = -1.0), Err(PriceError::BaseUse));

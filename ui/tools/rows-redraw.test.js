@@ -11,6 +11,7 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
 const { spawn } = require('child_process');
+const { serverTime } = require('./page-clock');
 
 const UI_DIR = path.dirname(__dirname);
 const REPO_DIR = path.dirname(UI_DIR);
@@ -80,11 +81,26 @@ function fakeStream() {
   };
 }
 
+// Before the page's own scripts: window.__later(ms) moves the page's own clock on, so a try "a minute later" is due now.
+function laterClock() {
+  const real = performance.now.bind(performance);
+  let on = 0;
+  performance.now = () => real() + on;
+  window.__later = (ms) => { on += ms; };
+}
+
+/** GETs of `pathname` that fail while on() says so. */
+const failing = (page, pathname, on) => page.route((u) => u.pathname === pathname, async (route) => {
+  if (!on()) { await route.fallback(); return; }
+  await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { code: 'server_error', message: 'The made-up server could not read this.' } }) });
+});
+
 /** A page of its own on the made-up stream; body(page, asked) runs on it. asked: the paths of the API's reads (the
  * battery chart's own one is 'charts'). */
 async function withPage(body) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', serviceWorkers: 'block' });
   await context.addInitScript(fakeStream);
+  await context.addInitScript(laterClock);
   const page = await context.newPage();
   const errors = [], asked = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -149,6 +165,98 @@ test('the Overview: logs alone leave the charts, a charge that began and a price
   // (among the logs of a busy moment)
   for (const d of [LOG, PRICE, LOG]) await send(page, 'rows', d);
   await until(() => charts() === 1, 'a price changes the period\'s figures');
+}));
+
+test('the Overview: a failed read of today\'s rows leaves them on screen, and is made again by itself', OPTS, () => withPage(async (page) => {
+  let fail = false, more = false;
+  await answer(page, '/api/v1/cars/c1/timeline', (b) => {
+    begun(b);
+    if (more) { begun(b); b.items[0].start.label = 'Made-up Lane'; }
+  });
+  await failing(page, '/api/v1/cars/c1/timeline', () => fail);
+  await page.goto(`${server.origin}/cars/c1`);
+  await ready(page, 'car');
+  await garage(page).waitFor({ state: 'attached' });
+  fail = true; more = true;
+  const read = page.waitForResponse((r) => r.url().includes('/cars/c1/timeline') && r.status() === 500, { timeout: 15_000 });
+  await send(page, 'rows', LOG);
+  await read;
+  await page.waitForTimeout(1500);
+  assert.equal(await garage(page).count(), 1, 'the rows stay');
+  // no other event comes: the page asks again by itself
+  fail = false;
+  await page.evaluate(() => window.__later(61_000));
+  await page.locator('.today-tl-list', { hasText: 'Made-up Lane' }).waitFor({ state: 'attached', timeout: 15_000 });
+}));
+
+test('the Overview: the charts of a charge that began are drawn again when the drawing failed', OPTS, () => withPage(async (page, asked) => {
+  let fail = false, charging = false;
+  await answer(page, '/api/v1/cars/c1/timeline', (b) => { if (charging) begun(b); });
+  await failing(page, '/api/v1/cars/c1/series', () => fail);
+  await page.goto(`${server.origin}/cars/c1`);
+  await ready(page, 'car');
+  await page.waitForTimeout(1500);
+  await page.evaluate(() => { window.__charts = document.querySelector('.car-window .chart--batt'); });
+  fail = true; charging = true;
+  const read = page.waitForResponse((r) => r.url().includes('/cars/c1/series') && r.status() === 500, { timeout: 15_000 });
+  await send(page, 'rows', LOG);
+  await read;
+  await page.waitForTimeout(1500);
+  assert.ok(await page.evaluate(() => window.__charts.isConnected), 'the charts from before stay');
+  fail = false;
+  asked.length = 0;
+  await page.evaluate(() => window.__later(61_000));
+  await page.waitForFunction(() => !window.__charts.isConnected && !!document.querySelector('.car-window .chart--batt'), null, { timeout: 15_000 });
+  assert.equal(count(asked, 'charts'), 1, 'one try was enough');
+}));
+
+test('the Overview: a log of an earlier day is drawn within seconds, one that ends now and says nothing new waits', OPTS, () => withPage(async (page, asked) => {
+  const now = await serverTime(server.origin), HOUR = 3600e3;
+  await page.goto(`${server.origin}/cars/c1?preset=7d`);
+  await ready(page, 'car');
+  await page.waitForTimeout(1500);
+  await page.evaluate(() => window.__later(11_000)); // (at most one such drawing every 10 s)
+  const charts = () => count(asked, 'charts');
+  asked.length = 0;
+  await send(page, 'rows', { ...LOG, from_ms: now - 20 * HOUR, to_ms: now });
+  await page.waitForTimeout(5000);
+  assert.equal(charts(), 0, 'today\'s rows say that nothing started or ended');
+  await send(page, 'rows', { ...LOG, from_ms: now - 60 * HOUR, to_ms: now - 50 * HOUR });
+  for (const end = Date.now() + 15_000; Date.now() < end && !charts();) await page.waitForTimeout(100);
+  assert.equal(charts(), 1, 'a late drive is in no row of today');
+}));
+
+test('the Overview: a part that cannot be drawn leaves the others as they come, and is drawn with the next change', OPTS, () => withPage(async (page) => {
+  await page.goto(`${server.origin}/cars/c1`);
+  await ready(page, 'car');
+  const pair = (value) => ({ value, at_ms: Date.now(), sources: [{ kind: 'smo', label: 'SMO' }] });
+  const now = (d) => send(page, 'now', { car: 'c1', now: d });
+  // the map's card can't be drawn (it comes before the live panels)
+  await page.evaluate(() => {
+    Object.defineProperty(document.querySelector('.place-card'), 'childNodes', { configurable: true, get() { throw new Error('made up: this card cannot be drawn'); } });
+  });
+  await now({ state: 'parked', driving: false, location: { place: { id: 'p8', name: 'Made-up Yard' } }, lv_v: pair(15.9) });
+  const status = page.locator('.now-row .kv', { hasText: '12 V battery' });
+  await status.filter({ hasText: /15\.9/ }).waitFor({ state: 'attached', timeout: 10_000 });
+  await page.evaluate(() => { delete document.querySelector('.place-card').childNodes; });
+  // (a change of another part: the one that was left out is drawn with it)
+  await now({ lv_v: pair(15.8) });
+  await page.locator('.place-card', { hasText: 'Made-up Yard' }).waitFor({ state: 'attached', timeout: 10_000 });
+}));
+
+test('the Overview says since when a car stands where it is, not since when it sleeps, and nothing when that is not known', OPTS, () => withPage(async (page) => {
+  await page.goto(`${server.origin}/cars/c1`);
+  await ready(page, 'car');
+  const at = await serverTime(server.origin), HOUR = 3600e3;
+  const now = (d) => send(page, 'now', { car: 'c1', now: { state: 'asleep', driving: false, drive: null, since_ms: at - HOUR, ...d } });
+  const rows = () => page.locator('.place-card-rows').innerText();
+  await now({ here_since_ms: at - 9 * HOUR });
+  await page.waitForFunction(() => /Here since/.test(document.querySelector('.place-card-rows')?.innerText || ''), null, { timeout: 10_000 });
+  const nine = await rows();
+  await now({ here_since_ms: at - 5 * HOUR });
+  await page.waitForFunction((was) => document.querySelector('.place-card-rows').innerText !== was, nine, { timeout: 10_000 });
+  await now({ here_since_ms: null });
+  await page.waitForFunction(() => !/Here since/.test(document.querySelector('.place-card-rows').innerText), null, { timeout: 10_000 });
 }));
 
 test('the Timeline: logs alone do not build it again at once, a change of the car\'s state or a price does', OPTS, () => withPage(async (page) => {

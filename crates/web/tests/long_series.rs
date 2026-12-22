@@ -188,9 +188,14 @@ async fn long_periods_are_their_hours_and_follow_a_day_written_again_and_a_resta
         assert_eq!(a, b, "{p}");
     }
 
-    // the middle day written again: one hot, fast, full second
+    // the middle day written again: an hour with 15 % more battery, and in it one hot, fast second, whose battery % no
+    // car can have (99 % between two of about 40 %, ten seconds either way)
     let mut pts: Vec<Sample> = db.read_points(car, Source::Live, DAY0 + DAY, DAY0 + 2 * DAY).unwrap();
-    let at = DAY0 + DAY + 5 * H + 30_000;
+    let hour = DAY0 + DAY + 5 * H;
+    for p in pts.iter_mut().filter(|p| (hour..hour + H).contains(&p.t_ms)) {
+        p.soc = p.soc.map(|soc| soc + 15.0);
+    }
+    let at = hour + 30_000;
     for p in pts.iter_mut().filter(|p| p.t_ms == at) {
         p.speed_kmh = Some(250.0);
         p.outside_temp_c = Some(45.0);
@@ -201,6 +206,8 @@ async fn long_periods_are_their_hours_and_follow_a_day_written_again_and_a_resta
     let series = &after[0].1;
     assert_eq!(col(series, "speed_kph.max")[29].as_f64(), Some(250.0), "{}", series["values"]["speed_kph.max"]);
     assert_eq!(col(series, "outside_c.max")[29].as_f64(), Some(45.0));
+    let fullest = col(series, "soc_pct.max")[29].as_f64().unwrap();
+    assert!((39.0..41.0).contains(&fullest), "the hour's own battery %, without the 99: {fullest}");
     let temps = &after[6].1;
     assert_eq!(temps["outside"]["max_c"].as_f64(), Some(45.0), "{temps}");
     assert!(temps["daily"].as_array().unwrap().iter().any(|d| d["max_c"].as_f64() == Some(45.0)), "{temps}");

@@ -524,14 +524,14 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
       const { page, errors } = await openPage(context, `${origin}/places?place=${place.id}`, 'places', (pg) => pg.on('request', (r) => { if (r.method() === 'PATCH' && !r.url().includes('/me/preferences')) sent.push(r.postData()); }));
       const price = page.locator('main input[name="per_kwh"]');
       await price.waitFor({ timeout: 15000 });
-      // the server's rule (crates/engine/src/query/places.rs): a price per kWh from 0 to 10
-      for (const v of ['-3', '10.5']) {
+      // the server's rule (crates/engine/src/query/places.rs): a price per kWh from 0 to 100000
+      for (const v of ['-3', '100000.5']) {
         await price.fill(v);
         await page.locator('main button[type="submit"]', { hasText: 'Save changes' }).first().click();
         await page.waitForTimeout(600);
         assert.deepEqual(sent, [], `${v} per kWh is not sent`);
         assert.equal(await price.getAttribute('aria-invalid'), 'true', `${v}: the field is marked as wrong`);
-        assert.match(await page.locator('main .form-row:has(input[name="per_kwh"]) .form-error').innerText(), /From 0 to 10/);
+        assert.match(await page.locator('main .form-row:has(input[name="per_kwh"]) .form-error').innerText(), /From 0 to 100000/);
       }
       await price.fill('0.42');
       const saved = page.waitForResponse((r) => r.request().method() === 'PATCH' && /\/places\//.test(new URL(r.url()).pathname));

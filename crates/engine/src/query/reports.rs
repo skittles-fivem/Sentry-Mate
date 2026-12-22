@@ -64,7 +64,7 @@ pub(crate) fn overlapping<T: db::Item>(
     loop {
         let page = e.db().list::<T>(car, &q)?;
         for row in page.items {
-            if !f(row)? {
+            if !f(e.row_read(row))? {
                 return Ok(());
             }
         }
@@ -113,7 +113,9 @@ pub(crate) fn drive_from(e: &Engine, car: CarId, t: u64, shown: &Shown) -> QResu
 fn odometer_kept_over(odo: &Odometer, a: u64, b: u64, still: Option<u64>) -> (Option<f64>, Option<f64>) {
     let b = still.map_or(b, |t| b.min(t));
     let none_kept_logged = odo.first_in(a, b).is_none() && odo.logged_between(a, b) > 0.0;
-    if b <= a || odo.none_kept_in(a, b) || (none_kept_logged && odo.left_out_at(a)) {
+    // (one that starts with the last reading itself has nothing of its distance either: [`odometer_until`])
+    let over = still.is_some_and(|t| t <= a.saturating_add(1));
+    if over || b <= a || odo.none_kept_in(a, b) || (none_kept_logged && odo.left_out_at(a)) {
         return (None, None);
     }
     let (start, end) = (odo.odo_at(a), odo.odo_at(b));
@@ -121,6 +123,15 @@ fn odometer_kept_over(odo: &Odometer, a: u64, b: u64, still: Option<u64>) -> (Op
         return (None, None);
     }
     (start, end)
+}
+
+/// When the odometer stops being known: where the car's data stopped ([`still_unknown`]), or at the last kept reading
+/// from then on, where an import goes on past it.
+fn odometer_until(odo: &Odometer, still: Option<u64>) -> Option<u64> {
+    still.map(|t| match odo.last() {
+        Some((_, last)) if last >= t => last.saturating_add(1),
+        _ => t,
+    })
 }
 
 /// One period of a report: its start and end (clipped to the asked span) and its label.
@@ -184,8 +195,18 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
     Some(if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 })
 }
 
-/// When the car's data stopped, if its newest state is unknown (no data since: the time up to now is unknown).
+/// When the car's data stopped, if it has: the time from then up to now is unknown, on every page alike. It is where
+/// the car's newest state starts when that one is unknown, else where its newest data ends once that is ten minutes
+/// old ([`super::timeline::silent_since`]).
 pub(crate) fn still_unknown(e: &Engine, car: CarId) -> QResult<Option<u64>> {
+    match newest_unknown(e, car)? {
+        Some(t) => Ok(Some(t)),
+        None => super::timeline::silent_since(e, car),
+    }
+}
+
+/// The start of the newest state the car's own inputs gave, if it is unknown.
+fn newest_unknown(e: &Engine, car: CarId) -> QResult<Option<u64>> {
     let q = db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) };
     let newest = e.db().list::<StateRow>(car, &q)?;
     Ok(newest.items.first().filter(|s| s.span.state == State::Unknown).map(|s| s.span.start_ms))
@@ -308,6 +329,10 @@ pub struct StatRow {
     /// so the stretch is not counted in it and the km before its first kept reading are not lost.
     pub distance_odometer_km: Option<f64>,
     pub distance_logged_km: f64,
+    /// What the odometer moved between the drives with no log of it (`Odometer::between_drives`: the logbook's gaps),
+    /// each gap in the period of the drive after it. Null when `distance_odometer_km` is. With `distance_logged_km` it
+    /// may differ a little from `distance_odometer_km`: a drive's own km are not to the metre what its odometer moved.
+    pub distance_not_logged_km: Option<f64>,
     /// The km of the logged drives whose energy is known: what `net_wh_per_km` and `gross_wh_per_km` are over.
     pub distance_with_energy_km: f64,
     pub outside_avg_c: Option<f64>,
@@ -319,12 +344,19 @@ pub struct StatRow {
     /// none of them.
     pub driving_efficiency_rated_wh_per_km: Option<f64>,
     pub driving_efficiency_rated_source: Option<&'static str>,
-    pub energy_used_kwh: f64,
-    /// Lost while parked (the parked spells that began in the period); null when no spell knows its energy.
+    /// Used while driving. Null when the period has drives and none knows its energy; an imported drive's is estimated
+    /// from its range where it has none of its own ([`super::drives::energy_of`]).
+    pub energy_used_kwh: Option<f64>,
+    /// How many of the period's drives know their energy: what `energy_used_kwh` is over.
+    pub drives_with_energy: u64,
+    /// Lost while parked in the period (a spell that goes on past its edge shared out over both); null when no spell
+    /// knows its energy.
     pub energy_standing_kwh: Option<f64>,
     pub energy_added_kwh: f64,
     /// Null when the period has charges but none knows its grid energy.
     pub energy_grid_kwh: Option<f64>,
+    /// How many of the period's charges know their grid energy: what `energy_grid_kwh` is over.
+    pub charges_with_grid: u64,
     pub charges: u64,
     pub energy_per_charge_kwh: Option<f64>,
     pub cost_by_currency: Vec<Money>,
@@ -366,12 +398,13 @@ struct Acc {
     /// The km of the drives with energy: what Wh/km is over, as in the drives list.
     km_e: f64,
     kwh: f64,
+    with_energy: u64,
     temp_w: f64,
     temp_ms: u64,
     charges: u64,
     added: f64,
     grid: f64,
-    grid_known: bool,
+    with_grid: u64,
     cost: BTreeMap<String, f64>,
     basis: BTreeMap<String, f64>,
     priced: u64,
@@ -404,6 +437,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
     let shown = Shown::new(e, car, None)?;
     let mut acc: Vec<Acc> = slots.iter().map(|_| Acc::default()).collect();
     let dx = super::drives::ctx(e, c)?;
+    let (rated, rated_source) = super::battery::rated_for_drives(e, c)?;
     // a live drive's mean temperature where only the chosen import has one ([`super::gapfill`])
     let gaps = super::gapfill::Gaps::new(e, car, None)?;
     each::<Drive>(e, car, wa, wb, None, &shown, false, |mut d| {
@@ -417,16 +451,19 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
             let ms = d.end_ms.saturating_sub(d.start_ms);
             g.drives += 1;
             g.driven_ms += ms;
-            g.km += d.distance_km.unwrap_or(0.0);
-            g.kwh += d.energy_used_kwh.unwrap_or(0.0);
-            if d.energy_used_kwh.is_some() {
-                g.km_e += d.distance_km.unwrap_or(0.0);
+            let (energy, km) = super::drives::listed(&d, rated);
+            g.km += km.unwrap_or(0.0);
+            if let Some(kwh) = energy {
+                g.kwh += kwh;
+                g.with_energy += 1;
+                g.km_e += km.unwrap_or(0.0);
             }
             if let Some(t) = d.outside_temp_avg_c {
                 g.temp_w += t * ms.max(1) as f64;
                 g.temp_ms += ms.max(1);
             }
-            g.open_drive |= dx.live == Some(d.id) || d.end.is_none();
+            // (one going on, or whose data stopped; not a finished one that has no position at its end)
+            g.open_drive |= dx.live == Some(d.id) || dx.stopped == Some(d.id);
             g.tm += u64::from(d.source.is_imported());
         }
         Ok(true)
@@ -444,7 +481,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
             g.added += v.energy_added_kwh.unwrap_or(0.0);
             if let Some(x) = v.energy_grid_kwh {
                 g.grid += x;
-                g.grid_known = true;
+                g.with_grid += 1;
             }
             if let Some(cost) = &v.cost {
                 *g.cost.entry(cost.currency.clone()).or_default() += cost.amount;
@@ -489,22 +526,23 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
             }
         }
     }
-    // energy lost while parked, by the spell's start
-    // (only their starts and energies: none is read whole)
-    let mut spells = super::parked::spells(e, c, wa, wb, None)?.0;
-    // summed newest first, as the parked list gives them
-    spells.sort_by(|x, y| cmp_key(&(x.start_ms as f64, x.id.clone()), &(y.start_ms as f64, y.id.clone()), true));
-    for s in &spells {
-        if let (Some(i), Some(kwh)) = (slot_of(slots, s.start_ms), s.energy_kwh) {
+    // energy lost while parked, each spell's shared out over the periods it lies in
+    let spells = super::parked::spells(e, c, wa, wb, None)?.0;
+    let next_edge = |t: u64| slot_of(slots, t).map(|i| slots[i].end);
+    for (t, kwh) in super::parked::shared_out(e, car, &spells, next_edge)? {
+        if let Some(i) = slot_of(slots, t) {
             acc[i].stand = Some(acc[i].stand.unwrap_or(0.0) + kwh);
         }
     }
     let odo = odometer::of(e, car, None)?;
-    let (rated, rated_source) = super::battery::rated_for_drives(e, c)?;
+    let still = odometer_until(&odo, still);
     let odos = slots.iter().map(|s| odometer_kept_over(&odo, s.start, s.end, still));
     let mut rows = Vec::with_capacity(slots.len());
     for ((s, g), (o0, o1)) in slots.iter().zip(acc).zip(odos) {
         let span = s.end.saturating_sub(s.start).max(1);
+        // (100 % is for a period with no unknown time at all: a minute of a month never rounds up to it)
+        let recorded = 100.0 * span.saturating_sub(g.unknown_ms) as f64 / span as f64;
+        let recorded = if g.unknown_ms > 0 { recorded.min(99.99) } else { recorded };
         let net = (g.km_e > 0.1).then(|| g.kwh / g.km_e * 1000.0);
         let gross = g.stand.filter(|_| g.km_e > 0.1).map(|st| (g.kwh + st) / g.km_e * 1000.0);
         let price: Vec<PriceIn> = g
@@ -543,15 +581,18 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
             drives: g.drives,
             distance_odometer_km: r(o0.zip(o1).map(|(a, b)| (b - a).max(0.0)), 3),
             distance_logged_km: r(Some(g.km), 3).unwrap_or(0.0),
+            distance_not_logged_km: r(o0.zip(o1).map(|_| odo.between_drives(s.start, s.end)), 3),
             distance_with_energy_km: r(Some(g.km_e), 3).unwrap_or(0.0),
             outside_avg_c: r((g.temp_ms > 0).then(|| g.temp_w / g.temp_ms as f64), 1),
             driving_efficiency_pct: r(rated.zip(net).map(|(rated, n)| rated / n * 100.0), 1),
             driving_efficiency_rated_wh_per_km: r(rated, 1),
             driving_efficiency_rated_source: rated_source,
-            energy_used_kwh: r(Some(g.kwh), 3).unwrap_or(0.0),
+            energy_used_kwh: r((g.drives == 0 || g.with_energy > 0).then_some(g.kwh), 3),
+            drives_with_energy: g.with_energy,
             energy_standing_kwh: r(g.stand, 3),
             energy_added_kwh: r(Some(g.added), 3).unwrap_or(0.0),
-            energy_grid_kwh: if g.charges == 0 || g.grid_known { r(Some(g.grid), 3) } else { None },
+            energy_grid_kwh: r((g.charges == 0 || g.with_grid > 0).then_some(g.grid), 3),
+            charges_with_grid: g.with_grid,
             charges: g.charges,
             energy_per_charge_kwh: r((g.charges > 0).then(|| g.added / g.charges as f64), 3),
             cost_by_currency: money(g.cost),
@@ -567,7 +608,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
             gross_wh_per_km: r(gross, 1),
             overhead_pct: r(net.zip(gross).filter(|(n, _)| *n > 0.0).map(|(n, gr)| (gr - n) / n * 100.0), 1),
             completeness: Completeness {
-                recorded_pct: r(Some(100.0 * span.saturating_sub(g.unknown_ms) as f64 / span as f64), 2),
+                recorded_pct: r(Some(recorded), 2),
                 unknown_ms: g.unknown_ms,
                 dropped_stretches: g.dropped,
                 open_drive: g.open_drive,
@@ -681,7 +722,7 @@ pub struct MileageRow {
     pub odometer_end_km: Option<f64>,
     /// What the drives logged.
     pub logged_km: f64,
-    /// What the car drove in gaps.
+    /// What the car drove in gaps, as [`StatRow::distance_not_logged_km`].
     pub not_logged_km: Option<f64>,
 }
 
@@ -744,13 +785,14 @@ pub fn mileage(
     if let (Some(f), Some(l)) = (page.first(), page.last()) {
         each::<Drive>(e, car, f.start, l.end, None, &shown, false, |d| {
             if let Some(i) = slot_of(&page, d.start_ms) {
-                logged[i] += d.distance_km.unwrap_or(0.0);
+                // (as its row shows it: [`super::drives::listed`])
+                logged[i] += r(d.distance_km, 3).unwrap_or(0.0);
             }
             Ok(true)
         })?;
     }
-    let still = still_unknown(e, car)?;
     let odo = odometer::of(e, car, None)?;
+    let still = odometer_until(&odo, still_unknown(e, car)?);
     let odos = page.iter().map(|s| odometer_kept_over(&odo, s.start, s.end, still));
     let mut items = Vec::with_capacity(page.len());
     for ((s, km), (o0, o1)) in page.iter().zip(logged).zip(odos) {
@@ -763,7 +805,7 @@ pub fn mileage(
             odometer_start_km: r(o0, 1),
             odometer_end_km: r(o1, 1),
             logged_km: r(Some(km), 3).unwrap_or(0.0),
-            not_logged_km: r(dist.map(|d| (d - km).max(0.0)), 3),
+            not_logged_km: r(dist.map(|_| odo.between_drives(s.start, s.end)), 3),
         });
     }
     let next = match items.last() {
@@ -811,10 +853,12 @@ pub struct Totals {
     /// ends are the valid readings only: the longest run of the drives' readings that never goes down, so a reading
     /// of another car or in another unit (higher or lower than the readings around it) is left out.
     pub driven_since_km: Option<f64>,
+    /// What the odometer moved between the drives with no log of it: the sum of the logbook's gaps.
     pub not_logged_km: Option<f64>,
     pub charges: u64,
     pub energy_added_kwh: f64,
-    pub energy_grid_kwh: f64,
+    /// Null when there are charges and none knows its grid energy.
+    pub energy_grid_kwh: Option<f64>,
     pub grid_coverage_pct: Option<f64>,
     pub charging_efficiency_pct: Option<f64>,
     /// The DC charges' efficiency: their energy added over the energy used their imports kept (TeslaMate's, worked out
@@ -840,7 +884,7 @@ pub fn totals(e: &Engine, car: CarId, source: Option<&str>) -> QResult<Scoped<To
     let mut newest: Option<Drive> = None;
     each::<Drive>(e, car, 0, u64::MAX, src, &shown, false, |d| {
         drives += 1;
-        km += d.distance_km.unwrap_or(0.0);
+        km += r(d.distance_km, 3).unwrap_or(0.0);
         newest = Some(d);
         Ok(true)
     })?;
@@ -906,10 +950,10 @@ pub fn totals(e: &Engine, car: CarId, source: Option<&str>) -> QResult<Scoped<To
             odometer_last_km: r(last.map(|l| l.0), 3),
             odometer_last_ms: last.map(|l| l.1),
             driven_since_km: r(first.zip(last).map(|(f, l)| (l.0 - f).max(0.0)), 3),
-            not_logged_km: r(first.zip(last).map(|(f, l)| (l.0 - f - km).max(0.0)), 3),
+            not_logged_km: r(first.map(|_| odo.between_drives(0, u64::MAX)), 3),
             charges,
             energy_added_kwh: r(Some(added), 3).unwrap_or(0.0),
-            energy_grid_kwh: r(Some(grid), 3).unwrap_or(0.0),
+            energy_grid_kwh: r((charges == 0 || with_grid > 0).then_some(grid), 3),
             grid_coverage_pct: r((charges > 0).then(|| with_grid as f64 / charges as f64 * 100.0), 1),
             charging_efficiency_pct: r((grid_compared > 0.0).then(|| added_compared / grid_compared * 100.0), 1),
             charging_efficiency_dc_pct: r((grid_dc > 0.0).then(|| added_dc / grid_dc * 100.0), 1),
@@ -973,15 +1017,17 @@ fn run_end_after(e: &Engine, car: CarId, y: u64) -> QResult<u64> {
             y = y.max(s.span.end_ms);
             return Ok(true);
         }
-        Ok(s.span.end_ms <= y)
+        // (a known state of a second or less does not end it)
+        Ok(s.span.end_ms <= y + 1_000)
     })?;
     Ok(y)
 }
 
 /// `/cars/{car}/gaps`: unknown spans of ten minutes or more that start in the period, newest first (the one going on
-/// now, when the car's newest state is unknown, has `end_ms` null and its length up to now), with why (from
-/// the logs' records and each key's chain), how far the odometer moved across, and the places either side. The
-/// states are read newest first, and reading stops once the page is full.
+/// now, when the car's data stopped, has `end_ms` null and its length up to now), with why (from
+/// the logs' records and each key's chain), how far the odometer moved across, and the places either side. Time an
+/// import knows is no gap, as in [`unknown_spans`]. The states are read newest first, and reading stops once the page
+/// is full.
 pub fn gaps(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QResult<Scoped<List<GapRow>>> {
     let c = car_of(e, car)?;
     let (a, b) = period.bounds()?;
@@ -992,38 +1038,64 @@ pub fn gaps(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QResult
     let top = after.as_ref().map_or(b, |k| (k.0 as u64).min(b));
     let mut runs: Vec<(u64, u64)> = Vec::new();
     let mut cur: Option<(u64, u64)> = None;
-    // the car's newest state, when it is unknown: no data since (a gap still going, once it is long enough)
-    let still = still_unknown(e, car)?;
+    // where the car's data stopped: a gap still going, once it is long enough
+    let stored = newest_unknown(e, car)?;
+    let mut still = stored;
+    if stored.is_none() {
+        still = super::timeline::silent_since(e, car)?;
+        // (no state row says so when the newest one is known: the gap starts where it ends)
+        cur = still.filter(|&t| t < top).map(|t| (t, t));
+    }
     let now = crate::now_ms();
     // the newest run may go on past the top: it is followed there (and up to now when it holds the still-unknown
     // newest state) before its length is judged, so a short one never takes a place on the page
     let mut first_seen = false;
     let mut going: Option<u64> = None;
+    let both = Shown::new(e, car, None)?;
     let mut keep = |run: (u64, u64), runs: &mut Vec<(u64, u64)>| -> QResult<()> {
         let newest = !first_seen;
         first_seen = true;
-        if run.0 < a || run.0 >= top {
+        if run.0 >= top {
             return Ok(());
         }
         let mut run = run;
+        let mut open = false;
         if newest {
             if run.1 + 1_000 >= top {
                 run.1 = run_end_after(e, car, run.1)?;
             }
             if still.is_some_and(|t| run.0 <= t && t <= run.1) {
-                going = Some(run.0);
+                open = true;
                 run.1 = run.1.max(now);
             }
         }
-        if run.1 - run.0 >= super::timeline::GAP_MS {
-            runs.push(run);
+        if run.1 - run.0 < super::timeline::GAP_MS {
+            return Ok(());
+        }
+        // what of it no import knows either
+        let mut left: Vec<(u64, u64)> = Vec::new();
+        unknown_spans(e, car, run, &both, still, |x, y| match left.last_mut() {
+            Some(p) if x <= p.1 + 1_000 => p.1 = y,
+            _ => left.push((x, y)),
+        })?;
+        for p in left.into_iter().rev() {
+            if p.0 < a || p.0 >= top || p.1 - p.0 < super::timeline::GAP_MS {
+                continue;
+            }
+            if open && p.1 == run.1 {
+                going = Some(p.0);
+            }
+            runs.push(p);
         }
         Ok(())
     };
     overlapping::<StateRow>(e, car, a, top, Some(Source::Live), true, |s| {
         let sp = &s.span;
         if sp.state != State::Unknown {
-            if let Some(run) = cur.take() {
+            // (a known state of a second or less between two unknown ones does not part them)
+            if sp.end_ms.saturating_sub(sp.start_ms) > 1_000
+                && let Some(run) = cur.take()
+            {
                 keep(run, &mut runs)?;
             }
             return Ok(runs.len() <= limit);
@@ -1074,9 +1146,9 @@ pub fn gaps(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QResult
         let after_d = drive_from(e, car, y, &shown)?;
         let jump = before
             .as_ref()
-            .and_then(|d| d.end_odometer_km)
-            .zip(after_d.as_ref().and_then(|d| d.start_odometer_km))
-            .map(|(p, q)| (q - p).max(0.0));
+            .and_then(|d| Some((d.end_ms, d.end_odometer_km?)))
+            .zip(after_d.as_ref().and_then(|d| Some((d.start_ms, d.start_odometer_km?))))
+            .and_then(|(p, q)| super::possible::driven(p.1, q.1, q.0.saturating_sub(p.0)));
         items.push(GapRow {
             id: format!("gap:{x}"),
             start_ms: x,
@@ -1168,6 +1240,7 @@ pub fn compare(
                 "wh_per_km" | "odometer" => {
                     let mut acc: Vec<(f64, f64, Option<f64>, bool)> = vec![(0.0, 0.0, None, false); slots.len()];
                     let odo = if metric == "odometer" { Some(odometer::of(e, car, None)?) } else { None };
+                    let rated = super::battery::rated_for_drives(e, &c)?.0;
                     each::<Drive>(e, car, lo, end, None, &shown, false, |d| {
                         if let Some(i) = slot_of(&slots, d.start_ms) {
                             let g = &mut acc[i];
@@ -1178,7 +1251,7 @@ pub fn compare(
                             }
                             // (the km of drives with energy only, as the drives list counts them)
                             let km = d.distance_km.unwrap_or(0.0);
-                            if let Some(kwh) = d.energy_used_kwh.filter(|_| km >= min_d) {
+                            if let Some(kwh) = super::drives::energy_of(&d, rated).filter(|_| km >= min_d) {
                                 g.0 += kwh;
                                 g.1 += km;
                             }

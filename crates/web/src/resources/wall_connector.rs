@@ -25,6 +25,7 @@
 use crate::accounts_admin::{confirm_code, confirm_password};
 use crate::ctx::Admin;
 use crate::resources::notices::Notice;
+use crate::units::{Temperature, c_to_f};
 use crate::{ApiError, ApiResult, AppState, JsonBody, Viewer, ids};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -520,10 +521,26 @@ async fn test(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> A
 
 // ---------------------------------------------------------------- for the other pages
 
-/// The notices of the connectors now (for admins).
-pub fn notices(app: &AppState) -> Vec<Notice> {
+/// Whether account `id` reads temperatures in °F: its own choice, else the server's.
+fn in_fahrenheit(app: &AppState, id: accounts::AccountId) -> bool {
+    let own = app.prefs.own(id).unwrap_or_default();
+    match own.get("units").and_then(|u| u.get("temperature")).and_then(Value::as_str) {
+        Some(w) => w == "f",
+        None => app.defaults().units.temperature == Temperature::F,
+    }
+}
+
+/// A temperature in words, in °F or °C.
+fn degrees(c: f64, fahrenheit: bool) -> String {
+    if fahrenheit { format!("{:.0} °F", c_to_f(c)) } else { format!("{c:.0} °C") }
+}
+
+/// The notices of the connectors now, as account `reader` (an admin) reads them: temperatures in its unit.
+pub fn notices(app: &AppState, reader: accounts::AccountId) -> Vec<Notice> {
     let Ok(s) = svc(app) else { return Vec::new() };
-    s.problems()
+    let problems = s.problems();
+    let fahrenheit = !problems.is_empty() && in_fahrenheit(app, reader);
+    problems
         .into_iter()
         .map(|p| {
             let (code, level, message) = match p.kind {
@@ -554,7 +571,7 @@ pub fn notices(app: &AppState) -> Vec<Notice> {
                     "wall_connector_thermal_foldback",
                     "warning",
                     format!(
-                        "The Wall Connector {} slowed charging for heat {} time{} since it was added (a thermal \
+                        "The Wall Connector {} slowed charging for heat {} time{} in the last days (a thermal \
                          foldback). Check the wiring and the handle for heat, or ask an electrician.",
                         p.name,
                         p.detail,
@@ -565,11 +582,11 @@ pub fn notices(app: &AppState) -> Vec<Notice> {
                     "wall_connector_handle_hot",
                     "warning",
                     format!(
-                        "The Wall Connector {}'s handle reached {} °C (over {:.0} °C). Check the handle and the car's \
-                         charge port.",
+                        "The Wall Connector {}'s handle reached {} (over {}). Check the handle and the car's charge \
+                         port.",
                         p.name,
-                        p.detail,
-                        wallconnector::HANDLE_HOT_C
+                        p.detail.parse::<f64>().map_or_else(|_| p.detail.clone(), |c| degrees(c, fahrenheit)),
+                        degrees(wallconnector::HANDLE_HOT_C, fahrenheit)
                     ),
                 ),
             };
@@ -685,6 +702,9 @@ pub fn wall_of_charge(app: &AppState, e: &Engine, ch: &model::Charge) -> Value {
         return Value::Null;
     }
     let rows = super::wall_connector_report::attributed(e, &s, None, ch.start_ms, ch.end_ms, app.now());
+    // (the charge as its sessions have it, with what an import filled: without its position it has no price)
+    let own = rows.iter().filter(|a| a.car == Some(ch.car)).flat_map(|a| &a.charges).find(|x| x.id == ch.id);
+    let Some(ch) = own else { return Value::Null };
     // each connector's sessions of this charge, and the energy they gave it
     let mut by: std::collections::BTreeMap<String, (Connector, Vec<&Session>, f64)> = std::collections::BTreeMap::new();
     for a in rows.iter().filter(|a| a.car == Some(ch.car) && a.charges.iter().any(|x| x.id == ch.id)) {

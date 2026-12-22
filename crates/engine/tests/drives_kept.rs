@@ -155,3 +155,96 @@ fn tracks_and_speed_bands_kept_are_made_again_once_what_they_rest_on_changes() {
     let last = k.answers();
     assert!(last.0.drives[0].t_ms.last() < api_first.0.drives[0].t_ms.last());
 }
+
+/// The drives of finished days are read a day at a time, each day once however the period cuts it, and again only once
+/// one of its drives or what they are read from changed.
+#[test]
+fn a_finished_days_speed_bands_are_made_once_and_serve_every_period() {
+    let k = Kit::new();
+    // (the newest day is ten days on: the first four are finished)
+    for day in [0, 1, 2, 3, 10] {
+        k.write(Source::Live, day, &samples(day, 1, 45.0 + 10.0 * day as f64));
+        k.e.db().upsert(k.car, &[drive(k.car, day, Inputs::SMO)]).unwrap();
+    }
+    let asked = |from: u64, to: u64| {
+        let period = Period::new(Some(from), Some(to));
+        let stats = query::drives::drive_stats(&k.e, k.car, &period, None, DAY0 + 30 * DAY).unwrap().body;
+        stats.speed_bands.iter().map(|b| (b.from_kph as u64, b.seconds)).collect::<Vec<_>>()
+    };
+    let all = [(40, 600), (50, 600), (60, 600), (70, 600), (140, 600)];
+    assert_eq!(asked(DAY0, DAY0 + 30 * DAY), all);
+    assert_eq!(k.e.day_parts_made_for_tests(), 4);
+    // from inside the second day to inside the third, and from just after the second's drive began
+    assert_eq!(asked(DAY0 + DAY + 7 * H, DAY0 + 2 * DAY + 9 * H), all[1..3]);
+    assert_eq!(asked(DAY0 + DAY + 8 * H + 1, DAY0 + 30 * DAY), all[2..]);
+    assert_eq!(k.e.day_parts_made_for_tests(), 4);
+
+    // the first drive's samples written again: the days read as far as that (the first three) are made again
+    k.write(Source::Live, 0, &samples(0, 1, 35.0));
+    let last = asked(DAY0, DAY0 + 30 * DAY);
+    assert_eq!(last[..2], [(30, 600), (50, 600)]);
+    assert_eq!(k.e.day_parts_made_for_tests(), 7);
+
+    // after a restart too: they are on disk
+    k.e.forget_stamped_for_tests();
+    assert_eq!(asked(DAY0, DAY0 + 30 * DAY), last);
+    assert_eq!(k.e.day_parts_made_for_tests(), 7);
+}
+
+/// The map's tracks, read a run of drives at a time with only the part of each day around them kept decoded, are the
+/// drives' own tracks, each read by itself: with holes an import fills, other inputs beside, and a drive over midnight.
+#[test]
+fn the_maps_tracks_are_the_drives_own_whatever_part_of_their_days_is_read() {
+    let k = Kit::new();
+    let mut drives = Vec::new();
+    for day in 0..6 {
+        let start = DAY0 + day * DAY + 8 * H;
+        // the car's own data stops for 200 s in the drive; the import has the way whole, and the parked night before it
+        let mut own = samples(day, 1, 45.0);
+        own.retain(|s| !(start + 200_000..start + 400_000).contains(&s.t_ms));
+        k.write(Source::Live, day, &own);
+        let night = (0..48).map(|i| Sample {
+            t_ms: start - 8 * H + i * 600_000,
+            lat: Some(40.0),
+            lon: Some(-20.0),
+            ..Sample::default()
+        });
+        k.write(Source::Teslamate, day, &night.chain(samples(day, 5, 45.0)).collect::<Vec<_>>());
+        // every other day the local TeslaMate too, whose battery % is looked for before the drive as well
+        if day % 2 == 1 {
+            let mut local = samples(day, 30, 45.0);
+            for s in &mut local {
+                s.soc = Some(80.0 - day as f64);
+            }
+            k.write(Input::TeslamateLocal, day, &local);
+        }
+        drives.push(drive(k.car, day, Inputs::BOTH));
+    }
+    // a drive from five minutes before midnight on
+    let later = 15 * H + 55 * 60_000;
+    let mut late = drive(k.car, 6, Inputs::SMO);
+    (late.start_ms, late.end_ms) = (late.start_ms + later, late.end_ms + later);
+    late.id = timeline::drive_id(k.car, late.start_ms);
+    let mut own = samples(6, 1, 55.0);
+    for s in &mut own {
+        s.t_ms += later;
+    }
+    k.e.db().write_points(k.car, Source::Live, late.start_ms, late.end_ms + 1, &own).unwrap();
+    drives.push(late);
+    k.e.db().upsert(k.car, &drives).unwrap();
+
+    let period = Period::new(Some(DAY0), Some(DAY0 + 30 * DAY));
+    let tracks = query::travel::tracks(&k.e, &[k.car], &period, Some(200_000)).unwrap();
+    assert_eq!(tracks.drives.len(), 7);
+    let mut imported = 0;
+    for t in &tracks.drives {
+        let alone = query::drives::track(&k.e, k.car, t.drive.parse().unwrap()).unwrap().stretches.concat();
+        assert!(alone.len() > 400, "{} points", alone.len());
+        assert_eq!(t.t_ms, alone.iter().map(|p| p.t_ms).collect::<Vec<_>>());
+        for (i, p) in alone.iter().enumerate() {
+            assert!((t.lat[i] - p.lat).abs() < 1e-6 && (t.lon[i] - p.lon).abs() < 1e-6, "{p:?}");
+        }
+        imported += alone.iter().filter(|p| !p.imported.is_empty()).count();
+    }
+    assert!(imported > 0, "the import's points are in the holes");
+}

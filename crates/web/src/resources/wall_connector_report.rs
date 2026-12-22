@@ -157,21 +157,17 @@ fn at(place: Option<&model::Place>, pos: Option<(f64, f64)>) -> At {
 
 /// The cars' AC charges from `from` to `to` (a day either side), with where each is against the connector's place
 /// (DC is never a Wall Connector's). Those at another place than the connector's are not the charges a Wall Connector
-/// there can have given: the caller sets them apart (they still tell their car was elsewhere).
+/// there can have given: the caller sets them apart (they still tell their car was elsewhere). They are the charges the
+/// pages show ([`engine::query::charges::shown_charges`]): an import's copy of a live charge would count its energy and
+/// its cost twice.
 fn charges(e: &Engine, cars: &[CarId], place: Option<&model::Place>, from: u64, to: u64) -> Vec<(Charge, At)> {
+    let (a, b) = (from.saturating_sub(DAY_MS), to.saturating_add(DAY_MS));
     let mut out = Vec::new();
     for c in cars {
-        let q = db::Query {
-            from_ms: from.saturating_sub(DAY_MS),
-            to_ms: to.saturating_add(DAY_MS),
-            limit: db::MAX_PAGE,
-            ..db::Query::default()
-        };
-        if let Ok(p) = e.db().list::<Charge>(*c, &q) {
-            for ch in p.items.into_iter().filter(|ch| ch.kind != Some(ChargeKind::Dc)) {
-                let where_ = at(place, ch.position.as_ref().map(|p| (p.lat, p.lon)));
-                out.push((ch, where_));
-            }
+        let shown = engine::query::charges::shown_charges(e, *c, a, b).unwrap_or_default();
+        for ch in shown.into_iter().filter(|ch| ch.kind != Some(ChargeKind::Dc)) {
+            let where_ = at(place, ch.position.as_ref().map(|p| (p.lat, p.lon)));
+            out.push((ch, where_));
         }
     }
     out
@@ -756,17 +752,14 @@ pub(super) fn cost_within(
 
 /// A session's cost: what its charges cost in it ([`cost_within`], `all` the sessions they may have gone with), the
 /// share of those without a price of their own at the connector's place's flat price (its session fee once), as is a
-/// session with no charge.
-fn cost(e: &Engine, a: &Attributed, all: &[Attributed], kwh: f64) -> Option<(f64, String)> {
+/// session with no charge. Empty without a price.
+fn cost(e: &Engine, a: &Attributed, all: &[Attributed], kwh: f64) -> Costs {
     let flat = |kwh: f64| {
         let p = e.db().place(a.connector.place?).ok().flatten()?.price?;
         Some((kwh * p.per_kwh + p.session_fee.unwrap_or(0.0), p.currency))
     };
-    if a.charges.is_empty() {
-        return flat(kwh);
-    }
     let here = |x: &Attributed| x.session.id == a.session.id && x.connector.id == a.connector.id;
-    let (mut costs, mut without) = (Vec::new(), None::<f64>);
+    let (mut costs, mut without) = (Vec::new(), a.charges.is_empty().then_some(kwh));
     for ch in &a.charges {
         match cost_within(e, ch, all, here) {
             Some(c) => costs.push(c),
@@ -774,7 +767,25 @@ fn cost(e: &Engine, a: &Attributed, all: &[Attributed], kwh: f64) -> Option<(f64
         }
     }
     costs.extend(without.and_then(flat));
-    costs.into_iter().reduce(|x, y| (x.0 + y.0, x.1))
+    let mut by = Costs::new();
+    for (amount, currency) in costs {
+        *by.entry(currency).or_default() += amount;
+    }
+    by
+}
+
+/// What was paid, per currency: amounts of two currencies are never added.
+type Costs = BTreeMap<String, f64>;
+
+/// The amount and the currency of costs that are all in one currency.
+fn in_one(costs: &Costs) -> Option<(f64, &str)> {
+    let (currency, amount) = costs.iter().next().filter(|_| costs.len() == 1)?;
+    Some((round(*amount, 2), currency.as_str()))
+}
+
+/// Costs as `cost_by_currency` gives them.
+fn per_currency(costs: &Costs) -> Vec<Value> {
+    costs.iter().map(|(currency, amount)| json!({ "currency": currency, "amount": round(*amount, 2) })).collect()
 }
 
 #[derive(Default)]
@@ -784,21 +795,19 @@ struct Sum {
     pack_kwh: f64,
     /// The wall's kWh of the sessions that have the pack's energy too (for the efficiency).
     paired_kwh: f64,
-    cost: f64,
-    currency: Option<String>,
+    costs: Costs,
 }
 
 impl Sum {
-    fn add(&mut self, kwh: f64, pack: Option<f64>, cost: Option<&(f64, String)>) {
+    fn add(&mut self, kwh: f64, pack: Option<f64>, costs: &Costs) {
         self.kwh += kwh;
         self.sessions += 1;
         if let Some(p) = pack {
             self.pack_kwh += p;
             self.paired_kwh += kwh;
         }
-        if let Some((c, cur)) = cost {
-            self.cost += c;
-            self.currency.get_or_insert_with(|| cur.clone());
+        for (currency, amount) in costs {
+            *self.costs.entry(currency.clone()).or_default() += amount;
         }
     }
 
@@ -936,6 +945,16 @@ async fn report(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<
     crate::csv::answer(&p, "wall-connector-sessions", out)
 }
 
+/// When the oldest session of the connectors `v` sees (`only` one of them) began: where a report of all time starts.
+fn oldest_session(svc: &WallConnectorService, v: &Viewer, only: Option<&str>) -> Option<u64> {
+    svc.list()
+        .iter()
+        .filter(|(c, _)| sees_connector(v, c) && only.is_none_or(|o| o == c.id))
+        .filter_map(|(c, _)| svc.sessions(&c.id).ok())
+        .flat_map(|sessions| sessions.into_iter().filter(|s| s.charged).map(|s| s.start_ms))
+        .min()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build(
     app: &AppState,
@@ -950,18 +969,9 @@ fn build(
     let now = app.now();
     // nothing is drawn after now: the period (and its buckets) ends there
     let to = to.unwrap_or(now + 1).min(now + 1);
-    let from = from.unwrap_or(to.saturating_sub(30 * DAY_MS)).min(to);
-    // the days are the viewer's own when they chose a zone, else the server's
-    let tz_name = crate::prefs::account_zone(app, v.id()).unwrap_or_else(|| e.default_time_zone());
-    let tz = engine::tz::zone(&tz_name);
-    let Some(periods) = periods(from, to, group, tz) else {
-        let ask = if group == "day" {
-            " Ask by week (group=week) or for a shorter period."
-        } else {
-            " Ask for a shorter period."
-        };
-        return Err(ApiError::bad_input("group", &format!("At most {MAX_BUCKETS} bars a report.{ask}")));
-    };
+    // (no start asked: all time, from the first session on)
+    let all_time = from.is_none();
+    let from = from.or_else(|| oldest_session(svc, v, only)).unwrap_or(to).min(to);
     let sees_every = v.sees_every_car();
     // (an unknown car's sessions may be any car's: for an account that sees every car only, admin or not)
     let sees_all = sees_every;
@@ -970,7 +980,23 @@ fn build(
     let rows: Vec<Attributed> = attributed(e, svc, only, from, to, now)
         .into_iter()
         .filter(|a| a.session.start_ms >= from && sees_connector(v, &a.connector))
+        .filter(|a| a.car.map_or(sees_all, |car| v.sees(car)))
         .collect();
+    // (all time begins with the first session this account sees: when another car's first one was is not told)
+    let from = if all_time { rows.iter().map(|a| a.session.start_ms).min().unwrap_or(to) } else { from };
+    // the days are the viewer's own when they chose a zone, else the server's
+    let tz_name = crate::prefs::account_zone(app, v.id()).unwrap_or_else(|| e.default_time_zone());
+    let tz = engine::tz::zone(&tz_name);
+    // (all time by day, more days than a report has bars: by week)
+    let by_week = || periods(from, to, "week", tz).filter(|_| all_time).map(|p| ("week", p));
+    let Some((group, periods)) = periods(from, to, group, tz).map(|p| (group, p)).or_else(by_week) else {
+        let ask = if group == "day" {
+            " Ask by week (group=week) or for a shorter period."
+        } else {
+            " Ask for a shorter period."
+        };
+        return Err(ApiError::bad_input("group", &format!("At most {MAX_BUCKETS} bars a report.{ask}")));
+    };
     // how long each charge is shared with the sessions it went with, at any connector and a day either side of the
     // period: a charge that spans two sessions gives each its share of the pack's energy and of its cost, never the
     // whole to both
@@ -1000,14 +1026,9 @@ fn build(
         periods.into_iter().map(|(k, start_ms)| (k, Bucket { start_ms, ..Bucket::default() })).collect();
     let mut items = Vec::new();
     for a in &rows {
-        // another car's session (and an unknown car's, for an account that does not see every car) is left out
-        // whole: no total, share, efficiency, day or item is made from it, which would show a hidden car's
-        let mine = match a.car {
-            Some(car) if v.sees(car) => Some(car),
-            Some(_) => continue,
-            None if sees_all => None,
-            None => continue,
-        };
+        // (another car's session, and an unknown car's for an account that does not see every car, is not in `rows`:
+        // no total, share, efficiency, day or item is made from it, which would show a hidden car's)
+        let mine = a.car;
         let s = &a.session;
         let is_guest = mine.is_none() && a.how == How::Admin;
         let kwh = s.energy_kwh().unwrap_or(0.0);
@@ -1022,12 +1043,12 @@ fn build(
                 engine::query::charges::energy_into_pack(e, c).map(|k| k * (mine / all).min(1.0))
             })
             .reduce(|x, y| x + y);
-        let c = cost(e, a, &around, kwh);
-        totals.add(kwh, pack, c.as_ref());
+        let costs = cost(e, a, &around, kwh);
+        totals.add(kwh, pack, &costs);
         match mine {
-            Some(car) => by_car.entry(car).or_default().add(kwh, pack, c.as_ref()),
-            None if is_guest => guest.add(kwh, pack, c.as_ref()),
-            None => unknown.add(kwh, pack, c.as_ref()),
+            Some(car) => by_car.entry(car).or_default().add(kwh, pack, &costs),
+            None if is_guest => guest.add(kwh, pack, &costs),
+            None => unknown.add(kwh, pack, &costs),
         }
         let key = match mine {
             Some(car) => ids::car(car),
@@ -1050,7 +1071,8 @@ fn build(
             .filter(|p| *p > 0.0 && kwh > 0.0)
             .map(|p| p / kwh)
             .filter(|x| (wallconnector::EFFICIENCY_RANGE.0..=wallconnector::EFFICIENCY_RANGE.1).contains(x));
-        items.push(json!({
+        let one = in_one(&costs);
+        let mut item = json!({
             "connector": a.connector.id,
             "connector_name": a.connector.name,
             "session": s.id.to_string(),
@@ -1072,19 +1094,26 @@ fn build(
             "phases": s.phases,
             "handle_temp_max_c": s.handle_temp_max_c,
             "pcba_temp_max_c": s.pcba_temp_max_c,
-            "cost": c.as_ref().map(|x| round(x.0, 2)),
-            "currency": c.as_ref().map(|x| x.1.clone()),
+            "cost": one.map(|x| x.0),
+            "currency": one.map(|x| x.1),
             "charge": a.charge.as_ref().map(|ch| ch.id.to_string()),
             "in_progress": s.is_open(),
-        }));
+        });
+        // (parts of it paid in two currencies: no single cost)
+        if costs.len() > 1 {
+            item["cost_by_currency"] = json!(per_currency(&costs));
+        }
+        items.push(item);
     }
     let sum_json = |s: &Sum| {
+        let one = in_one(&s.costs);
         json!({
             "energy_kwh": round(s.kwh, 3),
             "sessions": s.sessions,
             "share_pct": if totals.kwh > 0.0 { Some(round(100.0 * s.kwh / totals.kwh, 1)) } else { None },
-            "cost": s.currency.as_ref().map(|_| round(s.cost, 2)),
-            "currency": s.currency,
+            "cost": one.map(|x| x.0),
+            "currency": one.map(|x| x.1),
+            "cost_by_currency": per_currency(&s.costs),
         })
     };
     let cars: Vec<Value> = by_car

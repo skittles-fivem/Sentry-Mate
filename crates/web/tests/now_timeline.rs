@@ -187,6 +187,20 @@ async fn live_values_series_and_signals_of_a_decoded_day() {
     assert_eq!((r.status, r.code()), (400, Some("bad_input".into())), "a cursor of other filters: {}", r.text());
     let r = admin.get(&format!("/api/v1/cars/{car}/signals/latest?format=csv")).await;
     assert_eq!(csv_lines(&r).len(), all.len() + 1);
+    // the pages ask for it in one: the same rows, and no more to come; no other list has pages that large
+    let one = ok(&mut admin, &format!("/api/v1/cars/{car}/signals/latest?limit=5000")).await;
+    assert_eq!(one["items"].as_array().unwrap(), &all, "one page holds what the small ones do");
+    assert!(one["next"].is_null(), "{}", one["next"]);
+    let rest = ok(
+        &mut admin,
+        &format!("/api/v1/cars/{car}/signals/latest?limit=5000&after={}", page["next"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(rest["items"].as_array().unwrap()[..], all[2..], "a small page's cursor goes on in a large one");
+    for path in ["signals/latest?limit=5001", "awake-reasons?limit=501", "timeline?limit=501"] {
+        let refused = code(&mut admin, &format!("/api/v1/cars/{car}/{path}")).await;
+        assert_eq!(refused, (400, Some("bad_input".into())), "{path}");
+    }
 
     // one signal over the hour of the newest value, and the errors
     let at = numeric["at_ms"].as_u64().unwrap();
@@ -547,10 +561,16 @@ async fn rows_are_whole_whatever_the_period_and_the_silent_car_has_a_current_row
     for v in [&inside, &whole_cur] {
         assert_eq!(v["current"]["state"], whole_cur["current"]["state"], "{v}");
         assert_eq!(v["current"]["since_ms"], whole_cur["current"]["since_ms"], "{v}");
-        assert_eq!(v["last_change_ms"], whole_cur["current"]["since_ms"], "{v}");
+        assert_eq!(v["last_change_ms"], whole_cur["last_change_ms"], "{v}");
     }
+    // (since when its touching spans say so, whatever their buses: the newest one may be a later piece of it)
     let newest = &whole[0];
-    assert_eq!(whole_cur["current"]["since_ms"], newest["start_ms"], "{whole_cur}");
+    assert!(whole_cur["current"]["since_ms"].as_u64() <= newest["start_ms"].as_u64(), "{whole_cur}");
+    let first = whole.iter().find(|s| s["start_ms"] == whole_cur["current"]["since_ms"]).unwrap();
+    assert_eq!(first["state"], newest["state"], "{whole_cur}");
+    // the last change is what the Now says the car does since
+    let car_now = ok(&mut admin, &format!("/api/v1/cars/{car}/now")).await;
+    assert_eq!(whole_cur["last_change_ms"], car_now["since_ms"], "{whole_cur}");
     assert!(whole[1..].iter().all(|s| s["end_ms"].is_u64()), "only the newest span goes on");
     let past = ok(&mut admin, &format!("{st}?from_ms={from}&to_ms={}&limit=500", from + 6 * 3_600_000)).await;
     assert!(past["items"].as_array().unwrap().iter().all(|s| s["end_ms"].is_u64()), "{past}");
@@ -562,18 +582,24 @@ async fn rows_are_whole_whatever_the_period_and_the_silent_car_has_a_current_row
         );
     }
 
-    // now: since when the car is in its state, and its buses, from its newest spans joined
+    // now: since when the car is in its state, and its buses, from its newest spans joined (parked: from inside an
+    // awake one when a drive or a charge ended in it, and never from before that)
     let nv = ok(&mut admin, &format!("/api/v1/cars/{car}/now")).await;
     let since = nv["since_ms"].as_u64().unwrap();
     match nv["state"].as_str().unwrap() {
         "driving" | "charging" => {}
-        word => {
-            let w = match word {
-                "parked" => "online",
-                other => other,
+        "parked" => {
+            let within = |s: &&Value| {
+                s["start_ms"].as_u64().unwrap() <= since && s["end_ms"].as_u64().is_none_or(|end| since <= end)
             };
+            assert!(whole.iter().filter(within).any(|s| s["state"] == json!("online")), "{nv}");
+            let ended = |r: &&Value| r["kind"] == json!("drive") || r["kind"] == json!("charge");
+            let last = all.iter().filter(ended).filter_map(|r| r["end_ms"].as_u64()).max();
+            assert!(last.is_none_or(|end| since >= end), "{nv} {last:?}");
+        }
+        word => {
             let span = whole.iter().find(|s| s["start_ms"] == json!(since)).unwrap_or_else(|| panic!("{nv}"));
-            assert_eq!(span["state"], json!(w), "{nv} {span}");
+            assert_eq!(span["state"], json!(word), "{nv} {span}");
         }
     }
     let buses = nv["buses"].as_array().unwrap();
@@ -601,7 +627,8 @@ async fn rows_are_whole_whatever_the_period_and_the_silent_car_has_a_current_row
             assert!(cut["energy_kwh"].is_number(), "a clipped spell reads its ends: {cut}");
         }
     }
-    // the whole history: the spell after the last drive or charge goes on, its unknown time out of the summary
+    // the whole history: the spell after the last drive or charge goes on, the silent time after the newest data out of
+    // the summary (unknown time between two readings of a spell is in it: its energy is measured over that too)
     let p = ok(&mut admin, &format!("{pk}?limit=500")).await;
     let items = p["items"].as_array().unwrap();
     let going: Vec<&Value> = items.iter().filter(|x| x["end_ms"].is_null()).collect();
@@ -616,8 +643,9 @@ async fn rows_are_whole_whatever_the_period_and_the_silent_car_has_a_current_row
         .map(|x| x["duration_ms"].as_u64().unwrap() - x["unknown_ms"].as_u64().unwrap())
         .sum();
     let hours = p["summary"]["hours"].as_f64().unwrap();
-    assert!((hours - known as f64 / 3_600_000.0).abs() < 0.06, "{hours} {known}: {}", p["summary"]);
-    assert!(hours < 24.0 * 3.0, "unknown time is not counted: {}", p["summary"]);
+    assert!(hours > known as f64 / 3_600_000.0 - 0.06, "{hours} {known}: {}", p["summary"]);
+    let whole_len: u64 = items.iter().map(|x| x["duration_ms"].as_u64().unwrap()).sum();
+    assert!(hours < whole_len as f64 / 3_600_000.0 - 24.0 * 30.0, "the silence is not counted: {}", p["summary"]);
 
     // activity: the whole history in a bounded strip, in time order
     let ac = ok(&mut admin, &format!("/api/v1/cars/{car}/activity?from_ms=0")).await;

@@ -82,6 +82,7 @@ pub(crate) enum Field {
     PhaseA,
     PhaseB,
     PhaseC,
+    GridConfig,
     PilotLimit,
     CableLimit,
     CarLimit,
@@ -226,19 +227,21 @@ use Quantity as Q;
 /// in `crates/dbc/files` (see each comment).
 pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     // km/h in both sets (the legacy set's DI_vehicleSpeed is in kph too); the GPS speed only when the inverter's is
-    // missing
-    (F::Speed, "DI_vehicleSpeed", Number(Q::Speed, -50.0, 400.0)),
-    (F::Speed, "DI_vehicleSpeed_116", Number(Q::Speed, -50.0, 400.0)),
-    (F::Speed, "DI_vehicleSpeed_118", Number(Q::Speed, -50.0, 400.0)),
+    // missing. A raw 0 of the inverter's is -40 km/h (nothing written yet), no speed of a car: the range starts above
+    // it. So do the temperatures' whose raw 0 is -40 °C, the lifetime energies and the odometer: a car sends them empty
+    // as it wakes up
+    (F::Speed, "DI_vehicleSpeed", Number(Q::Speed, -39.0, 400.0)),
+    (F::Speed, "DI_vehicleSpeed_116", Number(Q::Speed, -39.0, 400.0)),
+    (F::Speed, "DI_vehicleSpeed_118", Number(Q::Speed, -39.0, 400.0)),
     (F::Speed, "UI_gpsVehicleSpeed", Number(Q::Speed, -50.0, 400.0)),
     (F::Gear, "DI_gear", Kind::Gear),
     (F::Gear, "DI_gear_116", Kind::Gear),
     (F::Gear, "DI_gear_118", Kind::Gear),
     // UI_odometer is km (0.1 km), Odometer3B6 km (0.001), the legacy Odometer5D8 miles; no car reads past
     // 2,000,000 km (Odometer3B6 with every bit set, its "not available", reads 4,294,967 km)
-    (F::Odometer, "UI_odometer", Number(Q::Distance, 0.0, MAX_ODOMETER_KM)),
-    (F::Odometer, "Odometer3B6", Number(Q::Distance, 0.0, MAX_ODOMETER_KM)),
-    (F::Odometer, "Odometer5D8", Number(Q::Distance, 0.0, MAX_ODOMETER_KM)),
+    (F::Odometer, "UI_odometer", Number(Q::Distance, 0.001, MAX_ODOMETER_KM)),
+    (F::Odometer, "Odometer3B6", Number(Q::Distance, 0.001, MAX_ODOMETER_KM)),
+    (F::Odometer, "Odometer5D8", Number(Q::Distance, 0.001, MAX_ODOMETER_KM)),
     // the BMS's UI SOC: SOCUI292 (0x292, 10|10@1+ x 0.1) on a Model 3/Y, SOCUI302 on a legacy S/X; the screen's
     // battery % where the car sends no UI_uSOE (`UsableSoc`, which the sample builder puts first). UI_SOC (0x33A) is
     // not used: on a 2022 Model Y it reads a constant 71 % across a charge while energy
@@ -262,18 +265,19 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::EnergyBuffer, "BMS_energyBuffer", Number(Q::Energy, 0.0, 25.0)),
     // 0x352 page 1: what the pack still takes to the car's charge limit (the Now's charge block)
     (F::EnergyToCharge, "BMS_energyToChargeComplete", Number(Q::Energy, 0.0, 250.0)),
-    (F::BattVolts, "BattVoltage132", Number(Q::Voltage, 0.0, 1000.0)),
+    // (0x132 with every bit set, not available, reads 655.35 V)
+    (F::BattVolts, "BattVoltage132", Number(Q::Voltage, 0.0, 655.0)),
     (F::BattVolts, "BattVoltage102", Number(Q::Voltage, 0.0, 1000.0)),
     // positive while the pack gives power (carCalc's sign notes, checked against TotalDischargeKWh3D2)
     (F::BattAmps, "SmoothBattCurrent132", Number(Q::Current, -3000.0, 3000.0)),
     (F::BattAmps, "RawBattCurrent132", Number(Q::Current, -3000.0, 3000.0)),
-    (F::BrickTempMax, "BattBrickTempMax332", Number(Q::Temperature, -60.0, 150.0)),
-    (F::BrickTempMin, "BattBrickTempMin332", Number(Q::Temperature, -60.0, 150.0)),
+    (F::BrickTempMax, "BattBrickTempMax332", Number(Q::Temperature, -39.0, 150.0)),
+    (F::BrickTempMin, "BattBrickTempMin332", Number(Q::Temperature, -39.0, 150.0)),
     (F::BattTemp, "BattTemp102", Number(Q::Temperature, -60.0, 150.0)),
     (F::OutsideTemp, "VCFRONT_tempAmbientFiltered", Number(Q::Temperature, -60.0, 100.0)),
     (F::OutsideTemp, "VCFRONT_tempAmbient", Number(Q::Temperature, -60.0, 100.0)),
     (F::OutsideTemp, "VCRIGHT_tempAmbientRaw", Number(Q::Temperature, -60.0, 100.0)),
-    (F::InsideTemp, "VCRIGHT_hvacCabinTempEst", Number(Q::Temperature, -60.0, 150.0)),
+    (F::InsideTemp, "VCRIGHT_hvacCabinTempEst", Number(Q::Temperature, -39.0, 150.0)),
     // carCalc's CHARGE list: BMS_CHARGING, CP_CHARGE_ENABLED, PCS_CHARGE_ENABLED; the first one there decides
     (F::Charging, "BMS_uiChargeStatus", ChargingWhen(3.0)),
     (F::Charging, "CP_hvChargeStatus_13D", ChargingWhen(5.0)),
@@ -300,8 +304,8 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::DcVolts, "CP_evseOutputDcVoltage", Number(Q::Voltage, 0.0, 1000.0)),
     (F::DcAmps, "CP_evseOutputDcCurrent", Number(Q::Current, -1500.0, 1500.0)),
     (F::DcStale, "CP_evseOutputDcCurrentStale", Number(Q::Plain, 0.0, 1.0)),
-    (F::TotalCharge, "TotalChargeKWh3D2", Number(Q::Energy, 0.0, 1.0e7)),
-    (F::TotalDischarge, "TotalDischargeKWh3D2", Number(Q::Energy, 0.0, 1.0e7)),
+    (F::TotalCharge, "TotalChargeKWh3D2", Number(Q::Energy, 0.001, 1.0e7)),
+    (F::TotalDischarge, "TotalDischargeKWh3D2", Number(Q::Energy, 0.001, 1.0e7)),
     (F::LvVolts, "v12vBattVoltage261", Number(Q::Voltage, 0.0, 30.0)),
     // bar in both files (0.025 bar steps; 255 = not available, past the DBC's range). 0x219's four are the car's
     // slots (which wheel each is: VCSEC_TPMSLocation0-3), 0x31F's name the wheels; the sample builder reads each
@@ -365,10 +369,11 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     // off with each); both at once are the hazard lights, or the blink of a lock or an unlock
     (F::TurnLeft, "VCFRONT_indicatorLeftRequest", Named(Names::Blinker)),
     (F::TurnRight, "VCFRONT_indicatorRightRequest", Named(Names::Blinker)),
-    // 0x321 VCFRONT_sensors (vehicle bus, 1 s): the coolant at the battery's inlet; 1023 is SNA
-    (F::BattInletTemp, "VCFRONT_tempCoolantBatInlet", Number(Q::Temperature, -40.0, 85.0)),
+    // 0x321 VCFRONT_sensors (vehicle bus, 1 s): the coolant at the battery's inlet; 1023 is SNA, and raw 0 (-40 °C)
+    // is a frame with nothing in it ([`COOLANT_MIN_C`], as the Thermal page reads both)
+    (F::BattInletTemp, "VCFRONT_tempCoolantBatInlet", Number(Q::Temperature, COOLANT_MIN_C, 85.0)),
     // the coolant at the powertrain's inlet, the same message; 2047 is SNA
-    (F::PtInletTemp, "VCFRONT_tempCoolantPTInlet", Number(Q::Temperature, -40.0, 200.0)),
+    (F::PtInletTemp, "VCFRONT_tempCoolantPTInlet", Number(Q::Temperature, COOLANT_MIN_C, 200.0)),
     // each drive unit's power, kW (positive driving, negative regenerating), as Sentry Six Manager reads them
     (F::RearMotorPower, "RearPower266", Number(Q::Power, -512.0, 511.5)),
     (F::FrontMotorPower, "FrontPower2E5", Number(Q::Power, -512.0, 511.5)),
@@ -444,6 +449,9 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::PhaseA, "PCS_chgPHAEnable", Flag),
     (F::PhaseB, "PCS_chgPHBEnable", Flag),
     (F::PhaseC, "PCS_chgPHCEnable", Flag),
+    // how the line is connected: 1 one phase, 2 three phases, 3 three phases in delta; 0 is not available. (The legs
+    // above are the charger's own: on one phase it may run two or three of them side by side)
+    (F::GridConfig, "PCS_gridConfig", Number(Q::Plain, 1.0, 3.0)),
     // the AC current limits: the EVSE's pilot and the cable's (0x21D), the car's own (0x13D; 0x23D has a signal of
     // the same name)
     (F::PilotLimit, "CP_pilotCurrent", Number(Q::Current, 0.0, 127.5)),
@@ -789,6 +797,11 @@ pub use model::MIN_RECOMMENDED_BAR;
 /// the Now is read; the stored history keeps no pins, so no rebuild is needed.
 pub const CHARGE_PIN_MIN_C: f64 = -54.5;
 
+/// The coldest coolant at an inlet that is a reading (°C): just above the raw 0 of `VCFRONT_tempCoolantBatInlet` and
+/// `VCFRONT_tempCoolantPTInlet` (-40 °C, an empty frame's). Raw 1 is -39.875 °C. A stored Now's -40 °C from before this
+/// rule is dropped when the Now is read; the stored history keeps neither, so no rebuild is needed.
+pub const COOLANT_MIN_C: f64 = -39.95;
+
 fn resolve(kind: Kind, sig: &dbc::Signal) -> Option<Cand> {
     let conv = match kind {
         Number(q, _, _) => conversion(q, &sig.unit)?,
@@ -1042,7 +1055,8 @@ mod tests {
         // the battery's coolant inlet: 0.125 °C a bit from -40 °C; raw 1023 (87.875 °C) is SNA
         let inlet = t.cand("VCFRONT_tempCoolantBatInlet");
         assert_eq!(inlet.read(24.5), Some(24.5));
-        assert_eq!(inlet.read(-40.0), Some(-40.0));
+        assert_eq!((inlet.read(-40.0), inlet.read(-39.875)), (None, Some(-39.875)), "raw 0 is an empty frame's");
+        assert_eq!(t.cand("VCFRONT_tempCoolantPTInlet").read(-40.0), None);
         assert_eq!(inlet.read(87.875), None, "SNA");
         assert_eq!(t.cand("VCFRONT_tempCoolantPTInlet").read(215.875), None, "SNA");
         assert_eq!(t.cand("DAS_setSpeed").read(409.5), None, "SNA");

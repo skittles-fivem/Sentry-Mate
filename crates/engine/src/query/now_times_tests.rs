@@ -107,6 +107,21 @@ fn a_now_with_no_times_at_all_is_one_reading_as_old_as_the_now() {
     assert_eq!(v.battery_inlet_c.unwrap().at_ms, t);
 }
 
+#[test]
+fn a_stored_coolant_reading_of_an_empty_frame_is_none() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 4_000;
+    let mut now = Now { car: k.car, at_ms: t, state: Some(model::State::Online), ..Now::default() };
+    now.sample = frame(t, 9.0, Some(-40.0));
+    now.sample.extra.powertrain_inlet_c = Some(-12.5);
+    k.e.db().set_now(now).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
+    assert!(v.battery_inlet_c.is_none(), "{:?}", v.battery_inlet_c);
+    assert_eq!(v.powertrain_inlet_c.unwrap().value, -12.5);
+    let mqtt = published_now(&k.e, k.car).unwrap().unwrap().sample.extra;
+    assert_eq!((mqtt.battery_inlet_c, mqtt.powertrain_inlet_c), (None, Some(-12.5)), "MQTT's the same");
+}
+
 /// The Now's service mode and Service Mode Plus: value, time and input of each. MQTT's values are the same.
 type Mode = Option<(bool, u64, String)>;
 fn service_modes(k: &Kit) -> (Mode, Mode) {
@@ -280,6 +295,51 @@ fn an_old_can_charge_limit_and_climate_give_way_to_the_tesla_apis_newer_ones() {
     told(&k, Some(80.0), Some(false), Some("off"));
     k.e.note_now_live(k.car, &[log(api + 5_000)], Input::Smo).unwrap();
     assert_eq!(limit_and_climate(&k), cans);
+}
+
+/// The car never said Sentry or someone in the car: MQTT publishes the Tesla API's words, as the page shows them; the
+/// car's own words stay first, however old. An update the last log saw being installed gives way to the API's word of
+/// none, on the page and on MQTT, once that is more than ten minutes newer.
+#[test]
+fn mqtt_has_the_tesla_apis_sentry_and_presence_and_its_newer_word_of_an_installation() {
+    let api = crate::now_ms() / 1_000 * 1_000 - 30_000;
+    let told = |k: &Kit| {
+        let mut rec = crate::records::ApiMetaRec::default();
+        (rec.meta.at_ms, rec.meta.sentry_mode, rec.meta.user_present) = (api, Some(true), Some(false));
+        rec.meta.off_can.update_status = Some(String::new());
+        crate::records::put_api_meta(k.e.db(), k.car, Input::TeslaApi, &rec).unwrap();
+        k.e.note_now_live(k.car, &[frame(api, 12.0, None)], Input::TeslaApi).unwrap();
+    };
+    // (sentry, someone in the car, an update being installed) as the page and as MQTT say them
+    let both = |k: &Kit| {
+        let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
+        let flag = |f: &str| v.flags[f]["value"].as_bool();
+        let page = (flag("sentry"), flag("user_present"), v.off_can.update_installing.map(|u| u.value));
+        let n = published_now(&k.e, k.car).unwrap().unwrap();
+        let x = &n.sample.extra;
+        let installing = x.update_installing.or(n.off_can.update_installing.as_ref().map(|u| u.value));
+        assert_eq!((x.sentry_mode, x.user_present, installing), page);
+        page
+    };
+    let log = |t: u64| {
+        let mut s = frame(t, 12.0, None);
+        s.extra.update_installing = Some(true);
+        s
+    };
+    let k = kit();
+    k.e.note_now_live(k.car, &[log(api - CAN_GIVES_WAY_MS)], Input::Smo).unwrap();
+    told(&k);
+    assert_eq!(both(&k), (Some(true), Some(false), Some(true)), "ten minutes newer, not more");
+    let k = kit();
+    k.e.note_now_live(k.car, &[log(api - CAN_GIVES_WAY_MS - 1_000)], Input::Smo).unwrap();
+    told(&k);
+    assert_eq!(both(&k), (Some(true), Some(false), Some(false)));
+    let k = kit();
+    let mut s = log(api - 5 * CAN_GIVES_WAY_MS);
+    (s.extra.sentry_mode, s.extra.user_present) = (Some(false), Some(true));
+    k.e.note_now_live(k.car, &[s], Input::Smo).unwrap();
+    told(&k);
+    assert_eq!(both(&k), (Some(false), Some(true), Some(false)), "the car's own words first");
 }
 
 /// The Tesla API's preconditioning is the cabin's: it is the climate's word and never the battery's.
@@ -1075,4 +1135,454 @@ fn a_change_the_integrations_make_on_their_own_sends_the_cars_now_again() {
     // merged away (unmatched by the poller): gone again
     set.lock().unwrap().clear();
     wait(Vec::new());
+}
+
+/// The car's Now as stored.
+fn stored(k: &Kit) -> Now {
+    k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap()
+}
+
+/// The local TeslaMate sends a value only when it changes, and each sample made of its values has them all: a range it
+/// sent before SMO read a newer one does not take that one's place when its odometer changes. A range it sends later
+/// does.
+#[test]
+fn a_value_the_local_teslamate_sent_before_smos_does_not_take_its_place() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 600_000;
+    let mut tm = tmlocal::map::Car::default();
+    tm.apply("rated_battery_range_km", "300", t);
+    let s = tm.take(t + 500, 1_000).unwrap();
+    k.e.note_now_live(k.car, &[s], Input::TeslamateLocal).unwrap();
+    assert_eq!(stored(&k).sample.range_km, Some(300.0));
+    let smo = Sample { t_ms: t + 120_000, range_km: Some(280.0), ..Sample::default() };
+    k.e.note_now_live(k.car, &[smo], Input::Smo).unwrap();
+    tm.apply("odometer", "1234.5", t + 300_000);
+    let s = tm.take(t + 300_500, 1_000).unwrap();
+    assert_eq!(s.range_km, Some(300.0), "the sample still has it, for the history's sums");
+    k.e.note_now_live(k.car, &[s], Input::TeslamateLocal).unwrap();
+    let n = stored(&k);
+    assert_eq!((n.sample.range_km, n.sample.odometer_km), (Some(280.0), Some(1234.5)));
+    tm.apply("rated_battery_range_km", "279", t + 400_000);
+    let s = tm.take(t + 400_500, 1_000).unwrap();
+    k.e.note_now_live(k.car, &[s], Input::TeslamateLocal).unwrap();
+    assert_eq!(stored(&k).sample.range_km, Some(279.0));
+    // nor does its own, sent again beside another value, get a new time: SMO's from in between is the newer one
+    tm.apply("odometer", "1234.6", t + 500_000);
+    let s = tm.take(t + 500_500, 1_000).unwrap();
+    k.e.note_now_live(k.car, &[s], Input::TeslamateLocal).unwrap();
+    let smo = Sample { t_ms: t + 450_000, range_km: Some(278.0), ..Sample::default() };
+    k.e.note_now_live(k.car, &[smo], Input::Smo).unwrap();
+    let n = stored(&k);
+    assert_eq!((n.at_ms, n.sample.range_km, n.sample.odometer_km), (t + 500_000, Some(278.0), Some(1234.6)));
+}
+
+/// A battery % the broker kept that is another one than the last known (the car charged while the server was off) is a
+/// reading: it takes the place of the car's old figure, and the Now is as new as it.
+#[test]
+fn a_brokers_kept_battery_percent_that_changed_is_a_reading() {
+    let k = kit();
+    let now = crate::now_ms();
+    let t = now / 1_000 * 1_000 - 8 * 3_600_000;
+    let smo = Sample { t_ms: t, soc: Some(80.0), odometer_km: Some(1000.0), ..Sample::default() };
+    k.e.note_now_live(k.car, &[smo], Input::Smo).unwrap();
+    let mut c = tmlocal::map::Car::default();
+    c.know_stored(Some(80.0), None);
+    c.apply_as("battery_level", "95", true, now - 1_000);
+    c.apply_as("odometer", "990", true, now - 1_000);
+    let s = c.take(now, 1_000).unwrap();
+    k.e.note_now_live(k.car, &[s], Input::TeslamateLocal).unwrap();
+    let n = stored(&k);
+    assert_eq!((n.sample.soc, n.sample.odometer_km), (Some(95.0), Some(1000.0)));
+    assert_eq!(n.at_ms, now / 1_000 * 1_000);
+}
+
+/// The broker's kept copies, sent at every start and at every connection made again, are no reading of a sleeping car:
+/// its Now stays as old as it was and asleep. They fill in what is not known, and a value of TeslaMate's own that it
+/// changed while nobody listened is taken.
+#[test]
+fn a_brokers_kept_copies_do_not_make_a_sleeping_car_look_just_read() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 8 * 3_600_000;
+    let smo = Sample { t_ms: t, odometer_km: Some(1000.0), ..Sample::default() };
+    k.e.note_now_live(k.car, &[smo], Input::Smo).unwrap();
+    let tm = Sample { t_ms: t, charging: Some(false), inside_temp_c: Some(20.0), ..Sample::default() };
+    k.e.note_now_live(k.car, &[tm], Input::TeslamateLocal).unwrap();
+    edit_now(&k, |n| n.state = Some(model::State::Asleep));
+
+    let mut c = tmlocal::map::Car::default();
+    let now = crate::now_ms();
+    for (topic, value) in [("odometer", "990"), ("inside_temp", "15"), ("outside_temp", "7"), ("state", "asleep")] {
+        c.apply_as(topic, value, true, now - 1_000);
+    }
+    let s = c.take(now, 1_000).unwrap();
+    k.e.note_now_live(k.car, &[s], Input::TeslamateLocal).unwrap();
+    let n = stored(&k);
+    assert_eq!((n.at_ms, n.state), (t, Some(model::State::Asleep)));
+    assert_eq!(n.sample.odometer_km, Some(1000.0), "SMO's stays");
+    assert_eq!((n.sample.inside_temp_c, n.sample.outside_temp_c), (Some(15.0), Some(7.0)));
+    let at = crate::records::now_at(k.e.db(), k.car).unwrap();
+    assert_eq!((at.get("inside_temp_c"), at.get("outside_temp_c")), (Some(&t), Some(&t)), "no newer than the Now");
+}
+
+/// An old log that comes late, of a car asleep since (its Now has an API's value, so the log is still merged): the car
+/// stays asleep. One an older server left online so is asleep again after the update.
+#[test]
+fn an_old_log_come_late_leaves_a_sleeping_car_asleep() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 3_600_000;
+    let api = Sample { t_ms: t, charging: Some(false), outside_temp_c: Some(5.0), ..Sample::default() };
+    k.e.note_now_live(k.car, &[api], Input::TeslaApi).unwrap();
+    edit_now(&k, |n| n.state = Some(model::State::Asleep));
+    k.e.note_now_live(k.car, &[frame(t - 7_200_000, 9.0, None)], Input::Smo).unwrap();
+    let n = stored(&k);
+    assert_eq!((n.at_ms, n.state, n.sample.outside_temp_c), (t, Some(model::State::Asleep), Some(5.0)));
+    // a newer one wakes it
+    k.e.note_now_live(k.car, &[frame(t + 60_000, 9.0, None)], Input::Smo).unwrap();
+    assert_eq!(stored(&k).state, Some(model::State::Online));
+
+    // as an older server stored it: online, though the car's newest span is a sleep that goes on past the Now
+    let span = model::StateSpan {
+        car: k.car,
+        state: model::State::Asleep,
+        start_ms: t + 30_000,
+        end_ms: t + 600_000,
+        buses: Vec::new(),
+        source: model::Source::Live,
+        inputs: Default::default(),
+    };
+    k.e.db().upsert(k.car, &[db::StateRow { id: span.start_ms, span }]).unwrap();
+    k.e.mend_now(k.car).unwrap();
+    assert_eq!(stored(&k).state, Some(model::State::Asleep));
+}
+
+/// Data dated ahead of the server's clock (a logger whose clock runs ahead, an API's times read in another time zone)
+/// never dates the car's Now ahead: true values that come after it are newer.
+#[test]
+fn data_dated_ahead_of_the_clock_does_not_hold_the_now_up() {
+    let k = kit();
+    let ahead = crate::now_ms() / 1_000 * 1_000 + 3 * 3_600_000;
+    // an API's reading is of about now, whatever its time says
+    k.e.note_now_live(k.car, &[frame(ahead, 11.0, None)], Input::TeslafiApi).unwrap();
+    let n = stored(&k);
+    assert!(n.at_ms <= crate::now_ms() && n.at_ms + 60_000 > crate::now_ms(), "{}", n.at_ms);
+    assert_eq!(n.sample.outside_temp_c, Some(11.0));
+    // a log's of a clock a few minutes ahead too; one dated hours ahead says nothing of now
+    k.e.note_now_live(k.car, &[frame(crate::now_ms() / 1_000 * 1_000 + 300_000, 12.0, None)], Input::Smo).unwrap();
+    assert_eq!(stored(&k).sample.outside_temp_c, Some(12.0));
+    k.e.note_now_live(k.car, &[frame(ahead, 13.0, None)], Input::Smo).unwrap();
+    let n = stored(&k);
+    assert!(n.at_ms <= crate::now_ms());
+    assert_eq!(n.sample.outside_temp_c, Some(12.0));
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    k.e.note_now_live(k.car, &[frame(crate::now_ms() / 1_000 * 1_000, 14.0, None)], Input::Smo).unwrap();
+    assert_eq!(stored(&k).sample.outside_temp_c, Some(14.0));
+}
+
+const MIN: u64 = 60_000;
+
+/// A stored state span of the car, its `buses` awake.
+fn span(k: &Kit, state: model::State, start_ms: u64, end_ms: u64, buses: &[&str]) -> db::StateRow {
+    let span = model::StateSpan {
+        car: k.car,
+        state,
+        start_ms,
+        end_ms,
+        buses: buses.iter().map(ToString::to_string).collect(),
+        source: model::Source::Live,
+        inputs: model::Inputs::SMO,
+    };
+    db::StateRow { id: start_ms, span }
+}
+
+/// A stored drive of the car.
+fn drive(k: &Kit, start_ms: u64, end_ms: u64) -> model::Drive {
+    model::Drive {
+        id: timeline::drive_id(k.car, start_ms),
+        car: k.car,
+        start_ms,
+        end_ms,
+        start: None,
+        end: None,
+        start_place: None,
+        end_place: None,
+        start_address: None,
+        end_address: None,
+        start_odometer_km: Some(900.0),
+        end_odometer_km: Some(910.0),
+        distance_km: Some(10.0),
+        speed_max_kmh: None,
+        power_max_kw: None,
+        power_min_kw: None,
+        energy_used_kwh: None,
+        start_soc: None,
+        end_soc: None,
+        start_range_km: None,
+        end_range_km: None,
+        outside_temp_avg_c: None,
+        inside_temp_avg_c: None,
+        ascent_m: None,
+        descent_m: None,
+        source: model::Source::Live,
+        inputs: model::Inputs::SMO,
+        rules_version: 0,
+    }
+}
+
+/// The car's stored Now at `at_ms`: standing in P, its state `state`.
+fn standing(k: &Kit, state: model::State, at_ms: u64) -> Now {
+    let sample =
+        Sample { t_ms: at_ms, gear: Some(model::Gear::P), speed_kmh: Some(0.0), soc: Some(60.0), ..Sample::default() };
+    Now { car: k.car, at_ms, state: Some(state), sample, ..Now::default() }
+}
+
+/// The car's row in the list of cars.
+fn listed(k: &Kit) -> crate::query::fleet::CarNow {
+    let (q, p) = (crate::query::fleet::CarsQuery::default(), crate::query::Paging::default());
+    crate::query::fleet::cars(&k.e, &[k.car], &q, &p).unwrap().items.remove(0).now
+}
+
+/// The car's state, since when, and since when it stands where it is: the Overview's, after a look that the list of
+/// cars and MQTT say the same.
+fn since(k: &Kit) -> (&'static str, Option<u64>, Option<u64>) {
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
+    let l = listed(k);
+    assert_eq!((l.state, l.since_ms), (v.state, v.since_ms), "the list of cars");
+    assert_eq!(published_now(&k.e, k.car).unwrap().unwrap().since_ms, v.since_ms, "MQTT");
+    (v.state, v.since_ms, v.here_since_ms)
+}
+
+/// A car awake without a break since before its last drive is parked since that drive ended, also with nothing of the
+/// drive in memory (after a restart); a bus that wakes or goes quiet while it stands there changes nothing, however
+/// many times. Once it slept and woke it is awake since then, and still stands where it did.
+#[test]
+fn a_parked_car_is_parked_since_its_drive_ended_and_awake_since_it_woke() {
+    use model::State::{Asleep, Online};
+    let k = kit();
+    let t0 = crate::now_ms() / 1_000 * 1_000 - 20 * 60 * MIN;
+    let ended = t0 + 60 * MIN;
+    k.e.db().upsert(k.car, &[drive(&k, t0 + 30 * MIN, ended)]).unwrap();
+    k.e.db().upsert(k.car, &[span(&k, Online, t0, ended + 10 * MIN, &["can0", "can1"])]).unwrap();
+    k.e.db().set_now(standing(&k, Online, ended + 10 * MIN)).unwrap();
+    assert_eq!(since(&k), ("parked", Some(ended), Some(ended)));
+    // the chassis bus goes quiet and wakes, 12 times
+    let quiet = |i: u64| if i.is_multiple_of(2) { &["can0"][..] } else { &["can0", "can1"][..] };
+    let start = |i: u64| ended + (10 + 10 * i) * MIN;
+    let rows: Vec<db::StateRow> = (0..12).map(|i| span(&k, Online, start(i), start(i + 1), quiet(i))).collect();
+    k.e.db().upsert(k.car, &rows).unwrap();
+    k.e.db().set_now(standing(&k, Online, start(12))).unwrap();
+    assert_eq!(since(&k), ("parked", Some(ended), Some(ended)));
+    // asleep for an hour
+    let slept = start(12);
+    k.e.db().upsert(k.car, &[span(&k, Asleep, slept, slept + 60 * MIN, &[])]).unwrap();
+    k.e.db().set_now(standing(&k, Asleep, slept + 1)).unwrap();
+    assert_eq!(since(&k), ("asleep", Some(slept), Some(ended)));
+    // and awake again
+    let woke = slept + 60 * MIN;
+    k.e.db().upsert(k.car, &[span(&k, Online, woke, woke + 5 * MIN, &["can0"])]).unwrap();
+    k.e.db().set_now(standing(&k, Online, woke + 5 * MIN)).unwrap();
+    assert_eq!(since(&k), ("parked", Some(woke), Some(ended)));
+}
+
+/// Whether a car, parked since its drive ended (its odometer then 910 km), still is after a stretch of `gap` ms nothing
+/// is known of: `before` SMO's second just before it, `after` the first one after it.
+fn stands_after(gap: u64, before: Sample, after: (Input, Sample)) -> bool {
+    use model::State::{Online, Unknown};
+    let k = kit();
+    let db = k.e.db();
+    let ended = crate::now_ms() / 1_000 * 1_000 - 60 * MIN;
+    let (quiet, again) = (ended + 10 * MIN, ended + 10 * MIN + gap);
+    db.upsert(k.car, &[drive(&k, ended - 30 * MIN, ended)]).unwrap();
+    let rows = [
+        span(&k, Online, ended - 40 * MIN, quiet, &["can0", "can1"]),
+        span(&k, Unknown, quiet, again, &[]),
+        span(&k, Online, again, again + 1_000, &[]),
+    ];
+    db.upsert(k.car, &rows).unwrap();
+    for (input, t_ms, s) in [(Input::Smo, quiet - 1_000, before), (after.0, again, after.1)] {
+        db.write_points(k.car, input, t_ms, t_ms + 1_000, &[Sample { t_ms, ..s }]).unwrap();
+    }
+    db.set_now(standing(&k, Online, again)).unwrap();
+    let (state, since_ms, here_ms) = since(&k);
+    assert_eq!((state, here_ms), ("parked", Some(ended)));
+    assert!(since_ms == Some(ended) || since_ms == Some(again), "{since_ms:?}");
+    since_ms == Some(ended)
+}
+
+/// A parked car with a short stretch nothing is known of (a log lost or still to come, or an API's reading some seconds
+/// after its newest log) is parked since its drive ended all the same, its odometer the same on both sides. One that
+/// moved meanwhile, or a stretch long enough for a sleep, starts it again.
+#[test]
+fn a_parked_cars_since_does_not_start_again_after_a_short_gap() {
+    let sleep = timeline::MIN_ASLEEP_MS;
+    let at = |km: f64| Sample { odometer_km: Some(km), ..Sample::default() };
+    for (gap, km, stood) in
+        [(MIN, 910.0, true), (5_000, 910.1, true), (sleep, 910.0, false), (MIN, 911.0, false), (5_000, 910.5, false)]
+    {
+        assert_eq!(stands_after(gap, at(910.0), (Input::TeslaApi, at(km))), stood, "{gap} ms, then {km} km");
+    }
+}
+
+/// A parked car sends no odometer: its place on both sides says that it stood, or the odometer its drive ended with.
+/// With nothing to tell by, or a car still in D as the stretch began, it is parked since the first second after it.
+#[test]
+fn a_parked_car_that_sends_no_odometer_stands_by_its_place_or_its_last_drive() {
+    let p = |lat: Option<f64>, km: Option<f64>| Sample {
+        gear: Some(model::Gear::P),
+        lat,
+        lon: lat.map(|_| -30.5),
+        odometer_km: km,
+        ..Sample::default()
+    };
+    let (here, bare) = (p(Some(10.5), None), p(None, None));
+    assert!(stands_after(MIN, here.clone(), (Input::Smo, here.clone())), "the same place");
+    assert!(!stands_after(MIN, here, (Input::Smo, p(Some(10.51), None))), "a kilometre on");
+    assert!(stands_after(5_000, bare.clone(), (Input::TeslaApi, p(None, Some(910.1)))), "as its drive ended");
+    assert!(!stands_after(5_000, bare.clone(), (Input::TeslaApi, p(None, Some(911.0)))), "a kilometre more");
+    assert!(!stands_after(MIN, bare.clone(), (Input::Smo, bare)), "nothing to tell by");
+    let creeping = Sample { gear: Some(model::Gear::D), ..p(None, Some(910.0)) };
+    assert!(!stands_after(MIN, creeping, (Input::Smo, p(None, Some(910.05)))), "it parked somewhere in it");
+}
+
+/// The car's small record says since when it was parked, and the car fell asleep since with nothing to write the
+/// record again: the list of cars never gives the parked time for the sleep. Likewise a record an older version left,
+/// of a car it called parked since before its last drive.
+#[test]
+fn the_list_of_cars_never_gives_the_since_when_of_another_state() {
+    use model::State::{Asleep, Online};
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 6 * MIN;
+    let meta = |since: u64| {
+        let word = Some("parked".to_string());
+        let m = crate::records::CarMeta { state_since_ms: Some(since), state_since_word: word, ..Default::default() };
+        crate::records::put_meta(k.e.db(), k.car, &m).unwrap();
+    };
+    k.e.db().upsert(k.car, &[span(&k, Online, t - 90 * MIN, t, &["can0"]), span(&k, Asleep, t, t + MIN, &[])]).unwrap();
+    k.e.db().set_now(standing(&k, Asleep, t)).unwrap();
+    meta(t - 90 * MIN);
+    assert_eq!(since(&k), ("asleep", Some(t), None));
+    // awake again, after a drive the record is from before
+    let k2 = kit();
+    let row = span(&k2, Online, t - 90 * MIN, t, &["can0"]);
+    k2.e.db().upsert(k2.car, &[row]).unwrap();
+    k2.e.db().upsert(k2.car, &[drive(&k2, t - 60 * MIN, t - 30 * MIN)]).unwrap();
+    k2.e.db().set_now(standing(&k2, Online, t)).unwrap();
+    let (since_ms, word) = (Some(t - 90 * MIN), Some("parked".to_string()));
+    let m = crate::records::CarMeta { state_since_ms: since_ms, state_since_word: word, ..Default::default() };
+    crate::records::put_meta(k2.e.db(), k2.car, &m).unwrap();
+    assert_eq!(since(&k2).1, Some(t - 30 * MIN));
+}
+
+/// A car whose raw state is not known, its newest span a sleep: asleep in the list of cars, its tiles and its state
+/// filter, as on the Overview.
+#[test]
+fn the_list_of_cars_says_the_overviews_state_word() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 30 * MIN;
+    k.e.db().upsert(k.car, &[span(&k, model::State::Asleep, t, t + 20 * MIN, &[])]).unwrap();
+    let mut n = standing(&k, model::State::Unknown, t);
+    (n.sample.gear, n.sample.speed_kmh) = (None, None);
+    k.e.db().set_now(n).unwrap();
+    assert_eq!(since(&k).0, "asleep");
+    let s = crate::query::fleet::summary(&k.e, &[k.car]).unwrap();
+    assert_eq!((s.by_state.asleep, s.by_state.unknown), (1, 0));
+    let q = crate::query::fleet::CarsQuery { state: Some("asleep".into()), ..Default::default() };
+    assert_eq!(crate::query::fleet::cars(&k.e, &[k.car], &q, &crate::query::Paging::default()).unwrap().items.len(), 1);
+}
+
+/// The cable's state in the list of cars is the Overview's, also of a car plugged in that does not charge.
+#[test]
+fn the_list_of_cars_says_the_overviews_word_of_the_cable() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 30_000;
+    let mut s = Sample { gear: Some(model::Gear::P), ..frame(t, 12.0, None) };
+    s.extra.plugged_in = Some(true);
+    k.e.note_now_live(k.car, &[s], Input::Smo).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
+    assert_eq!(v.charge.plugged.map(|p| p.value), Some(true));
+    assert_eq!(listed(&k).plugged, Some(true));
+}
+
+/// MQTT's state and charge are the page's word: a car whose last sign of charging ran out in its sleep is asleep and
+/// charges no more, and one whose buses went quiet a minute ago is not asleep yet.
+#[test]
+fn mqtt_says_the_state_and_the_charge_the_page_says() {
+    use model::State::{Asleep, Online};
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000;
+    let mut n = standing(&k, Asleep, t - 5 * 60 * MIN);
+    n.sample.charging = Some(true);
+    n.sample.charge_power_kw = Some(7.0);
+    n.sample.charge_kind = Some(model::ChargeKind::Ac);
+    n.sample.extra.charge_status = Some("charging".into());
+    k.e.db().set_now(n).unwrap();
+    assert_eq!(since(&k).0, "asleep");
+    let p = published_now(&k.e, k.car).unwrap().unwrap();
+    assert_eq!((p.state, p.sample.charging), (Some(Asleep), Some(false)));
+    assert_eq!((p.sample.charge_power_kw, p.sample.charge_kind), (None, None));
+    assert_eq!(p.sample.extra.charge_status, None);
+    // the page and the list of cars give the charge that ended no word and no power either
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
+    assert_eq!((v.charge.status.map(|s| s.value), v.charge.power_kw.map(|p| p.value)), (None, None));
+    assert_eq!(listed(&k).charge_power_kw, None);
+    // quiet for a minute: awake still
+    k.e.db().set_now(standing(&k, Asleep, t - MIN)).unwrap();
+    assert_eq!(since(&k).0, "parked");
+    assert_eq!(published_now(&k.e, k.car).unwrap().unwrap().state, Some(Online));
+}
+
+/// The list of cars keeps what it read of a car no longer than until the next reading comes.
+#[test]
+fn the_list_of_cars_follows_each_new_reading() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 10 * MIN;
+    k.e.note_now_live(k.car, &[level(t, 80.0, None)], Input::Smo).unwrap();
+    assert_eq!(listed(&k).soc_pct, Some(80.0));
+    assert_eq!(listed(&k).soc_pct, Some(80.0));
+    k.e.note_now_live(k.car, &[level(t + MIN, 79.0, None)], Input::Smo).unwrap();
+    assert_eq!(listed(&k).soc_pct, Some(79.0));
+}
+
+/// A charge that stopped sending an hour ago is not called stopped while the car's last word of it still holds, nor
+/// once the car sleeps.
+#[test]
+fn a_charge_is_not_called_stopped_while_the_page_says_charging_nor_once_the_car_sleeps() {
+    let k = kit();
+    let now = crate::now_ms() / 1_000 * 1_000;
+    let stopped = |state: model::State, ago: u64, to_full_min: f64| {
+        let mut n = standing(&k, state, now - ago);
+        n.sample.charging = Some(true);
+        n.sample.extra.time_to_full_min = Some(to_full_min);
+        k.e.db().set_now(n).unwrap();
+        let x = k.e.db().entry(k.car).unwrap().unwrap();
+        let noted = crate::query::fleet::attention_of(&k.e, &x, &crate::records::CarMeta::default(), now).unwrap();
+        noted.iter().any(|a| a.code == "stopped_mid_charge")
+    };
+    assert!(stopped(model::State::Online, 3 * 60 * MIN, 300.0), "no data for three hours");
+    assert!(!stopped(model::State::Online, 90 * MIN, 300.0), "its last word of the charge still holds");
+    assert!(stopped(model::State::Online, 85 * MIN, 1.0), "it said a minute to go, long ago");
+    assert!(!stopped(model::State::Asleep, 80 * MIN, 1.0), "asleep");
+}
+
+/// A fact of the car's build typed by an admin is told to every open page, as a new name is: All cars and the page
+/// frame name the car's model, year and trim.
+#[test]
+fn a_typed_fact_of_the_car_is_told_to_the_open_pages() {
+    let k = kit();
+    let mut heard = k.e.subscribe();
+    let mut patch = |body: serde_json::Value| {
+        let version = crate::query::fleet::car(&k.e, k.car).unwrap().version;
+        let mut body = body.as_object().unwrap().clone();
+        body.insert("version".into(), version.into());
+        crate::query::fleet::patch_car(&k.e, k.car, &body).unwrap();
+        let mut told = Vec::new();
+        while let Ok(ev) = heard.try_recv() {
+            if let crate::Event::Fleet { change, .. } = ev {
+                told.push(change);
+            }
+        }
+        told
+    };
+    assert_eq!(patch(serde_json::json!({ "config": { "trim": "Long Range" } })), ["config"]);
+    assert_eq!(patch(serde_json::json!({ "config": { "trim": null } })), ["config"]);
+    assert_eq!(patch(serde_json::json!({ "name": "Made-up" })), ["renamed"]);
 }

@@ -5,7 +5,7 @@ use super::{List, Paging, Period, QResult, Scoped, car_of, paginate, r, scoped};
 use crate::Engine;
 use crate::pipeline::all_rows;
 use db::StateRow;
-use model::{CarId, Sample, Source, State, StateSpan};
+use model::{CarId, Source, State, StateSpan};
 use serde::Serialize;
 
 const DAY: u64 = 86_400_000;
@@ -86,21 +86,15 @@ pub(crate) fn bus_words(b: &[String]) -> Vec<&'static str> {
     v
 }
 
-/// The mean of `f` over the car's samples in `[a, b)`, read a day at a time (never the whole span at once).
-pub(crate) fn mean_of(
-    e: &Engine,
-    car: CarId,
-    source: Source,
-    a: u64,
-    b: u64,
-    f: impl Fn(&Sample) -> Option<f64>,
-) -> QResult<Option<f64>> {
+/// The mean of the field `name` over the car's samples in `[a, b)`, read a day at a time (never the whole span at
+/// once), without the days that are damaged.
+pub(crate) fn mean_of(e: &Engine, car: CarId, source: Source, a: u64, b: u64, name: &str) -> QResult<Option<f64>> {
     let (mut sum, mut n) = (0.0, 0u64);
     let mut x = a;
     while x < b {
         let y = (x / DAY + 1).saturating_mul(DAY).min(b);
-        for s in e.db().read_points::<Sample>(car, source, x, y)? {
-            if let Some(v) = f(&s).filter(|v| v.is_finite()) {
+        for (_, col) in e.fields_read_past_damage(car, source, x, y, &[name])?.values {
+            for v in col.into_iter().flatten().filter(|v| v.is_finite()) {
                 sum += v;
                 n += 1;
             }
@@ -157,7 +151,7 @@ pub fn awake_reasons(e: &Engine, car: CarId, period: &Period, paging: &Paging) -
             end_ms: y,
             buses: bus_words(&buses),
             reasons,
-            avg_power_kw: r(mean_of(e, car, src, x, y, |s| s.battery_power_kw)?, 3),
+            avg_power_kw: r(mean_of(e, car, src, x, y, "battery_power_kw")?, 3),
             from: super::Sources::family(src),
         });
     }

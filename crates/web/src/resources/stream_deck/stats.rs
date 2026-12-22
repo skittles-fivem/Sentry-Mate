@@ -210,9 +210,15 @@ fn watts(label: &str, w: Option<f64>) -> Value {
     }
 }
 
-/// The 12 V battery's state by its current (positive charging it), as Sentry Six Manager words it.
-fn lv12_state(amps: f64) -> &'static str {
-    if amps.abs() < 0.2 {
+/// The DC-DC converter feeds the 12 V system from this output (A) on, as on the Overview (pages/pack-now.js).
+const DCDC_ON_A: f64 = 1.0;
+
+/// The 12 V battery's state by its current (positive charging it), in the Overview's words cut to fit a key: with next
+/// to none it is held by the car while the DC-DC converter gives current (`dcdc_a`), else it rests.
+fn lv12_state(amps: f64, dcdc_a: Option<f64>) -> &'static str {
+    if amps.abs() < 0.2 && dcdc_a.is_some_and(|a| a >= DCDC_ON_A) {
+        "Kept charged"
+    } else if amps.abs() < 0.2 {
         "Resting"
     } else if amps > 0.0 {
         "Charging"
@@ -305,7 +311,7 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
             "lv12" => number(label, val(&n.lv_v), 1, "V"),
             "lv12Current" => number(label, val(&n.lv_dcdc_a), kw_dp(val(&n.lv_dcdc_a)), "A"),
             "lv12Power" => watts(label, lv12_power(val(&n.lv_dcdc_v).or(val(&n.lv_v)), val(&n.lv_dcdc_a))),
-            "lv12State" => word(label, val(&n.lv_battery_a).map(|a| lv12_state(a).to_string())),
+            "lv12State" => word(label, val(&n.lv_battery_a).map(|a| lv12_state(a, val(&n.lv_dcdc_a)).to_string())),
             "odometer" => number(label, dist(val(&n.odometer_km)), 0, dist_unit),
             "software" => {
                 word(label, n.software.version.clone().or_else(|| n.off_can.version.as_ref().map(|v| v.value.clone())))
@@ -504,10 +510,13 @@ mod tests {
     fn the_12_v_systems_power_and_state() {
         assert_eq!(lv12_power(Some(14.0), Some(20.5)), Some(287.0));
         assert_eq!(lv12_power(None, Some(20.5)), None);
-        assert_eq!(lv12_state(0.15), "Resting");
-        assert_eq!(lv12_state(-0.15), "Resting");
-        assert_eq!(lv12_state(1.2), "Charging");
-        assert_eq!(lv12_state(-3.0), "Discharging");
+        assert_eq!(lv12_state(0.15, None), "Resting");
+        assert_eq!(lv12_state(0.15, Some(0.9)), "Resting");
+        assert_eq!(lv12_state(0.15, Some(9.5)), "Kept charged");
+        assert_eq!(lv12_state(-0.15, Some(1.0)), "Kept charged");
+        assert_eq!(lv12_state(-0.15, Some(0.0)), "Resting");
+        assert_eq!(lv12_state(1.2, Some(9.5)), "Charging");
+        assert_eq!(lv12_state(-3.0, Some(9.5)), "Discharging");
     }
 
     #[test]

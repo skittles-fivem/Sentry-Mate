@@ -115,6 +115,32 @@ fn a_charge_seen_by_the_api_alone_has_its_energy_at_every_pace() {
     }
 }
 
+/// An API set to be read every ten minutes, more slowly than it is by itself: the charge has all its energy, and
+/// it runs up to the reading that sees it over.
+#[test]
+fn a_charge_read_every_ten_minutes_has_all_its_energy() {
+    let api = api_charge(600, 600 + 7200, 600, 11.0);
+    let t = build_fused(&[], &api, 600 + 7200 + 1200);
+    assert_eq!(t.charges.len(), 1);
+    let c = &t.charges[0];
+    assert_eq!((c.start_ms, c.end_ms), (T0 + 600_000, T0 + 7_800_000));
+    let (added, used) = (c.energy_added_kwh.unwrap(), c.energy_used_kwh.unwrap());
+    assert!((added - 22.0).abs() < 0.05, "{added}");
+    assert!((used - 22.0).abs() < 0.05, "{used}");
+}
+
+/// A gap in readings that come faster (a lost connection) is still not billed as if the charge had gone on in it.
+#[test]
+fn a_gap_in_the_apis_readings_is_not_charged_for() {
+    let mut api = api_charge(600, 600 + 7200, 60, 11.0);
+    let (a, b) = (T0 + 2_400_000, T0 + 6_000_000);
+    api.retain(|s| s.t_ms <= a || s.t_ms >= b);
+    let t = build_fused(&[], &api, 600 + 7200 + 1200);
+    let used: f64 = t.charges.iter().filter_map(|c| c.energy_used_kwh).sum();
+    // an hour of the two was read, and the last reading before the gap holds a few minutes at most
+    assert!((10.9..12.0).contains(&used), "{used}");
+}
+
 #[test]
 fn a_drive_seen_by_the_api_alone_has_its_energy_at_every_pace() {
     // an hour at 15 kW: 15 kWh

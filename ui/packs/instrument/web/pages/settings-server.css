@@ -7,7 +7,7 @@
 .ss .setting h3 { margin-bottom: 0; }
 .ss .setting p { font-size: max(0.8125rem, var(--fs-floor)); }
 .ss .tbl-bar { padding: round(0.5rem, var(--e)) round(1rem, var(--e)); flex-wrap: wrap; }
-.ss .tbl-note { padding: round(0.375rem, var(--e)) round(1rem, var(--e)) 0; }
+.ss .tbl-note { padding: round(0.375rem, var(--e)) round(1rem, var(--e)); }
 .ss .tbl-note[title] { cursor: help; }
 .ss-top { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); align-items: stretch; }
 .ss-top > .panel { min-width: 0; }
@@ -24,6 +24,7 @@
 .ss-check--quiet .ss-check-ic { width: round(1.25rem, var(--e)); height: round(1.25rem, var(--e)); border-radius: round(0.375rem, var(--e)); }
 .ss-check--quiet > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: round(0.25rem, var(--e)) round(0.5rem, var(--e)); min-width: 0; }
 .ss-check--quiet > div > .btn { margin-top: 0; }
+.ss-check--quiet:has(.btn) { padding-block: round(0.5rem, var(--e)); }
 .ss-check--warn { border-color: var(--warm-line); background: var(--warm-soft); }
 .ss-check-ic { display: grid; place-items: center; width: round(1.5rem, var(--e)); height: round(1.5rem, var(--e)); border-radius: round(0.5rem, var(--e)); background: var(--glass-2); color: var(--text-3); }
 .ss-check--ok .ss-check-ic { color: var(--live-ink); }
@@ -85,6 +86,10 @@
 .ss-you b { color: var(--text); }
 .ss-help { display: inline-grid; place-items: center; width: round(1.5rem, var(--e)); height: round(1.5rem, var(--e)); border-radius: 50%; color: var(--text-3); cursor: help; }
 .ss-help:hover { color: var(--live-ink); background: var(--glass-2); }
+@media (pointer: coarse) { /* (44 px to press) */
+  .ss-help { position: relative; }
+  .ss-help::after { content: ""; position: absolute; inset: round(-0.625rem, var(--e)); }
+}
 
 /* the certificate, the recovery key and backups: the certificate's figures (label | value) beside one line each for
    how the certificate, the recovery key and the encryption at rest stand; one above the other when the panel is narrow */
@@ -96,6 +101,7 @@
 .ss-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: round(0.375rem, var(--e)) round(0.75rem, var(--e)); align-items: center; }
 .ss-facts > .ss-fact { display: contents; }
 .ss-facts > .ss-fact > dt { display: inline-flex; align-items: center; white-space: nowrap; }
+.ss-facts > .ss-fact--upload > dt { align-self: start; } /* (level with the first line of what it names) */
 .ss-facts > .ss-fact > dd { gap: round(0.25rem, var(--e)) round(0.5rem, var(--e)); }
 .ss-facts .ss-value { padding: round(0.125rem, var(--e)) round(0.25rem, var(--e)); }
 .ss-facts .tip.is-open .tip-text { position: absolute; z-index: 5; max-width: round(22rem, var(--e)); padding: round(0.5rem, var(--e)) round(0.625rem, var(--e)); border: 1px solid var(--line-2); border-radius: var(--radius-sm); background: var(--surface); box-shadow: var(--shadow, 0 4px 16px rgb(0 0 0 / 0.15)); }
@@ -120,7 +126,7 @@
 /* How this server is reached: the one-line checks two abreast, a warning across both */
 .ss-host { container: ss-host / inline-size; }
 @container ss-host (min-width: 34rem) {
-  .ss-host .ss-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: round(0.25rem, var(--e)); }
+  .ss-host .ss-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: round(0.5rem, var(--e)); }
   .ss-host .ss-check:not(.ss-check--quiet), .ss-host .ss-check:has(.btn) { grid-column: 1 / -1; }
 }
 
@@ -128,15 +134,18 @@
    in its own box of the same fixed height, never the page */
 .ss-duo > .panel-head { flex-wrap: wrap; }
 .ss-duo-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); align-items: start; }
+.ss-proxies:not(:empty) { margin-top: round(0.75rem, var(--e)); }
 .ss-duo-side { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); min-width: 0; }
+:root[data-phone] .ss-duo td { text-wrap: balance; } /* (a date that wraps keeps its clock time together) */
 .ss-duo .tbl-panel { box-shadow: none; background: var(--surface-sunken); }
 /* the half-width bars wrap rather than squeeze the title */
 .ss-duo .tbl-bar .panel-title { flex: 1 0 auto; }
 .ss-duo .tbl-box { height: calc(round(2.25rem, var(--e)) + 1px + 7 * (round(2.75rem, var(--e)) + 1px)); overflow-y: auto; scrollbar-gutter: stable; }
 :root:not([data-phone]) .ss .tbl th { height: round(2.25rem, var(--e)); }
 :root:not([data-phone]) .ss .tbl td { height: calc(round(2.75rem, var(--e)) - 2 * round(0.25rem, var(--e))); padding-top: round(0.25rem, var(--e)); padding-bottom: round(0.25rem, var(--e)); }
-@container page (min-width: 70rem) {
-  .ss-duo-grid { grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr); }
+/* side by side only where the sessions have room for their Sign out buttons (a 1440 px window has not) */
+@container page (min-width: 100rem) {
+  .ss-duo-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); }
   .ss-duo--one .ss-duo-grid { grid-template-columns: minmax(0, 1fr); }
 }
 :root[data-phone] .ss-duo-grid { grid-template-columns: minmax(0, 1fr); }
@@ -160,10 +169,15 @@
 .st .st-groups { display: block; columns: round(17rem, var(--e)); column-gap: round(1.5rem, var(--e)); border-top: 1px solid var(--line); padding-top: round(0.25rem, var(--e)); }
 .st .st-group { border: 0; break-inside: avoid; }
 .st .st-group-head { grid-template-columns: auto minmax(0, 1fr) minmax(2rem, 4rem) auto round(2.5rem, var(--e)); gap: round(0.5rem, var(--e)); }
+:root:not([data-phone]) .st .st-group-head { grid-template-columns: auto minmax(0, 1fr) minmax(2rem, 4rem) round(4.25rem, var(--e)) round(2.5rem, var(--e)); } /* (every bar starts at one place, whatever the size beside it) */
+:root:not([data-phone]) .st .st-group-head > :nth-last-child(2) { text-align: right; }
 /* the compaction line: one line while no pass runs (a pass's progress takes its four) */
 .st .ss-prog:not(.is-running) { height: auto; }
 .st .st-groups { margin-top: round(0.5rem, var(--e)); }
 .st .ss-prog { margin-top: round(0.5rem, var(--e)); }
+/* (while nothing runs the line has one "i", the one that explains it) */
+.st .ss-prog:not(.is-running, .is-bad) .ss-prog-lead { display: none; }
+.st .ss-prog-head > .st-tip { flex: none; height: var(--pl); }
 :root:not([data-phone]) .st-group-head { min-height: round(2rem, var(--e)); padding-block: round(0.25rem, var(--e)); }
 :root:not([data-phone]) .st-row { min-height: round(1.75rem, var(--e)); }
 :root:not([data-phone]) .st-rows { max-height: calc(5 * round(1.75rem, var(--e))); }
@@ -341,7 +355,7 @@
 .mv-key { font-size: 1.3125rem; }
 .mv-saved { align-items: flex-start; font-weight: 600; }
 .mv-saved input { margin-top: round(0.1875rem, var(--e)); }
-@media (max-width: 30rem) { .mv-key { font-size: 1.0625rem; } }
+@container page (max-width: 30rem) { .mv-key { font-size: 1.0625rem; } }
 .mv-copy { display: inline-flex; align-items: center; gap: round(0.625rem, var(--e)); flex-wrap: wrap; }
 .mv-copied { color: var(--text-3); font-size: max(0.78125rem, var(--fs-floor)); }
 
@@ -375,6 +389,9 @@
 /* the export file's status: the same rows in every state, each with its height kept, so the box never jumps */
 /* one column no wider than the card, so a long line wraps in it; the steps go to a second line when three do not fit */
 .xp { --xp-lh: round(1.25rem, var(--e)); display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto auto auto 1fr auto; gap: round(0.625rem, var(--e)); min-height: round(20.5rem, var(--e)); padding: round(0.875rem, var(--e)) round(1rem, var(--e)); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--glass); min-width: 0; }
+/* one height while a file is made and once it is there, so nothing under it moves; no file: as high as its words */
+.xp:is(.xp--none, .xp--expired) { min-height: 0; }
+.xp:is(.xp--none, .xp--expired) .xp-line:empty { display: none; }
 .xp--ok { border-color: var(--live-line); }
 .xp--warn { border-color: var(--warm-line); }
 .xp--error { border-color: var(--danger); }
@@ -425,6 +442,7 @@
 }
 @container page (max-width: 50rem) {
   .xp { min-height: round(29.5rem, var(--e)); padding: round(0.75rem, var(--e)) round(0.875rem, var(--e)); }
+  .xp--none { min-height: 0; } /* (no file yet: nothing changes in it until one is asked for) */
   .xp-steps { column-gap: round(0.375rem, var(--e)); }
   .xp-step { gap: round(0.25rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); }
   .mv-steps { grid-template-columns: minmax(0, 1fr); gap: round(0.375rem, var(--e)); }
@@ -435,7 +453,7 @@
 
 /* a phone: controls as wide as the panel, key and value stacked, long values wrap */
 :root[data-phone] .ss .setting-control { align-items: stretch; }
-:root[data-phone] .ss-prog { height: calc(5 * var(--pl) + 3 * var(--pg)); }
+:root[data-phone] .ss-prog.is-running { height: calc(5 * var(--pl) + 3 * var(--pg)); }
 :root[data-phone] .ss-prog.is-running .ss-prog-info { height: calc(2 * var(--pl)); white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
 :root[data-phone] .ss .setting-control > :is(.btn, .switch-row, .panel-link, .link-btn) { align-self: flex-start; }
 :root[data-phone] .ss .setting-control .form-row { max-width: none; }
@@ -508,7 +526,7 @@
 .fr--brief .fr-stale { margin: 0; flex: 1 0 100%; }
 .fr--brief .fr-acts { margin-top: 0; }
 .fr--brief .fr-panel { gap: round(0.5rem, var(--e)); padding: round(0.625rem, var(--e)) round(0.875rem, var(--e)); }
-.fr--brief .fr-lines { display: grid; grid-template-columns: repeat(auto-fill, minmax(round(17rem, var(--e)), 1fr)); gap: round(0.125rem, var(--e)) round(1.5rem, var(--e)); }
+.fr--brief .fr-lines { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(17rem, var(--e))), 1fr)); gap: round(0.125rem, var(--e)) round(1.5rem, var(--e)); }
 .fr--brief .fr-line { grid-template-columns: round(6.5rem, var(--e)) minmax(0, 1fr); }
 .fr--brief .fr-line:is([data-key="state"], [data-key="phase"], [data-key="why"]) { grid-column: 1 / -1; }
 .fr--brief .fr-errors-box { padding-top: round(0.375rem, var(--e)); display: grid; grid-template-columns: round(6.5rem, var(--e)) minmax(0, 1fr); gap: 0 round(0.75rem, var(--e)); align-items: start; }
@@ -517,16 +535,20 @@
 .fr--brief :is(.fr-errors, .fr-history) li:empty { display: none; }
 .fr--brief .fr-errors:not(:has(li:not(:empty)))::before { content: 'None'; color: var(--text-3); font-size: max(0.8125rem, var(--fs-floor)); line-height: round(1.25rem, var(--e)); }
 .fr--brief .fr-line[data-key="rate"] { grid-column: span 2; }
+@container page (max-width: 50rem) { .fr--brief .fr-line[data-key="rate"] { grid-column: 1 / -1; } } /* (where one column may be all that fits, two would make the list wider than its box) */
 :root[data-phone] .fr--brief .fr-line[data-key="rate"] { grid-column: auto; }
 :root[data-phone] .fr--brief .fr-errors-box { grid-template-columns: minmax(0, 1fr); }
+:root[data-phone] .fr--brief .fr-line[data-key="state"] { height: auto; min-height: var(--fr-lh); }
+:root[data-phone] .fr--brief .fr-history li { -webkit-line-clamp: 4; }
 :root[data-phone] .ss-fr-autorow { flex: 1 0 100%; margin-left: 0; flex-wrap: wrap; justify-content: space-between; }
 :root[data-phone] .ss-fr-autolabel { display: block; flex: 1 1 0; min-width: 0; }
 :root[data-phone] .fr--brief :is(.fr-errors, .fr-history) li { height: auto; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 #full-rebuild .switch-row--inline, #release-check .switch-row--inline { justify-content: flex-start; margin: 0; padding: 0; }
 /* Server updates: this build, the newest published one, the last check; the switch's state and Check now */
-.ss-upd { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); }
+.ss-upd { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); margin-top: round(0.5rem, var(--e)); }
+:root[data-phone] .ss-proxies .setting p { margin-top: round(0.5rem, var(--e)); }
 /* the build's rows: two abreast where they fit */
-.ss-upd .kv { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(round(16rem, var(--e)), 1fr)); gap: round(0.3125rem, var(--e)) round(1.25rem, var(--e)); }
+.ss-upd .kv { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(16rem, var(--e))), 1fr)); gap: round(0.3125rem, var(--e)) round(1.25rem, var(--e)); }
 .ss-upd .kv-row { column-gap: round(0.5rem, var(--e)); }
 .ss-upd .kv dd { white-space: normal; min-width: 0; max-width: 100%; }
 .ss-upd-val { display: inline-flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: round(0.375rem, var(--e)) round(0.5rem, var(--e)); min-width: 0; overflow-wrap: anywhere; }
@@ -545,11 +567,12 @@
 
 /* two-step sign-in: the rule's switches, the set-up steps and the recovery codes */
 .ss-rule { display: flex; flex-wrap: wrap; gap: round(0.25rem, var(--e)) round(1rem, var(--e)); align-items: flex-start; min-width: 0; }
-.ss-twostep .setting.ss-row p { margin: 0; }
+.ss-twostep .setting.ss-row p { margin: round(0.375rem, var(--e)) 0 0; }
+.ss-twostep .setting.ss-row p > .pill { margin-right: round(0.375rem, var(--e)); }
 .ss-steps { margin: 0 0 round(1rem, var(--e)); padding-left: round(1.25rem, var(--e)); display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); color: var(--text-2); }
 .ss-steps .mv-codebox { margin-top: round(0.5rem, var(--e)); }
 .ss-secret { font-size: 1.25rem; }
-.ss-rcodes { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(round(9.5rem, var(--e)), 1fr)); gap: round(0.5rem, var(--e)) round(1rem, var(--e)); }
+.ss-rcodes { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(9.5rem, var(--e))), 1fr)); gap: round(0.5rem, var(--e)) round(1rem, var(--e)); }
 .ss-rdlg > p { margin: 0 0 round(0.875rem, var(--e)); }
 
 /* the move's log (pages/move-log.js): newest last, its own scroll, a time on each line */

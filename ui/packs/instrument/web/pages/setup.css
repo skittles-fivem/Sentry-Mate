@@ -84,7 +84,7 @@
 .su-drop-sub { color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); overflow-wrap: anywhere; }
 
 /* steps and progress */
-.su-steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(round(5.25rem, var(--e)), 1fr)); gap: round(0.5rem, var(--e)); }
+.su-steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(5.25rem, var(--e))), 1fr)); gap: round(0.5rem, var(--e)); }
 .su-step { display: flex; gap: round(0.5rem, var(--e)); align-items: flex-start; min-width: 0; color: var(--text-3); }
 .su-step-n { flex: none; display: grid; place-items: center; width: round(1.5rem, var(--e)); height: round(1.5rem, var(--e)); border-radius: 50%; border: 1px solid var(--line-2); font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; }
 .su-step-t { display: flex; flex-direction: column; min-width: 0; font-size: max(0.78125rem, var(--fs-floor)); }

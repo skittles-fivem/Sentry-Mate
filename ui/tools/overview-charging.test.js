@@ -112,6 +112,37 @@ test('a charge that began long before the period shows the part inside it', { sk
   } finally { await context.close(); }
 });
 
+test('the charging chart of an AC charge shows the line\'s volts and amps, never the battery\'s', { skip, timeout: 120000 }, async () => {
+  const now = await serverTime(server.origin);
+  const { context, page, errors } = await open();
+  try {
+    const start = now - 5 * HOUR, end = now - 2 * HOUR;
+    await answer(page, '/api/v1/cars/c1/charges', (d) => ({ ...d, items: [{ ...d.items.find((x) => x.end_ms), id: 'ac1', start_ms: start, end_ms: end, kind: 'ac', energy_added_kwh: 3 }], next: null }));
+    const t = [];
+    for (let x = start; x <= end; x += 10 * MIN) t.push(x);
+    const all = (v) => t.map(() => v);
+    const asked = [];
+    await answer(page, '/api/v1/cars/c1/charges/ac1/curve', (d, url) => {
+      const have = { power_kw: all(1), volts_v: all(380), amps_a: all(3), heater_kw: all(0), ac_volts_v: all(120), ac_amps_a: all(12), dc_volts_v: all(null), dc_amps_a: all(null) };
+      const fields = (url.searchParams.get('fields') || '').split(',');
+      asked.push(fields);
+      // (as the server: what is asked for)
+      return { car: 'c1', charge: 'ac1', kind: 'ac', t_ms: t, step_ms: 10 * MIN, values: Object.fromEntries(Object.entries(have).filter(([k]) => fields.includes(k))) };
+    }, '/api/v1/cars/c1');
+    await page.goto(`${server.origin}/cars/c1?preset=24h`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
+    const panel = page.locator('section:has(.chart--chg)').last();
+    const chip = (key) => panel.locator(`[data-series="${key}"] .legend-val:not(.steady-size)`).innerText();
+    await panel.locator('[data-series="volts"]').waitFor({ timeout: 20000 });
+    assert.ok(asked.length >= 1, 'the curve is read');
+    assert.match(await chip('volts'), /120/);
+    assert.doesNotMatch(await chip('volts'), /380/);
+    assert.match(await chip('amps'), /12/);
+    assert.match(await panel.locator('p.note').last().innerText(), /the line’s for an AC charge/);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test('"usually starts at" is written in the account\'s language', { skip, timeout: 120000 }, async () => {
   const { context, page, errors } = await open();
   const language = (v) => page.request.patch(`${server.origin}/api/v1/me/preferences`, { headers: { 'X-Sentry-Mate': '1' }, data: { language: v } });
@@ -132,4 +163,20 @@ test('"usually starts at" is written in the account\'s language', { skip, timeou
     await language('auto');
     await context.close();
   }
+});
+
+test('the amps of a charge name the limit now, not what the station allows', { skip, timeout: 120000 }, async () => {
+  const { context, page, errors } = await open();
+  try {
+    const pair = (value) => ({ value, at_ms: Date.now(), sources: [{ kind: 'smo', label: 'SMO' }] });
+    await answer(page, '/api/v1/cars/c1/now', (d) => ({ ...d, state: 'charging', driving: false, drive: null, live: null, wall_connector: null,
+      charge: { ...d.charge, status: pair('charging'), plugged: pair(true), kind: pair('ac'), amps_a: pair(16), phases: pair(1), pilot_a: pair(24), limit_source: null } }));
+    await page.goto(`${server.origin}/cars/c1`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
+    const line = page.locator('.explain', { hasText: '1 phase' }).first();
+    await line.waitFor({ timeout: 15000 });
+    const words = (await line.innerText()).replace(/\s+/g, ' ');
+    assert.match(words, /^1 phase, limit 24\S* ?A$/);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
 });

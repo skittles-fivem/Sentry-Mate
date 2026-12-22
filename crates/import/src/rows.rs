@@ -163,6 +163,28 @@ pub struct SeenCost {
     pub cost: f64,
 }
 
+/// An update an import's rows said waited to be installed ([`Sink::updates_offered`]): the first and the last row that
+/// said so. What came of it is not in it: a row that says nothing of an update does not say that none waits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateOffered {
+    pub version: Option<String>,
+    /// The version the car ran then.
+    pub installed: Option<String>,
+    pub first_ms: u64,
+    pub last_ms: u64,
+    /// In the order they were first said.
+    pub steps: Vec<OfferedStep>,
+}
+
+/// One status of an [`UpdateOffered`] (`available`, `downloading`, ...), with the highest % it came with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OfferedStep {
+    pub status: String,
+    pub first_ms: u64,
+    pub last_ms: u64,
+    pub pct: Option<f64>,
+}
+
 /// A point of a charge's curve: `power_kw` is the charger's power (positive into the car), `voltage_v` and
 /// `current_a` the charger's as the car reported them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -292,6 +314,11 @@ pub trait Sink {
     /// again with its currency, or a newer one with a cost typed in since, brings it. Of any of the cars, at most
     /// [`Options::batch_rows`](crate::Options) at a time.
     fn charge_costs(&mut self, _rows: Vec<SeenCost>) -> Result<(), SinkError> {
+        Ok(())
+    }
+    /// The updates a car's rows said waited to be installed, rows an earlier import took told of too. Comes once per
+    /// car, before [`Sink::car_done`], when there are any.
+    fn updates_offered(&mut self, _car: CarId, _offers: Vec<UpdateOffered>) -> Result<(), SinkError> {
         Ok(())
     }
     /// The time zone (IANA) of a car [`Sink::car`] gave, for an import whose times are local wall time (TeslaFi's):

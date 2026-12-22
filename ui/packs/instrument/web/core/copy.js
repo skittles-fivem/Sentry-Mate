@@ -4,17 +4,35 @@
 import { h } from '../shared/dom.js';
 import { flash } from './flash.js';
 
-/** A Copy button for a value (the clipboard on HTTPS, else the value is selected for Ctrl+C). what: its name, for a
- * screen reader ("Copy Password"). */
+/** Selects a value where the page shows it near `btn` (a text or a field): whether it was found. */
+function selectNear(btn, value) {
+  let box = btn.parentElement;
+  for (let up = 0; box && up < 3; up++, box = box.parentElement) {
+    const code = [...box.querySelectorAll('code')].find((c) => c.textContent === value);
+    if (code) {
+      const r = document.createRange();
+      r.selectNodeContents(code);
+      const s = getSelection();
+      s.removeAllRanges();
+      s.addRange(r);
+      return true;
+    }
+    const field = [...box.querySelectorAll('input')].find((i) => i.value === value);
+    if (field) { field.focus(); field.select(); return true; }
+  }
+  return false;
+}
+
+/** A Copy button for a value (the clipboard on HTTPS, else the value is selected for Ctrl+C, or said when it is shown
+ * nowhere near). what: its name, for a screen reader ("Copy Password"). */
 export function copyBtn(value, label = 'Copy', what = null) {
   return h('button', {
     class: 'btn btn--sm btn--ghost mb-copy', type: 'button', disabled: !value || undefined, 'aria-label': what ? `${label} ${what}` : null,
     onclick: async (e) => {
-      const row = e.currentTarget.closest('.mb-paste-row');
+      const btn = e.currentTarget;
       try { await navigator.clipboard.writeText(value); flash('Copied.'); } catch {
-        const c = row?.querySelector('code');
-        if (c) { const r = document.createRange(); r.selectNodeContents(c); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
-        flash('This browser did not allow copying; the text is selected: press Ctrl+C.', { kind: 'info' });
+        flash(selectNear(btn, String(value)) ? 'This browser did not allow copying; the text is selected: press Ctrl+C.'
+          : `This browser did not allow copying. The text is: ${value}`, { kind: 'info' });
       }
     },
   }, label);

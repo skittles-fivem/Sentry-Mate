@@ -1,7 +1,12 @@
 // The router's live refresh (core/router.js, ctx.refresh()) in Chromium on the dev API server, with a page of the test's
 // own in place of Help's module, so each step comes when the test says so:
 //   - the page on screen stays while the new one waits for its reads, however long (the 12 s cap is 20 ms here), and goes
-//     when the new one is ready, or failed (the error is on screen);
+//     when the new one is ready;
+//   - a new one that fails leaves it there as well and is tried again, 2 s and 4 s later and at once when the live stream
+//     opens; one that is not there any more (404) shows that;
+//   - a page whose first load failed is built over its error by a refresh, as the stream opens, or by the clock when the
+//     server was busy; a second failure leaves the error as it is;
+//   - an address that says the same page in other words leaves it ready;
 //   - after the swap ctx.view is the view on screen, and a later ctx.fail() shows there;
 //   - a page that never says ready still comes; a second refresh and leaving the page in mid-refresh leave no box behind;
 //   - a refresh asked for while the new page loads, or before it is on screen, never throws that page away: it is shown first,
@@ -65,6 +70,12 @@ test('a live refresh swaps in a finished page only, into the view the page goes 
   const server = await devServer();
   const browser = await playwright.chromium.launch();
   try {
+    // the live stream is open (asked again and again: a promise given to waitForFunction may count as true at once)
+    const streamOpen = async (page) => {
+      const isOpen = () => page.evaluate(async () => (await import('/shared/api.js')).eventsState().state === 'open');
+      for (let i = 0; i < 200; i++) { if (await isOpen()) return; await page.waitForTimeout(100); }
+      assert.fail('the live stream did not open in 20 s');
+    };
     const shown = (page, text) => page.waitForFunction((x) => document.querySelector('main p')?.textContent === x, text, { timeout: 20000 });
     const refresh = (page) => page.evaluate(() => window.__ctx.at(-1).refresh());
     const viewIsShown = (page) => page.evaluate(() => window.__ctx.at(-1).view === document.querySelector('main') && !document.querySelector('.view-stage'));
@@ -84,6 +95,7 @@ test('a live refresh swaps in a finished page only, into the view the page goes 
       await page.route(/\/pages\/help\.js(\?|$)/, (route) => route.fulfill({ status: 200, contentType: 'text/javascript; charset=utf-8', body: PAGE }));
       await page.route('**/api/v1/test/slow', (route) => { held.push(route); });
       await page.goto(`${server.origin}/help`);
+      if (how[0] === 'slow') return { context, page, errors, held }; // (a first load the test answers)
       await page.waitForFunction(() => document.documentElement.dataset.ready === 'help', null, { timeout: 30000 });
       await shown(page, 'page 1');
       await page.evaluate(() => { window.__sameDocument = true; });
@@ -111,10 +123,28 @@ test('a live refresh swaps in a finished page only, into the view the page goes 
       await context.close();
     });
 
-    await t.test('reads that fail: the error is on screen', async () => {
+    const fails = (route, status = 500) => route.fulfill({ status, json: { error: { code: 'made_up', message: 'made up' } } });
+    // what is on screen: the page's own words, whether an error is, and what the page is ready as
+    const now = (page) => page.evaluate(() => [document.querySelector('main p')?.textContent, !!document.querySelector('main [role=alert]'), document.documentElement.dataset.ready]);
+
+    await t.test('reads that fail: the page on screen stays, and the new one is tried again', async () => {
+      const { context, page, errors, held } = await open('ready', 'slow');
+      await page.fill('main input[name=typed]', 'half written');
+      await refreshHeld(page);
+      await fails(held[0]);
+      await page.waitForTimeout(500);
+      assert.deepEqual(await now(page), ['page 1', false, 'help']);
+      await shown(page, 'page 3');
+      assert.equal(await viewIsShown(page), true);
+      assert.equal(await page.inputValue('main input[name=typed]'), 'half written');
+      assert.deepEqual(errors, []);
+      await context.close();
+    });
+
+    await t.test('reads that say the thing is not there: the error is on screen', async () => {
       const { context, page, errors, held } = await open('ready', 'slow');
       await refreshHeld(page);
-      await held[0].fulfill({ status: 500, json: { error: { code: 'server_error', message: 'made up' } } });
+      await fails(held[0], 404);
       await page.waitForSelector('main [role=alert]', { timeout: 20000 });
       assert.equal(await viewIsShown(page), true);
       assert.equal(await page.evaluate(() => document.documentElement.dataset.ready), 'error:help');
@@ -157,6 +187,68 @@ test('a live refresh swaps in a finished page only, into the view the page goes 
     };
     const onScreen = (page) => page.evaluate(() => document.querySelector('main p')?.textContent);
 
+    await t.test('a refresh that failed twice is tried again at once when the live stream opens', async () => {
+      const { context, page, errors, held } = await open('ready', 'slow', 'slow');
+      await refreshHeld(page);
+      await fails(held[0]);
+      await fails(await heldAt(page, held, 1));
+      await page.waitForTimeout(300);
+      assert.deepEqual(await now(page), ['page 1', false, 'help']);
+      // (the next try by the clock is 4 s after the second failure)
+      const from = await page.evaluate(async () => { const at = performance.now(); (await import('/shared/api.js')).reconnectEvents(); return at; });
+      await shown(page, 'page 4');
+      const waited = await page.evaluate((x) => window.__at[3] - x, from);
+      assert.ok(waited < 3000, `tried again after ${waited} ms`);
+      assert.equal(await viewIsShown(page), true);
+      assert.deepEqual(errors, []);
+      await context.close();
+    });
+
+    await t.test('a page whose first load failed comes when it hears of a change, or when the stream opens', async () => {
+      const { context, page, errors, held } = await open('slow', 'slow');
+      const first = await heldAt(page, held, 0);
+      await streamOpen(page);
+      await fails(first);
+      await page.waitForSelector('main [role=alert]', { timeout: 20000 });
+      await refresh(page);
+      const second = await heldAt(page, held, 1);
+      await fails(second);
+      await page.waitForTimeout(300);
+      assert.deepEqual(await now(page), [await onScreen(page), true, 'error:help'], 'a second failure leaves the error as it is');
+      await shown(page, 'page 3');
+      await page.waitForFunction(() => document.documentElement.dataset.ready === 'help', null, { timeout: 20000 });
+      assert.equal(await page.locator('main [role=alert]').count(), 0);
+      assert.equal(await viewIsShown(page), true);
+      assert.deepEqual(errors, []);
+      await context.close();
+
+      const other = await open('slow', 'ready');
+      const its = await heldAt(other.page, other.held, 0);
+      await streamOpen(other.page);
+      await fails(its);
+      await other.page.waitForSelector('main [role=alert]', { timeout: 20000 });
+      await other.page.evaluate(async () => { (await import('/shared/api.js')).reconnectEvents(); });
+      const said = await other.page.waitForFunction(() => document.documentElement.dataset.ready === 'help' && { error: !!document.querySelector('main [role=alert]') }, null, { timeout: 20000 });
+      assert.deepEqual(await said.jsonValue(), { error: false }, 'not said to be ready while the error is still on screen');
+      await shown(other.page, 'page 2');
+      assert.deepEqual(other.errors, []);
+      await other.context.close();
+
+      // (nobody does anything: a busy server is asked again by itself)
+      const busy = await open('slow', 'ready');
+      await fails(await heldAt(busy.page, busy.held, 0), 429);
+      await busy.page.waitForSelector('main [role=alert]', { timeout: 20000 });
+      await shown(busy.page, 'page 2');
+      await busy.page.waitForFunction(() => document.documentElement.dataset.ready === 'help', null, { timeout: 20000 });
+      // the period of the tab, first in the address and then not: the same page, which stays ready
+      for (const to of ['/help?preset=7d', '/help']) {
+        await busy.page.evaluate((x) => { window.__ctx.at(-1).navigate(x); }, to);
+        await busy.page.waitForFunction((x) => location.pathname + location.search === x && document.documentElement.dataset.ready === 'help', to, { timeout: 20000 });
+      }
+      assert.deepEqual(busy.errors, []);
+      await busy.context.close();
+    });
+
     await t.test('a refresh asked for while the new page loads: that page is shown first, and stays a while', async () => {
       const { context, page, errors, held } = await open('ready', 'slow', 'slow');
       await page.fill('main input[name=typed]', 'half written');
@@ -194,12 +286,12 @@ test('a live refresh swaps in a finished page only, into the view the page goes 
       await context.close();
     });
 
-    await t.test('a refresh asked for while the new page loads, and its reads fail: the error is on screen', async () => {
+    await t.test('a refresh asked for while the new page loads, and its reads fail: the page on screen stays until the next one', async () => {
       const { context, page, errors, held } = await open('ready', 'slow');
       await refreshHeld(page);
       await refresh(page);
-      await held[0].fulfill({ status: 500, json: { error: { code: 'server_error', message: 'made up' } } });
-      await page.waitForSelector('main [role=alert]', { timeout: 20000 });
+      await fails(held[0]);
+      await shown(page, 'page 3');
       assert.equal(await viewIsShown(page), true);
       assert.deepEqual(errors, []);
       await context.close();

@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 /// When this server's web side started (its routes were made), for `uptime_ms`.
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
-/// How long a rebuild is waited for before the answer says it runs on (`status: "running"`).
-pub const REBUILD_WAIT: Duration = Duration::from_secs(60);
+/// How long a rebuild is waited for before the answer says it runs on (`status: "running"`): well under the minute
+/// after which the page, or a proxy in front of the server, gives the request up.
+pub const REBUILD_WAIT: Duration = Duration::from_secs(25);
 /// A rebuild covers at most this much at a time.
 pub const REBUILD_MAX_MS: u64 = 3 * 366 * 86_400_000;
 
@@ -393,7 +394,8 @@ async fn health(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam,
 
 /// `POST /cars/{car}/rebuild` `{ from_ms?, to_ms? }`: drives, charges, states and visits made again from the stored
 /// logs (the whole history when no period is given; at most three years at a time when one is). Waits for the job
-/// (at most [`REBUILD_WAIT`]; beyond, it answers `status: "running"` and the job carries on). A job that failed is
+/// (at most [`REBUILD_WAIT`]; beyond, it answers `status: "running"` and the job carries on; asked again meanwhile,
+/// it waits for that job, [`Engine::rebuild_because`]). A job that failed is
 /// `500 rebuild_failed` with why. The audit entry is written when the job ends, whatever became of the request.
 async fn rebuild(
     State(app): State<AppState>,

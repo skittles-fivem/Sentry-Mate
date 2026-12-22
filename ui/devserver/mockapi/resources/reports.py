@@ -122,6 +122,21 @@ def _money(d):
 # ------------------------------------------------------------------ statistics
 
 
+def gaps_between(req, h, drives):
+    """What the odometer moved between these drives with no log of it, as the logbook lists its gaps (over 50 m):
+    [(the later drive's start, km)]."""
+    out, prev = [], None
+    for d in drives:
+        x = cached_drive_row(req, h, d)
+        if prev is not None and x["start_odometer_km"] is not None:
+            km = r(max(0.0, x["start_odometer_km"] - prev), 3)
+            if km > 0.05:
+                out.append((d.start, km))
+        if x["end_odometer_km"] is not None:
+            prev = x["end_odometer_km"]
+    return out
+
+
 def stat_rows(req, h, kind, a, b):
     # the car's settings (its default price per kWh) and the places' prices change the estimates
     sv = (req.store.car_settings.get(h.car.id) or {}).get("version")
@@ -141,9 +156,15 @@ def _stat_rows(req, h, kind, a, b):
         return []
     bk = Buckets(ps)
     acc = [{"ms": 0, "drives": 0, "km": 0.0, "km_e": 0.0, "kwh": 0.0, "temp_w": 0.0, "temp_ms": 0, "added": 0.0, "grid": 0.0,
-            "charges": 0, "cost": {}, "basis": {}, "priced": 0, "estimated": 0, "est": {}, "stand": 0.0, "unknown": 0, "dropped": 0, "open_drive": False,
+            "charges": 0, "with_energy": 0, "with_grid": 0, "cost": {}, "basis": {}, "priced": 0, "estimated": 0, "est": {}, "stand": 0.0, "unknown": 0, "dropped": 0, "open_drive": False,
             "open_charge": False, "tm": 0} for _ in ps]
-    for d in derive.shown_drives(h, lo, end, req.now):
+    drives = derive.shown_drives(h, lo, end, req.now)
+    unlogged = [0.0] * len(ps)  # what the odometer moved between drives, by the period of the drive after
+    for t, km in gaps_between(req, h, derive.shown_drives(h, 0, lo, req.now)[-1:] + list(drives)):
+        i = bk.index(t)
+        if i is not None:
+            unlogged[i] += km
+    for d in drives:
         i = bk.index(d.start)
         if i is None:
             continue
@@ -155,11 +176,13 @@ def _stat_rows(req, h, kind, a, b):
         g["kwh"] += x["energy_kwh"] or 0
         if x["energy_kwh"] is not None:
             g["km_e"] += x["distance_km"] or 0
+            g["with_energy"] += 1
         if x["outside_avg_c"] is not None:
             g["temp_w"] += x["outside_avg_c"] * x["duration_ms"]
             g["temp_ms"] += x["duration_ms"]
         g["dropped"] += len(d.drops or [])
-        g["open_drive"] |= x["flags"]["in_progress"] or d.cut_ms is not None
+        # (as the server: one going on; a drive cut short long ago, with newer data after it, has ended)
+        g["open_drive"] |= x["flags"]["in_progress"]
         g["tm"] += d.source == "teslamate"
     for c in derive.shown_charges(h, lo, end, req.now):
         i = bk.index(c.start)
@@ -170,6 +193,7 @@ def _stat_rows(req, h, kind, a, b):
         g["charges"] += 1
         g["added"] += x["energy_added_kwh"] or 0
         g["grid"] += x["energy_grid_kwh"] or 0
+        g["with_grid"] += x["energy_grid_kwh"] is not None
         if not x["cost"]:
             e = charge_estimate(req.app, car.id, c, x, req.now)
             if e is not None:
@@ -188,7 +212,7 @@ def _stat_rows(req, h, kind, a, b):
                         x["dc_inlet_kwh"] or x["energy_added_kwh"])
                 g["basis"][cur] = g["basis"].get(cur, 0.0) + (basis or 0)
         g["dropped"] += len(c.gaps or [])
-        g["open_charge"] |= x["flags"]["in_progress"] or c.cut_ms is not None
+        g["open_charge"] |= x["flags"]["in_progress"]
         g["tm"] += c.source == "teslamate"
     for s in h.segs_between(lo, end, req.now):
         for k, x, y in s.activity():
@@ -200,10 +224,11 @@ def _stat_rows(req, h, kind, a, b):
             for i, p, q in bk.split(max(s.start, lo), min(s.end, end)):
                 acc[i]["stand"] += (s.kwh_at(q) - s.kwh_at(p)) if s.kind == "parked" else 0.6 * (q - p) / 3_600_000
     rows = []
-    for (ps_, pe_, lab), g in zip(ps, acc):
+    for (ps_, pe_, lab), g, gap_km in zip(ps, acc, unlogged):
         o0, o1 = derive.odo_at(h, ps_), derive.odo_at(h, pe_ - 1)
         span = max(1, pe_ - ps_)
         total = dict(g["cost"])
+        recorded = 100 * (span - g["unknown"]) / span
         for k, v in g["est"].items():
             total[k] = total.get(k, 0.0) + v
         days = max(1.0, (pe_ - ps_) / DAY)
@@ -217,8 +242,12 @@ def _stat_rows(req, h, kind, a, b):
             "outside_avg_c": r(g["temp_w"] / g["temp_ms"], 1) if g["temp_ms"] else None,
             "driving_efficiency_pct": r(car.rated_wh_per_km / net * 100, 1) if net else None,
             "driving_efficiency_rated_wh_per_km": r(car.rated_wh_per_km, 1), "driving_efficiency_rated_source": "measured",
-            "energy_used_kwh": r(g["kwh"], 3), "energy_standing_kwh": r(g["stand"], 3),
-            "energy_added_kwh": r(g["added"], 3), "energy_grid_kwh": r(g["grid"], 3), "charges": g["charges"],
+            "distance_not_logged_km": r(gap_km, 3) if o0 is not None and o1 is not None else None,
+            "energy_used_kwh": r(g["kwh"], 3) if g["with_energy"] or not g["drives"] else None,
+            "drives_with_energy": g["with_energy"], "energy_standing_kwh": r(g["stand"], 3),
+            "energy_added_kwh": r(g["added"], 3),
+            "energy_grid_kwh": r(g["grid"], 3) if g["with_grid"] or not g["charges"] else None,
+            "charges_with_grid": g["with_grid"], "charges": g["charges"],
             "energy_per_charge_kwh": r(g["added"] / g["charges"], 3) if g["charges"] else None,
             "cost_by_currency": _money(g["cost"]),
             "price_per_kwh": [{"currency": k, "value": round(v / g["basis"][k], 4)}
@@ -233,7 +262,7 @@ def _stat_rows(req, h, kind, a, b):
             "cost_total_per_day": [{"currency": k, "amount": round(v / days, 2)} for k, v in sorted(total.items())],
             "net_wh_per_km": r(net, 1), "gross_wh_per_km": r(gross, 1),
             "overhead_pct": r((gross - net) / net * 100, 1) if net and gross else None,
-            "completeness": {"recorded_pct": r(100 * (span - g["unknown"]) / span, 2), "unknown_ms": g["unknown"],
+            "completeness": {"recorded_pct": r(min(recorded, 99.99) if g["unknown"] else recorded, 2), "unknown_ms": g["unknown"],
                              "dropped_stretches": g["dropped"], "open_drive": g["open_drive"],
                              "open_charge": g["open_charge"], "teslamate_rows": g["tm"],
                              # the made-up odometer is one clean monotonic series per car: nothing to drop
@@ -279,8 +308,7 @@ def mileage(req):
         items.append({"period_start_ms": x["period_start_ms"], "period_end_ms": x["period_end_ms"],
                       "label": x["label"], "distance_km": dist, "odometer_start_km": r(o0, 1),
                       "odometer_end_km": r(o1, 1), "logged_km": x["distance_logged_km"],
-                      "not_logged_km": r(max(0.0, (dist or 0) - (x["distance_logged_km"] or 0)), 3)
-                      if dist is not None else None})
+                      "not_logged_km": x["distance_not_logged_km"]})
     lo = max(a, h.first_ms)
     end = min(b, req.now)
     o0, o1 = derive.odo_at(h, lo), derive.odo_at(h, end - 1)
@@ -316,7 +344,8 @@ def totals(req):
 
 
 def _totals(req, h, source):
-    drows = [cached_drive_row(req, h, d) for d in derive.shown_drives(h, 0, req.now + 1, req.now, source)]
+    drives = derive.shown_drives(h, 0, req.now + 1, req.now, source)
+    drows = [cached_drive_row(req, h, d) for d in drives]
     crows = [cached_charge_row(req, h, c) for c in derive.shown_charges(h, 0, req.now + 1, req.now, source)]
     dist = sum(x["distance_km"] or 0 for x in drows)
     first, last, last_ms = _odometer_run(drows, req.now)
@@ -340,8 +369,9 @@ def _totals(req, h, source):
         "drives": len(drows), "distance_km": r(dist, 3), "odometer_first_km": first, "odometer_last_km": last,
         "odometer_last_ms": last_ms,
         "driven_since_km": r(max(0.0, last - first), 3) if first is not None else None,
-        "not_logged_km": r(max(0.0, (last - first) - dist), 3) if first is not None else None,
-        "charges": len(crows), "energy_added_kwh": r(added, 3), "energy_grid_kwh": r(grid, 3),
+        "not_logged_km": r(sum(km for _, km in gaps_between(req, h, drives)), 3) if first is not None else None,
+        "charges": len(crows), "energy_added_kwh": r(added, 3),
+        "energy_grid_kwh": r(grid, 3) if with_grid or not crows else None,
         "grid_coverage_pct": r(100 * len(with_grid) / len(crows), 1) if crows else None,
         "charging_efficiency_pct": r(100 * added_c / grid_c, 1) if grid_c else None,
         "charging_efficiency_dc_pct": r(100 * sum(a for a, _ in fast) / grid_dc, 1) if grid_dc else None,

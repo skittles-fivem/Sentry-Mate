@@ -57,16 +57,24 @@ export function connKind(id) {
 // its columns are COLUMNS[kind] (COLUMNS.other when it has none of its own): a new input only adds its columns there
 const NO_FEED = new Set(['teslamate_db', 'release_check']);
 
+// The settings of a connection are read again this often while its page is on screen, and at most this often when the
+// connection's state changes
+const SETTINGS_MS = 10_000;
+const SETTINGS_SOON_MS = 5_000;
+
 /* ---------------------------------------------------------------------- a list held in the page */
 
 // The newest WINDOW rows the filters keep, read from the API PAGE at a time as the table reaches them, for
 // windowTable's load(): { items, offset, total } from what is held. `fetch(cursor, params)` -> { items, next }.
 function held({ fetch, keyOf }) {
   let rows = [], next, done = false, filters = null, mark = null, reading = null, gen = 0;
+  // where the rows start, and whether rows past WINDOW were let go (`next` is then past them, not after the last row)
+  let from, cut = false;
+  const trim = () => { if (rows.length > WINDOW) { rows.length = WINDOW; cut = true; } };
   // `mark`: what the rows are of (the filters, and for the logs the window too)
   const same = (m) => JSON.stringify(m) === JSON.stringify(mark);
   return {
-    reset(params, start = undefined, m = params) { gen++; rows = []; next = start; done = false; filters = params; mark = m; reading = null; },
+    reset(params, start = undefined, m = params) { gen++; rows = []; next = from = start; done = cut = false; filters = params; mark = m; reading = null; },
     same,
     async ensure(n) {
       const g = gen;
@@ -77,20 +85,35 @@ function held({ fetch, keyOf }) {
           rows.push(...pg.items.filter((r) => !seen.has(keyOf(r))));
           next = pg.next;
           done = !pg.next;
+          trim();
         }).finally(() => { reading = null; });
         await reading;
         if (g !== gen) return;
       }
     },
     rows: () => rows,
-    full: () => rows.length >= WINDOW && !!next,
-    after: () => next,
+    done: () => done,
+    // the rows held are all there will be (what is older cannot be read any more)
+    stop() { gen++; done = true; reading = null; },
+    // where the rows after the WINDOWth start, null when there are none: walked again from the window's start when rows
+    // were let go, so none is skipped
+    async end() {
+      await this.ensure(WINDOW);
+      if (!cut) return next || null;
+      let at = from, n = 0;
+      do {
+        const pg = await fetch(at, filters);
+        n += pg.items.length;
+        at = pg.next;
+      } while (at && n < WINDOW);
+      return at || null;
+    },
     // newer rows on top (those already held are not repeated); the oldest past WINDOW go
     prepend(items) {
       const seen = new Set(rows.map(keyOf));
       const add = items.filter((r) => !seen.has(keyOf(r)));
       rows.unshift(...add);
-      if (rows.length > WINDOW) { rows.length = WINDOW; done = false; }
+      trim();
       return add.length;
     },
   };
@@ -138,7 +161,8 @@ function head(ctx, id, onBack, { ownSettings = false } = {}) {
     title.textContent = titleOf(c.label || id);
     lt.dataset.status = c.status;
     word.textContent = STATUS[c.status]?.[0] || cap(c.status);
-    reason.textContent = c.status_reason ? ` · ${words(c.status_reason)}` : '';
+    // (in the words of its row in the Overview)
+    reason.textContent = c.status_reason ? ` · ${reasonText(c)}` : '';
     // "Its settings" only where they are elsewhere (a CAN Bridge's in Settings: Cars, the release check's); a connection
     // whose settings are on this page has none
     if (c.link && !ownSettings) { settings.hidden = false; settings.href = c.link; }
@@ -243,7 +267,10 @@ const SEARCH = {
 function feedView(ctx, id, kind, signal) {
   const path = `integrations/connections/${enc(id)}/feed`;
   // `waiting`: newer items held back (paused, or the list scrolled down), shown by "N new · show" or going on
-  let last = null, newest = 0, paused = false, pending = 0, loaded = false, waiting = [];
+  // `gap`: what is new does not join the rows held (more came than one read gives: `more`, or the server started again
+  // and counts from 1), so showing it reads the list again from the top; until then the rows on screen stay
+  let last = null, newest = 0, paused = false, pending = 0, loaded = false, waiting = [], gap = false, more = false;
+  const nothingNew = () => { waiting = []; pending = 0; gap = more = false; paintNew(); };
   const buf = held({
     keyOf: (i) => i.seq,
     fetch: (before, params) => ctx.api.get(path, { ...params, limit: PAGE, ...(before ? { before } : {}) }, { signal }).then((pg) => { last = pg; paintFigures(); return { items: pg.items, next: pg.next }; }),
@@ -277,7 +304,7 @@ function feedView(ctx, id, kind, signal) {
     kindSel.hidden = kinds.length < 2;
   }
   const errBtn = h('button', { class: 'seg-btn', type: 'button', 'aria-pressed': 'false', onclick: () => { errBtn.setAttribute('aria-pressed', String(errBtn.getAttribute('aria-pressed') !== 'true')); apply(); } }, 'Errors only');
-  const pauseBtn = h('button', { class: 'seg-btn', type: 'button', 'aria-pressed': 'false', title: 'Hold the list still; new items wait until you go on', onclick: () => { paused = !paused; pauseBtn.setAttribute('aria-pressed', String(paused)); paintNew(); if (!paused) flush().then(() => catchUp()); } }, 'Pause');
+  const pauseBtn = h('button', { class: 'seg-btn', type: 'button', 'aria-pressed': 'false', title: 'Hold the list still; new items wait until you go on', onclick: () => { paused = !paused; pauseBtn.setAttribute('aria-pressed', String(paused)); paintNew(); if (!paused && (!gap || atTop())) flush().then(() => catchUp()); } }, 'Pause');
   const newBtn = h('button', { class: 'btn btn--sm btn--primary cd-new', type: 'button', hidden: true, onclick: () => putIn() });
   const liveDot = h('span', { class: 'cd-live', title: '' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'cd-live-w' }, 'Live'));
   const side = h('span', { class: 'cd-side' }, kindSel, h('span', { class: 'seg' }, errBtn, pauseBtn), newBtn, liveDot);
@@ -290,12 +317,14 @@ function feedView(ctx, id, kind, signal) {
     boxLabel: `The newest ${unitOf(kind, 2)}`,
     load: async (p) => {
       const params = { ...filters(), ...(p.q ? { q: p.q } : {}) };
-      if (!buf.same(params)) { buf.reset(params); waiting = []; pending = 0; paintNew(); }
+      if (!buf.same(params)) { buf.reset(params); nothingNew(); }
       await buf.ensure(p.offset + p.limit);
       const rows = buf.rows();
       if (rows[0]) newest = Math.max(newest, rows[0].seq);
       loaded = true;
-      const total = Math.min(WINDOW, last?.matching ?? rows.length);
+      goOn();
+      // (all read, or no older row can be read: what is held is all of it, whatever came since)
+      const total = buf.done() ? rows.length : Math.min(WINDOW, last?.matching ?? rows.length);
       return { items: rows.slice(p.offset, p.offset + p.limit), next: null, offset: p.offset, total: Math.max(total, rows.length) };
     },
     empty: () => emptyState({ title: `No ${unitOf(kind, 2)} kept`, text: last?.kept ? 'None of the kept items match the search or filters: clear them to see every item.' : 'Nothing came in on this connection since the server started (the list is kept in memory, the newest 2,000), or it is off.' }),
@@ -304,37 +333,69 @@ function feedView(ctx, id, kind, signal) {
   });
   const errLine = h('p', { class: 'note warn cd-err', hidden: true });
   function fail(e) { errLine.hidden = false; errLine.textContent = errorWords(e).text; }
-  const apply = () => { buf.reset(null); waiting = []; pending = 0; paintNew(); table.setParams({ _f: JSON.stringify(filters()) }).catch(fail); };
+  const apply = () => { buf.reset(null); nothingNew(); table.setParams({ _f: JSON.stringify(filters()) }).catch(fail); };
   const box = () => table.el.querySelector('.vl-box');
   const atTop = () => (box()?.scrollTop || 0) < 4;
   function paintNew() {
-    newBtn.hidden = !pending;
-    newBtn.textContent = pending ? `${n0(pending)} new · show` : '';
+    newBtn.hidden = !pending && !gap;
+    newBtn.textContent = pending ? `${n0(pending)}${more ? '+' : ''} new · show` : gap ? 'Started again · show' : '';
   }
   // the items held back go on top, and the list is read again from what it holds (its rows' places move)
   async function flush() {
-    const items = waiting;
-    waiting = []; pending = 0; paintNew();
-    if (items.length) { buf.prepend(items); await table.refresh(); }
+    const items = waiting, again = gap;
+    nothingNew();
+    if (again) await fromTop();
+    else if (items.length) { buf.prepend(items); await table.refresh(); }
+  }
+  // the list read again, the newest first
+  async function fromTop() {
+    buf.reset(null); nothingNew(); newest = 0;
+    await table.refresh();
   }
   async function putIn() {
+    // (from the top on: what comes while it is read goes on top too)
+    if (gap) box()?.scrollTo?.({ top: 0 });
     await flush();
     await catchUp(true);
     box()?.scrollTo?.({ top: 0 });
   }
-  let catching = null;
+  let catching = null, told = null; // `told`: the seq the stream gave last, until a read follows it
+  // (one told while a read is under way, or while the list loads, may be newer than that answer: read once more then)
+  function goOn() {
+    if (!loaded || catching || told == null) return;
+    const seq = told;
+    told = null;
+    if (seq !== newest) catchUp();
+  }
   async function catchUp(force = false) {
-    if (catching) return catching;
+    // (once the first read is done, even of an empty list, or a filter that keeps nothing: since its newest, 0 for none)
+    if (catching || !loaded) return catching;
     catching = (async () => {
       try {
-        // once the first read is done, even of an empty list (or a filter that keeps nothing): since its newest, 0 for none
-        if (!loaded) return;
         const params = { ...filters(), ...(table.params().q ? { q: table.params().q } : {}) };
-        const pg = await ctx.api.get(path, { ...params, since: newest, limit: PAGE }, { signal });
+        const since = newest;
+        const pg = await ctx.api.get(path, { ...params, since, limit: PAGE }, { signal });
         last = pg; paintFigures();
+        const hold = !force && (paused || !atTop());
+        if (pg.seq != null && pg.seq < since) {
+          // the server started again: its list is a new one, counted from 1
+          if (!hold) { await fromTop(); errLine.hidden = true; return; }
+          buf.stop();
+          nothingNew();
+          gap = true; pending = Math.min(WINDOW, pg.matching ?? pg.kept ?? 0); newest = pg.seq;
+          paintNew();
+          return;
+        }
         if (!pg.items.length) return;
-        if (pg.next) { buf.reset(null); waiting = []; pending = 0; paintNew(); newest = 0; await table.refresh(); return; }
-        if (!force && (paused || !atTop())) {
+        if (pg.next && !hold) { await fromTop(); errLine.hidden = true; return; }
+        if (hold && (pg.next || gap)) {
+          if (pg.next) more = true;
+          gap = true; waiting = []; pending += pg.items.length;
+          newest = Math.max(newest, pg.items[0].seq);
+          paintNew();
+          return;
+        }
+        if (hold) {
           // held back, not in the list yet: the rows on screen stay where they are
           waiting = [...pg.items, ...waiting].slice(0, WINDOW);
           pending = waiting.length; paintNew();
@@ -345,17 +406,18 @@ function feedView(ctx, id, kind, signal) {
         newest = Math.max(newest, pg.items[0].seq);
         await table.refresh();
         errLine.hidden = true;
-      } catch (e) { if (e?.name !== 'AbortError') fail(e); } finally { catching = null; }
+      } catch (e) { if (e?.name !== 'AbortError') fail(e); } finally { catching = null; goOn(); }
     })();
     return catching;
   }
   // a held update (scrolled down) goes in when the list is back at its top
-  box()?.addEventListener('scroll', () => { if (pending && !paused && atTop()) putIn(); }, { passive: true, signal });
+  box()?.addEventListener('scroll', () => { if ((pending || gap) && !paused && atTop()) putIn(); }, { passive: true, signal });
   follow(ctx.api, {
     type: 'feed', signal, pollMs: 5000,
-    pick: (d) => d?.seqs?.[id] ?? 0,
+    pick: (d) => d?.seqs?.[id] ?? null,
     load: () => ctx.api.get(path, { limit: 1 }, { signal }).then((pg) => pg.seq),
-    onValue: (seq) => { if (loaded && seq > newest) catchUp(); },
+    // (a lower one: the server may have started again, the read tells)
+    onValue: (seq) => { if (seq != null) { told = seq; goOn(); } },
     onLive: (up) => { liveDot.classList.toggle('is-down', !up); liveDot.title = up ? 'New items come in as they arrive.' : 'The live stream is down: read every few seconds meanwhile.'; },
   });
   const el = h('div', { class: 'cd-body' },
@@ -451,9 +513,9 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
   async function move(step) {
     if (step > 0) {
       // the next window starts where this one's 2,000th row ends
-      await buf.ensure(WINDOW);
-      if (!buf.after()) return;
-      cursors[windowAt + 1] = buf.after();
+      const after = await buf.end();
+      if (!after) return;
+      cursors[windowAt + 1] = after;
     }
     windowAt = Math.max(0, windowAt + step);
     buf.reset(null);
@@ -746,6 +808,26 @@ export function connectionView(ctx, id, { key = null, onBack, settings = null })
   }
   if (activityOpen) buildActivity();
 
+  // the settings' states and figures are read again now and then, and soon after the connection's state or last word
+  // changed (never over what is being typed: refresh() sees to that)
+  let settingsAt = null, soon = null, wasRow = null;
+  async function readSettings() {
+    if (settingsAt == null || signal.aborted || document.hidden) return;
+    settingsAt = Date.now();
+    await settings.refresh();
+    if (signal.aborted) return;
+    if (settings.gone?.()) showGone(true);
+    // what to do had no button and the settings have one now (drawn only then: a screen reader says the line anew)
+    else if (!fixLine.hidden && !fixLine.querySelector('button, a') && settings.fix?.(lastRow)) { fixKey = null; paintStatus(lastRow); }
+  }
+  function rowChanged(row) {
+    const now = row ? JSON.stringify([row.status, row.status_reason, row.last_ok_ms, row.last_error?.at_ms]) : null;
+    const changed = wasRow != null && now !== wasRow;
+    wasRow = now;
+    if (!changed || !settings?.refresh || settingsAt == null || soon) return;
+    soon = setTimeout(() => { soon = null; readSettings(); }, Math.max(300, settingsAt + SETTINGS_SOON_MS - Date.now()));
+  }
+
   let gotFirst;
   const first = new Promise((r) => { gotFirst = r; });
   let seen = false;
@@ -757,6 +839,7 @@ export function connectionView(ctx, id, { key = null, onBack, settings = null })
       const row = (d?.connections || []).find((c) => c.id === id) || null;
       hd.paint(row);
       paintStatus(row);
+      rowChanged(row);
       // a connection there once and gone now (removed elsewhere), or never there: said so, with the way back
       if (row) seen = true;
       // (only of a connection whose settings are here: the rows of an account or a connector are there while it is)
@@ -766,16 +849,18 @@ export function connectionView(ctx, id, { key = null, onBack, settings = null })
     onError: () => gotFirst(),
   });
   const timer = setInterval(() => hd.tick(), 1000);
+  const settingsTimer = settings?.refresh ? setInterval(readSettings, SETTINGS_MS) : null;
   return {
     el,
     load: async () => {
       await Promise.all([first, settings?.load?.(), bodyReady].filter(Boolean));
+      settingsAt = Date.now();
       if (settings?.gone?.()) showGone(true);
       // the fix's button is the settings': drawn again now they are read
       fixKey = null;
       paintStatus(lastRow);
     },
-    destroy() { ctl.abort(); clearInterval(timer); },
+    destroy() { ctl.abort(); clearInterval(timer); clearInterval(settingsTimer); clearTimeout(soon); },
     // Activity opened (a link to it), and its first read waited for
     openActivity() { activity.open = true; return buildActivity(); },
   };

@@ -83,6 +83,22 @@ class CarsNamedInTheQuery(ServerCase):
             self.assertEqual({x["car"] for x in self.walk(f"{path}?cars=all&car=c2&from_ms={NOW - 30 * DAY}", limit=200)},
                              {"c2"})
 
+    def test_current_leaves_the_sold_cars_out(self):
+        def cars(word):
+            return set(self.c.get(f"/api/v1/visits?cars={word}&from_ms={NOW - 30 * DAY}")["cars"])
+        every = cars("all")
+        v = self.c.get("/api/v1/cars/c2")["version"]
+        self.c.json("PATCH", "/api/v1/cars/c2", {"version": v, "sold": True})
+        try:
+            self.assertEqual(cars("all"), every)
+            self.assertEqual(cars("current"), {c for c in every if c != "c2"} - self.sold())
+        finally:
+            v = self.c.get("/api/v1/cars/c2")["version"]
+            self.c.json("PATCH", "/api/v1/cars/c2", {"version": v, "sold": False})
+
+    def sold(self):
+        return {c["id"] for c in self.c.get("/api/v1/cars?limit=200")["items"] if c.get("sold")}
+
     def test_an_unknown_car_in_the_query_is_404_on_any_route(self):
         for path in ("/api/v1/charges?car=zz", "/api/v1/charges?cars=c1,zz", "/api/v1/statistics?car=c999",
                      "/api/v1/me?car=zz", "/api/v1/cars/c1/drives?cars=zz", "/api/v1/places?car=zz"):

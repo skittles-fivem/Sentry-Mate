@@ -4370,3 +4370,149 @@ fn late_an_older_server_makes_a_copy_not_on_the_disk_again() {
         assert_eq!(history(&k.db, car), whole);
     });
 }
+
+/// The rebuild job `id` once it is over.
+async fn job_over(e: &Engine, id: u64) -> engine::Job {
+    for _ in 0..6_000 {
+        let j = e.job(id).unwrap();
+        if j.status != engine::JobStatus::Running {
+            return j;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the rebuild job never ended: {:#?}", e.job(id));
+}
+
+/// Waits (a minute at most) until no rebuild of the car is left to do.
+async fn nothing_owed(e: &Engine, car: u32) {
+    for _ in 0..6_000 {
+        if !e.rebuild_pending(car) && e.queued() == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the car's rebuild was never made: {:?}", e.stats().last_error);
+}
+
+/// A rebuild that stops on an error once it cleared part of its time (here a panic): the job ends as failed, never
+/// said to run for good (which kept every later rebuild of the car waiting), and the time it cleared is made again a
+/// little later by itself, not at the next restart.
+#[test]
+fn a_rebuild_that_fails_part_way_is_finished_a_little_later_and_the_next_one_runs() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit_with(Options { workers: 2, clear_part_ms: 10 * 60_000, ..Options::default() });
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let before = tokio::task::block_in_place(|| drives_and_rows(&e, car));
+        let parts = Arc::new(AtomicU64::new(0));
+        let p2 = parts.clone();
+        e.clear_part_hook_for_tests(Some(Arc::new(move |_| {
+            if p2.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("a made-up failure part way through the clearing");
+            }
+        })));
+        let job = e.rebuild(engine::Scope::car(car)).unwrap();
+        let job = job_over(&e, job.id).await;
+        assert_eq!(job.status, engine::JobStatus::Failed, "{job:#?}");
+        assert!(e.rebuild_pending(car), "the time it cleared is said to be whole");
+        nothing_owed(&e, car).await;
+        e.clear_part_hook_for_tests(None);
+        assert_eq!(tokio::task::block_in_place(|| drives_and_rows(&e, car)), before);
+        let next = e.rebuild(engine::Scope::car(car)).unwrap();
+        assert_ne!(next.id, job.id);
+        assert_eq!(job_over(&e, next.id).await.status, engine::JobStatus::Done);
+    });
+}
+
+/// A narrow rebuild (a GPS layout's) that fails: its note, which says that the car's history is being made again, has
+/// it tried again a little later, not only at the next restart.
+#[test]
+fn a_positions_rebuild_that_fails_is_tried_again_a_little_later() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let times = Arc::new(AtomicU64::new(0));
+        let t2 = times.clone();
+        e.job_clear_hook_set(Some(Arc::new(move || {
+            if t2.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("a made-up failure at the end of the rebuild");
+            }
+        })));
+        e.note_positions_redo_for_tests(car).unwrap();
+        let cause = engine::versions::Cause::gps_layout();
+        let what = engine::jobs::What::POSITIONS;
+        let job = e.rebuild_because(engine::Scope::car(car), what, cause, false).unwrap();
+        assert_eq!(job_over(&e, job.id).await.status, engine::JobStatus::Failed);
+        assert!(e.positions_redo_noted(car).unwrap());
+        nothing_owed(&e, car).await;
+        e.job_clear_hook_set(None);
+        assert!(times.load(Ordering::SeqCst) >= 2, "not tried again");
+    });
+}
+
+/// A log the decoder panics on, read ahead on another thread or in place: the rebuild says which it is and works on
+/// all the others (it waited for that log's reading for ever). The log is worked on by a later look.
+#[test]
+fn a_log_the_decoder_panics_on_never_stops_a_rebuild() {
+    let rt = rt();
+    rt.block_on(async {
+        for read_ahead in [2, 0] {
+            let k = kit_with(Options { workers: 2, read_ahead, ..Options::default() });
+            send_all(&k).await;
+            k.engine.idle().await;
+            let car = the_car(&k);
+            let e = k.engine.clone();
+            let name = minute(7, Minute::Parked).0;
+            e.decode_panic_on_for_tests(Some(name.clone()));
+            let job = e.rebuild(engine::Scope::car(car)).unwrap();
+            let job = job_over(&e, job.id).await;
+            assert_eq!((job.status, job.done, job.failed), (engine::JobStatus::Failed, N, 1), "{job:#?}");
+            let why = job.error.clone().unwrap_or_default();
+            assert!(why.contains(&name) && why.contains("panicked"), "{why}");
+            assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize - 1);
+            e.decode_panic_on_for_tests(None);
+            e.reconcile(Some(car));
+            e.idle().await;
+            assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize);
+        }
+    });
+}
+
+/// The owner asks for a rebuild again while it runs (the page gave up waiting, say): the one under way answers when it
+/// covers the time asked for; an ask for another reason is a job after it.
+#[test]
+fn a_rebuild_asked_for_again_by_the_owner_while_it_runs_is_the_same_one() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.rebuild_log_pause_for_tests(200);
+        let one = e.rebuild(engine::Scope::car(car)).unwrap();
+        for _ in 0..6_000 {
+            if !e.job(one.id).unwrap().waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let hour = engine::Scope { car: Some(car), from_ms: Some(T0_MS), to_ms: Some(T0_MS + 3_600_000) };
+        assert_eq!(e.rebuild(hour).unwrap().id, one.id);
+        assert_eq!(e.rebuild(engine::Scope::car(car)).unwrap().id, one.id);
+        let cause = engine::versions::Cause::preferred_key();
+        let other = e.rebuild_because(engine::Scope::car(car), engine::jobs::What::WHOLE, cause, false).unwrap();
+        assert_ne!(other.id, one.id, "a change stored since it began is not in what it made");
+        e.rebuild_log_pause_for_tests(0);
+        assert_eq!(job_over(&e, one.id).await.status, engine::JobStatus::Done);
+        assert_eq!(job_over(&e, other.id).await.status, engine::JobStatus::Done);
+        assert_eq!(e.jobs().len(), 2);
+    });
+}

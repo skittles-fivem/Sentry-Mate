@@ -33,7 +33,8 @@
 //   answer joins the read of the same address under way (one sent without a tag), instead of asking again. A period
 //   that ends now is another address each time: a stale-ok read of one gets the last answer of the same read whose
 //   period ended a moment before (similar()), with the address it was for in `X-Sentry-Mate-Stale-For`. The live
-//   stream and every change go as they are.
+//   stream and every change go as they are, and so does the answer of a read that is not to be kept (a download, a
+//   picture, a map tile): no copy of it is made, which the browser would hold here until its last byte (mayKeep()).
 // - Who is signed in and which pack they see: signing in or out, a change of preferences or packs, and any 401 on
 //   a read drop the kept answers and the kept page; signing out drops the files too, and so does the message
 //   { type: 'sentry-mate:clear' } from a page. /original and /original/off drop the kept page. A change of the car
@@ -594,15 +595,22 @@ async function read(event, req, key, path) {
   }
   if (res.ok && path === PREFS) await noteZone(res);
   // (the preferences themselves are of the zone they name)
-  if (res.ok) event.waitUntil(remember(key, res.clone(), gen, path === PREFS ? answersGen : zgen).catch(() => {}));
+  if (mayKeep(res)) event.waitUntil(remember(key, res.clone(), gen, path === PREFS ? answersGen : zgen).catch(() => {}));
   return res;
+}
+
+// Whether the last answer of a read may be kept, told from its headers alone: a clone that nobody reads holds in
+// memory all the page has read of the answer (a whole export), so an answer that is not to be kept is never cloned.
+// (the length is that of the bytes sent, packed or not: over the limit packed is over it unpacked)
+function mayKeep(res) {
+  return res.ok && /^application\/([\w.-]+\+)?json/i.test(res.headers.get('content-type') || '')
+    && !/no-store/i.test(res.headers.get('cache-control') || '')
+    && !(Number(res.headers.get('content-length')) > MEMORY_BYTES);
 }
 
 async function remember(key, res, gen, zgen) {
   const at = Date.now(), told = res.headers.get(NOW), server = /^\d+$/.test(told || '') ? +told : null;
   const type = res.headers.get('content-type') || '';
-  if (!/^application\/([\w.-]+\+)?json/i.test(type)) return;
-  if (/no-store/i.test(res.headers.get('cache-control') || '')) return;
   const body = await res.arrayBuffer();
   if (gen !== generation || zgen !== answersGen || body.byteLength > MEMORY_BYTES) return;
   forget(key);

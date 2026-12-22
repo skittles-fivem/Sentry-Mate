@@ -810,7 +810,16 @@ pub struct Sample {
     pub extra: SampleExtra,
 }
 
+/// [`SampleExtra::signal_ms`]'s name for every value of a sample that has no time of its own there.
+pub const EVERY_VALUE: &str = "every_value";
+
 impl Sample {
+    /// Whether all the sample has are a broker's kept copies ([`SampleExtra::signal_ms`]): what the car said last, not
+    /// known when. Nothing in it says that the car was read at the sample's time.
+    pub fn is_kept_copy(&self) -> bool {
+        self.extra.signal_ms.get(EVERY_VALUE) == Some(&0)
+    }
+
     /// The battery % as the car itself shows it: the screen's figure on CAN, or an API input's `battery_level`; never
     /// Sentry Mate's own estimate ([`SocBasis::is_estimate`]). What the battery % shown anywhere is read from.
     pub fn car_soc(&self) -> Option<f64> {
@@ -1057,7 +1066,12 @@ pub struct SampleExtra {
     /// For the [`CAN_READINGS`] (by name): when the car last sent the signal (ms), within its hold. With the value
     /// there, the time the value was received (a value is held a few seconds, so it may be older than the sample);
     /// with the value `None`, the car sent the signal saying it has no reading (SNA), unlike a signal not sent at
-    /// all, which is not listed. Only a CAN sample has it; the car's Now never keeps it.
+    /// all, which is not listed. The car's Now never keeps it.
+    ///
+    /// The local TeslaMate's samples have it for their slow values, by the names the Now's times go by
+    /// (`outside_temp_c`, `extra.plugged_in`): when each was sent. TeslaMate sends a value only when it changes and a
+    /// sample has every value it sent last, so one may be hours older than the sample. 0: not known, the broker's kept
+    /// copy of it ([`Sample::is_kept_copy`]). Not part of the stored points.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub signal_ms: std::collections::BTreeMap<String, u64>,
     /// The voltage of every brick of the pack, with the coolest and warmest temperature sensor (0x401, 0x332): the

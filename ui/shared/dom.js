@@ -19,6 +19,21 @@ const PROPS = new Set(['value', 'checked', 'selected', 'indeterminate', 'muted']
 const BUILT = new WeakMap();
 /** What h() built el with for prop ('value', 'checked' or 'selected'), or undefined when it did not set it. */
 export function builtWith(el, prop) { const b = BUILT.get(el); return b && prop in b ? b[prop] : undefined; }
+function builtNow(el, prop) {
+  let b = BUILT.get(el);
+  if (!b) BUILT.set(el, b = {});
+  b[prop] = el[prop];
+}
+/**
+ * What a control shows is saved, or the page put it there itself: it is not something the reader typed any more.
+ * settled(input) after a save; settled(input, value) also sets it (a checkbox: whether it is on).
+ */
+export function settled(el, value) {
+  const box = el.type === 'checkbox' || el.type === 'radio';
+  if (value !== undefined) { if (box) el.checked = !!value; else el.value = value; }
+  if (el.tagName === 'SELECT') for (const o of el.options) builtNow(o, 'selected');
+  else builtNow(el, box ? 'checked' : 'value');
+}
 
 /** Escape text for the rare place a pack still builds HTML text (prefer h()). */
 export function esc(s) {
@@ -92,9 +107,7 @@ function setAttrs(el, attrs, isSvg) {
       if (u != null) el.setAttribute(k, u);
     } else if (!isSvg && PROPS.has(k)) {
       el[k] = v;
-      let b = BUILT.get(el);
-      if (!b) BUILT.set(el, b = {});
-      b[k] = el[k];
+      builtNow(el, k);
     } else if (v === true) {
       el.setAttribute(k, '');
     } else {

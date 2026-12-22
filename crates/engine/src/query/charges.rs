@@ -15,7 +15,7 @@ use super::{
 use crate::records::{self, CostEntry};
 use crate::{Engine, costs};
 use base64::Engine as _;
-use model::{Car, CarId, Charge, ChargeKind, ChargePoint, Drive, Sample, Source};
+use model::{Car, CarId, Charge, ChargeKind, ChargePoint, Drive, Source};
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
@@ -488,7 +488,7 @@ fn dc_misfit(kind: Option<ChargeKind>, added: Option<f64>, grid: Option<f64>, sp
 
 /// Why a DC charge whose two energies do not fit shows no efficiency ([`ChargeView::efficiency_note`]).
 fn dc_misfit_note(ratio: f64) -> String {
-    format!("Energy added and from grid do not fit ({:.0} %), so no efficiency is shown.", ratio * 100.0)
+    format!("Energy added and from grid do not fit ({:.0}%), so no efficiency is shown.", ratio * 100.0)
 }
 
 /// What a charge at no saved place and with no address of its own (TeslaFi's and the live charges keep none) is
@@ -558,12 +558,11 @@ const FILL_NS: &str = "charge-fill";
 
 /// How charges are filled, in [`FillDone::stamp`]: a change to the filling rules ([`timeline::gapfill`]) moves it
 /// on, and every kept fill is made again.
-const FILL_VERSION: u32 = 2;
+const FILL_VERSION: u32 = 3;
 
-/// The one before (the same rules): a fill made while the filling was switched, or another import chosen, could be
-/// kept as one of the choice before. A page is given those until the background made them all again
-/// ([`super::dayparts::made_again`]).
-const FILL_BEFORE: u32 = 1;
+/// The one before: it filled from an import's readings that can't be right too. A page is given its fills until the
+/// background made them all again ([`super::dayparts::made_again`]), but none with a value no car can have.
+const FILL_BEFORE: u32 = 2;
 
 /// The API words a filled charge value can have ([`super::gapfill::Filled`]): a kept fill naming another is made
 /// again.
@@ -579,7 +578,7 @@ const FILL_WORDS: &[&str] = &[
 ];
 
 /// A charge's fill kept across restarts, with a stamp of everything it was made from: the charge as stored, the
-/// rules, which import shows where and whether filling is on, and the size of each import day it read.
+/// rules, which import shows where and whether filling is on, and the files of each import day it read.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FillDone {
     stamp: String,
@@ -588,7 +587,8 @@ struct FillDone {
 }
 
 /// A charge with the values the chosen import fills, and which they are: kept in memory, else across restarts while
-/// what it was made from stays the same ([`FillDone`]), else filled (and kept).
+/// what it was made from stays the same ([`FillDone`]), else filled (and kept). An import's day that is damaged fills
+/// nothing, the others what they have, and that is not kept.
 fn filled_charge(e: &Engine, car: CarId, ch: &Charge, fill: &super::gapfill::Gaps) -> QResult<FilledCharge> {
     // (only live charges are ever filled)
     if ch.source != Source::Live || !fill.is_on() {
@@ -603,7 +603,10 @@ fn filled_charge(e: &Engine, car: CarId, ch: &Charge, fill: &super::gapfill::Gap
         (Some((v, true)), _) => v,
         // (an earlier version's: not kept in memory, where it would outlive the one made again)
         (Some((v, false)), _) => return Ok(v),
-        (None, stamp) => make_fill(e, car, ch, fill, stamp)?,
+        (None, stamp) => match make_fill(e, car, ch, fill, stamp)? {
+            (v, true) => v,
+            (v, false) => return Ok(v),
+        },
     };
     keep_fill(&kept, key, v.clone());
     Ok(v)
@@ -644,7 +647,7 @@ fn fill_done(
         }
         _ => None,
     };
-    let done = done.and_then(|d| {
+    let done = done.filter(|d| super::possible::row(d.charge.clone()) == d.charge).and_then(|d| {
         let words: Option<Vec<_>> = d
             .filled
             .iter()
@@ -659,13 +662,24 @@ fn fill_db_key(car: CarId, ch: &Charge) -> String {
     format!("car/{car}/charge/{}", ch.id)
 }
 
-/// Fills a charge and keeps the fill across restarts under `stamp`.
-fn make_fill(e: &Engine, car: CarId, ch: &Charge, fill: &super::gapfill::Gaps, stamp: String) -> QResult<FilledCharge> {
+/// Fills a charge and keeps the fill across restarts under `stamp`, and whether it is whole: one made past a damaged
+/// import day is not, and is kept nowhere.
+fn make_fill(
+    e: &Engine,
+    car: CarId,
+    ch: &Charge,
+    fill: &super::gapfill::Gaps,
+    stamp: String,
+) -> QResult<(FilledCharge, bool)> {
+    let met = e.db().damage_met(car);
     let v = fill_one(ch, fill)?;
+    if e.db().damage_met(car) != met {
+        return Ok((v, false));
+    }
     let filled = v.1.0.iter().map(|(w, site)| ((*w).to_string(), *site)).collect();
     // (a fill that cannot be kept, as on a full disk, is made again next time)
     let _ = records::put(e.db(), FILL_NS, &fill_db_key(car, ch), &FillDone { stamp, charge: v.0.clone(), filled });
-    Ok(v)
+    Ok((v, true))
 }
 
 /// Makes ready the fills of the live charges of `car` starting in `[a, b)` that are not kept in memory: those kept
@@ -682,7 +696,8 @@ pub(crate) fn prefill(e: &Engine, car: CarId, a: u64, b: u64, fill: &super::gapf
     q.source = Some(Source::Live);
     loop {
         let page = e.db().list::<Charge>(car, &q)?;
-        for ch in page.items {
+        // (as [`each`] gives them: what was filled of a row is found by the row)
+        for ch in page.items.into_iter().map(|ch| e.row_read(ch)) {
             if ch.source != Source::Live || ch.start_ms < a || ch.start_ms >= b {
                 continue;
             }
@@ -713,7 +728,10 @@ pub(crate) fn prefill(e: &Engine, car: CarId, a: u64, b: u64, fill: &super::gapf
         for (key, ch, stamp) in part {
             // (one charge at a time: a cancelled query, or the engine stopping, ends here)
             super::decoding::go_on()?;
-            keep_fill(&kept, *key, make_fill(e, car, ch, &fill, stamp.clone())?);
+            // (one made past a damaged import day is made again as its row comes, [`filled_charge`])
+            if let (v, true) = make_fill(e, car, ch, &fill, stamp.clone())? {
+                keep_fill(&kept, *key, v);
+            }
         }
         Ok(Vec::<()>::new())
     })?;
@@ -740,28 +758,33 @@ fn fill_one(ch: &Charge, fill: &super::gapfill::Gaps) -> QResult<FilledCharge> {
 }
 
 /// The stamp of a charge's fill ([`FillDone`]): the import days it may read are those around the charge, by the
-/// fuse margin ([`super::gapfill::Gaps::charge`]).
+/// fuse margin ([`super::gapfill::Gaps::charge`]), and those its samples there are judged by
+/// ([`crate::guarding::AROUND_MS`]). (The version before, [`FILL_BEFORE`], went by the first alone and their sizes.)
 fn fill_stamp(e: &Engine, car: CarId, ch: &Charge, fill: &super::gapfill::Gaps, version: u32) -> QResult<String> {
     use sha2::{Digest, Sha256};
     const DAY: u64 = 86_400_000;
-    let sizes = e.memo(car, "import-day-sizes", crate::memo::On::Imported, 0, || {
+    let before = version == FILL_BEFORE;
+    let (name, around) =
+        if before { ("import-day-sizes", 0) } else { ("import-day-stamps", crate::guarding::AROUND_MS) };
+    let days = e.memo(car, name, crate::memo::On::Imported, 0, || {
         let mut out = Vec::new();
         for site in model::ImportSite::ALL {
-            let d: BTreeMap<u64, u64> = e
-                .db()
-                .days::<model::Sample>(car, model::Stream::of_site(site))?
-                .into_iter()
-                .map(|d| (d.start_ms, d.bytes))
-                .collect();
+            let stream = model::Stream::of_site(site);
+            let d: BTreeMap<u64, u64> = if before {
+                let days = e.db().days_past_damage::<model::Sample>(car, stream)?;
+                days.into_iter().map(|d| (d.start_ms, d.bytes)).collect()
+            } else {
+                e.db().day_stamps_past_damage::<model::Sample>(car, stream)?.into_iter().collect()
+            };
             out.push((site, d));
         }
         Ok::<_, QueryError>(out)
     })?;
     let p = &e.inner.opts.fuse;
-    let m = p.margin_ms();
+    let m = p.margin_ms().saturating_add(around);
     let (a, b) = (ch.start_ms.saturating_sub(m), ch.end_ms.saturating_add(m + 1));
     let read: Vec<(model::ImportSite, Vec<(u64, u64)>)> =
-        sizes.iter().map(|(site, d)| (*site, d.range(a / DAY * DAY..b).map(|(s, n)| (*s, *n)).collect())).collect();
+        days.iter().map(|(site, d)| (*site, d.range(a / DAY * DAY..b).map(|(s, n)| (*s, *n)).collect())).collect();
     let mut h = Sha256::new();
     h.update(version.to_be_bytes());
     h.update(fill.key().to_be_bytes());
@@ -1131,7 +1154,7 @@ fn each<T: db::Item>(
         let page = e.db().list::<T>(car, &q)?;
         for row in page.items {
             let (start, src) = (row.start_ms(), row.source());
-            if start >= a && start < b && shown.keep(src, row.inputs(), start) && !f(row)? {
+            if start >= a && start < b && shown.keep(src, row.inputs(), start) && !f(e.row_read(row))? {
                 return Ok(());
             }
         }
@@ -1154,6 +1177,24 @@ pub(crate) fn rows(
     let mut out = Vec::new();
     each::<Charge>(e, car, a, b, source, &shown, false, |c| {
         out.push(c);
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+/// The charges of a car that overlap `[a, b)` (one that began before `a` and goes on into it included), oldest first,
+/// as the pages show them: an import's copy of a charge the live side has is left out ([`Shown`]), and a live charge
+/// has the values the chosen import fills (a position it lacks, for one).
+pub fn shown_charges(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec<Charge>> {
+    let shown = Shown::new(e, car, None)?;
+    let fill = super::gapfill::Gaps::new(e, car, None)?;
+    // (a fill that cannot be made, an import day that does not read say, leaves its charge as it is stored)
+    let _ = prefill(e, car, a, b, &fill);
+    let mut out = Vec::new();
+    super::reports::overlapping::<Charge>(e, car, a, b, None, false, |ch| {
+        if shown.keep(ch.source, ch.inputs, ch.start_ms) {
+            out.push(filled_charge(e, car, &ch, &fill).map_or(ch, |f| f.0.clone()));
+        }
         Ok(true)
     })?;
     Ok(out)
@@ -1836,7 +1877,7 @@ pub struct InvoiceRef {
 /// `/cars/{car}/charges/{charge}`. The charges before and after it are read from the db from it outwards.
 pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
     let c = car_of(e, car)?;
-    let ch: Charge = e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_charge"))?;
+    let ch: Charge = e.row_read(e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_charge"))?);
     let x = ctx(e, &c)?;
     let shown = Shown::new(e, car, None)?;
     let at = (ch.start_ms, ch.id);
@@ -2104,7 +2145,7 @@ fn sample_field(f: &str) -> Option<&'static str> {
 /// charger's output and `ac_*` the AC line at the inlet (each null on the other kind).
 pub fn curve(e: &Engine, car: CarId, id: u64, fields: &[&str], max_points: Option<usize>) -> QResult<Scoped<Curve>> {
     let c = car_of(e, car)?;
-    let ch: Charge = e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_charge"))?;
+    let ch: Charge = e.row_read(e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_charge"))?);
     let (fields, max) = curve_asked(fields, max_points)?;
     Ok(scoped(&c, charge_curve(e, &ch, &fields, max)?))
 }
@@ -2129,7 +2170,7 @@ pub struct Curves {
 
 /// `/cars/{car}/charging-stats/curves`: the curves of the newest `last` charges (default 10, at most [`MAX_CURVES`])
 /// that reach into the period: ended after its start, or still going on, and started before its end (at most a week
-/// before its start). Each curve is the one [`curve`] gives for the charge.
+/// before its start). Each curve is the one [`curve`] gives for the charge; one in a damaged file is left out.
 pub fn curves(
     e: &Engine,
     car: CarId,
@@ -2156,7 +2197,11 @@ pub fn curves(
     })?;
     let mut items = Vec::with_capacity(picked.len());
     for ch in &picked {
-        items.push(ChargeCurve { charge: ch.id.to_string(), curve: charge_curve(e, ch, &fields, max)? });
+        let curve = match charge_curve(e, ch, &fields, max) {
+            Err(err) if err.is_damage() => continue,
+            curve => curve?,
+        };
+        items.push(ChargeCurve { charge: ch.id.to_string(), curve });
     }
     Ok(scoped(&c, Curves { items }))
 }
@@ -2174,7 +2219,8 @@ fn curve_asked<'a>(fields: &[&'a str], max_points: Option<usize>) -> QResult<(Ve
     Ok((fields, max))
 }
 
-/// The curve of a charge ([`curve`]), its fields and points already checked ([`curve_asked`]).
+/// The curve of a charge ([`curve`]), its fields and points already checked ([`curve_asked`]). Its points damaged fail;
+/// samples that are damaged leave their own columns empty.
 fn charge_curve(e: &Engine, ch: &Charge, fields: &[&str], max: usize) -> QResult<Curve> {
     let car = ch.car;
     let pts = costs::curve_of(e, car, ch)?;
@@ -2198,8 +2244,8 @@ fn charge_curve(e: &Engine, ch: &Charge, fields: &[&str], max: usize) -> QResult
         fields.iter().filter_map(|f| sample_field(f)).collect::<BTreeSet<_>>().into_iter().collect();
     let mut from_samples: BTreeMap<&str, Vec<Option<f64>>> = BTreeMap::new();
     if !wanted.is_empty() && !t_ms.is_empty() {
-        let cols =
-            e.db().read_fields::<Sample>(car, ch.source, ch.start_ms, ch.end_ms.max(ch.start_ms) + 1, &wanted)?;
+        let to = ch.end_ms.max(ch.start_ms) + 1;
+        let cols = e.fields_read_past_damage(car, ch.source, ch.start_ms, to, &wanted)?;
         for (name, col) in &cols.values {
             let mut out = Vec::with_capacity(t_ms.len());
             let mut i = 0usize;
@@ -2235,7 +2281,7 @@ fn charge_curve(e: &Engine, ch: &Charge, fields: &[&str], max: usize) -> QResult
                 .map(|i| {
                     let v = src.and_then(|c| c.get(i).copied().flatten());
                     match *f {
-                        "volts_v" => r(v, 1),
+                        "volts_v" => r(v.filter(|v| *v >= super::series::PACK_MIN_V), 1),
                         "amps_a" => r(v.map(f64::abs), 1),
                         _ => r(v, 1),
                     }
@@ -2364,6 +2410,13 @@ impl PriceAcc {
     }
 }
 
+/// The band of a level a charge ended at. Closed at its top: a charge stopped at the usual 80 % is in `70-80`, and
+/// only what went above 80 % (as `share_above_80_pct` counts) is in the bands over it. Start levels are the other way
+/// round (20 % is in `20-30`, not below 20 %).
+fn end_band(soc: f64) -> usize {
+    ((soc / 10.0).ceil().max(1.0) as usize - 1).min(9)
+}
+
 fn bands(b: [u64; 10]) -> Vec<Band> {
     b.iter().enumerate().map(|(i, n)| Band { band: format!("{}-{}", i * 10, i * 10 + 10), count: *n }).collect()
 }
@@ -2419,7 +2472,7 @@ pub fn charging_stats(e: &Engine, cars: &[CarId], q: &ChargesQuery) -> QResult<C
             below += u64::from(s < 20.0);
         }
         if let Some(s) = v.end_soc_pct {
-            end_bands[((s / 10.0).floor().max(0.0) as usize).min(9)] += 1;
+            end_bands[end_band(s)] += 1;
             with_end += 1;
             above += u64::from(s > 80.0);
         }
@@ -2755,8 +2808,16 @@ const DC_NOW_SLACK_MS: u64 = 5 * 60_000;
 /// edge up to a minute off can be sent: a session starting in that minute can be in or out of it.
 const DC_KEY_MS: u64 = 60_000;
 
-/// What a DC session's points are worked out by: a change of it makes every kept session's points again.
-const DC_POINTS_RULES: u32 = 1;
+/// What a DC session's points are worked out by: a change of it makes every kept session's points again (2: the
+/// readings with no power before and after the charging are left out; 3: the values no car can have are too).
+const DC_POINTS_RULES: u32 = 3;
+
+/// What a charge curve's stamp is worked out by ([`CurveStamps::of`]), and how the curve is read (2: without the values
+/// no charge can have).
+const CURVE_STAMP_RULES: u32 = 2;
+
+/// A charge's power up to this (kW) is no charging: the readings while it starts and once it stopped.
+const NO_POWER_KW: f64 = 0.05;
 
 /// A DC session's point as kept (its figures to the last bit).
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2790,16 +2851,21 @@ impl CurveStamps {
         let i = match self.0.iter().position(|(s, _)| *s == ch.source) {
             Some(i) => i,
             None => {
-                self.0.push((ch.source, e.db().day_stamps::<ChargePoint>(car, ch.source)?.into_iter().collect()));
+                // (a damaged month's pack costs the charges in it alone: their points then do not read)
+                let days = e.db().day_stamps_past_damage::<ChargePoint>(car, ch.source)?;
+                self.0.push((ch.source, days.into_iter().collect()));
                 self.0.len() - 1
             }
         };
         let day = super::dayparts::DAY;
         let end = ch.end_ms.max(ch.start_ms);
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (DC_POINTS_RULES, ch.start_ms, end).hash(&mut h);
+        (CURVE_STAMP_RULES, ch.start_ms, end).hash(&mut h);
         for (d, st) in self.0[i].1.range(ch.start_ms / day * day..=end) {
             (d, st).hash(&mut h);
+        }
+        if ch.source.is_imported() {
+            crate::guarding::IMPORTS_JUDGED.hash(&mut h);
         }
         Ok(h.finish())
     }
@@ -2808,8 +2874,9 @@ impl CurveStamps {
 /// A DC session's points, one per whole percent (the mean power over it, the battery temperature at its end): kept
 /// per session with a stamp of its span and of its curve's files, so a session is read from its curve again only
 /// once it changed; else from memory (all of a car's sessions as one entry), or from the key/value store (also after
-/// a restart). `stamp` is [`CurveStamps::of`] the charge.
+/// a restart). `stamp` is [`CurveStamps::of`] the charge. A session whose curve is damaged has none, which is not kept.
 fn dc_points(e: &Engine, car: CarId, ch: &Charge, stamp: u64) -> QResult<Arc<Vec<DcPoint>>> {
+    let stamp = crate::memo::key(&(DC_POINTS_RULES, stamp));
     let key = super::dayparts::key_of(&[&ch.source, &ch.id]);
     if let Some(p) = e.grouped::<Vec<DcPoint>>(car, DC_POINTS, key, stamp) {
         return Ok(p);
@@ -2823,7 +2890,11 @@ fn dc_points(e: &Engine, car: CarId, ch: &Charge, stamp: u64) -> QResult<Arc<Vec
         None => {
             #[cfg(test)]
             DC_POINTS_MADE.with(|n| n.set(n.get() + 1));
-            let points = dc_points_of(&costs::curve_of(e, car, ch)?);
+            let curve = match costs::curve_of(e, car, ch).map_err(QueryError::from) {
+                Err(err) if err.is_damage() => return Ok(Arc::default()),
+                curve => curve?,
+            };
+            let points = dc_points_of(&curve);
             let kept: Vec<KeptDcPoint> = points
                 .iter()
                 .map(|p| KeptDcPoint { soc_pct: p.soc_pct, power_kw: p.power_kw, battery_c: p.battery_c })
@@ -2843,7 +2914,9 @@ fn dc_points_bytes(points: &[DcPoint]) -> usize {
     std::mem::size_of_val(points) + std::mem::size_of::<Vec<DcPoint>>() + 64
 }
 
-/// A curve's points, one per whole percent: the mean power over it and the battery temperature at its end.
+/// A curve's points, one per whole percent: the mean power over it and the battery temperature at its end. Only the
+/// readings that charge count: a session that ends holds its last percent with no power, which is not how fast the car
+/// charges there.
 fn dc_points_of(curve: &[ChargePoint]) -> Vec<DcPoint> {
     let mut points: Vec<DcPoint> = Vec::new();
     let mut cur: Option<(i64, f64, u32, Option<f64>)> = None;
@@ -2854,6 +2927,9 @@ fn dc_points_of(curve: &[ChargePoint]) -> Vec<DcPoint> {
     };
     for p in curve {
         let (Some(soc), Some(kw)) = (p.soc, p.power_kw) else { continue };
+        if kw.abs() <= NO_POWER_KW {
+            continue;
+        }
         let pct = soc.floor() as i64;
         match &mut cur {
             Some((at, sum, n, temp)) if *at == pct => {
@@ -3306,6 +3382,44 @@ mod tests {
         assert_eq!(filled_charge(&e, car, &ch, &gaps()).unwrap().0.start_soc, Some(40.0));
     }
 
+    /// A charge over midnight, the first of its import days damaged: filled with what the other has, which is kept
+    /// nowhere, and whole once the day is put back.
+    #[test]
+    fn a_charge_gets_what_the_import_days_that_read_fill() {
+        let (e, car, _, dir) = two_cars();
+        let midnight = T0 + DAY_MS;
+        let ch: Charge = serde_json::from_value(serde_json::json!({
+            "id": 5, "car": car, "start_ms": midnight - 1_800_000, "end_ms": midnight + 1_800_000,
+            "source": Source::Live, "rules_version": 0,
+        }))
+        .unwrap();
+        e.db().upsert(car, std::slice::from_ref(&ch)).unwrap();
+        let pts: Vec<model::Sample> = (0..120)
+            .map(|m| model::Sample {
+                t_ms: midnight - 3_600_000 + m * 60_000,
+                soc: Some(40.0),
+                ..model::Sample::default()
+            })
+            .collect();
+        e.db().write_points(car, Source::Teslamate, T0, T0 + 2 * DAY_MS, &pts).unwrap();
+        e.db().settle(car, u64::MAX).unwrap();
+        let day = dir.path().join(format!("data/db/cars/{car}/seg/samples.teslamate/2026-01-01.snap"));
+        let good = std::fs::read(&day).unwrap();
+        std::fs::write(&day, b"not a day").unwrap();
+        let ends = || {
+            let gaps = super::super::gapfill::Gaps::new(&e, car, None).unwrap();
+            prefill(&e, car, 0, u64::MAX, &gaps).unwrap();
+            let f = filled_charge(&e, car, &ch, &gaps).unwrap();
+            (f.0.start_soc, f.0.end_soc)
+        };
+        for _ in 0..2 {
+            assert_eq!(ends(), (None, Some(40.0)));
+            assert!(records::kept::<FillDone>(e.db(), FILL_NS, &fill_db_key(car, &ch)).unwrap().is_none());
+        }
+        std::fs::write(&day, good).unwrap();
+        assert_eq!(ends(), (Some(40.0), Some(40.0)));
+    }
+
     #[test]
     fn a_fill_an_earlier_version_kept_is_shown_until_the_background_made_it_again() {
         let (e, car, _, _dir) = two_cars();
@@ -3325,6 +3439,25 @@ mod tests {
         assert_eq!(soc(), Some(40.0));
         let kept = records::kept::<FillDone>(e.db(), FILL_NS, &fill_db_key(car, &ch)).unwrap().unwrap();
         assert_eq!(kept.charge.start_soc, Some(40.0), "on disk too");
+    }
+
+    #[test]
+    fn a_charge_stopped_at_80_is_not_in_the_band_above_it() {
+        assert_eq!([0.0, 4.0, 10.0, 79.9, 80.0].map(end_band), [0, 0, 0, 7, 7]);
+        assert_eq!([80.1, 90.0, 99.0, 100.0, 101.0].map(end_band), [8, 8, 9, 9, 9]);
+    }
+
+    #[test]
+    fn a_fast_charges_last_percent_is_not_drawn_down_by_the_time_after_it_stopped() {
+        let at = |i: u64, soc: f64, kw: f64| ChargePoint {
+            t_ms: T0 + i * 10_000,
+            power_kw: Some(kw),
+            soc: Some(soc),
+            ..ChargePoint::default()
+        };
+        let curve = [at(0, 78.0, 0.0), at(1, 78.5, 60.0), at(2, 79.0, 50.0), at(3, 79.5, 0.0), at(4, 80.0, 0.0)];
+        let points: Vec<(i64, f64)> = dc_points_of(&curve).iter().map(|p| (p.soc_pct, p.power_kw)).collect();
+        assert_eq!(points, [(78, 60.0), (79, 50.0)]);
     }
 
     #[test]
@@ -3448,7 +3581,8 @@ mod tests {
         for i in 0..5u64 {
             let t = T0 + 2 * DAY_MS + i * 1_000;
             let live = e.db().version(car).live;
-            e.db().write_points(car, Source::Live, t, t + 1, &[Sample { t_ms: t, ..Sample::default() }]).unwrap();
+            let sample = model::Sample { t_ms: t, ..model::Sample::default() };
+            e.db().write_points(car, Source::Live, t, t + 1, &[sample]).unwrap();
             assert!(e.db().version(car).live > live);
             assert_eq!(all(), first);
         }
@@ -3562,7 +3696,7 @@ mod tests {
         // over 100 %, or under half: they do not fit, and the note says so
         assert_eq!(dc_compared(dc, Some(33.0), Some(32.4), true), None);
         let over = dc_misfit(dc, Some(33.0), Some(32.4), true).unwrap();
-        assert_eq!(dc_misfit_note(over), "Energy added and from grid do not fit (102 %), so no efficiency is shown.");
+        assert_eq!(dc_misfit_note(over), "Energy added and from grid do not fit (102%), so no efficiency is shown.");
         assert_eq!(dc_compared(dc, Some(10.0), Some(32.4), true), None);
         assert!(dc_misfit(dc, Some(10.0), Some(32.4), true).is_some());
         // the ends count

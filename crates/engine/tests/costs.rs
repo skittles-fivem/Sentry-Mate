@@ -234,7 +234,7 @@ fn the_kwh_billed_typed_with_a_cost_give_the_efficiency() {
     // fewer than went into the pack do not fit: shown, with the reason instead of an efficiency
     typed(ch.id, Mode::Total, 12.0, Some(30.0)).unwrap();
     assert_eq!(grid(&ch), (Some(30.0), by_hand(), None));
-    assert!(shown(&k, &ch)["efficiency_note"].as_str().unwrap().contains("120 %"));
+    assert!(shown(&k, &ch)["efficiency_note"].as_str().unwrap().contains("120%"));
     // anything but a number above 0 is refused, and what was kept stays
     for bad in [0.0, -1.0, f64::NAN] {
         assert!(typed(ch.id, Mode::Total, 12.0, Some(bad)).is_err());

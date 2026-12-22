@@ -152,6 +152,9 @@ struct SmallKept {
     /// The kinds of charger set on those charges.
     #[serde(default)]
     charger_types: Vec<crate::charger_types::Set>,
+    /// The updates the input alone told of.
+    #[serde(default)]
+    offers: Vec<crate::offers::Offer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -837,6 +840,7 @@ impl Engine {
             rows.extend(db.get::<Charge>(car, *id)?);
         }
         let charger_types = crate::charger_types::on(db, car, Source::Live, &rows)?;
+        let offers = crate::offers::of_input_before(db, car, input, cut)?;
         Ok(Job {
             from: from.to_string(),
             to: to.to_string(),
@@ -854,6 +858,7 @@ impl Engine {
                 drives,
                 charges,
                 charger_types,
+                offers,
             },
             small_done: false,
             landed: BTreeSet::new(),
@@ -976,6 +981,14 @@ impl Engine {
             if moved {
                 self.rezone_wrote()?;
             }
+        }
+        if !small.offers.is_empty() {
+            {
+                let l = self.now_lock(car);
+                let _now = lock(&l);
+                crate::offers::redate(db, car, &small.offers, map)?;
+            }
+            self.rezone_wrote()?;
         }
         if !small.versions.is_empty() {
             // each stretch found by its input, version and first reading (its last may have grown since), moved in

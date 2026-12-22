@@ -86,7 +86,8 @@ written. Old data folders read as they are; nothing is converted except by a pas
    logs' bytes go in as they were uploaded (never recompressed); the day's sidecars are compressed together (brotli
    11), so what they share costs once: 1.76 KB each becomes about 0.3 KB. A file in the car's folder always wins over
    the pack's copy, so a log sent again (one that failed its check) works as before. Reads, hashes, upload answers
-   and the per-car count are the same before and after.
+   and the per-car count are the same before and after. A pack takes up to 32 MiB of logs, and beside them all of
+   the day's sidecars, those of the logs that don't fit too ("A long day's sidecars" below).
 2. **Time series: journals folded, days packed by month** (`crates/db/src/segment/pack.rs`,
    `<series>/<YYYY-MM>.pack`). `Db::settle` was never called: imported and live days sat in journals at the fast
    compression level. A pass folds every finished day into a cold snapshot (brotli 10), and puts the finished
@@ -259,6 +260,28 @@ says so: an unknown encoding or version); the newer reads everything old.
 
 Tests: `crates/db/tests/small.rs` (odd values and random days bit for bit, bodies an older server wrote, a folder
 an older server left, a crash at every step, a damaged pack).
+
+### A long day's sidecars
+
+A day of driving can hold more logs than its pack takes (32 MiB). The logs that don't fit stay files of their own;
+their sidecars go into the pack all the same: each took a block of the disk for itself, and beside the others of its
+day it adds little.
+
+- **Counted apart:** up to 32 MiB of logs, and up to 8 MiB of sidecars (before compression) beside them. Up to
+  512 KiB of sidecars are compressed at brotli 11 as before, more at brotli 9, so a pass is not held up by a long day.
+- **Read alone:** a sidecar, and the list of what a pack holds, are read without the logs between them: only the
+  sealed chunks they are in are opened, each with its own check, the last one always among them. A log is said to be
+  here, hashed or read only from a pack read whole, as before.
+- **A day packed before** takes its loose sidecars by itself in the next pass, once there are 100 or more: its whole
+  pack is written again for them. The packs' format is the same, so an older server reads them.
+- **Free space:** a pack is written only while the disk has room for it and 64 MiB more (packing frees room, so it
+  does not ask for the 2 GiB an upload does). If it can't be written, its temporary file is removed at once.
+- **A full pack is not read in every pass:** that nothing more fits is remembered (in memory, by the pack's size and
+  time and the files left over) until one of them changes.
+
+Tests: `crates/ingest/tests/packs.rs`. How to measure:
+
+    cargo test --release -p engine --test day_pack_disk -- --ignored --nocapture
 
 ### The kept uploads of imports
 

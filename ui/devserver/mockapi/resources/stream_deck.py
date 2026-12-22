@@ -401,7 +401,10 @@ def stats_of(n, c, now):
     lv_v = lv_v if lv_v is not None else val(n.get("lv_v"))
     lv_w = lv_v * lv_a if lv_v is not None and lv_a is not None else None
     lv_b = val(n.get("lv_battery_a"))
-    lv_state = None if lv_b is None else "Resting" if abs(lv_b) < 0.2 else "Charging" if lv_b > 0 else "Discharging"
+    # (next to no current: held by the car while the DC-DC converter gives 1 A or more, as on the Overview)
+    held = lv_a is not None and lv_a >= 1
+    lv_state = (None if lv_b is None else ("Kept charged" if held else "Resting") if abs(lv_b) < 0.2
+                else "Charging" if lv_b > 0 else "Discharging")
     # the set speed, the limit and the drive units' power: only while driving, and only as their own reading from
     # about SMO's newest value (LIVE_MS; the Now keeps the last drive's), as the real server. They come only from the
     # car's logs, so not against the Now's newest sample: an API input moves that on every few seconds

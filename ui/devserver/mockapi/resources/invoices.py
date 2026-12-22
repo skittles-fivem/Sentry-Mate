@@ -385,6 +385,7 @@ def block(req, source):
         "pdfs": sum(1 for s in rows if s["pdf"]),
         "pdfs_taxed": sum(1 for s in rows if s["pdf"] and s["tax"] is not None),
         "pdfs_waiting": sum(1 for s in rows if not s["pdf"]),
+        "pdfs_unavailable": 0,
         "backfill": state["backfill"] if enabled or state["backfill"] == "done" else "off",
         "last_check_ms": last,
         "next_check_ms": (max(last + CHECK_EVERY_MS, req.now) if last else req.now + 5 * MIN) if enabled and accounts else None,

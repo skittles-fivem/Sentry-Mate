@@ -128,6 +128,18 @@ pub struct Pacing {
     /// compared by its id only until one has been read in the new zone.
     #[serde(default)]
     pub poll_zone: Option<String>,
+    /// The last poll went to no car (its car is not matched, or waits for an admin after a restore): once it is
+    /// matched, the same poll is handed on after all. TeslaFi may have no newer one of a sleeping car for hours.
+    #[serde(default)]
+    pub unplaced: bool,
+    /// What the account's distances are in, as its newest poll that showed it did: a poll that does not is read in
+    /// them.
+    #[serde(default)]
+    pub distance: Option<import::teslafi::Distance>,
+    /// TeslaFi itself said that it does not take the token. An account an older server stopped has it off: that one
+    /// also took a 403 of a shield before TeslaFi for it, so the token is tried once more.
+    #[serde(default)]
+    pub refused_sure: bool,
     /// How far TeslaFi's charge costs are read ([`crate::costs`]).
     #[serde(default)]
     pub costs: crate::costs::Progress,

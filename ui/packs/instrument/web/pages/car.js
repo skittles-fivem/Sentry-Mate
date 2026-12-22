@@ -13,13 +13,13 @@
 import * as state from '../shared/state.js';
 import { tyreView, tyresTitle } from '../shared/tyres.js';
 import { h, svg, replace, redraw, cover, cssVar, quantity, steady } from '../shared/dom.js';
-import { format, parts as unitParts, getUnits, onUnitsChange, unitLabel, convert, shapeValues, rangeSeries, rangeFromWord } from '../shared/units.js';
-import { formatTime, formatDate, formatDateTime, zoneName, periodStepMs, dayKey, getAccountZone } from '../shared/time.js';
+import { format, parts as unitParts, getUnits, onUnitsChange, unitLabel, convert, shapeValues, rangeSeries, rangeFromWord, possible } from '../shared/units.js';
+import { formatTime, formatDate, formatDateTime, formatDayKey, zoneName, periodStepMs, dayKey, startOf, getAccountZone } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { inMenu } from '../core/control-access.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, panelLink, metric, kv, csvButton, pill } from '../core/page.js';
-import { statePill, stateLabel, ago, agoEl, when, dur, val, batteryNow, TYRES } from '../core/fmt.js';
+import { statePill, stateLabel, ago, agoEl, when, dur, val, batteryNow, lastKnown, spotText, TYRES } from '../core/fmt.js';
 import { timelineRow, activityCsv } from './timeline.js';
 import { createMap, carMarker, addRoute, padClear, mapFallback } from '../core/map.js';
 import { SPOT_ZOOM } from '../shared/maptiles.js';
@@ -30,7 +30,7 @@ import { openCarSwitcher } from '../core/carswitch.js';
 import { openPeriodPicker } from '../core/period.js';
 import { rpx } from '../core/display.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
-import { srcMark, srcText, inputsLine } from '../core/source.js';
+import { srcMark, srcText, inputsLine, hasKind } from '../core/source.js';
 import { firstReads, nowRead, settingsRead, todayRead, windowReads, chartCurveRead, CURVES_SHOWN } from '../core/first-reads.js';
 import { dataNote } from '../shared/teslafi-data.js';
 import { vehicleInfoPanel } from './vehicle-info.js';
@@ -40,9 +40,11 @@ import { wallNowBlock, wallReadMs, wallOld } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
 import { usualMinute } from './usual-minute.js';
-import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panelsFor, changedKeys, behindWords, logLagS, LIVE_FAST_MS } from './live-now.js';
+import { stepDigits } from './axis-digits.js';
+import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panelsFor, changedKeys, lagSentence, logLagS, LIVE_FAST_MS } from './live-now.js';
 import { follow, mergeRows, rowsSignature, rowsWait } from '../shared/live.js';
 import { linkNote, lastWords } from './link-words.js';
+import { goneWords } from './update-offer-words.js';
 import { packVolts, packAmps, lvVolts, lvCell, lvState as lvStateOf } from './pack-now.js';
 
 // a service mode read longer ago than this (ms) says its age
@@ -231,7 +233,8 @@ export async function prefetch(ctx) {
 }
 
 export async function mount(ctx) {
-  const { car, tz } = ctx;
+  const { tz } = ctx;
+  let { car } = ctx; // (as the server has it, also after a change of its build made on this page)
   const cid = car.id;
   const root = h('div', { class: 'car-page', cover: ['shots.web-interface', 'shots.overview'] });
   replace(ctx.view, root);
@@ -280,7 +283,7 @@ export async function mount(ctx) {
   replace(root, head, inputsSlot, liveSay, banner, htBanner,
     h('div', { class: 'now-hero' }, gaugeSlot, mapPanel, todaySlot),
     h('div', { class: 'now-panels' }, rowLive, rowMore),
-    windowSlot, vehicleInfoPanel(ctx));
+    windowSlot, vehicleInfoPanel(ctx, { onCar: (c) => { car = c; if (now) paintHead(); } }));
   const wait = () => h('div', { class: 'skel skel--block', 'aria-hidden': 'true' });
   replace(head, h('div', { class: 'page-head now-head' }, h('div', { class: 'page-head-text' }, h('span', { class: 'eyebrow' }, 'Overview'), h('span', { class: 'skel skel--title', 'aria-hidden': 'true' }))));
   replace(gaugeSlot, wait());
@@ -314,13 +317,13 @@ export async function mount(ctx) {
       eyebrow: 'Overview',
       title: h('span', { cover: 'summary.header.name' }, car.name || `Unnamed ${car.model || 'car'}`),
       titleExtra: sold
-        ? h('span', { cover: 'summary.stat.status' }, h('span', { class: 'tag tag--plain' }, car.sold_date ? `Sold on ${car.sold_date}` : 'Sold'))
-        : [h('span', { cover: 'summary.stat.status' }, statePill(n.state, { lg: true, stale: n.stale })), serviceTag(n)],
+        ? h('span', { cover: 'summary.stat.status' }, h('span', { class: 'tag tag--plain' }, car.sold_date ? `Sold on ${formatDayKey(car.sold_date)}` : 'Sold'))
+        : [h('span', { cover: 'summary.stat.status' }, statePill(n.state, { lg: true, stale: lastKnown(n, ctx.api.now()) })), serviceTag(n)],
       sub: [
         h('span', { cover: 'summary.header.model', title: 'Model and year come from the VIN prefix.' }, [car.model, car.year].filter(Boolean).join(' · ') || 'Model not known yet'),
         trim?.value ? h('span', { cover: 'summary.header.trim', title: `Trim: ${trim.value}, from ${trim.source === 'can' ? "the car's own configuration message" : trim.source === 'owner' ? 'the owner' : trim.source === 'vin' ? 'the VIN prefix' : trim.source === 'tesla_api' ? 'the Tesla API' : 'the TeslaMate import'}` }, trim.value, h('span', { class: 'trim-src' }, { can: 'from SMO', vin: 'from the VIN', owner: 'typed by the owner', teslamate: 'imported from TeslaMate', tesla_api: 'from the Tesla API' }[trim.source] || 'source not known')) : h('span', { cover: 'summary.header.trim' }, 'Trim not known yet'),
         vin ? h('span', null, 'VIN ', h('span', { class: 'key-chip', title: 'Only the VIN prefix is stored; the serial number never is.' }, vin)) : null,
-        h('span', { cover: 'summary.stat.status' }, `${sold || n.stale ? 'Last known: ' : ''}${stateLabel(n.state)} since ${n.since_ms ? when(n.since_ms, tz) : '—'}`, n.since_ms ? h('span', { class: 'faint' }, ` (${dur(Math.max(0, ctx.api.now() - n.since_ms))})`) : null),
+        h('span', { cover: 'summary.stat.status' }, `${sold || lastKnown(n, ctx.api.now()) ? 'Last known: ' : ''}${stateLabel(n.state)} since ${n.since_ms ? when(n.since_ms, tz) : '—'}`, n.since_ms ? h('span', { class: 'faint' }, ` (${dur(Math.max(0, ctx.api.now() - n.since_ms))})`) : null),
       ],
       actions: [
         h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: 'overview.filter.car', title: 'Show another car on this page' }, icon('car'), 'Switch car'),
@@ -414,7 +417,7 @@ export async function mount(ctx) {
     const dir = pa == null ? 'pack current' : Math.abs(pa) < 0.05 ? 'none into or out of the pack' : pa > 0 ? 'into the pack' : 'out of the pack';
     // the 12 V battery beside them, as the Car status row says it ("15.7 V · resting"): the voltage as the figure, its
     // state on the line under it, so the three figures keep to their narrow columns (two panels a row on a wide screen)
-    const lv = val(n.lv_v), lvNow = lvStateOf(val(n.lv_battery_a));
+    const lv = val(n.lv_v), lvNow = lvStateOf(val(n.lv_battery_a), val(n.lv_dcdc_a));
     return h('div', { class: 'gauge-stats gauge-stats--pack' },
       metric('Pack voltage', val(n.pack_v) == null ? null : aged(n.pack_v, packVolts(val(n.pack_v)), n.at_ms), null, { size: 'sm', explain: 'high-voltage battery', why }),
       metric('Pack current', pa == null ? null : aged(n.pack_a, packAmps(pa), n.at_ms), null, { size: 'sm', explain: dir, why }),
@@ -446,7 +449,7 @@ export async function mount(ctx) {
     // ideal when the viewer chose it and the car gives one; else the range the car shows, named as that (a Model 3/Y's
     // CAN gives no ideal range)
     const ideal = getUnits().range === 'ideal' && val(n.ideal_range_km) != null;
-    const rangePair = ideal ? n.ideal_range_km : n.range_km;
+    const rangePair = possible(ideal ? n.ideal_range_km : n.range_km, 0);
     const limit = val(c.limit_pct);
     const charging = n.state === 'charging';
     const tone = n.stale || n.state === 'unknown' ? 'stale' : charging ? 'charging' : soc != null && soc < 20 ? 'low' : 'live';
@@ -459,7 +462,8 @@ export async function mount(ctx) {
       pills.push(h('span', { class: 'pill pill--lg pill--warm' }, icon('bolt'), `Charging · ${format(val(c.power_kw), 'power')}${val(c.kind) ? ` ${String(val(c.kind)).toUpperCase()}` : ''}`));
     } else {
       const plugged = val(c.plugged);
-      pills.push(h('span', { class: ['pill pill--lg', plugged ? 'pill--warm' : 'pill--plain', n.stale && 'is-stale'] }, icon('plug'), plugged ? 'Plugged in' : plugged === false ? 'Unplugged' : 'Plug not known'));
+      // (no word on the cable is not worth a pill beside one that says the charge is complete)
+      if (plugged != null || val(c.status) !== 'complete') pills.push(h('span', { class: ['pill pill--lg', plugged ? 'pill--warm' : 'pill--plain', n.stale && 'is-stale'] }, icon('plug'), plugged ? 'Plugged in' : plugged === false ? 'Unplugged' : 'Plug not known'));
       if (val(c.status) === 'complete') pills.push(h('span', { class: 'pill pill--lg pill--live' }, icon('check'), 'Charge complete'));
     }
     // the car's Tow mode on: a small blue TOW beside the status (none while off or not known)
@@ -475,11 +479,11 @@ export async function mount(ctx) {
       'aria-label': cold.estimated ? 'Battery cold (estimated)' : 'Battery cold' }, icon(`snow-${snowV}`, 'ico--sm')) : null;
     redraw(gaugeSlot,
       h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('battery'), 'Battery'),
-        h('span', { class: 'faint' }, n.state === 'driving' ? `Driving since ${formatTime(n.since_ms, tz)}` : `${stateLabel(n.state)} since ${when(n.since_ms, tz)}`)),
+        h('span', { class: 'faint' }, n.state === 'driving' ? `Driving since ${formatTime(n.since_ms, tz)}` : `${lastKnown(n, ctx.api.now()) ? 'Last known: ' : ''}${stateLabel(n.state)} since ${when(n.since_ms, tz)}`)),
       h('div', { class: 'gauge-main' },
         h('div', {
           class: ['gauge-wrap', `gauge--${tone}`], role: 'img', cover: ['overview.stat.battery_level', 'nr.dash.battery-level', 'nr.dash.battery-level.bands', 'summary.stat.soc'],
-          'aria-label': `Battery ${pct(soc)}${differs ? ` (${tenth(stored)} stored)` : ''}, ${format(val(rangePair), 'range')} ${ideal ? 'ideal range' : 'range as the car shows'}${limit != null ? `, charge limit ${pct(limit)}` : ''}${snow ? ', battery cold' : ''}. Bands: under 20 %, 20 to 80 %, over 80 %.`,
+          'aria-label': `Battery ${pct(soc)}${differs ? ` (${tenth(stored)} stored)` : ''}, ${format(val(rangePair), 'range')} ${ideal ? 'ideal range' : 'range as the car shows'}${limit != null ? `, charge limit ${pct(limit)}` : ''}${snow ? ', battery cold' : ''}. Bands: under 20%, 20 to 80%, over 80%.`,
         }, g, label,
         h('div', { class: 'gauge-center' },
           h('div', { class: 'gauge-soc', title: socTitle }, soc != null ? format(soc, 'percent', { unit: false }) : '—', h('sup', null, '%')),
@@ -490,7 +494,7 @@ export async function mount(ctx) {
       h('div', { class: 'gauge-stats' },
         metric('Charge limit', limit == null ? null : withVia(c.limit_pct, quantity(limit, 'percent')), null, { size: 'sm', cover: ['summary.stat.charge_limit', 'nr.dash.charge-limit'], why: val(c.plugged) === false ? 'Not plugged in' : 'Not sent yet' }),
         metric('In the pack', val(n.energy_remaining_kwh), 'energy', { size: 'sm', explain: 'energy remaining' }),
-        metric('Full charge', full, 'range', { size: 'sm', explain: 'range at 100 %' })),
+        metric('Full charge', full, 'range', { size: 'sm', explain: 'range at 100%' })),
       packStats(n),
       lvDetails(n),
       h('div', { class: 'gauge-est', cover: ['summary.stat.range_estimated', 'nr.dash.est-range'] },
@@ -506,7 +510,7 @@ export async function mount(ctx) {
     const known = plat != null && plon != null;
     const placeName = loc.place?.name || loc.address?.short || (n.state === 'driving' ? 'On the road' : known ? 'Not a saved place' : 'No position yet');
     const area = [loc.address?.locality, loc.address?.region].filter(Boolean).join(', ');
-    const detail = loc.place ? loc.address?.short : area || (known && !loc.address?.short ? `${plat.toFixed(5)}, ${plon.toFixed(5)}` : '');
+    const detail = loc.place ? loc.address?.short : area || (known && !loc.address?.short ? spotText({ lat: plat, lon: plon }) : '');
     const c = n.charge || {};
     const rows = [];
     if (n.state === 'driving') {
@@ -517,7 +521,8 @@ export async function mount(ctx) {
       const target = chargeTarget(c);
       if (c.finish_ms) rows.push([target != null ? `Reaches ${pct(target)}` : 'Done', `about ${when(c.finish_ms, tz)}`]);
     } else {
-      rows.push(['Here since', when(n.since_ms, tz)]);
+      // (not since when it is in its state: a car asleep there, or woken since, has been there longer)
+      if (n.here_since_ms) rows.push(['Here since', when(n.here_since_ms, tz)]);
       const port = CHARGE_STATUS[val(c.status)] || (val(c.plugged) ? 'Plugged in' : null);
       if (port) rows.push(['Charge port', port]);
     }
@@ -715,7 +720,7 @@ export async function mount(ctx) {
     const liveNow = liveNote(n.live, ctx.api.now());
     // how far behind the car the logs are (SMO's newest log's arrival, the server's clock, less its newest value's time),
     // in the same words for the "Newest value" row, the note under it and the status beside the name
-    const lagWords = behindWords(logLagS(n)) ?? '75 s';
+    const lagWords = lagSentence(logLagS(n));
     // when SMO's newest log came (the Now's own `received_ms` is an API input's reading when that came later)
     const logRcv = (n.inputs || []).find((i) => i?.kind === 'smo')?.received_ms ?? n.received_ms;
     // while driving: the cruise / Autopilot set speed and the speed limit the car knows, beside the speed. These and
@@ -727,8 +732,8 @@ export async function mount(ctx) {
     // the 12 V battery's state by its own current (positive charging it), as Sentry Six Manager words it (the Battery
     // panel says the same: pack-now.js)
     const lvA = val(n.lv_battery_a);
-    const lvState = lvStateOf(lvA);
     const lvDcdc = val(n.lv_dcdc_a);
+    const lvState = lvStateOf(lvA, lvDcdc);
     // temperatures: one plain scale (0-60 °C, longer to fit a hotter reading), the normal ranges shaded (the battery's:
     // cold in blue, everyday, and the band it is warmed to for Supercharging), then the parts only the car's CAN bus
     // gives (each drive unit, the coolant, the charge port's pins: a row only where the car sent a reading), set points
@@ -828,12 +833,12 @@ export async function mount(ctx) {
         val(n.odometer_km) == null ? null : ['Odometer', h('a', { class: 'link', href: ctx.link('statistics'), title: 'Distance over time on Statistics' }, format(val(n.odometer_km), 'odometer')), { icon: 'odo', cover: ['summary.stat.odometer', 'overview.stat.odometer', 'overview.link.mileage'] }],
         ['Software', swValue, { icon: 'chip', cover: ['summary.stat.version', 'overview.stat.firmware', 'overview.link.updates'] }],
         ['Firmware', h('span', { class: 'car-fw-links' },
-          h('a', { class: 'link', href: `${ctx.link('software')}#firmware`, title: 'The fingerprints of the modules\' firmware, as the car sends them' }, 'Module fingerprints'),
+          h('a', { class: 'link', href: `${ctx.link('software')}#firmware`, title: 'The fingerprints of the modules\' firmware, as the car sends them' }, 'Modules'),
           h('a', { class: 'link', href: `${ctx.link('software')}#firmware-history`, title: 'Every fingerprint each module has had, with the version it came with, over time' }, 'History')), { icon: 'chip' }],
-        n.at_ms == null ? null : ['Newest value', agoEl(n.at_ms, tz), { icon: 'live', cover: ['nr.dash.last-update', 'summary.data.live_push'], title: `Recorded ${formatDateTime(n.at_ms, tz)}. ${liveNow ? `From the car's live stream, ${liveRate(n.live)}` : `Logs arrive about ${lagWords} after the car records them`}; this page updates by itself.` }],
+        n.at_ms == null ? null : ['Newest value', agoEl(n.at_ms, tz), { icon: 'live', cover: ['nr.dash.last-update', 'summary.data.live_push'], title: `Recorded ${formatDateTime(n.at_ms, tz)}. ${liveNow ? `From the car's live stream, ${liveRate(n.live)}` : lagWords}; this page updates by itself.` }],
         logRcv == null ? null : ['Log received', agoEl(logRcv, tz), { icon: 'upload' }],
       ]),
-      h('p', { class: 'note', dataset: { live: liveNow ? 'live' : null } }, liveNow || `Logs arrive about ${lagWords} after the car records them, and this page updates by itself; a value older than that shows its own age. `,
+      h('p', { class: 'note', dataset: { live: liveNow ? 'live' : null } }, liveNow || `${lagWords}, and this page updates by itself; an older value shows its own age. `,
         h('a', { class: 'link', href: ctx.link('health'), cover: 'summary.data.prefs_snapshot' }, 'Every signal'), ` · values in your units (${unitLabel('distance')}, ${unitLabel('temperature')}, ${unitLabel('pressure')}); they change at once when you change your units.`));
 
     // why the car is awake
@@ -855,7 +860,8 @@ export async function mount(ctx) {
     const old = state.isSold(car) || n.stale;
     const awakeText = n.state === 'asleep' ? 'Asleep: both buses are quiet.' : n.state === 'driving' ? 'Driving.' : n.state === 'unknown' ? 'Not known: no log for now.'
       : buses.vehicle && !buses.chassis ? 'Parked, kept awake: only the vehicle bus is awake (the chassis bus sleeps).' : 'Awake.';
-    const why = panel({ title: old ? 'Why the car was awake' : 'Why the car is awake', icon: 'info', cover: 'web.settings.car.sleep-blockers' },
+    // (with no log for now it is not known to be awake: the title does not say so)
+    const why = panel({ title: `${n.state === 'unknown' ? 'Whether' : 'Why'} the car ${old ? 'was' : 'is'} ${n.state === 'asleep' ? 'asleep' : 'awake'}`, icon: 'info', cover: 'web.settings.car.sleep-blockers' },
       h('p', { class: 'why-state' }, old && n.state !== 'unknown' ? `At its last log: ${awakeText[0].toLowerCase()}${awakeText.slice(1)}` : awakeText),
       reasons.length ? h('ul', { class: 'why-list' }, reasons.map((r) => h('li', null, h('b', null, AWAKE[r][0]), h('span', null, AWAKE[r][1]))))
         : n.state === 'parked' ? h('p', { class: 'note' }, old ? 'Nothing the car reported then kept it awake.' : 'Nothing the car reports keeps it awake; it should fall asleep soon.') : null,
@@ -930,6 +936,9 @@ export async function mount(ctx) {
         : o.update_available.value ? [val(o.update_version) || 'An update', ' waiting', val(o.update_download_pct) != null ? h('span', { class: 'faint' }, ` · ${pct(val(o.update_download_pct))} downloaded`) : null]
           : 'None waiting',
     };
+    // one that waited and went without installing in the last 7 days, while none waits now
+    const gone = !o.update_available?.value && !o.update_installing?.value ? o.update_gone : null;
+    const goneText = gone ? goneWords(gone, tz, ctx.api.now()) : null;
     const routeText = rt.destination ? [h('b', null, val(rt.destination)),
       h('span', { class: 'faint' }, [val(rt.km) != null ? ` · ${format(val(rt.km), 'distance')}` : '', val(rt.minutes) != null ? ` · ${dur(val(rt.minutes) * 60000)} left` : '', val(rt.traffic_min) ? ` · ${dur(val(rt.traffic_min) * 60000)} lost to traffic` : ''].join(''))] : null;
     const offRows = [
@@ -938,7 +947,8 @@ export async function mount(ctx) {
       ...WINDOWS.map(([k, l]) => offRow(l, w[k], openWord)),
       offRow('Sunroof', o.sunroof_state, (v) => [SUNROOF[v] || v, val(o.sunroof_pct) ? h('span', { class: 'faint' }, ` · ${pct(val(o.sunroof_pct))} open`) : null]),
       offRow('Version reported', o.version, (v) => v),
-      offRow('Software update', update, (v) => v),
+      gone ? offRow('Software update', { value: true, at_ms: gone.to_ms, sources: gone.sources, stale: false }, () => [goneText[0], h('span', { class: 'faint' }, goneText[1])])
+        : offRow('Software update', update, (v) => v),
       offRow('Scheduled charge start', o.scheduled_charge_start_ms, (v) => when(v, tz)),
       offRow('Scheduled departure', o.scheduled_departure_ms, (v) => when(v, tz)),
       routeText ? offRow('Route', rt.destination, () => routeText) : null,
@@ -967,7 +977,7 @@ export async function mount(ctx) {
     chargeGrid(charging, plugged, [
       metric('Power', val(chg.power_kw) == null ? null : withVia(chg.power_kw, quantity(val(chg.power_kw), 'power')), null, { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: ['summary.stat.charger_power', 'nr.dash.charging-power', 'overview.stat.charging_power'] }),
       metric('Volts', val(chg.volts_v), 'voltage', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'overview.stat.ac_voltage', explain: val(chg.kind) === 'dc' ? "the charger's" : null }),
-      metric('Amps', val(chg.amps_a), 'current', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'nr.dash.charging-current', explain: val(chg.phases) ? `${val(chg.phases)} ${val(chg.phases) === 1 ? 'phase' : 'phases'}${val(chg.pilot_a) ? `, station allows ${format(val(chg.pilot_a), 'current')}` : ''}${LIMIT_BY[val(chg.limit_source)] && !['pilot', 'station'].includes(val(chg.limit_source)) ? `; held by ${LIMIT_BY[val(chg.limit_source)]}` : ''}` : null }),
+      metric('Amps', val(chg.amps_a), 'current', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'nr.dash.charging-current', explain: val(chg.phases) ? `${val(chg.phases)} ${val(chg.phases) === 1 ? 'phase' : 'phases'}${val(chg.pilot_a) ? `, limit ${format(val(chg.pilot_a), 'current')}` : ''}${LIMIT_BY[val(chg.limit_source)] && !['pilot', 'station'].includes(val(chg.limit_source)) ? `; held by ${LIMIT_BY[val(chg.limit_source)]}` : ''}` : null }),
       metric('Added', val(chg.added_kwh) == null ? null : withVia(chg.added_kwh, quantity(val(chg.added_kwh), 'energy')), null, { size: 'sm', cover: 'summary.stat.energy_added', explain: val(chg.added_kwh) != null && charging ? 'since this charge began' : null, why: charging ? 'Not known yet' : 'No charge under way' }),
       metric('Charge limit', val(chg.limit_pct) == null ? null : withVia(chg.limit_pct, quantity(val(chg.limit_pct), 'percent')), null, { size: 'sm', cover: 'summary.stat.charge_limit', explain: val(chg.limit_pct) != null ? 'set on the car' : null, why: plugged === false ? 'Not plugged in' : 'Not sent yet' }),
       metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.to_full_kwh) != null && chargeTarget(chg) != null ? `to ${pct(chargeTarget(chg))}${chg.target_pct === 100 && val(chg.limit_pct) !== 100 ? ' (battery health test)' : ''}${TO_ADD_BY[chg.to_full_kwh_basis] ? `, ${TO_ADD_BY[chg.to_full_kwh_basis]}` : ''}` : null, why: charging ? 'Not known yet' : 'No charge under way' }),
@@ -1000,23 +1010,33 @@ export async function mount(ctx) {
   }
 
   /* ---------- today, newest first (beside the map on large screens) */
-  // quiet (a new day): a read that fails leaves the rows as they are; gives what the rows say has started or ended
-  // (rowsSignature), or false when they could not be read
-  async function paintToday(quiet = false) {
+  // a read that fails leaves the rows on screen as they are, says so where there are none yet, and is made again about a
+  // minute later (moveOn); gives what the rows say has started or ended (rowsSignature), or false when they could not
+  // be read
+  const todayHead = () => h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('timeline'), 'Today, newest first'), panelLink(state.buildUrl('timeline', { car: cid, period: { preset: '24h' } }), 'Timeline'));
+  let todayShown = false, todayFailed = false, todayTry = -Infinity;
+  async function paintToday() {
+    todayTry = performance.now();
     try {
       const pg = await todayRead(ctx);
       if (!ctx.alive()) return;
-      redraw(todaySlot,
-        h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('timeline'), 'Today, newest first'), panelLink(state.buildUrl('timeline', { car: cid, period: { preset: '24h' } }), 'Timeline')),
+      todayShown = true; todayFailed = false;
+      redraw(todaySlot, todayHead(),
         h('div', { class: 'today-tl-body' }, h('div', { class: 'tl-list today-tl-list' }, pg.items.length ? pg.items.map((r) => timelineRow(r, { car: cid, tz, compact: true })) : h('p', { class: 'note today-empty' }, 'Nothing yet today.'))));
       return rowsSignature(pg.items);
-    } catch { if (!quiet) replace(todaySlot); return false; }
+    } catch {
+      if (!ctx.alive()) return;
+      todayFailed = true;
+      if (!todayShown) redraw(todaySlot, todayHead(), h('p', { class: 'note today-empty', role: 'status' }, 'Today’s rows could not be loaded. They are asked for again in a minute.'));
+      return false;
+    }
   }
 
   /* ---------- the period: figures, charts, strip */
   const sync = `car-${cid}`;
-  // p: the period to show; quiet (the period moved on by itself): a read that failed leaves the charts on screen as they
-  // are, whole, until the next try, instead of a part that says it could not be loaded
+  // p: the period to show; quiet (the period moved on by itself, a try made again): a read that failed leaves the charts
+  // on screen as they are, whole, until the next try, instead of a part that says it could not be loaded. Gives whether
+  // everything it shows could be read
   async function paintWindow({ p = ctx.period, quiet = false } = {}) {
     const from = p.from_ms ?? (ctx.api.now() - 86400000), to = p.to_ms;
     const qs = { from_ms: from, to_ms: to };
@@ -1045,15 +1065,18 @@ export async function mount(ctx) {
     const noStats = !stats || !stats.items?.length;
     const noData = !noStats && rec === 0;
     const blank = noStats ? 'Could not be loaded' : noData ? 'No data for this period' : null;
-    const partNote = !blank && rec != null && rec < 100 ? ` · ${formatNumber(rec, { maximumFractionDigits: rec < 10 ? 1 : 0 })} % of the period recorded` : '';
+    const partNote = !blank && rec != null && rec < 100 ? ` · ${formatNumber(rec >= 99.5 ? Math.floor(rec * 10) / 10 : rec, { maximumFractionDigits: rec < 10 || rec >= 99.5 ? 1 : 0 })}% of the period recorded` : '';
     const fig = (v) => (blank ? null : v);
+    // (only a charge the car's own logs saw, with its energy not worked out, was measured by the counters)
+    const counted = inPeriod.filter((c) => hasKind(c, 'smo') && !c.energy_note).length;
+    const addedFrom = !inPeriod.length ? '' : counted === inPeriod.length ? ', from the pack’s counters' : counted ? ', only some of them measured by the pack’s counters' : ', not measured by the pack’s counters';
 
     const periodBtn = h('button', { class: 'btn btn--sm', type: 'button', onclick: (e) => openPeriodPicker(e.currentTarget), cover: 'overview.control.time_range', title: 'Choose the period (shared by every page)' }, icon('calendar', 'ico--sm'), p.preset === 'custom' ? 'Custom period' : p.label, icon('chev-d', 'ico--sm'));
     const summary = h('div', { class: 'window-figures' },
       metric('Distance driven', fig(row.distance_logged_km), 'distance', { cover: 'overview.stat.distance_logged', why: blank, explain: blank ? (noStats ? 'The period figures did not load; the charts below may still show data.' : 'Nothing was logged in this period, so it is not known whether the car moved.') : `${row.drives ?? 0} ${row.drives === 1 ? 'drive' : 'drives'} logged in the period${partNote}` }),
       metric('Net consumption', fig(row.net_wh_per_km), 'efficiency', { cover: 'overview.stat.consumption_net', explain: blank ? null : `Energy the pack gave while driving, regen taken off, per distance.${partNote}`, why: blank || 'No drive in the period' }),
       metric('Gross consumption', fig(row.gross_wh_per_km), 'efficiency', { cover: 'overview.stat.consumption_gross', explain: blank ? null : `Everything used, parked time included, from the pack’s own counters, per distance.${partNote}`, why: blank || 'No drive in the period' }),
-      metric('Energy added', fig(row.energy_added_kwh), 'energy', { why: blank, explain: blank ? null : `${row.charges ?? 0} ${row.charges === 1 ? 'charge' : 'charges'}, from the pack’s counters${partNote}` }));
+      metric('Energy added', fig(row.energy_added_kwh), 'energy', { why: blank, explain: blank ? null : `${row.charges ?? 0} ${row.charges === 1 ? 'charge' : 'charges'}${addedFrom}${partNote}` }));
 
     const battEl = h('div', { class: 'chart chart--batt' });
     const packEl = h('div', { class: 'chart chart--pack' });
@@ -1092,6 +1115,7 @@ export async function mount(ctx) {
     });
     // (a line shown or hidden on the old charts while these were built)
     for (const l of draw.legends) l.sync();
+    return !!stats && !chargesErr;
   }
 
   // a legend whose entries show and hide their series, with the value at the cursor: textsAt(i) gives the
@@ -1124,7 +1148,10 @@ export async function mount(ctx) {
   // a value axis whose numbers carry their unit (100 %, 150 km, 7 kW)
   const unitAxis = (scale, unit, { size = 60, digits = 0, side = 3 } = {}) => ({
     ...valueAxis({ size, digits }), scale, side,
-    values: (u, v) => v.map((n) => (n == null ? '' : `${formatNumber(n, { maximumFractionDigits: digits })}${unit === '%' ? ' %' : `\u00a0${unit}`}`)),
+    values: (u, v, axis, space, incr) => {
+      const d = stepDigits(incr, digits);
+      return v.map((n) => (n == null ? '' : `${formatNumber(n, { maximumFractionDigits: d })}${unit === '%' ? '%' : `\u00a0${unit}`}`));
+    },
     ...(side === 1 ? { grid: { show: false } } : {}),
   });
   const span = (a, kind) => { const f = a.filter((v) => v != null); return f.length ? `${format(Math.min(...f), kind)} – ${format(Math.max(...f), kind)}` : 'no data'; };
@@ -1201,7 +1228,7 @@ export async function mount(ctx) {
     plots.batt = mountPlot(el, (width, height) => ({
       ...base(width, height, !pack),
       scales: { x: { time: true, min: from / 1000, max: to / 1000 }, pct: { range: [0, 100] }, dist: { auto: true, range: (u, a, b) => [0, Math.max(10, (b || 0) * 1.1)] } },
-      axes: [timeAxis(tz, { show: !pack, spanMs: to - from }), unitAxis('pct', '%', { size: 52 }), unitAxis('dist', unitLabel('range'), { size: 66, side: 1 })],
+      axes: [timeAxis(tz, { show: !pack, spanMs: to - from }), unitAxis('pct', '%', { size: 52 }), { ...unitAxis('dist', unitLabel('range'), { size: 66, side: 1 }), ...(range.some((v) => v != null) ? null : { values: (u, v) => v.map(() => '') }) }], // (no range in the period: no scale of it, only its room)
       series: [{},
         { label: 'Battery', show: lineOn('soc'), scale: 'pct', stroke: cssVar('--c-soc'), width: rpx(2), fill: areaFill(cssVar('--c-soc'), 0.2, 0.01), points: { show: false } },
         { label: 'Range', show: lineOn('range'), scale: 'dist', stroke: colors().live, width: rpx(1.5), points: { show: false } }],
@@ -1259,7 +1286,8 @@ export async function mount(ctx) {
         if (t >= from && t <= to) inWin = kwh;
         if (t < from || t > to) return;
         T.push(t / 1000); P.push(cv.values.power_kw[i]); E.push(kwh); HT.push(cv.values.heater_kw?.[i] ?? null);
-        V.push(dc ? cv.values.dc_volts_v?.[i] ?? null : cv.values.volts_v[i]); A.push(dc ? cv.values.dc_amps_a?.[i] ?? null : cv.values.amps_a[i]);
+        // (the supply's own; where it is not known, a gap: never the battery's in its place)
+        V.push(cv.values[dc ? 'dc_volts_v' : 'ac_volts_v']?.[i] ?? null); A.push(cv.values[dc ? 'dc_amps_a' : 'ac_amps_a']?.[i] ?? null);
         chgRows.push({ t, charge: sorted[k].id, kind: dc ? 'DC' : 'AC', power: P[P.length - 1], heater: HT[HT.length - 1], energy: kwh, volts: V[V.length - 1], amps: A[A.length - 1] });
       });
       if (inWin != null) addedInWin += inWin - before;
@@ -1268,7 +1296,7 @@ export async function mount(ctx) {
     });
     for (const x of [el, supEl, legendHost]) x.hidden = !T.length;
     noteEl.textContent = !T.length && failed ? `The ${noCharges ? 'charges' : 'charging curves'} of this period could not be loaded: ${failed.message}`
-      : !T.length ? 'No charging in this period. Choose a longer period in the period picker to see past charges here.' : `${sorted.length} ${sorted.length === 1 ? 'charge' : 'charges'} in the period${charges.length > 10 ? ' (the 10 newest)' : ''}. For a DC charge, volts and amps are the charger’s own. Battery heating is the heater’s power.`;
+      : !T.length ? 'No charging in this period. Choose a longer period in the period picker to see past charges here.' : `${sorted.length} ${sorted.length === 1 ? 'charge' : 'charges'} in the period${charges.length > 10 ? ' (the 10 newest)' : ''}. Volts and amps are the supply’s: the line’s for an AC charge, the charger’s for DC. Battery heating is the heater’s power.`;
     if (!T.length) return;
     const maxOf = (a) => Math.max(0, ...a.filter((v) => v != null));
     const entries = [
@@ -1308,24 +1336,33 @@ export async function mount(ctx) {
       series: [{},
         { label: 'Volts', show: lineOn('volts'), scale: 'v', stroke: css('--c-power'), width: rpx(1.5), points: { show: false } },
         { label: 'Amps', show: lineOn('amps'), scale: 'a', stroke: css('--live'), width: rpx(1.5), points: { show: false } }],
-    }), [xs, empty(V), empty(A)], ctx, null, 'Supercharger volts and amps during the charge');
+    }), [xs, empty(V), empty(A)], ctx, null, 'Supply volts and amps during the charge');
   }
 
   /* ---------- first draw, then live */
+  // each part is drawn by itself: one that fails is named in the browser's console and leaves the others as they come
+  const PAINT = { head: () => paintHead(), inputs: () => paintInputs(), banner: () => paintBanner(), healthTest: () => paintHealthTest(),
+    gauge: () => paintGauge(), place: () => paintPlace(), live: () => paintLive(), marker: () => placeMarker(), cold: () => learnCold() };
+  const paint = (p) => {
+    try { PAINT[p](); return true; } catch (e) { console.error(`The Overview could not draw its part "${p}":`, e); return false; }
+  };
   const windowP = paintWindow().catch((e) => {
-    if (!ctx.alive()) return;
+    if (!ctx.alive()) return false;
     replace(windowSlot, panel({ title: 'The period', icon: 'stats' }, h('p', { class: 'note' }, `The charts could not be loaded: ${e.message}`)));
+    return false;
   });
   try {
     [now, settings] = await Promise.all([nowP, settingsP]);
   } catch (e) { heard = []; takeLive = () => {}; ctx.fail(e); return; } // (nothing more is kept for a page that failed)
   if (!ctx.alive()) return;
   now = catchUp(copy(now)); // (a copy: the answer read is shared and kept)
-  paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive();
+  for (const p of ['head', 'inputs', 'banner', 'healthTest', 'gauge', 'place', 'live']) paint(p);
   ctx.setTitle('Overview');
   const todayP = paintToday();
-  // what had started and ended when the period was drawn for it last
-  let [, newsDrawn] = await Promise.all([windowP, todayP]);
+  // what had started and ended by today's rows, when they were read last (null: not known) and when the period was last
+  // drawn whole; and how many tries of drawing the period failed since
+  const [windowOk, firstNews] = await Promise.all([windowP, todayP]);
+  let news = firstNews || null, newsDrawn = windowOk ? news : null, windowFails = windowOk ? 0 : 1;
   if (!ctx.alive()) return;
   ctx.ready();
   // the map (MapLibre's setup is the largest piece of work on this page) is made after ready, once it is in view,
@@ -1356,8 +1393,6 @@ export async function mount(ctx) {
     walk(v);
     return best;
   };
-  const PAINT = { head: () => paintHead(), inputs: () => paintInputs(), banner: () => paintBanner(), healthTest: () => paintHealthTest(),
-    gauge: () => paintGauge(), place: () => paintPlace(), live: () => paintLive(), marker: () => placeMarker(), cold: () => learnCold() };
   const ORDER = ['head', 'inputs', 'banner', 'healthTest', 'gauge', 'place', 'live', 'marker', 'cold'];
   let pend = 0, pendAt = 0;
   let drawn = 0;       // the last whole draw
@@ -1391,7 +1426,10 @@ export async function mount(ctx) {
       changed = new Set(); whole = false;
       if (all) drawn = t;
       drawnSome = t;
-      for (const p of ORDER) if (all || some.has(p)) PAINT[p]();
+      // (a part that could not be drawn: all of them are drawn again with the next change)
+      let ok = true;
+      for (const p of ORDER) if (all || some.has(p)) ok = paint(p) && ok;
+      if (!ok) { whole = true; return; }
       const d = document.documentElement.dataset; d.liveSmoAt = String(newestSmoAt(now)); d.liveDrawn = String(Math.round(t));
     }), Math.max(0, at - performance.now()));
   };
@@ -1455,7 +1493,10 @@ export async function mount(ctx) {
     if (drawing) { if (!quiet) drawAgain = true; return; }
     drawnTry = performance.now();
     clearTimeout(rowsDue); rowsDue = 0; // (this drawing has what was put off)
-    drawing = paintWindow({ p: ctx.periodNow() || ctx.period, quiet }).catch(() => {}).finally(() => {
+    const drawnFor = news;
+    drawing = paintWindow({ p: ctx.periodNow() || ctx.period, quiet }).catch(() => false).then((ok) => {
+      // (only a drawing that worked has shown what started or ended: one that failed is made again, moveOn)
+      if (ok) { newsDrawn = drawnFor; windowFails = 0; } else windowFails++;
       drawing = null;
       if (drawAgain && ctx.alive()) { drawAgain = false; drawWindow(); }
     });
@@ -1463,8 +1504,9 @@ export async function mount(ctx) {
   // a period that ends now moves on while the page is open, also when nothing starts or ends (a long charge, a car
   // parked all day): about one point of its charts at a time (periodStepMs), at once when the page is looked at again
   // after longer. It waits while the charts are being read: the pointer on them moved in the last 30 s, text of them is
-  // selected (5 min at most), or the period picker is open. A try that failed is made again a minute later.
-  let readAt = -Infinity, todayOf = dayKey(ctx.api.now(), tz), todayTry = -Infinity;
+  // selected (5 min at most), or the period picker is open. A try that failed is made again a minute later (each one
+  // more a minute more, 5 at most), also of a period between two fixed times, and so are today's rows.
+  let readAt = -Infinity, todayOf = dayKey(ctx.api.now(), tz), todayAsked = todayOf;
   for (const t of ['pointermove', 'pointerdown', 'keydown']) ctx.on(windowSlot, t, () => { readAt = performance.now(); }, { passive: true });
   const reading = () => {
     if (performance.now() - readAt < 30_000 || document.querySelector('.period-pop:popover-open')) return true;
@@ -1474,10 +1516,11 @@ export async function mount(ctx) {
   const moveOn = () => {
     if (document.hidden) return;
     const today = dayKey(ctx.api.now(), tz);
-    if (today !== todayOf && performance.now() - todayTry > 60_000) {
-      todayTry = performance.now();
-      paintToday(true).then((ok) => { if (ok) todayOf = today; });
+    if ((today !== todayOf || todayFailed) && (today !== todayAsked || performance.now() - todayTry > 60_000)) {
+      todayAsked = today;
+      paintToday().then((ok) => { if (ok) { todayOf = today; news = ok; } });
     }
+    if (windowFails && !drawing && performance.now() - drawnTry > 60_000 * Math.min(windowFails, 5) && !reading()) { drawWindow(true); return; }
     const p = ctx.periodNow();
     // (either way: a clock of this computer that was ahead is put right by the server's answers)
     if (!p || drawing || Math.abs(p.to_ms - ctx.period.to_ms) < periodStepMs(p) || performance.now() - drawnTry < 60_000 || reading()) return;
@@ -1490,7 +1533,10 @@ export async function mount(ctx) {
   // they say that something started or ended, when they could not be read, or for another kind of change (a price, an
   // update). For logs alone it is drawn as often as it moves on, at least every ROWS_DRAW_MS.
   const ROWS_DRAW_MS = 5 * 60_000;
-  let rowsT = 0, rowsHeard = null, rowsReading = false;
+  // a log of an earlier day says nothing in today's rows, whatever it brought: the period it falls in is drawn soon, at
+  // most this often
+  const LATE_DRAW_MS = 10_000;
+  let rowsT = 0, rowsHeard = null, rowsLate = false, rowsReading = false, rowsDueAt = 0;
   // put off, and its time has come: not under the pointer (ROWS_DRAW_MS more at most), nor while nobody looks
   const rowsDraw = (since) => {
     if (!ctx.alive()) return;
@@ -1501,25 +1547,35 @@ export async function mount(ctx) {
   const rowsRead = async () => {
     rowsT = 0;
     if (!ctx.alive()) return;
-    const rows = rowsHeard;
-    rowsHeard = null;
+    const rows = rowsHeard, late = rowsLate;
+    rowsHeard = null; rowsLate = false;
     rowsReading = true;
-    const news = await paintToday();
+    const read = await paintToday();
     rowsReading = false;
     if (!ctx.alive()) return;
     if (rowsHeard) rowsSoon();
+    if (read) news = read;
     const p = ctx.periodNow() || ctx.period;
-    const wait = rowsWait({ rows, news: !news || news !== newsDrawn, period: p, moves: !!ctx.periodNow(),
-      stepMs: Math.min(periodStepMs(p), ROWS_DRAW_MS), sinceMs: performance.now() - drawnTry });
-    newsDrawn = news;
+    const wait = rowsWait({ rows, news: !read || news !== newsDrawn, period: p, moves: !!ctx.periodNow(),
+      stepMs: Math.min(periodStepMs(p), late ? LATE_DRAW_MS : ROWS_DRAW_MS), sinceMs: performance.now() - drawnTry });
     if (wait === 0) drawWindow();
-    else if (wait != null && !rowsDue) rowsDue = setTimeout(rowsDraw, wait, performance.now() + wait);
+    else if (wait == null) newsDrawn = news; // (nothing of it is in the period shown)
+    else {
+      const due = performance.now() + wait;
+      if (rowsDue && rowsDueAt <= due) return;
+      clearTimeout(rowsDue);
+      rowsDueAt = due;
+      rowsDue = setTimeout(rowsDraw, wait, due);
+    }
   };
   // (words that keep coming, as in a rebuild, never put it off: they are taken together)
   const rowsSoon = () => { if (!rowsT && !rowsReading) rowsT = setTimeout(() => afterScroll(rowsRead), 1500); };
   ctx.events('rows', (ev) => {
     if (ev.data?.car !== cid) return;
     rowsHeard = mergeRows(rowsHeard, ev.data);
+    // (each by its own span: together with a log of now it would reach into today)
+    const to = ev.data.to_ms;
+    if (to != null && to <= startOf(ctx.api.now(), 'day', tz) && to > ((ctx.periodNow() || ctx.period).from_ms ?? -Infinity)) rowsLate = true;
     rowsSoon();
   });
   ctx.onCleanup(() => { clearTimeout(pend); clearTimeout(rowsT); clearTimeout(rowsDue); });
@@ -1549,5 +1605,5 @@ export async function mount(ctx) {
       ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }).then((v) => { if (v && ctx.alive() && liveOverdue(now.live, ctx.api.now())) takeNow(() => merge(now, copy(v))); }).catch(() => {});
     }
   });
-  ctx.onCleanup(onUnitsChange(() => { paintGauge(); paintPlace(); paintLive(); drawWindow(); }));
+  ctx.onCleanup(onUnitsChange(() => { for (const p of ['gauge', 'place', 'live']) paint(p); drawWindow(); }));
 }

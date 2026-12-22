@@ -672,6 +672,7 @@ mod overview_tests {
             charging_held: None,
             time_to_full_since_ms: None,
             doing_since_ms: None,
+            doing_odometer_km: None,
             lv: Default::default(),
         }
     }

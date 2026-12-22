@@ -80,6 +80,10 @@ const TICK_STORE_WAIT: Duration = Duration::from_millis(20);
 /// The gap that joins two seconds of a drive or charge the newest values show into one going on ([`Live::activity`]);
 /// past it, the next is another.
 pub(crate) const JOIN_GAP_MS: u64 = 120_000;
+/// As [`JOIN_GAP_MS`] for two readings of an API input, while the car charges and while it drives: it reads the car as
+/// often as an admin set it to, down to once in half an hour while the car charges and in ten minutes while it drives,
+/// and any reading of it in between would have shown another state.
+const API_JOIN_GAP_MS: (u64, u64) = (timeline::API_HOLD_MOST_MS, 15 * 60_000);
 /// A Now sent with what reads of the car's store last gave (the store was held) is sent again this long after.
 const KEPT_SENT_AGAIN: Duration = Duration::from_secs(1);
 /// One send of a car's Now ([`Engine::live_emit`], [`Engine::emit_now`]) gives all its reads of the car's store this
@@ -569,7 +573,9 @@ struct LaneRead {
     vin: Option<model::VinInfo>,
     samples: Vec<Sample>,
 }
-/// An API input's newest samples looked at at most: the Now wants the newest values only.
+/// An API input's newest samples merged at most: the Now wants the newest values only. (The car's gate sees all that
+/// came at once, in their order: the older ones judged after the newest would be judged by what came after them, and
+/// not counted when left out.)
 const API_SAMPLES: usize = 600;
 /// The inputs' pieces of data waiting at most: past it the oldest is left to the pipeline (it brings the Now only
 /// older values than those queued after it).
@@ -763,8 +769,8 @@ fn points_behind(items: &mut VecDeque<Item>, first: &Item) -> Vec<Vec<Sample>> {
 /// order, those of the same second in the order the pieces came. Pieces are never made one sample a second together:
 /// an input that sends one value at a time (local TeslaMate) has two values of one second in two pieces, and both
 /// stay.
-fn joined(parts: Vec<Vec<Sample>>) -> Vec<Sample> {
-    let mut out: Vec<Sample> = parts.into_iter().flat_map(crate::tesla_in::normalized).collect();
+fn joined(input: Input, parts: Vec<Vec<Sample>>) -> Vec<Sample> {
+    let mut out: Vec<Sample> = parts.into_iter().flat_map(|p| crate::tesla_in::normalized(input, p)).collect();
     // (a stable sort: of one second, the piece that came later after the one before)
     out.sort_by_key(|s| s.t_ms);
     out
@@ -1156,6 +1162,9 @@ pub(crate) struct Live {
     /// Per car and read, what a read of the car's store for its Now last gave, and what it was made for
     /// ([`Engine::live_read`]).
     kept: Mutex<KeptReads>,
+    /// Per car, the short stretches nothing is known of (from, to) that were looked at, and whether the car stood
+    /// still through each ([`Live::stood`]).
+    stood: Mutex<HashMap<CarId, Stood>>,
     /// Per car, until when its store counts as held by long work (a read for its Now waited all of
     /// [`LIVE_STORE_WAIT`] for it): reads for its Now wait only [`LIVE_STORE_TRY`] until then ([`Engine::live_read`]).
     store_held: Mutex<HashMap<CarId, std::time::Instant>>,
@@ -1247,6 +1256,17 @@ struct ApiFixKnown {
     stored: bool,
 }
 
+/// A car's stored Now with when each of its values was recorded and which input sent it ([`Engine::now_read`]).
+pub(crate) struct NowRead {
+    pub(crate) now: Option<model::Now>,
+    pub(crate) at: BTreeMap<String, u64>,
+    pub(crate) from: BTreeMap<String, Input>,
+}
+
+/// How long a read of a car's Now with its values' times waits for a merge writing them ([`Engine::now_read`]): a few
+/// small records, a few ms.
+const NOW_READ_WAIT: Duration = Duration::from_millis(100);
+
 /// [`Live::now_write_hook`].
 pub type NowWriteHook = Arc<dyn Fn(&Engine, CarId) + Send + Sync>;
 
@@ -1255,6 +1275,9 @@ pub(crate) type ApiStoredHook = Arc<dyn Fn(&Engine, CarId, bool) + Send + Sync>;
 
 /// What a read of a car's store for its Now gave ([`Live::kept`]).
 type Kept = Arc<dyn std::any::Any + Send + Sync>;
+
+/// The short stretches nothing is known of a car (from, to), and whether it stood still through each ([`Live::stood`]).
+type Stood = BTreeMap<(u64, u64), bool>;
 
 /// Per car and read, what the read was made for and what it gave ([`Live::kept`]).
 type KeptReads = HashMap<(CarId, &'static str), (ReadFor, Kept)>;
@@ -1277,6 +1300,19 @@ pub(crate) struct Activity {
     pub(crate) start_odometer_km: Option<f64>,
     /// The inputs whose values showed it (where a row made from it says its data came from).
     pub(crate) inputs: model::Inputs,
+}
+
+impl Activity {
+    /// How long after its newest second one of `input` showing the same still goes on from it.
+    fn join_gap_ms(&self, input: Input) -> u64 {
+        if input == Input::Smo || !self.inputs.contains(input) {
+            return JOIN_GAP_MS;
+        }
+        match self.doing {
+            Doing::Charging => API_JOIN_GAP_MS.0,
+            Doing::Driving => API_JOIN_GAP_MS.1,
+        }
+    }
 }
 
 /// Whether the car drives by its gear, speed and charging: in D, R or N; with no gear known, clearly moving
@@ -1486,6 +1522,23 @@ impl Live {
         lock(&self.activity).get(&car).filter(|a| a.last_ms.saturating_add(JOIN_GAP_MS) >= at_ms).cloned()
     }
 
+    /// Whether the car stood still through a stretch nothing is known of, as last worked out (`None`: not yet;
+    /// [`crate::query::now`]'s parked since).
+    pub(crate) fn stood(&self, car: CarId, gap: (u64, u64)) -> Option<bool> {
+        lock(&self.stood).get(&car)?.get(&gap).copied()
+    }
+
+    /// Keeps what [`Live::stood`] answers (a car's newest few hundred stretches).
+    pub(crate) fn note_stood(&self, car: CarId, gap: (u64, u64), stood: bool) {
+        const MOST: usize = 512;
+        let mut m = lock(&self.stood);
+        let of = m.entry(car).or_default();
+        of.insert(gap, stood);
+        if of.len() > MOST {
+            of.pop_first();
+        }
+    }
+
     /// The newest drive or charge the car's newest values showed up to `at_ms` (the car's Now), going on or ended
     /// since ([`Live::ended`]): a state that is neither, at `at_ms`, began no earlier than its start (its since when
     /// is never from before it, whatever kept reads or the small records say; [`crate::query::now::state_now`]).
@@ -1532,7 +1585,7 @@ impl Live {
             };
             let doing = if s.t_ms >= at_ms { now_doing } else { doing };
             a = match (a, doing) {
-                (Some(mut a), Some(d)) if a.doing == d && s.t_ms <= a.last_ms.saturating_add(JOIN_GAP_MS) => {
+                (Some(mut a), Some(d)) if a.doing == d && s.t_ms <= a.last_ms.saturating_add(a.join_gap_ms(input)) => {
                     a.last_ms = s.t_ms;
                     a.start_odometer_km = a.start_odometer_km.or(s.odometer_km);
                     a.inputs.insert(input);
@@ -1742,6 +1795,33 @@ impl Engine {
         lock(&self.inner.now_locks).entry(car).or_default().clone()
     }
 
+    /// The car's stored Now, its values' times and their inputs, all of one writing: a merge writes the times and the
+    /// inputs first and the Now after them, so read in between, a value would be shown with the time or the input of
+    /// the one that replaces it (an API's newer place with the time of SMO's last log's). Waits [`NOW_READ_WAIT`] at
+    /// most for whoever writes them, then reads them as they are.
+    pub(crate) fn now_read(&self, car: CarId) -> Result<NowRead> {
+        self.now_read_within(car, NOW_READ_WAIT)
+    }
+
+    /// [`Engine::now_read`], waiting `most` at most.
+    fn now_read_within(&self, car: CarId, most: Duration) -> Result<NowRead> {
+        let l = self.now_lock(car);
+        let until = Instant::now() + most;
+        let _now = loop {
+            match l.try_lock() {
+                Ok(held) => break Some(held),
+                Err(std::sync::TryLockError::Poisoned(held)) => break Some(held.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => break None,
+            }
+        };
+        let db = &self.inner.db;
+        let now = db.entry(car)?.and_then(crate::query::possible::now_of);
+        Ok(NowRead { now, at: records::now_at(db, car)?, from: records::now_from(db, car)? })
+    }
+
     /// Tells the test's hook ([`Live::now_write_hook`]) that the car's Now is about to be written (its Now lock held).
     pub(crate) fn now_written(&self, car: CarId) {
         let hook = lock(&self.inner.live.now_write_hook).clone();
@@ -1944,8 +2024,7 @@ impl Engine {
         if samples.is_empty() {
             return;
         }
-        let from = samples.len().saturating_sub(API_SAMPLES);
-        self.live_push(Item::Points { input, car, samples: samples[from..].to_vec() });
+        self.live_push(Item::Points { input, car, samples: samples.to_vec() });
     }
 
     pub(crate) fn live_off_can(&self, input: Input, car: CarId, at_ms: u64, values: &model::OffCan) {
@@ -2172,7 +2251,7 @@ impl Engine {
     /// The log's time to the live stream is noted once the send that carries its values has emitted the Now
     /// ([`Engine::live_emit`]).
     fn live_log_merge(&self, car: CarId, samples: &[Sample], mut mark: LogMark) -> Result<()> {
-        self.note_now_live(car, samples, Input::Smo)?;
+        self.note_now_live(car, &self.guarded(car, samples, Input::Smo)?, Input::Smo)?;
         self.inner.live.note_arrived(car, Input::Smo, mark.arrived_ms);
         mark.merged = Some(Instant::now());
         let dropped = {
@@ -2242,11 +2321,12 @@ impl Engine {
                     return Ok(());
                 }
                 let batched = more.len() as u64;
-                let samples = joined(std::iter::once(samples).chain(more).collect());
+                let samples = joined(input, std::iter::once(samples).chain(more).collect());
                 if samples.is_empty() {
                     return Ok(());
                 }
-                self.note_now_live(car, &samples, input)?;
+                let told = self.guarded(car, &samples, input)?;
+                self.note_now_live(car, &told[told.len().saturating_sub(API_SAMPLES)..], input)?;
                 self.inner.live.note_arrived(car, input, began);
                 // (each piece joined sent on with the first: [`LiveStats::sent`] counts pieces)
                 lock(&self.inner.live.stats).sent += batched;
@@ -2750,6 +2830,24 @@ fn drain(weak: &Weak<Inner>) {
 mod tests {
     use super::*;
 
+    /// An API read only every ten minutes (a poll set slower): the charge it sees going on keeps when it began.
+    #[test]
+    fn a_charge_read_every_ten_minutes_keeps_its_start() {
+        let live = Live::default();
+        let t = 1_767_225_600_000;
+        let read = |i: u64, on: bool| {
+            let s = Sample { t_ms: t + i * 600_000, charging: Some(on), ..Sample::default() };
+            let doing = on.then_some(Doing::Charging);
+            live.note_activity(1, Input::TeslaApi, std::slice::from_ref(&s), s.t_ms, None, Some(on), doing);
+            live.activity(1, s.t_ms).map(|a| (a.start_ms, a.last_ms))
+        };
+        for i in 0..4 {
+            assert_eq!(read(i, true), Some((t, t + i * 600_000)));
+        }
+        assert_eq!(read(4, false), None);
+        assert_eq!(read(5, true), Some((t + 3_000_000, t + 3_000_000)), "a reading said it was over");
+    }
+
     #[test]
     fn a_car_in_park_or_charging_is_not_driving_by_a_small_speed_and_one_with_no_gear_and_no_charge_is() {
         use model::Gear::{D, N, P, R};
@@ -3072,11 +3170,11 @@ mod tests {
         let more = points_behind(&mut q, &first);
         assert_eq!((more.len(), q.len()), (1, 1));
         let Item::Points { samples, .. } = first else { unreachable!() };
-        assert_eq!(joined(std::iter::once(samples).chain(more).collect()).len(), API_SAMPLES);
+        assert_eq!(joined(T, std::iter::once(samples).chain(more).collect()).len(), API_SAMPLES);
         // (one piece's two samples of one second are one, the later; two pieces' are both kept, in the order they came)
         let a = vec![reading(5_000, 1.0), reading(5_400, 2.0)];
         let b = vec![Sample { t_ms: 5_200, inside_temp_c: Some(20.0), ..Sample::default() }];
-        let j = joined(vec![a, b]);
+        let j = joined(T, vec![a, b]);
         assert_eq!(j.len(), 2);
         assert_eq!((j[0].outside_temp_c, j[1].inside_temp_c, j[1].t_ms), (Some(2.0), Some(20.0), 5_000));
     }
@@ -3435,7 +3533,36 @@ mod tests {
     }
 
     fn fix(t_ms: u64, lat: f64, lon: f64) -> Sample {
-        Sample { t_ms, lat: Some(lat), lon: Some(lon), ..Sample::default() }
+        // (with an accuracy, which no record of Tesla's stream has: an answer of the API)
+        Sample { t_ms, lat: Some(lat), lon: Some(lon), gps_accuracy_m: Some(5.0), ..Sample::default() }
+    }
+
+    /// A page's read of the car's Now while SMO's log takes the place over from an API: never the API's place with the
+    /// time of SMO's.
+    #[test]
+    fn a_value_is_never_read_with_the_time_of_the_one_that_replaces_it() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
+        e.note_now_from(car, &[fix(t, 10.5, -30.5)], Input::TeslaApi).unwrap();
+        let old = e.now_read(car).unwrap();
+        assert_eq!((old.at.get("lat"), old.from.get("lat")), (Some(&t), Some(&Input::TeslaApi)));
+        let mut next = old.now.unwrap();
+        next.sample.lat = Some(10.4);
+        let l = e.now_lock(car);
+        let held = lock(&l);
+        // half way through the merge: the times are written, the Now is not
+        let at = BTreeMap::from([("lat".to_string(), t - 20_000), ("lon".to_string(), t - 20_000)]);
+        records::put_now_times_through(e.db(), car, &at, &BTreeMap::new()).unwrap();
+        let page = {
+            let e = e.clone();
+            std::thread::spawn(move || e.now_read_within(car, Duration::from_secs(20)).unwrap())
+        };
+        std::thread::sleep(Duration::from_millis(5));
+        e.db().set_now(next).unwrap();
+        drop(held);
+        let read = page.join().unwrap();
+        assert_eq!((read.now.unwrap().sample.lat, read.at.get("lat")), (Some(10.4), Some(&(t - 20_000))));
+        assert!(read.from.is_empty());
     }
 
     /// Background work that holds a car's Now lock (an input's data stored and merged into the Now, an API's position
@@ -3961,6 +4088,26 @@ mod tests {
         );
     }
 
+    /// The car's awake span is known and its drives are not (the store held since): parked since when its small records
+    /// last said so, never since the span's start, which is from before its last drive.
+    #[test]
+    fn a_parked_since_with_its_last_drive_unread_is_the_small_records() {
+        let (_dir, e, car) = kit();
+        let now = crate::now_ms() / 1_000 * 1_000;
+        let park = Sample { t_ms: now - 60_000, gear: Some(model::Gear::P), speed_kmh: Some(0.0), ..Sample::default() };
+        e.note_now_live(car, &[park], Input::TeslaApi).unwrap();
+        keep_parked_span(&e, car, now - 3_600_000, now - 60_000);
+        let mut meta = records::meta(e.db(), car).unwrap();
+        meta.state_since_ms = Some(now - 1_800_000);
+        meta.state_since_word = Some("parked".to_string());
+        records::put_meta(e.db(), car, &meta).unwrap();
+        let (go, store) = hold_store(&e, car);
+        let since = since_now_and_published(&e, car);
+        drop(go);
+        store.join().unwrap();
+        assert_eq!(since, (Some(now - 1_800_000), Some(now - 1_800_000)));
+    }
+
     /// A span of the car's history read before its store was held, kept as the newest spans' read: parked
     /// (`Online`) over `[start, end)` (made up).
     fn keep_parked_span(e: &Engine, car: CarId, start_ms: u64, end_ms: u64) {
@@ -4266,7 +4413,7 @@ mod tests {
         // the input's first data, then newer data
         e.api_store_for_tests(Input::TeslaApi, car, vec![fix(t, 10.0, -30.0)], Vec::new()).unwrap();
         assert_eq!(known(&e), Some(t));
-        e.api_store_for_tests(Input::TeslaApi, car, vec![fix(t + 60_000, 10.1, -30.1)], Vec::new()).unwrap();
+        e.api_store_for_tests(Input::TeslaApi, car, vec![fix(t + 60_000, 10.01, -30.01)], Vec::new()).unwrap();
         assert_eq!(known(&e), Some(t + 60_000));
         *lock(&e.inner.live.api_stored_hook) = None;
         // (the merges did read the store between: what they found there)

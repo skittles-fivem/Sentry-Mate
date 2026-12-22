@@ -287,6 +287,28 @@ fn the_bms_the_value_when_new_and_every_charges_reading_agree() {
     }
 }
 
+/// The rated consumption the drives lists weigh a drive against never waits for a log to be decoded while an older day
+/// has the pack's buffer: a day whose log just changed is passed over.
+#[test]
+fn the_rated_figure_of_the_drives_decodes_no_log_of_the_newest_day() {
+    let k = kit();
+    let c = car_of(&k.engine, k.car).unwrap();
+    let rated = || super::super::pack_logs::light(|| rated_for_drives(&k.engine, &c));
+    let (before, _) = rated();
+    let (w, source) = before.unwrap();
+    assert!(source == Some("measured") && near(w.unwrap(), K * 1000.0, 0.5), "{w:?} {source:?}");
+    // the newest day's log worked on again: its kept reading is of the log before
+    let d = records::day_of(DAY0 - DAY);
+    let mut rec = records::day(k.engine.db(), k.car, d).unwrap();
+    for entry in rec.logs.values_mut() {
+        entry.done_ms = 2;
+    }
+    records::put_day(k.engine.db(), k.car, d, &rec).unwrap();
+    let (after, needed) = rated();
+    assert!(!needed, "the newest day's log would have been decoded");
+    assert_eq!(after.unwrap(), (w, source));
+}
+
 /// The pack when new of the car's build goes ahead of the earliest imported charges: a history that begins years into
 /// the car's life (as an imported one often does) would take an aged pack for a new one, and health would read high.
 #[test]

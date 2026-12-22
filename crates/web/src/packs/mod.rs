@@ -21,8 +21,8 @@
 //! - **Served** with a strict CSP (scripts and styles only from the pack's own files, no inline scripts, connections
 //!   and images only to the server and the tile server, `wasm-unsafe-eval` for packs written in Rust,
 //!   `frame-ancestors 'none'`), exact MIME types, `nosniff`, `ETag`s (`304` when unchanged), no directory
-//!   listings. Text files in brotli or gzip when the browser accepts it ([`compress`]: the built-in packs' copies
-//!   made at build time). `index.html` (`Cache-Control: no-cache`) loads the pack's files under
+//!   listings. Text files in brotli or gzip when the browser accepts it ([`compress`]: the brotli copies of what
+//!   the built-in packs serve made at build time). `index.html` (`Cache-Control: no-cache`) loads the pack's files under
 //!   `/_v/<version>/`, cached for good ([`IMMUTABLE`]), and preloads the modules the first page needs ([`index`]);
 //!   any other address of a file is `no-cache` (an old version's address too: it gives the current file, so a tab
 //!   open across an update keeps working). Every answer says which build of the packs the server runs
@@ -177,12 +177,22 @@ struct UiJson {
     api: u32,
 }
 
-/// A file ready to serve, with its compressed copies: the built-in packs' made at build time, the others the first
-/// time someone asks for one ([`compress`]).
+/// The brotli quality of a copy made while a page waits for it, for dozens of files after each start when an uploaded
+/// pack is laid over the built-in one's sources: quality 11 takes many times as long for a somewhat smaller file.
+const WAITED_BROTLI: u32 = 5;
+/// The same for the page itself (`index.html`): one small file, sent on every load.
+const PAGE_BROTLI: u32 = 11;
+/// The gzip level of a copy (always made while a page waits, for a browser without brotli).
+const WAITED_GZIP: u32 = 6;
+
+/// A file ready to serve, with its compressed copies: the brotli copies of what the built-in packs serve made at build
+/// time, the others the first time someone asks for one ([`compress`]).
 pub struct PackFile {
     pub bytes: Bytes,
     pub etag: String,
     pub mime: &'static str,
+    /// The brotli quality of a copy made on a request.
+    quality: u32,
     br: std::sync::OnceLock<Option<Bytes>>,
     gz: std::sync::OnceLock<Option<Bytes>>,
 }
@@ -233,37 +243,42 @@ impl Encoding {
     }
 }
 
-/// Brotli and gzip copies of a file, by the SHA-256 of its bytes.
-type Copies = HashMap<&'static str, (&'static [u8], &'static [u8])>;
+/// Brotli copies of files, by the SHA-256 of their bytes.
+type Copies = HashMap<&'static str, &'static [u8]>;
 
 /// The build-time copies of the built-in packs' files.
 fn precompressed() -> &'static Copies {
     static TABLE: std::sync::LazyLock<Copies> =
-        std::sync::LazyLock::new(|| builtin::PRECOMPRESSED.iter().map(|(sum, br, gz)| (*sum, (*br, *gz))).collect());
+        std::sync::LazyLock::new(|| builtin::PRECOMPRESSED.iter().copied().collect());
     &TABLE
 }
 
 impl PackFile {
     fn new(path: &str, bytes: Bytes, etag: String, mime: &'static str, sum: &[u8]) -> PackFile {
-        let f = PackFile { bytes, etag, mime, br: std::sync::OnceLock::new(), gz: std::sync::OnceLock::new() };
+        let f = PackFile {
+            bytes,
+            etag,
+            mime,
+            quality: WAITED_BROTLI,
+            br: std::sync::OnceLock::new(),
+            gz: std::sync::OnceLock::new(),
+        };
         if !compress::compressible(path) || f.bytes.len() < compress::MIN_BYTES {
             let _ = f.br.set(None);
             let _ = f.gz.set(None);
-        } else if let Some((br, gz)) = precompressed().get(hex::encode(sum).as_str()) {
+        } else if let Some(br) = precompressed().get(hex::encode(sum).as_str()) {
             let _ = f.br.set(Some(Bytes::from_static(br)));
-            let _ = f.gz.set(Some(Bytes::from_static(gz)));
         }
         f
     }
 
-    /// The copy to send for a request that accepts `br` / `gzip`, made now if it wasn't yet (a large file at a
-    /// quicker brotli level: it is made while a request waits).
+    /// The copy to send for a request that accepts `br` / `gzip`, made now if it wasn't yet (at a quicker level: the
+    /// request waits for it).
     pub fn encoded(&self, (br, gz): (bool, bool)) -> (Encoding, Bytes) {
         let raw = &self.bytes;
         if br {
-            let quality = if raw.len() <= 128 << 10 { 11 } else { 5 };
             let c = self.br.get_or_init(|| {
-                let b = compress::brotli(raw, quality);
+                let b = compress::brotli(raw, self.quality);
                 compress::worth(raw.len(), b.len()).then(|| Bytes::from(b))
             });
             if let Some(c) = c {
@@ -272,7 +287,7 @@ impl PackFile {
         }
         if gz {
             let c = self.gz.get_or_init(|| {
-                let g = compress::gzip(raw, 9);
+                let g = compress::gzip(raw, WAITED_GZIP);
                 compress::worth(raw.len(), g.len()).then(|| Bytes::from(g))
             });
             if let Some(c) = c {
@@ -411,7 +426,10 @@ impl Loaded {
             let bytes = Bytes::from(html);
             let sum = Sha256::digest(&bytes);
             let etag = format!("\"{}-{}\"", self.meta.id, hex::encode(&sum[..12]));
-            PackFile::new("index.html", bytes, etag, "text/html; charset=utf-8", &sum)
+            PackFile {
+                quality: if bytes.len() <= 128 << 10 { PAGE_BROTLI } else { WAITED_BROTLI },
+                ..PackFile::new("index.html", bytes, etag, "text/html; charset=utf-8", &sum)
+            }
         });
     }
 
@@ -1616,6 +1634,63 @@ mod tests {
         let up = Loaded::new(Meta { builtin: false, ..meta("u") }, Bytes::new(), own, Some(packed.clone()));
         assert_eq!(&up.file("core/app.js").unwrap().bytes[..], b"import { f } from './fmt.js'; f();");
         assert_eq!(&up.file("core/fmt.js").unwrap().bytes[..], b"export const f = () => 2;");
+    }
+
+    /// What the binary carries: one brotli copy of each file the built-in packs serve that is worth one, none of a
+    /// source the bundle replaces, and no gzip copy. (The tests' build has no bundle: its sources all have theirs.)
+    #[test]
+    fn the_built_in_copies_are_of_what_is_served() {
+        for p in builtin::PACKS {
+            let sources = p.files.iter().filter(|(n, _)| p.bundle.is_empty() || !compress::bundled(n));
+            for (name, bytes) in sources.chain(p.bundle) {
+                let sum = Sha256::digest(bytes);
+                let kept = precompressed().get(hex::encode(&sum[..]).as_str()).copied();
+                let f = PackFile::new(name, Bytes::from_static(bytes), String::new(), "", &sum);
+                assert!(f.gz.get().is_none_or(|g| g.is_none()), "{name}: a gzip copy at the start");
+                match kept {
+                    Some(br) => {
+                        assert!(compress::worth(bytes.len(), br.len()), "{name}: a copy that saves nothing");
+                        assert_eq!(f.encoded((true, true)), (Encoding::Brotli, Bytes::from_static(br)), "{name}");
+                    }
+                    None => assert!(
+                        !compress::compressible(name)
+                            || bytes.len() < compress::MIN_BYTES
+                            || !compress::worth(bytes.len(), compress::brotli(bytes, 11).len()),
+                        "{name}: no copy made at build time"
+                    ),
+                }
+            }
+        }
+        for own in ["core/app.js", "pages/car.js", "pages/car.css", "app.css", "boot.js", "shared/api.js"] {
+            assert!(compress::bundled(own), "{own}");
+        }
+        for kept in ["vendor/uplot/uPlot.min.css", "vendor/maplibre-gl/maplibre-gl.mjs", "index.html", "favicon.svg"] {
+            assert!(!compress::bundled(kept), "{kept}");
+        }
+    }
+
+    /// A file with no copy from the build (a source under an uploaded pack, any file for a browser without brotli) is
+    /// compressed once, on the first request, and unpacks to the same bytes.
+    #[test]
+    fn a_missing_copy_is_made_on_the_first_request() {
+        use std::io::Read as _;
+        let text: String = (0..4000).map(|i| format!("export const made_up_{i} = {};\n", i * 7919 % 1013)).collect();
+        let raw = Bytes::from(text);
+        let f = PackFile::new("core/x.js", raw.clone(), String::new(), "", &Sha256::digest(&raw));
+        assert!(f.br.get().is_none() && f.gz.get().is_none() && f.may_compress());
+        let (encoding, br) = f.encoded((true, true));
+        assert_eq!(encoding, Encoding::Brotli);
+        assert!(f.gz.get().is_none(), "only the copy asked for");
+        let mut back = Vec::new();
+        brotli::Decompressor::new(&br[..], 4096).read_to_end(&mut back).unwrap();
+        assert!(back == raw, "brotli");
+        assert_eq!(f.encoded((true, true)).1.as_ptr(), br.as_ptr(), "made once");
+        let (encoding, gz) = f.encoded((false, true));
+        assert_eq!(encoding, Encoding::Gzip);
+        let mut back = Vec::new();
+        flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut back).unwrap();
+        assert!(back == raw, "gzip");
+        assert_eq!(f.encoded((false, false)), (Encoding::Identity, raw));
     }
 
     #[test]

@@ -34,11 +34,15 @@
 //!                               switch)
 //! engine  car/<id>/stream_out   the seconds of the stored Tesla API samples that are no reading of the car, as runs
 //! engine  car/<id>/stream_checked  set once the car's stored samples were looked through for them ([`crate::stream_out`])
+//! engine  car/<id>/left_out     per input, how many readings were left out as they could not be right ([`crate::guarding`])
 //! engine  car/<id>/api_meta     the Tesla API's newest values beside the samples (version, settings, charger)
 //! engine  car/<id>/teslamate_local_api_meta  local TeslaMate's (the energy added, the estimated range)
 //! engine  car/<id>/teslafi_off_can  TeslaFi's newest values no CAN message carries (lock, windows, update ...)
 //! engine  car/<id>/teslamate_local_off_can  the same from the owner's own TeslaMate
 //! engine  car/<id>/input_versions  the versions the API inputs said the car ran, a stretch per version
+//! engine  car/<id>/update_offers  the updates the inputs said waited to be installed, and what came of them
+//!                               ([`crate::offers`]); update_offers_imported: those TeslaFi's exports told of;
+//!                               update_offers_looked: the kept exports were read again for them
 //! engine  car/<id>/fw/...       the firmware fingerprints of the car's logs, their history and the updates found
 //!                               from them ([`crate::firmware`])
 //! engine  trim/<key>/<month>    which old logs of a CAN key's month are trimmed, and which were left whole and why

@@ -41,6 +41,10 @@ pub const MAX_WAIT_MS: u64 = 3_600_000;
 /// The one key of an account's pulls (its polls are of one car at a time).
 pub const PULL_KEY: &str = "teslafi";
 
+/// A poll dated further ahead of the server's clock than this (ms) has a time that is none: more than a wall time read
+/// in the wrong zone can be.
+const AHEAD_MOST_MS: u64 = 26 * 3_600_000;
+
 /// What a pull of an account that is not read is told.
 const NOT_READING: &str = "The account is paused, its token was refused, or no car of it is matched: it is not read.";
 
@@ -400,7 +404,7 @@ impl<F: Feed, S: Sink> Poller<F, S> {
     }
 
     fn idle(&self) -> bool {
-        self.account.paused || self.account.state == AccountState::Refused
+        self.account.paused || (self.account.state == AccountState::Refused && self.pacing.refused_sure)
     }
 
     pub fn status(&self) -> AccountStatus {
@@ -544,9 +548,12 @@ impl<F: Feed, S: Sink> Poller<F, S> {
     /// Does what is due at `now_ms`; returns when to come back. `None`: the account is gone, stop.
     pub async fn tick(&mut self, now_ms: u64) -> Option<u64> {
         // the server's clock was set back (a wrong clock corrected, a machine resumed): every due time moves back as
-        // far, else nothing would be read until the clock had caught up with the old times
-        if self.now_ms > now_ms.saturating_add(60_000) {
-            let back = self.now_ms - now_ms;
+        // far, else nothing would be read until the clock had caught up with the old times. At the first tick the
+        // clock is behind the last request saved (it was set back while the server was stopped, or the data came from
+        // a server whose clock was ahead)
+        let before = if self.now_ms == 0 { self.pacing.last_request_ms.unwrap_or(0) } else { self.now_ms };
+        if before > now_ms.saturating_add(60_000) {
+            let back = before - now_ms;
             self.next_ms = self.next_ms.saturating_sub(back);
             self.pacing.backoff_until_ms = self.pacing.backoff_until_ms.saturating_sub(back);
             self.pacing.rate_limited_until_ms = self.pacing.rate_limited_until_ms.saturating_sub(back);
@@ -623,6 +630,8 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             && !self.account.cars.iter().any(|c| matches!(c.matched, Some(Match::Car { .. })))
         {
             self.mode = Mode::Off;
+            // (the last poll waits for the match too: an older server did not note that it went to no car)
+            self.pacing.unplaced |= self.pacing.last_poll_ms.is_some();
             let o = PullOutcome::new(PullState::Failed, now_ms, false).said("not_reading", NOT_READING);
             self.pulls.finish_all(|_, wake| PullOutcome { wake, ..o.clone() });
             return Some(later);
@@ -716,6 +725,7 @@ impl<F: Feed, S: Sink> Poller<F, S> {
         tracing::warn!(account = %self.id, code = %e.code(), "teslafi request failed");
         let status = match e {
             FeedError::Refused => Some(401),
+            FeedError::Forbidden => Some(403),
             FeedError::RateLimited { .. } => Some(429),
             FeedError::Server(s) => Some(*s),
             _ => None,
@@ -732,14 +742,18 @@ impl<F: Feed, S: Sink> Poller<F, S> {
         model::feed::push(&self.feed_id(), entry);
         match e {
             FeedError::Refused => {
-                self.set_state(AccountState::Refused, Some(err("token_refused", e.to_string(), now_ms)), now_ms);
+                self.pacing.refused_sure = true;
+                // (one stopped by an older server and tried again: told already)
+                if self.account.state != AccountState::Refused {
+                    self.set_state(AccountState::Refused, Some(err("token_refused", e.to_string(), now_ms)), now_ms);
+                }
                 self.mode = Mode::Off;
                 now_ms + self.cadence.idle_ms
             }
             FeedError::RateLimited { retry_after_s } => self.rate_limited(now_ms, *retry_after_s),
             other => {
                 let error = err(other.code(), other.to_string(), now_ms);
-                if self.pacing.backoff_step >= 3 {
+                if self.pacing.backoff_step >= 3 && self.account.state != AccountState::Refused {
                     self.set_state(AccountState::Error, Some(error), now_ms);
                 } else {
                     self.last_error = Some(error);
@@ -938,6 +952,12 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             (self.last_offset, self.steady_offset_ms) = (None, None);
             self.pacing.poll_zone = Some(tz.name().to_string());
         }
+        // (a poll dated years ahead that an older server took as the last one: every true poll is older than it)
+        let limit = now_ms.saturating_add(AHEAD_MOST_MS);
+        if self.pacing.last_poll_ms.is_some_and(|t| t > limit) {
+            self.pacing.last_poll_ms = None;
+            self.last_seen = None;
+        }
         let fields = feed::fields_of(raw);
         // in the hour the clocks go back the moment of the read tells the two passes apart: for a poll handed on
         // already, the moment it first came
@@ -947,7 +967,8 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             Read::Latest if id.is_some() && id == self.pacing.last_data_id => self.pacing.last_new_ms,
             Read::Latest => Some(now_ms),
         };
-        let p: FeedPoll = match feed::read_at(&fields, tz, self.pacing.last_poll_ms, read_ms) {
+        let known = self.pacing.distance;
+        let p: FeedPoll = match feed::read_known(&fields, tz, self.pacing.last_poll_ms, read_ms, known) {
             Ok(p) => p,
             Err(e) => {
                 self.last_error = Some(err("bad_answer", e.to_string(), now_ms));
@@ -963,6 +984,17 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             }
         };
         self.set_state(AccountState::Ok, None, now_ms);
+        if let Some(u) = p.units.as_ref().filter(|u| u.distance_from == "detected") {
+            self.pacing.distance = Some(u.distance);
+        }
+        if p.vin.is_none() && self.account.cars.len() > 1 {
+            // Which of the account's cars it is of is not known: not the one read last. (A sleeping car's poll names
+            // none: with only one of them read here it stays that one's, as the others are mostly cars sold.)
+            let read = self.account.cars.iter().filter(|c| matches!(c.matched, Some(Match::Car { .. }))).count();
+            if read > 1 || p.sample.soc.is_some() || p.sample.odometer_km.is_some() {
+                self.current = None;
+            }
+        }
         if let Some(vin) = &p.vin {
             self.current = self.note_vin(vin, p.display_name.as_deref());
             // the car it is matched to (by an admin or by its VIN) is known to have this whole VIN from now on: another
@@ -988,13 +1020,21 @@ impl<F: Feed, S: Sink> Poller<F, S> {
         // a poll already handed on (the same id), or one older than it (the last awake poll asked for later): not
         // again
         let same = p.data_id.is_some() && p.data_id == self.pacing.last_data_id;
-        let new = (!same || rezoned) && self.pacing.last_poll_ms.is_none_or(|t| p.t_ms > t);
+        // (one dated further ahead than any zone's mix-up explains has no time: kept as the last, it would leave every
+        // true poll after it out)
+        let dated = p.t_ms <= limit;
         let car = self.matched();
+        // the last poll once more, which went to no car: its car is matched now
+        let last = same || self.pacing.last_poll_ms == Some(p.t_ms);
+        let placed = self.pacing.unplaced && last && car.is_some();
+        let newer = (!same || rezoned) && self.pacing.last_poll_ms.is_none_or(|t| p.t_ms > t);
+        let new = dated && (newer || placed);
         self.note_poll(raw, &p, what, now_ms, car, same, new);
         if new {
             self.pacing.last_data_id = p.data_id.or(self.pacing.last_data_id);
-            // (a poll handed on again in a new zone is no new poll from TeslaFi)
-            if what == Read::Latest && !same {
+            self.pacing.unplaced = car.is_none();
+            // (a poll handed on again, in a new zone or to the car just matched, is no new poll from TeslaFi)
+            if what == Read::Latest && !same && !placed {
                 self.pacing.last_new_ms = Some(now_ms);
                 // how far before the moment it was read the poll is dated, the same as the poll before (within a few
                 // minutes of TeslaFi's delay) while TeslaFi's time moved on: a steady distance, the zone's
@@ -1029,6 +1069,9 @@ impl<F: Feed, S: Sink> Poller<F, S> {
                     tracing::warn!(account = %self.id, error = %e, "TeslaFi's values could not be stored");
                 }
             }
+        } else if last && car.is_none() {
+            // (its car is not matched any more, or an older server read it before and did not note that no car had it)
+            self.pacing.unplaced = true;
         }
         let gap = match self.mode {
             Mode::Driving => self.cadence.driving_ms,

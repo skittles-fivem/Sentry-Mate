@@ -64,6 +64,15 @@ fn get(s: &Sample, f: &str) -> Option<f64> {
     v
 }
 
+/// The lowest voltage (V) a whole pack can have: well under an empty 400 V pack's.
+pub(crate) const PACK_MIN_V: f64 = 100.0;
+
+/// The high-voltage pack's voltage; none under [`PACK_MIN_V`]: with its contactors open the reading (a few volts) is
+/// not the battery's.
+pub(crate) fn pack_volts(s: &Sample) -> Option<f64> {
+    s.battery_voltage_v.filter(|v| *v >= PACK_MIN_V)
+}
+
 fn get_raw(s: &Sample, f: &str) -> Option<f64> {
     match f {
         // the car's own figure alone (the screen's, else an API's `battery_level`, as the live inputs are fused):
@@ -90,7 +99,7 @@ fn get_raw(s: &Sample, f: &str) -> Option<f64> {
         "lv_v" => s.lv_voltage_v,
         // the high-voltage pack's own voltage and current (the BMS on the CAN bus), the current as the Now's
         // `pack_a`: positive into the pack (charging, regenerating), negative out of it
-        "pack_v" => s.battery_voltage_v,
+        "pack_v" => pack_volts(s),
         "pack_a" => s.battery_current_a.map(|a| -a + 0.0),
         "charge_power_kw" => s.charge_power_kw,
         "full_pack_kwh" => s.extra.full_pack_kwh,
@@ -540,6 +549,12 @@ pub fn series(e: &Engine, car: CarId, q: &SeriesQuery, now_ms: u64) -> QResult<S
             }
         }
     }
+    // (a day or less with nothing but damage: an error, as an empty chart would say that the car sent nothing)
+    if gave.is_empty() && b.saturating_sub(a) <= DAY && e.db().damage_key(car) != 0 {
+        for &s in &ctx.streams {
+            e.db().read_fields::<Sample>(car, s, a, b, &[])?;
+        }
+    }
     let t_ms: Vec<u64> = (0..n as u64).map(|i| first + i * w).collect();
     let mut values: BTreeMap<String, Vec<Option<f64>>> = BTreeMap::new();
     for (name, fi, how) in &cols {
@@ -618,11 +633,11 @@ const HOURS: &str = "series-day";
 
 /// The make-up of a day's hours: a change to how a day is read or summed, or to what its stamp stands for, takes a
 /// new number, and the one before becomes [`HOURS_BEFORE`] (with a new [`super::dayparts::made_again`]).
-const HOURS_RULES: &str = "series-day 4";
+const HOURS_RULES: &str = "series-day 6";
 
-/// The one before: its stamp stood for neither the order of the car's inputs nor the days the local TeslaMate's
-/// battery % is looked for in.
-const HOURS_BEFORE: &str = "series-day 3";
+/// The one before (of those released): its pack voltage took in the few volts read with the contactors open
+/// ([`pack_volts`]), and its other values what can't be right ([`without_impossible`]).
+const HOURS_BEFORE: &str = "series-day 4";
 
 /// How far before and after a day's start (whole days) the files lie that the day is read with: the days its samples
 /// are filled from, and those before it the local TeslaMate's carried battery % is looked for in.
@@ -650,17 +665,37 @@ fn hour_parts(
     let want: Vec<(u64, u64)> =
         days.iter().map(|&d| (d, stamps.of_days(d.saturating_sub(before), d.saturating_add(after), key))).collect();
     let old_key = day_key(e, car, ctx, HOURS_BEFORE)?;
-    // (that version looked as far back as ahead)
-    let old = |d: u64| stamps.of_days(d.saturating_sub(after), d.saturating_add(after), old_key);
-    super::dayparts::parts(
+    let old = |d: u64| stamps.of_days(d.saturating_sub(before), d.saturating_add(after), old_key);
+    let parts = super::dayparts::parts(
         e,
         car,
         HOURS,
-        super::dayparts::Keep::StoredWhile { holds: &holds, old: &old },
+        super::dayparts::Keep::StoredWhile { holds: &holds, old: Some(&old) },
         &want,
         || Ok(super::gapfill::Gaps::new(e, car, ctx.source)?.for_days_apart()),
         |gaps, d| Ok(day_part(&whole_day(e, car, ctx, gaps, d)?, d)),
-    )
+    )?;
+    Ok(parts.into_iter().map(without_impossible).collect())
+}
+
+/// Whether a car can have the value `v` of the series' field `field` ([`timeline::guard::possible`]).
+fn can_be(field: &str, v: f64) -> bool {
+    let (of, v) = if field.starts_with("tyre_") { ("tpms_fl_bar", v / 100.0) } else { (sample_field(field), v) };
+    timeline::guard::possible(of, Some(v)).is_some()
+}
+
+/// A day's hours without those a value no car can have went into: the ones an earlier version kept, which a page is
+/// given until they are made again, may have some; those made now have none.
+fn without_impossible(part: std::sync::Arc<DayPart>) -> std::sync::Arc<DayPart> {
+    let fits = |field: &str, h: &SlotAcc| can_be(field, h.3) && can_be(field, h.4);
+    if part.fields.iter().all(|(field, hours)| hours.iter().all(|h| fits(field, h))) {
+        return part;
+    }
+    let mut part = DayPart::clone(&part);
+    for (field, hours) in &mut part.fields {
+        hours.retain(|h| fits(field, h));
+    }
+    std::sync::Arc::new(part)
 }
 
 /// The points of the whole day `d`, to be kept: filled as the choices are now, not as they were when the thread that
@@ -716,7 +751,7 @@ fn day_key(e: &Engine, car: CarId, ctx: &DayCtx, rules: &str) -> QResult<u64> {
     };
     let fill = super::fleet::gap_fill_on(e, car)?;
     let order = e.source_order(car);
-    let mut on: Vec<&dyn std::fmt::Debug> = vec![
+    Ok(super::dayparts::key_of(&[
         &rules,
         &ctx.source,
         &ctx.sites,
@@ -726,15 +761,12 @@ fn day_key(e: &Engine, car: CarId, ctx: &DayCtx, rules: &str) -> QResult<u64> {
         &e.inner.opts.fuse,
         &SERIES_COVER_MS,
         &FIELDS,
-    ];
-    if rules != HOURS_BEFORE {
-        on.push(&order);
-    }
-    Ok(super::dayparts::key_of(&on))
+        &order,
+    ]))
 }
 
 /// The points of `[x, y)` (within one UTC day) of the series' source, in time order, each with where its values came
-/// from.
+/// from. A stream's day that is damaged gives none.
 fn day_chunk(
     e: &Engine,
     car: CarId,
@@ -753,7 +785,7 @@ fn day_chunk(
     // beside it), never summed
     let live = model::Stream::LIVE.iter().all(|s| streams.contains(s));
     if live {
-        let lf = e.live_fused(car, x, y)?;
+        let lf = e.live_fused_past_damage(car, x, y)?;
         let mut pts = lf.samples;
         if !ctx.flipped.is_empty() {
             pts.retain(|p| !in_flipped(p.t_ms));
@@ -792,8 +824,8 @@ fn day_chunk(
         // (nor the Tesla API's seconds found to be no reading)
         let own = model::Input::apis().find(|i| model::Stream::from(*i) == s);
         let mut pts = match own {
-            Some(i) => e.input_points(car, i, x, y)?,
-            None => e.db().read_points::<Sample>(car, s, x, y)?,
+            Some(i) => e.input_points_past_damage(car, i, x, y)?,
+            None => e.points_read_past_damage(car, s, x, y)?,
         };
         if let Some(site) = s.origin().site() {
             pts.retain(|p| ctx.sites.shows(site, p.t_ms));
@@ -976,7 +1008,8 @@ fn day_part(chunk: &[(Sample, Tag)], day: u64) -> DayPart {
 pub(crate) fn origins_between(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec<model::Origin>> {
     let mut out = Vec::new();
     for s in model::Stream::ALL {
-        if e.db().days::<Sample>(car, s)?.iter().any(|d| d.start_ms.saturating_add(DAY) > a && d.start_ms < b) {
+        let days = e.db().days_past_damage::<Sample>(car, s)?;
+        if days.iter().any(|d| d.start_ms.saturating_add(DAY) > a && d.start_ms < b) {
             out.push(s.origin());
         }
     }
@@ -995,11 +1028,11 @@ pub(crate) fn coverage_and_state(
 ) -> QResult<(Vec<f64>, Vec<Option<&'static str>>)> {
     let n = t_ms.len();
     let first = t_ms.first().copied().unwrap_or(b);
-    let spans: Vec<model::StateSpan> =
-        all_rows::<StateRow>(e.db(), car, first, b, source.map(super::SourceFilter::family))?
-            .into_iter()
-            .map(|s| s.span)
-            .collect();
+    // every source's states are each moment's once; one source's are its own rows
+    let spans: Vec<model::StateSpan> = match source {
+        None => super::timeline::states_once(e, car, first, b, &super::system::Shown::new(e, car, None)?)?,
+        Some(f) => all_rows::<StateRow>(e.db(), car, first, b, Some(f.family()))?.into_iter().map(|s| s.span).collect(),
+    };
     let mut coverage = Vec::with_capacity(n);
     let mut state = Vec::with_capacity(n);
     let drives =
@@ -1053,7 +1086,8 @@ pub(crate) fn coverage_and_state(
         by[2] = by[2].saturating_sub(dr + ch);
         by[4] += w.saturating_sub(known.max(dr + ch) + by[4]);
         coverage.push(r(Some(known.max(dr + ch).min(w) as f64 / w as f64 * 100.0), 1).unwrap_or(0.0));
-        let best = by.iter().enumerate().max_by_key(|(_, v)| **v).map(|(i, _)| words[i]);
+        // (of two that took as long the first: the more is known of it, a drive before the parked time around it)
+        let best = by.iter().enumerate().rev().max_by_key(|(_, v)| **v).map(|(i, _)| words[i]);
         state.push(best);
     }
     Ok((coverage, state))
@@ -1086,7 +1120,7 @@ mod tests {
             (0..72).map(|h| Sample { t_ms: day0 + h * SLOT, soc: Some(50.0), ..Sample::default() }).collect();
         e.db().write_points(car, model::Source::Live, day0, end, &pts).unwrap();
         assert!(!make_hours_again(&e, car).unwrap(), "none kept");
-        // as that version stamped them, their figures made up
+        // as that version stamped them, their figures made up (the pack's volts with a reading of its open contactors)
         let ctx = DayCtx {
             source: None,
             streams: model::Stream::ALL.to_vec(),
@@ -1095,10 +1129,11 @@ mod tests {
         };
         let old_key = day_key(&e, car, &ctx, HOURS_BEFORE).unwrap();
         let stamps = Stamps::of(&e, car).unwrap();
+        let (before, after) = read_around(&e);
         for d in [day0, day0 + DAY, day0 + 2 * DAY] {
             let hours: Vec<SlotAcc> = (0..24).map(|h| SlotAcc(h, 1, 99.0, 99.0, 99.0, 99.0)).collect();
             let part = DayPart { fields: BTreeMap::from([("soc_pct".to_string(), hours)]), ..DayPart::default() };
-            write_kept(&e, &format!("car/{car}/{HOURS}/{d}"), stamps.of_days(d - DAY, d + DAY, old_key), &part);
+            write_kept(&e, &format!("car/{car}/{HOURS}/{d}"), stamps.of_days(d - before, d + after, old_key), &part);
         }
         let q = SeriesQuery {
             fields: vec!["soc_pct".into()],
@@ -1120,6 +1155,69 @@ mod tests {
         assert_eq!(ask(), vec![Some(50.0); 72]);
         e.forget_stamped();
         assert_eq!(ask(), vec![Some(50.0); 72], "on disk too");
+    }
+
+    /// An hour kept by an earlier version with a value no car can have in it is not shown; its other hours are.
+    #[test]
+    fn a_kept_hour_with_an_impossible_value_is_not_shown() {
+        let hour = |h: u8, lo: f64, hi: f64| SlotAcc(h, 2, lo + hi, lo, hi, hi);
+        let day = |range: Vec<SlotAcc>, tyre: Vec<SlotAcc>| {
+            std::sync::Arc::new(DayPart {
+                fields: BTreeMap::from([("range_km".to_string(), range), ("tyre_fl_kpa".to_string(), tyre)]),
+                ..DayPart::default()
+            })
+        };
+        let good = day(vec![hour(0, 300.0, 310.0)], vec![hour(0, 280.0, 295.0)]);
+        assert_eq!(without_impossible(good.clone()), good);
+        let bad = day(vec![hour(0, 300.0, 310.0), hour(1, -57.0, 310.0)], vec![hour(0, 280.0, 295.0)]);
+        assert_eq!(without_impossible(bad), good);
+        let bad = day(vec![hour(0, 300.0, 310.0)], vec![hour(0, 280.0, 295.0), hour(3, 290.0, 6_553.0)]);
+        assert_eq!(without_impossible(bad), good);
+    }
+
+    /// The few volts read with the contactors open are not the pack's: not in a bucket's lowest, and not in the hours an
+    /// earlier version kept with them.
+    #[test]
+    fn the_pack_voltage_leaves_out_the_readings_of_open_contactors() {
+        use super::super::dayparts::{Stamps, tests as kit, write_kept};
+        use super::super::workers;
+        let (_dir, e) = kit::engine();
+        let car = kit::a_car(&e);
+        let day0 = 1_700_000_000_000 / DAY * DAY;
+        let at = |s: u64, v: f64| Sample {
+            t_ms: day0 + 10 * SLOT + s * 1000,
+            battery_voltage_v: Some(v),
+            ..Sample::default()
+        };
+        let pts = [at(0, 380.0), at(1, 2.4), at(2, 381.0)];
+        e.db().write_points(car, model::Source::Live, day0, day0 + DAY, &pts).unwrap();
+        // the day as the version before kept it: its hour's lowest is the open contactors' reading
+        let ctx = DayCtx {
+            source: None,
+            streams: model::Stream::ALL.to_vec(),
+            sites: super::super::system::Sites::default(),
+            flipped: Vec::new(),
+        };
+        let old_key = day_key(&e, car, &ctx, HOURS_BEFORE).unwrap();
+        let (before, after) = read_around(&e);
+        let stamp = Stamps::of(&e, car).unwrap().of_days(day0 - before, day0 + after, old_key);
+        let hour = SlotAcc(10, 3, 763.4, 2.4, 381.0, 381.0);
+        let part = DayPart { fields: BTreeMap::from([("pack_v".to_string(), vec![hour])]), ..DayPart::default() };
+        write_kept(&e, &format!("car/{car}/{HOURS}/{day0}"), stamp, &part);
+        // (as the background does: a page is given the hours as they were kept until then)
+        assert!(workers::in_background(|| make_hours_again(&e, car)).unwrap());
+        let min = |points: u64| {
+            let q = SeriesQuery {
+                fields: vec!["pack_v".into()],
+                from_ms: Some(day0),
+                to_ms: Some(day0 + DAY),
+                max_points: Some(points),
+                ..SeriesQuery::default()
+            };
+            let s = series(&e, car, &q, day0 + DAY).unwrap().body;
+            s.values["pack_v.min"].iter().copied().flatten().next()
+        };
+        assert_eq!((min(24), min(1440)), (Some(380.0), Some(380.0)));
     }
 
     /// A thread keeps one filling for all the days it makes: with one begun while the filling was off, a day made once

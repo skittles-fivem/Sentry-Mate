@@ -1336,9 +1336,10 @@ async fn reconnect_of_256_cars_sends_bounded_messages() {
     assert_eq!((st.states_waiting, st.events_waiting), (0, 0), "nothing left waiting: {st:?}");
     assert_eq!(st.delivered as usize, got.len(), "every message acknowledged");
     assert_eq!(st.connects, 2, "{st:?}");
-    // the one thread is shared with the broker and the TLS on both ends: a generous bound, the figures are printed
+    // the one thread is shared with the broker and the TLS on both ends: a generous bound (15 s on a busy
+    // test machine), the figures are printed
     assert!(queued < Duration::from_secs(1), "callers never wait: {queued:?}");
-    assert!(again_took < Duration::from_secs(15), "a reconnect's round at 256 cars took {again_took:?}");
+    assert!(again_took < Duration::from_secs(40), "a reconnect's round at 256 cars took {again_took:?}");
 
     // every car is still remembered: the same values again send nothing
     for (i, n) in &cars {

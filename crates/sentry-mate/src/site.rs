@@ -764,6 +764,7 @@ fn translate(e: engine::Event, last: &mut Forwarded) -> Option<web::Event> {
                 "renamed" => web::FleetChange::Renamed,
                 "inputs" => web::FleetChange::Inputs,
                 "sold" => web::FleetChange::Sold,
+                "config" => web::FleetChange::Config,
                 _ => web::FleetChange::ListChanged,
             };
             if change == web::FleetChange::Removed {
@@ -1238,6 +1239,11 @@ mod tests {
         assert!(matches!(
             translate(fleet, &mut last),
             Some(web::Event::Fleet { car: 3, change: web::FleetChange::Renamed, .. })
+        ));
+        let typed = engine::Event::Fleet { car: 3, change: "config", name: None };
+        assert!(matches!(
+            translate(typed, &mut last),
+            Some(web::Event::Fleet { car: 3, change: web::FleetChange::Config, .. })
         ));
         let job = engine::Event::Job { job: 1, car: None, status: engine::JobStatus::Done, done: 1, total: 1 };
         assert!(translate(job, &mut last).is_none());

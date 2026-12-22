@@ -245,6 +245,34 @@ async fn a_server_with_data_of_its_own_is_refused() {
     assert_eq!(carried(&data).len(), carried(&old.data).len());
 }
 
+/// Why a switch did not begin is kept with the import, which stays whole; once nothing is in its way it is switched
+/// to like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_switch_says_why_and_is_done_once_nothing_is_in_its_way() {
+    let old = server();
+    fill(&old).await;
+    let path = old.dir.path().join("x.smexport");
+    std::fs::write(&path, export(&old, APP)).unwrap();
+    let (_d, data, keys) = empty();
+    let ex = moving::import::open_file(&path, APP).unwrap();
+    let o = opts();
+    let mut imp = moving::import::begin(&data, &keys, &ex, &old.recovery, &o).unwrap();
+    assert_eq!(imp.run(|_| ControlFlow::Continue(())).unwrap(), moving::Outcome::Ready);
+    drop(imp);
+    assert_eq!(moving::import::staged(&data, &keys).unwrap().refused, None);
+    assert!(moving::import::may_switch(&data, &keys));
+    std::fs::create_dir_all(data.join("can/abc123")).unwrap();
+    std::fs::write(data.join("can/abc123/x.log.xz"), b"x").unwrap();
+    let e = moving::import::switch(&data, &keys).unwrap_err();
+    assert_eq!(moving::import::staged(&data, &keys).unwrap().refused, Some(e.to_string()));
+    assert!(matches!(moving::import::pending(&data, &keys), moving::Pending::Ready { .. }));
+    assert!(!moving::import::may_switch(&data, &keys));
+    std::fs::remove_dir_all(data.join("can")).unwrap();
+    assert!(moving::import::may_switch(&data, &keys));
+    moving::import::switch(&data, &keys).unwrap();
+    assert_eq!(carried(&data), carried(&old.data));
+}
+
 /// The snapshot is one moment: a writer that changes two files together under the gate (a records file and a count
 /// of its records) keeps writing while the export is made, and the copy has the two in step.
 #[test]

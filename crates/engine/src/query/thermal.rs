@@ -79,7 +79,7 @@ pub fn thermal_stored(e: &Engine, car: CarId) -> QResult<ThermalStored> {
     crate::live::live_reads(|| {
         let c = car_of(e, car)?;
         let db = e.db();
-        let stored = db.entry(car)?.and_then(|x| x.summary.now);
+        let stored = db.entry(car)?.and_then(super::possible::now_of);
         Ok(ThermalStored {
             at_ms: super::now::newest_can_ms(stored.as_ref(), &records::now_at(db, car)?, &records::now_from(db, car)?),
             thermal: stored.and_then(|n| n.sample.extra.thermal).map(|t| *t).unwrap_or_default(),

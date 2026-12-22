@@ -455,7 +455,7 @@ def _old_timeline(c, claim, now):
     for k in range(1, 11):
         at = claim + sent_end * k // 10
         if at <= now:
-            out.append(_line(at, f"Sent {k * 10} % to the new server ({_size(MOVE_BYTES * k / 10)} of {_size(MOVE_BYTES)})."))
+            out.append(_line(at, f"Sent {k * 10}% to the new server ({_size(MOVE_BYTES * k / 10)} of {_size(MOVE_BYTES)})."))
     steps = [
         (sent_end, "Last-round pause: uploads wait here while the new server copies the last changes."),
         (sent_end + OLD_PAUSE_MS, f"The new server's copy matches: the data moved to {PEER_ADDRESS}. This server takes "

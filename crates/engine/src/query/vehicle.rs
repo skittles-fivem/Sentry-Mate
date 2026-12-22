@@ -37,15 +37,21 @@ const LOOK_BACK_DAYS: u32 = 60;
 /// Bytes of lines read of one log at most (the configuration pages come every few seconds).
 const LOG_BYTES: u64 = 64 << 20;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct BuildDay {
     stamp: String,
     can: CanBuild,
+    /// A log of the day is here but damaged, so the readings lack its own: it is looked at again each time the day is
+    /// asked for (and read again once it is another file, [`DAMAGED`]), as a good copy may take its place with the
+    /// day's stamp the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unread: bool,
 }
 
-/// A stored log decoded frame by frame, keeping the build's signals; `None` when it cannot be read.
+/// A stored log decoded frame by frame, keeping the build's signals; `None` when it is gone or its file damaged.
 fn decode_build(e: &Engine, profile: dbc::Profile, name: &str) -> QResult<Option<CanBuild>> {
-    let read = |n: &str| e.store().read_here(n).map_err(|x| crate::Error::Store(x.to_string()));
+    // (a damaged file is as one that is gone: it costs its own readings, not the whole answer)
+    let read = |n: &str| e.store().read_found_here(n).map_err(|x| crate::Error::Store(x.to_string()));
     let Some(bytes) = read(name)? else { return Ok(None) };
     let side: Value = read(&format!("{name}.json"))?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut decoder = dbc::Decoder::new(profile, &side);
@@ -62,19 +68,27 @@ fn decode_build(e: &Engine, profile: dbc::Profile, name: &str) -> QResult<Option
     Ok(Some(b))
 }
 
-/// The build readings of one UTC record day: the kept ones while the day's logs are the same, else decoded and kept.
-fn day_build(e: &Engine, c: &Car, d: u32) -> QResult<Option<CanBuild>> {
-    Ok(day_build_noting(e, c, d)?.0)
+/// The build readings of one UTC record day: the kept ones while the day's logs are the same, else decoded and kept;
+/// and the damaged logs whose readings they lack ([`BuildDay::unread`]).
+fn day_build(e: &Engine, c: &Car, d: u32) -> QResult<(Option<CanBuild>, Vec<Damaged>)> {
+    let (can, _, damaged) = day_build_noting(e, c, d)?;
+    Ok((can, damaged))
 }
 
-/// [`day_build`], and whether it kept readings other than those kept for the day before (none kept before counts as
-/// other): the build as kept changed ([`can_build_kept`]).
-fn day_build_noting(e: &Engine, c: &Car, d: u32) -> QResult<(Option<CanBuild>, bool)> {
+/// A damaged log, and which copy of it: the same one reads the same again, so only another is read.
+type Damaged = (String, Option<ingest::store::Version>);
+
+/// The name each damaged log's copy is kept under in memory (a start reads each once more).
+const DAMAGED: &str = "vehicle-build-damaged";
+
+/// [`day_build`], with whether it kept readings other than those kept for the day before (none kept before counts as
+/// other: the build as kept changed, [`can_build_kept`]) ahead of the damaged logs whose readings are lacking.
+fn day_build_noting(e: &Engine, c: &Car, d: u32) -> QResult<(Option<CanBuild>, bool, Vec<Damaged>)> {
     let rec = records::day_shared(e.db(), c.id, d)?;
     let mut logs: Vec<(&String, &records::LogEntry)> =
         rec.logs.iter().filter(|(_, en)| en.usable && matches!(en.outcome, Outcome::Decoded { .. })).collect();
     if logs.is_empty() {
-        return Ok((None, false));
+        return Ok((None, false, Vec::new()));
     }
     logs.sort_by(|a, b| (b.1.span().1, b.0).cmp(&(a.1.span().1, a.0)));
     logs.truncate(LOGS_PER_DAY);
@@ -87,11 +101,12 @@ fn day_build_noting(e: &Engine, c: &Car, d: u32) -> QResult<(Option<CanBuild>, b
     let stamp: String = h.finalize()[..12].iter().map(|b| format!("{b:02x}")).collect();
     let key = format!("car/{}/day/{d}", c.id);
     let was = match records::kept::<BuildDay>(e.db(), NS, &key)? {
-        Some(kept) if kept.stamp == stamp => return Ok((Some(kept.can), false)),
-        kept => kept.map(|k| k.can),
+        Some(kept) if kept.stamp == stamp && !kept.unread => return Ok((Some(kept.can), false, Vec::new())),
+        kept => kept,
     };
     let profile = dbc::Profile::from_name(c.profile().dbc_name());
     let mut can = CanBuild::default();
+    let mut damaged: Vec<Damaged> = Vec::new();
     for (n, en) in &logs {
         // a log's own readings are kept in memory as it was worked on: the day's newest logs change with every
         // log that arrives, and only the new one is read then
@@ -99,9 +114,22 @@ fn day_build_noting(e: &Engine, c: &Car, d: u32) -> QResult<(Option<CanBuild>, b
         let b = match e.stamped::<Option<CanBuild>>(c.id, "vehicle-build-log", log, at) {
             Some(b) => b,
             None => {
+                // (looked at before the read: a copy put in place meanwhile is another one)
+                let copy = e.store().version(n);
+                let before = e.stamped::<Option<ingest::store::Version>>(c.id, DAMAGED, log, at);
+                if copy.is_some() && before.is_some_and(|b| *b == copy) {
+                    damaged.push(((*n).clone(), copy));
+                    continue;
+                }
                 crate::live::note_build_decoded();
                 let b = std::sync::Arc::new(decode_build(e, profile, n)?);
-                e.keep_stamped(c.id, "vehicle-build-log", log, at, b.clone());
+                // (a log that is gone stays so; one that is here but damaged is not noted as read)
+                if b.is_none() && !matches!(e.store().read_here(n), Ok(None)) {
+                    e.keep_stamped(c.id, DAMAGED, log, at, std::sync::Arc::new(copy));
+                    damaged.push(((*n).clone(), copy));
+                } else {
+                    e.keep_stamped(c.id, "vehicle-build-log", log, at, b.clone());
+                }
                 b
             }
         };
@@ -113,18 +141,22 @@ fn day_build_noting(e: &Engine, c: &Car, d: u32) -> QResult<(Option<CanBuild>, b
     decoding::go_on()?;
     // (an engine whose data moved away writes nothing: what was read is given, not kept)
     if e.is_moved_away() {
-        return Ok((Some(can), false));
+        return Ok((Some(can), false, damaged));
+    }
+    let changed = was.as_ref().map(|k| &k.can) != Some(&can);
+    let day = BuildDay { stamp, can: can.clone(), unread: !damaged.is_empty() };
+    // (a damaged log read again and still damaged: kept as it is already)
+    if was.as_ref() == Some(&day) {
+        return Ok((Some(can), false, damaged));
     }
     crate::live::note_build_written();
-    let changed = was.as_ref() != Some(&can);
-    let day = BuildDay { stamp, can: can.clone() };
     if changed {
         records::put(e.db(), NS, &key, &day)?;
     } else {
         // (only the day's newest logs moved, their readings the same: the lists' digest keeps the placard)
         records::put_noted(e.db(), NS, &key, &day, || crate::digest::Note::BuildSame)?;
     }
-    Ok((Some(can), changed))
+    Ok((Some(can), changed, damaged))
 }
 
 /// How a car's build is read from its frames.
@@ -189,7 +221,7 @@ fn days_build(e: &Engine, c: &Car) -> QResult<(records::CarMeta, CanBuild, Wheel
     let mut wheel_days: Vec<(u32, Option<u32>)> = Vec::new();
     let mut changed = false;
     for &d in meta.days.iter().rev().take(DAYS) {
-        let (b, day_changed) = day_build_noting(e, c, d)?;
+        let (b, day_changed, _) = day_build_noting(e, c, d)?;
         changed |= day_changed;
         if let Some(b) = b {
             wheel_days.push((d, b.wheel_type));
@@ -269,7 +301,8 @@ struct KeptWheel {
     #[serde(flatten)]
     w: WheelCode,
     /// The look-back for the day its code began ([`looked_back`]) while it is not done: written with the record and
-    /// taken off only once the look-back ends with no error. A record kept by an older version has none.
+    /// taken off only once the look-back ends with no error and no day lacking a damaged log's readings. A record kept
+    /// by an older version has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     look_back: Option<LookBack>,
 }
@@ -286,10 +319,29 @@ fn kept_wheel(e: &Engine, car: CarId) -> QResult<Option<KeptWheel>> {
     Ok(records::kept(e.db(), NS, &wheel_code_key(car))?)
 }
 
-/// Whether the look-back of the record `k` is to start now: it has one still to do, the engine can run it (a runtime,
-/// not stopping) and none is under way for the car, which is then marked as having one (`looking`, held).
+/// The name the damaged logs a car's last look-back lacked are kept under in memory.
+const LACKED: &str = "wheel-look-back-lacked";
+
+/// Which look-back it is, of the code it is for: what [`LACKED`] is kept with.
+fn look_back_stamp(code: u32, lb: &LookBack) -> u64 {
+    crate::memo::key(&(code, lb))
+}
+
+/// Whether the look-back `lb` ran already and lacked only damaged logs that are still the same files: it would find
+/// the same again, and read every older day for it at each page that asks for the build.
+fn still_lacks(e: &Engine, car: CarId, code: u32, lb: &LookBack) -> bool {
+    e.stamped::<Vec<Damaged>>(car, LACKED, 0, look_back_stamp(code, lb))
+        .is_some_and(|logs| logs.iter().all(|(n, copy)| copy.is_some() && e.store().version(n) == *copy))
+}
+
+/// Whether the look-back of the record `k` is to start now: it has one still to do that can find more than its last
+/// run did ([`still_lacks`]), the engine can run it (a runtime, not stopping) and none is under way for the car, which
+/// is then marked as having one (`looking`, held).
 fn due(e: &Engine, looking: &mut std::collections::HashSet<CarId>, car: CarId, k: &KeptWheel) -> bool {
-    k.look_back.is_some() && e.handle().is_ok() && !e.is_stopping() && looking.insert(car)
+    k.look_back.as_ref().is_some_and(|lb| !still_lacks(e, car, k.w.code, lb))
+        && e.handle().is_ok()
+        && !e.is_stopping()
+        && looking.insert(car)
 }
 
 /// The car's mark in [`crate::Inner::wheel_look_back`], taken off when dropped unless done already: a look-back
@@ -320,13 +372,15 @@ impl Drop for Looking {
 /// ([`looked_back`]) on a thread of its own, then writes the record found (no look-back left to do) while `k` is
 /// still the one kept. Counted as the engine's work meanwhile ([`Engine::idle`]). The car is in
 /// [`crate::Inner::wheel_look_back`] (one look-back per car at a time, put there by [`due`]) until it ends. A stop,
-/// an error or a panic writes nothing: the record keeps its look-back to do, and the next build starts it again.
+/// an error or a panic writes nothing: the record keeps its look-back to do, and the next build starts it again. A
+/// damaged log costs its own readings: what the other days show is written, and the look-back stays to do as well,
+/// until the log is another file or the server starts again ([`still_lacks`]).
 /// A newer record kept meanwhile with a look-back to do has it started as this one ends.
 fn look_back_soon(e: &Engine, c: Car, k: KeptWheel) {
     let mut mark = Looking { e: e.clone(), car: c.id, done: false };
     let job: Box<dyn FnOnce() + Send> = Box::new(move || {
         let eng = mark.e.clone();
-        let found: Option<Result<WheelCode, String>> = match (&k.look_back, eng.is_stopping()) {
+        let found: Option<Result<(WheelCode, Vec<Damaged>), String>> = match (&k.look_back, eng.is_stopping()) {
             (Some(lb), false) => {
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if eng.inner.wheel_look_back_panic.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -335,7 +389,8 @@ fn look_back_soon(e: &Engine, c: Car, k: KeptWheel) {
                             panic!("a test's panic in the wheel setting's look-back");
                         }
                     }
-                    looked_back(k.w, &lb.days, &lb.older, |d| {
+                    let mut lacked = Vec::new();
+                    let w = looked_back(k.w, &lb.days, &lb.older, |d| {
                         // (tests: a day that takes a while)
                         let pause = eng.inner.wheel_look_back_day_pause_ms.load(std::sync::atomic::Ordering::SeqCst);
                         if pause > 0 {
@@ -343,8 +398,11 @@ fn look_back_soon(e: &Engine, c: Car, k: KeptWheel) {
                         }
                         // (the engine stopping: no further day, nothing written; the look-back stays to do)
                         decoding::go_on()?;
-                        Ok(day_build(&eng, &c, d)?.and_then(|b| b.wheel_type))
-                    })
+                        let (b, damaged) = day_build(&eng, &c, d)?;
+                        lacked.extend(damaged);
+                        Ok(b.and_then(|b| b.wheel_type))
+                    })?;
+                    Ok::<_, super::QueryError>((w, lacked))
                 }));
                 Some(match run {
                     Ok(r) => r.map_err(|err| err.to_string()),
@@ -360,9 +418,20 @@ fn look_back_soon(e: &Engine, c: Car, k: KeptWheel) {
                 // (the engine stopping: nothing written once its stop may have ended; the look-back stays to do)
                 _ if eng.is_stopping() => (Ok(()), None),
                 Ok(Some(now)) if now == k => match &found {
-                    Some(Ok(w)) => {
-                        let done = KeptWheel { w: *w, look_back: None };
-                        (records::put(eng.db(), NS, &wheel_code_key(c.id), &done).map_err(|e| e.to_string()), None)
+                    Some(Ok((w, lacked))) => {
+                        let look_back = k.look_back.clone().filter(|_| !lacked.is_empty());
+                        let stamp = look_back.as_ref().map(|lb| look_back_stamp(w.code, lb));
+                        let done = KeptWheel { w: *w, look_back };
+                        let wrote = if done == k {
+                            Ok(())
+                        } else {
+                            records::put(eng.db(), NS, &wheel_code_key(c.id), &done).map_err(|e| e.to_string())
+                        };
+                        // (only with what it found kept: else the next build's look-back finds it again)
+                        if let (Ok(()), Some(stamp)) = (&wrote, stamp) {
+                            eng.keep_stamped(c.id, LACKED, 0, stamp, std::sync::Arc::new(lacked.clone()));
+                        }
+                        (wrote, None)
                     }
                     _ => (Ok(()), None),
                 },
@@ -462,7 +531,7 @@ fn next_wheel_code(kept: Option<WheelCode>, days: &[(u32, Option<u32>)]) -> Opti
 /// code began found among the car's stored days before them (`older`, newest first, at most [`LOOK_BACK_DAYS`] before
 /// the newest day read; `code_of` a day's `GTW_wheelType`) when the days read show no other code: the oldest day that
 /// sends it with no other code between, and the code before it where an older day sends one. Days that send no code
-/// are passed over.
+/// are passed over. It starts from the days read, whatever an earlier look-back that lacked a damaged log found.
 fn looked_back(
     mut w: WheelCode,
     days: &[(u32, Option<u32>)],
@@ -471,6 +540,9 @@ fn looked_back(
 ) -> QResult<WheelCode> {
     if days.iter().any(|&(_, c)| c.is_some_and(|c| c != w.code)) {
         return Ok(w);
+    }
+    if let Some(&(d, _)) = days.iter().rev().find(|(_, c)| *c == Some(w.code)) {
+        w.first_seen_day = d;
     }
     for &d in older {
         match code_of(d)? {
@@ -515,6 +587,41 @@ pub(crate) fn from_api(api: &tesla::ApiMeta) -> TextBuild {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One damaged log among a car's newest costs its own readings: the car's build is still answered.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_damaged_log_does_not_take_the_cars_build_with_it() {
+        const NAME: &str = "0dd1000000a4_20260102T010000Z_100.log.xz";
+        const FROM: u64 = 1_767_315_600_000;
+        let (dir, e) = super::super::dayparts::tests::engine();
+        let car = super::super::dayparts::tests::a_car(&e);
+        let folder = dir.path().join("data").join("can").join("0dd1000000a4");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(NAME), b"not a sealed file").unwrap();
+        assert!(e.store().read_here(NAME).is_err(), "the file is damaged");
+        let facts = timeline::LogFacts::new(FROM, FROM + 600_000, timeline::Closed::Rotate);
+        let entry = records::LogEntry {
+            key: "0dd1000000a4".into(),
+            outcome: Outcome::Decoded { facts, samples_from_ms: None, samples_to_ms: None, samples: 0 },
+            profile: "tesla-3y".into(),
+            rules: 1,
+            usable: true,
+            status: "verified".into(),
+            reason: None,
+            done_ms: 1,
+            internal_gps: None,
+        };
+        let day = records::day_of(FROM);
+        let mut rec = records::DayRec::default();
+        rec.logs.insert(NAME.into(), entry);
+        records::put_day(e.db(), car, day, &rec).unwrap();
+        records::put_meta(e.db(), car, &records::CarMeta { days: [day].into(), ..records::CarMeta::default() })
+            .unwrap();
+        let c = e.db().car(car).unwrap().unwrap();
+        can_build(&e, &c).unwrap();
+        assert!(decode_build(&e, dbc::Profile::from_name("tesla-3y"), NAME).unwrap().is_none());
+    }
 
     /// The record after reading on each of `days` (day, code), as `can_build` does: the newest [`DAYS`] days up to it.
     fn walk(days: &[(u32, u32)]) -> Option<WheelCode> {

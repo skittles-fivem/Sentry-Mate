@@ -20,9 +20,12 @@ pub mod can_window;
 pub mod charge_eta;
 pub(crate) mod charge_mend;
 pub mod charges;
+#[cfg(test)]
+mod damage_tests;
 pub(crate) mod day_marks;
 pub(crate) mod dayparts;
 pub mod decoding;
+pub(crate) mod drive_bands;
 pub mod drives;
 pub mod firmware;
 pub mod fleet;
@@ -35,9 +38,11 @@ pub mod now;
 #[cfg(test)]
 mod now_times_tests;
 pub(crate) mod odometer;
+pub mod offers;
 pub mod pack_logs;
 pub mod parked;
 pub mod places;
+pub(crate) mod possible;
 #[cfg(test)]
 mod provisional_tests;
 pub mod published;
@@ -68,7 +73,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// A car's id as the API writes it: `c<n>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CarRef(pub CarId);
 
 impl Serialize for CarRef {
@@ -167,6 +172,16 @@ impl QueryError {
         }
     }
 
+    /// Whether a damaged file is all that was in the way (not a read that failed, or a query stopped): what was asked
+    /// is then answered without what the file had, where the file is not what was asked for.
+    pub(crate) fn is_damage(&self) -> bool {
+        match self {
+            QueryError::Db(e) | QueryError::Engine(crate::Error::Db(e)) => e.is_damage(),
+            QueryError::Engine(crate::Error::Damaged(_)) => true,
+            _ => false,
+        }
+    }
+
     /// The fields named, for `{ error: { fields } }`.
     pub fn fields(&self) -> Option<&BTreeMap<String, String>> {
         match self {
@@ -194,10 +209,15 @@ impl Paging {
     }
 
     pub fn limit(&self) -> QResult<usize> {
+        self.limit_up_to(MAX_LIMIT)
+    }
+
+    /// [`Paging::limit`] of a list whose pages hold up to `most` rows.
+    pub fn limit_up_to(&self, most: usize) -> QResult<usize> {
         match self.limit {
             None => Ok(DEFAULT_LIMIT),
-            Some(n) if (1..=MAX_LIMIT).contains(&n) => Ok(n),
-            Some(_) => Err(QueryError::bad("limit", "1 to 500")),
+            Some(n) if (1..=most).contains(&n) => Ok(n),
+            Some(_) => Err(QueryError::bad("limit", &format!("1 to {most}"))),
         }
     }
 }
@@ -732,6 +752,12 @@ mod tests {
         let other = paginate(rows, key, true, "b", &Paging { limit: Some(3), after: p2.next }, false);
         assert_eq!(other.unwrap_err().code(), "bad_input");
         assert_eq!(Paging { limit: Some(501), after: None }.limit().unwrap_err().code(), "bad_input");
+        // (the list of signals alone takes a larger page)
+        let most = signals::MAX_ROWS;
+        assert_eq!(Paging::first(most).limit_up_to(most).unwrap(), most);
+        assert_eq!(Paging::first(most + 1).limit_up_to(most).unwrap_err().code(), "bad_input");
+        assert_eq!(Paging::first(0).limit_up_to(most).unwrap_err().code(), "bad_input");
+        assert_eq!(Paging::default().limit_up_to(most).unwrap(), DEFAULT_LIMIT);
     }
 
     #[test]

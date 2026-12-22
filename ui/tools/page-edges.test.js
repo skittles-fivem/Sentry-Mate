@@ -300,6 +300,60 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
 }
 
 for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
+  test(`${pack}: All cars counts the cars its list shows, as its heading does, and the sold ones once they are shown`, { skip: SKIP, timeout: 180000 }, async () => {
+    await withPack(pack, ['--cars', '200'], async ({ origin, context }) => {
+      const summary = await (await context.request.get(`${origin}/api/v1/fleet/summary`)).json();
+      assert.ok(summary.sold >= 1 && summary.cars > 100, 'the made-up fleet has sold cars');
+      const { page, errors } = await openPage(context, `${origin}/`, 'fleet');
+      const counted = (words) => page.waitForFunction((w) => document.querySelector('.fleet-table .tbl-count').textContent.replace(/\s+/g, ' ') === w, words, { timeout: 10000 })
+        .catch(async () => assert.equal(await page.locator('.fleet-table .tbl-count').innerText(), words));
+      const seen = () => page.evaluate(() => [...document.querySelectorAll('.fleet-table tbody tr[data-href]')].filter((tr) => tr.checkVisibility()).length);
+      await counted(`${summary.cars} in all`);
+      assert.match(await page.locator('.fleet-table .tbl-foot span').first().innerText(), new RegExp(`^Showing ${await seen()} of ${summary.cars}$`));
+      await page.locator('.sold-toggle').click();
+      await counted(`${summary.cars + summary.sold} in all`);
+      await page.locator('.sold-toggle').click();
+      await counted(`${summary.cars} in all`);
+      assert.deepEqual(errors, []);
+      await page.close();
+
+      // the server gives no total with a state picked: the rows that can be seen are counted; and with every car of the
+      // list sold the table says so
+      const sold = await openPage(context, `${origin}/`, 'fleet', (p) => p.route((u) => u.pathname === '/api/v1/cars', async (route) => {
+        const { 'if-none-match': _, ...headers } = route.request().headers();
+        const res = await route.fetch({ headers });
+        const d = await res.json();
+        const few = d.items.slice(0, 3).map((c, i) => ({ ...c, sold: i > 0 || !new URL(route.request().url()).searchParams.get('state') }));
+        await route.fulfill({ response: res, json: { items: few, next: null, ...(new URL(route.request().url()).searchParams.get('state') ? {} : { total: 3 }) } });
+      }));
+      await sold.page.locator('.fleet-table .tbl-all-hidden', { hasText: 'Every car here is sold' }).waitFor({ timeout: 10000 });
+      await sold.page.getByLabel('State', { exact: true }).selectOption('parked');
+      await sold.page.waitForFunction(() => document.querySelector('.fleet-table .tbl-count').textContent === '1 row', null, { timeout: 10000 });
+      assert.deepEqual(sold.errors, []);
+    });
+  });
+  test(`${pack}: All cars shows the ideal range where it is chosen and the car gives one, as the Overview does`, { skip: SKIP, timeout: 120000 }, async () => {
+    await withPack(pack, [], async ({ origin, context }) => {
+      const prefs = `${origin}/api/v1/me/preferences`;
+      const saved = await context.request.patch(prefs, { headers: { 'X-Sentry-Mate': '1' }, data: { units: { distance: 'km' }, range: 'ideal' } });
+      assert.equal(saved.status(), 200, await saved.text());
+      const { page, errors } = await openPage(context, `${origin}/`, 'fleet', (p) => p.route((u) => u.pathname === '/api/v1/cars', async (route) => {
+        const { 'if-none-match': _, ...headers } = route.request().headers();
+        const res = await route.fetch({ headers });
+        const d = await res.json();
+        const items = d.items.filter((c) => !c.sold).slice(0, 2);
+        items.forEach((c, i) => Object.assign(c.now, { range_km: 311, ideal_range_km: i ? null : 344 }));
+        await route.fulfill({ response: res, json: { ...d, items, next: null, total: items.length } });
+      }));
+      const text = (await page.locator('.fleet-table .cell-batt-text').allInnerTexts()).map((s) => s.replace(/\s+/g, ' '));
+      assert.match(text[0], /344 km/);
+      assert.match(text[1], /311 km/, 'the rated one where the car gives no ideal range');
+      assert.deepEqual(errors, []);
+    });
+  });
+}
+
+for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
   test(`${pack}: Statistics on a server without a car does not count "0 cars"`, { skip: SKIP, timeout: 120000 }, async () => {
     await withPack(pack, ['--cars', '0'], async ({ origin, context }) => {
       const { page, errors } = await openPage(context, `${origin}/statistics`, 'statistics');
@@ -335,7 +389,7 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
 }
 
 for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
-  test(`${pack}: a page opened while the server is away says so inside the app, and Try again opens it once the server is back`, { skip: SKIP, timeout: 180000 }, async () => {
+  test(`${pack}: a page opened while the server is away says so inside the app, and opens by itself once the server is back`, { skip: SKIP, timeout: 180000 }, async () => {
     const browser = await playwright.chromium.launch();
     let server = await devServer(pack);
     try {
@@ -356,7 +410,7 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
       // the server comes back at the same address
       server = await devServer(pack, ['--port', new URL(origin).port]);
       assert.equal(server.origin, origin);
-      await page.getByRole('button', { name: 'Try again' }).click();
+      // (nobody presses Try again: the live stream opens, and the page is built over its error)
       await page.waitForFunction(() => document.documentElement.dataset.ready === 'travel', null, { timeout: 45000 });
       assert.equal(new URL(page.url()).pathname, '/travel');
       await context.close();

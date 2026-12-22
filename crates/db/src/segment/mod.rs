@@ -42,7 +42,7 @@ use crate::logged::{LEVEL_COLD, LEVEL_SMALL, Logged, LoggedFile, append_only, sn
 use columns::{Reader, put_varint};
 use model::{ChargePoint, Sample, Stream};
 use pack::{Month, Packs};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -447,7 +447,7 @@ fn unpack(b: &[u8], label: &str) -> Result<crate::plain::Plain> {
         .map(u64::from_be_bytes)
         .ok_or_else(|| Error::Damaged { file: label.to_string(), why: "snapshot header cut short".into() })?;
     let plain = body.get(9..).ok_or_else(|| Error::Corrupt("cut short".into())).and_then(codec::decompress);
-    Ok(Arc::new((generation, zeroize::Zeroizing::new(plain.map_err(|e| e.in_file(label))?))))
+    Ok(crate::plain::exact(generation, plain.map_err(|e| e.in_file(label))?))
 }
 
 /// A day's snapshot opened and unpacked (its generation and body) and the file it is in, from the cache of days
@@ -479,7 +479,7 @@ fn snapshot_plain(ctx: &Ctx, dir: &Path, day: u64, files: &Files) -> Result<Opti
     // (a day packed together with others is unpacked with them: they are all kept, a page reads them next)
     let mut found = None;
     for (d, plain) in opened.unpack(&e)? {
-        let p: crate::plain::Plain = Arc::new((d.generation, zeroize::Zeroizing::new(plain)));
+        let p = crate::plain::exact(d.generation, plain);
         ctx.plain.put(&pack::plain_key(dir, d.day), d.stamp(), p.clone());
         if d.day == day {
             found = Some(p);
@@ -516,7 +516,7 @@ pub(crate) fn journaled_plain<P: Point>(
     // (its snapshot may be in the month's pack)
     let elsewhere = || pack::elsewhere(ctx, &dir, day);
     let state = LoggedFile::<DayLog<P>>::read_state_or(ctx, files.clone(), &elsewhere)?;
-    let p = Arc::new((0, zeroize::Zeroizing::new(state.encode_state()?)));
+    let p = crate::plain::exact(0, state.encode_state()?);
     // kept only when the files read are the ones looked at (a day written meanwhile is read again next time)
     if journaled_stamp(files)? == Some(st) {
         ctx.plain.put(&files.log, st, p.clone());
@@ -587,21 +587,80 @@ pub(crate) fn plains<P: Point>(
     Ok(out)
 }
 
-/// Days read last on this thread, decoded, while [`keeping_days`] runs: each with the unpacked body it came from
-/// (the same body while its file stays the same).
+/// Decoded days kept while [`keeping_days`] runs: the points in its windows of a day read on this thread, with the
+/// unpacked body they came from (the same body while the day's file stays the same).
+struct KeptDay {
+    plain: crate::plain::Plain,
+    points: Arc<dyn std::any::Any + Send + Sync>,
+    /// About what both hold.
+    bytes: usize,
+}
+
 struct KeptDays {
-    max: usize,
-    days: Vec<(crate::plain::Plain, Arc<dyn std::any::Any + Send + Sync>)>,
+    /// The times that will be read, in order and apart ([`joined`]).
+    windows: Arc<[(u64, u64)]>,
+    max_bytes: usize,
+    /// The one used last at the end.
+    days: Vec<KeptDay>,
+}
+
+impl KeptDays {
+    /// Whether all of `[from, to)` is in one window (then a kept day has every point of it).
+    fn covers(&self, from: u64, to: u64) -> bool {
+        let after = self.windows.partition_point(|w| w.0 <= from);
+        after > 0 && to <= self.windows[after - 1].1
+    }
+
+    /// The points kept of a day, which is then the one used last.
+    fn used(&mut self, plain: &crate::plain::Plain) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        let at = self.days.iter().position(|d| Arc::ptr_eq(&d.plain, plain))?;
+        let day = self.days.remove(at);
+        let points = day.points.clone();
+        self.days.push(day);
+        Some(points)
+    }
+
+    /// Keeps a day, whatever its size, and lets those used longest ago go down to the bytes allowed.
+    fn keep(&mut self, day: KeptDay) {
+        self.days.push(day);
+        let mut held: usize = self.days.iter().map(|d| d.bytes).sum();
+        while held > self.max_bytes && self.days.len() > 1 {
+            held -= self.days.remove(0).bytes;
+        }
+    }
 }
 
 thread_local! {
     static KEPT_DAYS: std::cell::RefCell<Option<KeptDays>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Runs `f` with the last `n` days of points [`crate::Db::read_points`] reads on this thread kept decoded (while
-/// their files stay the same), for work that reads short stretches of the same days again and again (a track per
-/// drive of a month). Only `f`'s reads on this thread; nothing is kept after it.
-pub fn keeping_days<R>(n: usize, f: impl FnOnce() -> R) -> R {
+#[cfg(test)]
+thread_local! {
+    /// How many days this thread decoded for their points.
+    static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Windows (each `[from, to)`) in time order, those that touch or overlap as one, empty ones left out.
+fn joined(mut windows: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    windows.retain(|w| w.0 < w.1);
+    windows.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(windows.len());
+    for (from, to) in windows {
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+/// Runs `f` with the days [`crate::Db::read_points`] reads on this thread kept decoded (while their files stay the
+/// same), for work that reads short stretches of the same days again and again (a track per drive of a month). Of
+/// each day only what is in `windows` (each `[from, to)`: the times `f` will read, in any order) is decoded and kept,
+/// and `max_bytes` of it in all, about, the days used longest ago let go first; the one read last is kept whatever its
+/// size. A read not wholly in one of the windows decodes its days as it would without this. Only `f`'s reads on this
+/// thread; nothing is kept after it.
+pub fn keeping_days<R>(windows: Vec<(u64, u64)>, max_bytes: usize, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<KeptDays>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -609,49 +668,57 @@ pub fn keeping_days<R>(n: usize, f: impl FnOnce() -> R) -> R {
             KEPT_DAYS.with(|k| *k.borrow_mut() = old);
         }
     }
-    let _restore = Restore(KEPT_DAYS.with(|k| k.borrow_mut().replace(KeptDays { max: n.max(1), days: Vec::new() })));
+    let kept = KeptDays { windows: joined(windows).into(), max_bytes, days: Vec::new() };
+    let _restore = Restore(KEPT_DAYS.with(|k| k.borrow_mut().replace(kept)));
     f()
 }
 
-fn decode_day<P: Point>(d: &DayPlain) -> Result<Vec<P>> {
-    Ok(DayLog::<P>::decode_state(&d.plain.1).map_err(|e| e.in_file(&d.label))?.points)
+/// A day's points in `windows` (in order and apart).
+fn decode_part<P: Point>(d: &DayPlain, windows: &[(u64, u64)]) -> Result<Vec<P>> {
+    #[cfg(test)]
+    DECODED.set(DECODED.get() + 1);
+    columns::decode_windows(&d.plain.1, windows).map_err(|e| e.in_file(&d.label))
 }
 
-/// A day's points through the days kept on this thread (`None`: none are kept).
-fn kept_day_points<P: Point>(d: &DayPlain) -> Result<Option<Arc<Vec<P>>>> {
+/// The points of a day in the windows kept on this thread. `None`: none are kept, or `[from, to)` is not all in them.
+fn kept_day_points<P: Point>(d: &DayPlain, from: u64, to: u64) -> Result<Option<Arc<Vec<P>>>> {
+    // (nothing stays borrowed while the day is decoded)
     let found = KEPT_DAYS.with(|k| {
-        k.borrow().as_ref().map(|k| k.days.iter().find(|x| Arc::ptr_eq(&x.0, &d.plain)).map(|x| x.1.clone()))
+        let mut k = k.borrow_mut();
+        let k = k.as_mut().filter(|k| k.covers(from, to))?;
+        Some((k.used(&d.plain), k.windows.clone()))
     });
-    let Some(found) = found else { return Ok(None) };
+    let Some((found, windows)) = found else { return Ok(None) };
     if let Some(v) = found.and_then(|v| v.downcast::<Vec<P>>().ok()) {
         return Ok(Some(v));
     }
-    let v = Arc::new(decode_day::<P>(d)?);
+    let v = Arc::new(decode_part::<P>(d, &windows)?);
+    let bytes = v.capacity() * std::mem::size_of::<P>() + d.plain.1.len();
     KEPT_DAYS.with(|k| {
         if let Some(k) = k.borrow_mut().as_mut() {
-            if k.days.len() >= k.max {
-                k.days.remove(0);
-            }
-            k.days.push((d.plain.clone(), v.clone()));
+            k.keep(KeptDay { plain: d.plain.clone(), points: v.clone(), bytes });
         }
     });
     Ok(Some(v))
 }
 
-/// Every point of `[from, to)` of the days, in time order.
+/// Every point of `[from, to)` of the days, in time order. Only those are ever in memory (and, of days kept decoded,
+/// what [`keeping_days`] keeps).
 pub(crate) fn points_of<P: Point>(days: Vec<DayPlain>, from: u64, to: u64) -> Result<Vec<P>> {
     let mut out = Vec::new();
     for d in days {
-        if let Some(pts) = kept_day_points::<P>(&d)? {
+        if let Some(pts) = kept_day_points::<P>(&d, from, to)? {
             let a = pts.partition_point(|p| p.t_ms() < from);
             let b = pts.partition_point(|p| p.t_ms() < to);
             out.extend_from_slice(&pts[a..b.max(a)]);
             continue;
         }
-        let pts = decode_day::<P>(&d)?;
-        let a = pts.partition_point(|p| p.t_ms() < from);
-        let b = pts.partition_point(|p| p.t_ms() < to);
-        out.extend(pts.into_iter().skip(a).take(b - a));
+        let mut pts = decode_part::<P>(&d, &[(from, to)])?;
+        if out.is_empty() {
+            out = pts;
+        } else {
+            out.append(&mut pts);
+        }
     }
     Ok(out)
 }
@@ -669,19 +736,52 @@ pub(crate) fn fields_of<P: Point>(days: Vec<DayPlain>, from: u64, to: u64, names
 
 /// The days of a series, with their size (a day in a month's pack: its part of the pack).
 pub(crate) fn days<P: Point>(ctx: &Ctx, car_dir: &Path, source: Stream) -> Result<Vec<DayInfo>> {
-    let dir = series_dir::<P>(car_dir, source);
-    let mut packs = Packs::new(ctx, &dir);
-    let mut out = Vec::new();
-    for day in list_days(ctx, &dir)? {
-        let f = day_files(&dir, day);
-        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
-        let snap = match std::fs::metadata(&f.snap) {
-            Ok(m) => m.len(),
-            Err(_) => packs.entry(day)?.map_or(0, |e| e.bytes),
-        };
-        out.push(DayInfo { date: day_name(day), start_ms: day * DAY_MS, bytes: snap + size(&f.log) });
+    let (days, damage) = days_past_damage::<P>(ctx, car_dir, source)?;
+    match damage.into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(days),
     }
-    Ok(out)
+}
+
+/// Days, each with what a month's pack has of it (`None`: it has files of its own alone).
+type PackedDays = BTreeMap<u64, Option<pack::Entry>>;
+
+/// Days (their UTC start), each with a key of what its files are.
+type DayStamps = Vec<(u64, u64)>;
+
+/// The days a series has, without those only a damaged month's pack has, and the damage met: one for each such pack.
+fn days_listed(ctx: &Ctx, dir: &Path) -> Result<(PackedDays, Vec<Error>)> {
+    let l = listing(dir)?;
+    let mut days: PackedDays = l.snaps.union(&l.logs).map(|&day| (day, None)).collect();
+    let mut damage = Vec::new();
+    for month in l.packs {
+        match pack::index(ctx, dir, month) {
+            Ok(Some(i)) => days.extend(i.entries.iter().map(|e| (e.day, Some(*e)))),
+            Ok(None) => {}
+            Err(e) if e.is_damage() => damage.push(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((days, damage))
+}
+
+/// [`days`] without those only a damaged month's pack has, and the damage met: one for each such pack.
+pub(crate) fn days_past_damage<P: Point>(
+    ctx: &Ctx,
+    car_dir: &Path,
+    source: Stream,
+) -> Result<(Vec<DayInfo>, Vec<Error>)> {
+    let dir = series_dir::<P>(car_dir, source);
+    let (days, damage) = days_listed(ctx, &dir)?;
+    let mut out = Vec::with_capacity(days.len());
+    for (day, packed) in days {
+        let f = day_files(&dir, day);
+        // (a day without a snapshot of its own: its part of the pack)
+        let snap = std::fs::metadata(&f.snap).map_or(packed.map_or(0, |e| e.bytes), |m| m.len());
+        let log = std::fs::metadata(&f.log).map_or(0, |m| m.len());
+        out.push(DayInfo { date: day_name(day), start_ms: day * DAY_MS, bytes: snap + log });
+    }
+    Ok((out, damage))
 }
 
 /// Per day of a series (its UTC start), a key of what its files are now (each one's inode, size and change time): it
@@ -689,22 +789,35 @@ pub(crate) fn days<P: Point>(ctx: &Ctx, car_dir: &Path, source: Stream) -> Resul
 /// pack: what the day is there (its generation, length and content hash), so its key stays when other days are packed
 /// around it.
 pub(crate) fn day_stamps<P: Point>(ctx: &Ctx, car_dir: &Path, source: Stream) -> Result<Vec<(u64, u64)>> {
+    let (stamps, damage) = day_stamps_past_damage::<P>(ctx, car_dir, source)?;
+    match damage.into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(stamps),
+    }
+}
+
+/// [`day_stamps`] without the days only a damaged month's pack has, and the damage met, as [`days_past_damage`].
+pub(crate) fn day_stamps_past_damage<P: Point>(
+    ctx: &Ctx,
+    car_dir: &Path,
+    source: Stream,
+) -> Result<(DayStamps, Vec<Error>)> {
     use std::hash::{Hash, Hasher};
     let dir = series_dir::<P>(car_dir, source);
-    let mut packs = Packs::new(ctx, &dir);
-    let mut out = Vec::new();
-    for day in list_days(ctx, &dir)? {
+    let (days, damage) = days_listed(ctx, &dir)?;
+    let mut out = Vec::with_capacity(days.len());
+    for (day, packed) in days {
         let f = day_files(&dir, day);
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let snap = match crate::plain::stamp(&f.snap)? {
             Some(st) => Some(st),
-            None => packs.entry(day)?.map(|e| e.stamp()),
+            None => packed.map(|e| e.stamp()),
         };
         snap.hash(&mut h);
         crate::plain::stamp(&f.log)?.hash(&mut h);
         out.push((day * DAY_MS, h.finish()));
     }
-    Ok(out)
+    Ok((out, damage))
 }
 
 /// One key of what the files of a series' days in `[from, to)` are now ([`day_stamps`] of those days as one): it
@@ -1124,7 +1237,7 @@ pub(crate) fn pending(ctx: &Ctx, car_dir: &Path, known_cold_before: u64, before:
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
 
     #[test]
@@ -1137,5 +1250,243 @@ mod tests {
         assert_eq!(parse_day("2026-02-30"), None);
         assert_eq!(parse_day("2026-1-01"), None);
         assert_eq!(parse_day("../../etc"), None);
+    }
+
+    /// Made-up numbers, the same for the same seed.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// `n` made-up points from `from` on, with holes in time and in every column.
+    fn some_points(dice: &mut Dice, from: u64, n: u64) -> Vec<Sample> {
+        let mut t = from;
+        (0..n)
+            .map(|i| {
+                t += 1000 * (1 + dice.below(20) / 18 * dice.below(900));
+                let volts = 390.0 + dice.below(500) as f64 * 0.01;
+                let mut s = Sample { t_ms: t, odometer_km: Some(100.0 + i as f64 * 0.01), ..Sample::default() };
+                s.lat = (dice.below(3) > 0).then_some(10.0 + i as f64 * 1e-5);
+                s.lon = s.lat.map(|x| x - 40.0);
+                s.speed_kmh = (dice.below(4) > 0).then_some(dice.below(1200) as f64 * 0.08);
+                s.soc = (dice.below(9) == 0).then_some(dice.below(100) as f64);
+                s.gear = (dice.below(2) == 0).then_some(model::Gear::D);
+                s.battery_voltage_v = Some(volts);
+                s.battery_current_a = (dice.below(5) > 0).then_some(20.0);
+                s.battery_power_kw = s.battery_current_a.map(|a| volts * a / 1000.0);
+                s.elevation_m = (dice.below(50) == 0).then_some(f64::from_bits(dice.below(u64::MAX)));
+                s.extra.charge_status = (dice.below(6) == 0).then(|| "stopped".to_string());
+                s
+            })
+            .collect()
+    }
+
+    fn cut(points: &[Sample], windows: &[(u64, u64)]) -> Vec<Sample> {
+        points.iter().filter(|p| windows.iter().any(|w| (w.0..w.1).contains(&p.t_ms))).cloned().collect()
+    }
+
+    /// A part of a day decoded is the day decoded and cut, whatever the day, the part and the damage: the same points
+    /// to the bit, or the same error.
+    #[test]
+    fn a_part_decoded_is_the_whole_decoded_and_cut() {
+        let mut dice = Dice(0x5eed);
+        let (mut read, mut refused) = (0, 0);
+        for round in 0..60u64 {
+            let count = [0, 1, 2, 40, 300][dice.below(5) as usize];
+            let points = some_points(&mut dice, 1_000_000, count);
+            let end = points.last().map_or(2_000_000, |p| p.t_ms) + 5000;
+            let mut windows: Vec<Vec<(u64, u64)>> = vec![vec![], vec![(0, u64::MAX)], vec![(end, end + 1)]];
+            windows.extend(points.last().map(|p| vec![(0, p.t_ms)]));
+            for _ in 0..4 {
+                let any = (0..dice.below(6)).map(|_| {
+                    let from = 990_000 + dice.below(end - 990_000);
+                    (from, from + dice.below((end - from) / 2 + 2))
+                });
+                windows.push(joined(any.collect()));
+            }
+            for whole in [encode(&points), encode_small(&points)] {
+                // the body as it is, then cut short or with a byte changed
+                for hurt in 0..12 {
+                    let mut body = whole.clone();
+                    let at = dice.below(body.len() as u64) as usize;
+                    match hurt {
+                        0 => {}
+                        1..4 => body.truncate(at),
+                        _ => body[at] ^= 1 << dice.below(8),
+                    }
+                    let all = DayLog::<Sample>::decode_state(&body);
+                    for w in &windows {
+                        match (&all, columns::decode_windows::<Sample>(&body, w)) {
+                            (Ok(all), Ok(part)) => {
+                                assert!(same_points(&cut(&all.points, w), &part), "round {round}, {w:?}");
+                                read += 1;
+                            }
+                            (Err(all), Err(part)) => {
+                                assert_eq!(all.to_string(), part.to_string(), "round {round}, {w:?}");
+                                refused += 1;
+                            }
+                            (all, part) => {
+                                panic!("round {round}, {w:?}: whole read {}, part {}", all.is_ok(), part.is_ok())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(read > 500 && refused > 500, "{read} read, {refused} refused");
+    }
+
+    /// Points out of order are refused by their times, also when none of them, or only some in order, are asked for.
+    #[test]
+    fn points_out_of_order_are_refused_whatever_part_is_asked_for() {
+        let at = |t_ms: u64| Sample { t_ms, soc: Some(50.0), ..Sample::default() };
+        for points in [vec![at(3000), at(1000), at(2000)], vec![at(1000), at(1000)]] {
+            let body = encode(&points);
+            for w in [vec![], vec![(0, 1500)], vec![(0, u64::MAX)], vec![(9000, 9001)]] {
+                let e = columns::decode_windows::<Sample>(&body, &w).unwrap_err().to_string();
+                assert!(e.contains("points out of order"), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn windows_are_joined_where_they_touch() {
+        assert_eq!(joined(vec![(5, 9), (1, 3), (3, 4), (20, 20), (8, 12), (6, 7)]), [(1, 4), (5, 12)]);
+        assert!(joined(vec![(4, 4), (7, 2)]).is_empty());
+    }
+
+    fn a_db() -> (tempfile::TempDir, crate::Db, model::CarId) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let db = crate::Db::open(&data, Arc::new(v), crate::Options::default()).unwrap();
+        let car = model::Car {
+            id: 0,
+            name: "Made-up Car".into(),
+            vehicle_keys: Vec::new(),
+            preferred_key: None,
+            vin: None,
+            profile_setting: None,
+            time_zone: "UTC".into(),
+            time_zone_typed: Some(true),
+            efficiency_wh_km: None,
+            created_ms: 0,
+            inputs: Default::default(),
+        };
+        let car = db.create_car(car).unwrap().id;
+        (dir, db, car)
+    }
+
+    const DAY0: u64 = 20_000 * DAY_MS;
+    const HOUR: u64 = 3_600_000;
+
+    /// Two days with a point a minute.
+    fn two_days(db: &crate::Db, car: model::CarId) {
+        for day in [DAY0, DAY0 + DAY_MS] {
+            let points: Vec<Sample> = (0..1440)
+                .map(|m| Sample { t_ms: day + m * 60_000, soc: Some((m % 100) as f64), ..Sample::default() })
+                .collect();
+            db.write_points(car, Stream::Smo, day, day + DAY_MS, &points).unwrap();
+        }
+    }
+
+    /// What `f` reads, and how many days were decoded for it.
+    fn decoded<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let before = DECODED.get();
+        let r = f();
+        (r, DECODED.get() - before)
+    }
+
+    #[test]
+    fn days_kept_are_decoded_once_and_only_in_their_windows() {
+        let (_dir, db, car) = a_db();
+        two_days(&db, car);
+        let read = |a: u64, b: u64| db.read_points::<Sample>(car, Stream::Smo, DAY0 + a, DAY0 + b).unwrap();
+        // two on the first day, one over midnight, one on the second day
+        let windows = [(HOUR, 2 * HOUR), (5 * HOUR, 7 * HOUR), (23 * HOUR, 26 * HOUR), (30 * HOUR, 31 * HOUR)];
+        let alone: Vec<Vec<Sample>> = windows.iter().map(|w| read(w.0, w.1)).collect();
+        assert_eq!(alone.iter().map(Vec::len).collect::<Vec<_>>(), [60, 120, 180, 60]);
+        let from_day0 = windows.map(|w| (DAY0 + w.0, DAY0 + w.1)).to_vec();
+        let ((), days) = decoded(|| {
+            keeping_days(from_day0.clone(), 64 << 20, || {
+                for _ in 0..3 {
+                    for (w, alone) in windows.iter().zip(&alone) {
+                        assert_eq!(read(w.0, w.1), *alone);
+                        assert_eq!(read(w.0 + 60_000, w.1 - 1)[..], alone[1..], "a part of a window");
+                    }
+                }
+                let rows = KEPT_DAYS.with(|k| {
+                    let k = k.borrow();
+                    let days = &k.as_ref().unwrap().days;
+                    days.iter().map(|d| d.points.downcast_ref::<Vec<Sample>>().unwrap().len()).collect::<Vec<_>>()
+                });
+                assert_eq!(rows.iter().sum::<usize>(), 420, "only what is in the windows: {rows:?}");
+                // a read past a window's end is as without keeping, and changes nothing kept
+                assert_eq!(read(HOUR, 3 * HOUR).len(), 120);
+                assert_eq!(read(0, 2 * DAY_MS).len(), 2880);
+                assert_eq!(read(HOUR, 2 * HOUR), alone[0]);
+            })
+        });
+        assert_eq!(days, 2 + 1 + 2, "each day once, then the two reads outside the windows");
+        assert!(KEPT_DAYS.with(|k| k.borrow().is_none()), "nothing is kept afterwards");
+
+        // a day written again is read again
+        keeping_days(from_day0, 64 << 20, || {
+            assert_eq!(read(HOUR, 2 * HOUR), alone[0]);
+            db.write_points::<Sample>(car, Stream::Smo, DAY0, DAY0 + DAY_MS, &[]).unwrap();
+            assert!(read(HOUR, 2 * HOUR).is_empty());
+        });
+    }
+
+    #[test]
+    fn days_kept_are_limited_by_bytes_and_the_newest_always_stays() {
+        let (_dir, db, car) = a_db();
+        two_days(&db, car);
+        let read = |day: u64| {
+            let from = DAY0 + day * DAY_MS;
+            assert_eq!(db.read_points::<Sample>(car, Stream::Smo, from, from + HOUR).unwrap().len(), 60);
+        };
+        let both = vec![(DAY0, DAY0 + DAY_MS + HOUR)];
+        // no room for even one: the one read last is there all the same
+        let ((), days) = decoded(|| keeping_days(both.clone(), 1, || [0, 0, 1, 1, 0].into_iter().for_each(read)));
+        assert_eq!(days, 3);
+        // room for the larger and not for both: the one used longest ago goes
+        let larger = 1440 * std::mem::size_of::<Sample>() + (16 << 10);
+        let ((), days) = decoded(|| keeping_days(both.clone(), larger, || [0, 1, 1, 0].into_iter().for_each(read)));
+        assert_eq!(days, 3);
+        let ((), days) = decoded(|| keeping_days(both, 2 * larger, || [0, 1, 1, 0].into_iter().for_each(read)));
+        assert_eq!(days, 2);
+    }
+
+    /// However a day is stored (a file of its own, with a journal, packed with others), what is kept of it opened has
+    /// memory of its exact size.
+    #[test]
+    fn opened_days_are_kept_at_their_exact_size() {
+        let (_dir, db, car) = a_db();
+        two_days(&db, car);
+        let journal = Sample { t_ms: DAY0 + 1, soc: Some(1.0), ..Sample::default() };
+        db.write_points(car, Stream::TeslaApi, DAY0, DAY0 + 1000, &[journal]).unwrap();
+        let kept = |streams: &[Stream]| {
+            for &s in streams {
+                assert!(!db.read_points::<Sample>(car, s, DAY0, DAY0 + 2 * DAY_MS).unwrap().is_empty());
+            }
+            db.inner.ctx.plain.sizes()
+        };
+        let loose = kept(&[Stream::Smo, Stream::TeslaApi]);
+        assert!(loose.len() >= 3, "{loose:?}");
+        while db.compact_series(car, DAY0 + 90 * DAY_MS, 16).unwrap().more {}
+        db.inner.ctx.plain.forget_under(Path::new("/"));
+        let packed = kept(&[Stream::Smo]);
+        assert_eq!(packed.len(), 2, "{packed:?}");
+        for (len, capacity) in loose.into_iter().chain(packed) {
+            assert_eq!(len, capacity);
+        }
     }
 }

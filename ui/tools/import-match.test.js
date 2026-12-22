@@ -1,7 +1,9 @@
 // The Import page's matching of cars, in Chromium on the dev API server with its requests held by the test:
 //   - two matches chosen quickly go one after the other, both stay as chosen meanwhile, and Start waits for both;
 //   - a match the server refuses goes back to what it was, and the one behind it is still sent;
-//   - while a start is under way no match can be chosen; a start that failed can be tried again.
+//   - while a start is under way no match can be chosen; a start that failed can be tried again;
+//   - an import removed elsewhere gives its place to the ready one, with its cars to match;
+//   - the currency of the backup's costs goes with Start, and a done import that lacks it is told it once.
 // Run: node --test ui/tools/import-match.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -140,6 +142,98 @@ test('a refused match goes back to what it was, and the one behind it is still s
     assert.equal(await atlas.inputValue(), was);
     assert.equal(await roadster.inputValue(), 'new');
     assert.deepEqual(await matches(), { Atlas: was, 'Old Roadster': 'new' });
+  });
+});
+
+test('an import removed elsewhere gives its place to the one ready to match, with its cars', { skip, timeout: 120000 }, async () => {
+  await withChecked(async ({ page, roadster, atlas }) => {
+    const gone = 'made-up-gone';
+    // a finished import is in the list beside the ready one, and is gone once the page reads it
+    await page.route(/\/api\/v1\/imports(\?.*)?$/, async (route) => {
+      const headers = { ...route.request().headers() };
+      delete headers['if-none-match'];
+      const r = await route.fetch({ headers }), body = await r.json();
+      const ready = body.items.find((j) => j.status === 'ready');
+      if (ready) body.items.push({ ...ready, id: gone, name: 'gone.sql', status: 'done' });
+      await route.fulfill({ response: r, json: body });
+    });
+    const asked = gate();
+    await page.route(new RegExp(`/api/v1/imports/${gone}$`), async (route) => { asked.open(); await route.fulfill(refusal(404, { code: 'no_such_import', message: 'Made up' })); });
+    await page.goto(`${new URL(page.url()).origin}/settings/import?import=${gone}`);
+    await asked.held;
+    await roadster.waitFor({ timeout: 10000 });
+    assert.notEqual(await atlas.inputValue(), '', 'the matches it has');
+  });
+});
+
+const read = async (route) => {
+  const headers = { ...route.request().headers() };
+  delete headers['if-none-match'];
+  const r = await route.fetch({ headers });
+  return { r, body: await r.json() };
+};
+
+test('the currency of TeslaMate\'s costs is asked before Start and sent with it', { skip, timeout: 120000 }, async () => {
+  await withChecked(async ({ page, roadster, atlas, start }) => {
+    // the car the backup goes to has a default price: its currency is offered
+    await page.route(new RegExp(`/api/v1/cars/${await atlas.inputValue()}/settings$`), async (route) => {
+      const { r, body } = await read(route);
+      await route.fulfill({ response: r, json: { ...body, default_price_per_kwh: { value: 0.3, currency: 'CHF' } } });
+    });
+    await page.reload();
+    const box = page.locator('#im-cur');
+    await box.waitFor({ timeout: 10000 });
+    await page.waitForFunction(() => document.querySelector('#im-cur').value === 'CHF', null, { timeout: 10000 });
+    assert.match(await page.locator('#im-cur-hint').innerText(), /Left empty, the costs and the place prices are not imported/);
+    await roadster.selectOption('new');
+    await enabled(page, START_BTN);
+    const started = [];
+    await page.route(START, async (route) => { started.push(route.request().postDataJSON()); await route.fulfill(refusal(500, { code: 'internal', message: 'Made up' })); });
+    await box.fill('e1');
+    await start.click();
+    await page.locator('#im-cur-err:visible').waitFor({ timeout: 10000 });
+    assert.deepEqual(started, [], 'not a currency: nothing is sent');
+    for (const [typed, want] of [['eur', { currency: 'EUR' }], ['', {}]]) {
+      await box.fill(typed);
+      const answered = page.waitForResponse((r) => START.test(r.url()), { timeout: 10000 });
+      await start.click();
+      await answered;
+      await page.locator('.im-err:visible').waitFor({ timeout: 10000 });
+      assert.deepEqual(started.at(-1), want);
+      await enabled(page, START_BTN);
+      assert.equal(await box.inputValue(), typed, 'what was typed stays');
+    }
+  });
+});
+
+test('a done import that was told no currency asks for it once', { skip, timeout: 120000 }, async () => {
+  await withChecked(async ({ page }) => {
+    let currency = null;
+    const told = [], done = (j) => ({ ...j, status: 'done', currency });
+    await page.route(/\/api\/v1\/imports(\/[^/?]+)?(\?.*)?$/, async (route) => {
+      if (route.request().method() !== 'GET') return route.continue();
+      const { r, body } = await read(route);
+      return route.fulfill({ response: r, json: body.items ? { ...body, items: body.items.map((j) => (j.status === 'ready' ? done(j) : j)) } : done(body) });
+    });
+    await page.route(/\/api\/v1\/imports\/[^/]+\/currency$/, async (route) => {
+      if (route.request().method() === 'POST') { told.push(route.request().postDataJSON()); currency = 'EUR'; }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ import: 'im1', currency, charges: 3, working: !!currency }) });
+    });
+    // (no live updates: the dev server's stream says the import as it has it, checked and not done, over the one put in here)
+    await page.route('**/api/v1/events*', (route) => route.abort());
+    await page.reload();
+    const panel = page.locator('#teslamate-currency');
+    await panel.filter({ hasText: 'came with a cost that is not shown' }).waitFor({ timeout: 10000 });
+    assert.match(await panel.innerText(), /3 charges came with a cost that is not shown/);
+    const save = panel.getByRole('button', { name: 'Save the currency' });
+    await panel.locator('#im-cur').fill('');
+    await save.click();
+    await page.locator('#im-cur-err:visible').waitFor({ timeout: 10000 });
+    assert.deepEqual(told, []);
+    await panel.locator('#im-cur').fill('eur');
+    await save.click();
+    await panel.waitFor({ state: 'hidden', timeout: 10000 });
+    assert.deepEqual(told, [{ currency: 'EUR' }]);
   });
 });
 

@@ -7,18 +7,22 @@
 // cars/{car}/series (stored, fast; also the car's first data, for how far back the timeline goes).
 
 import { h, replace } from '../shared/dom.js';
-import { HOUR, zoneOwner } from '../shared/time.js';
+import { zoneOwner } from '../shared/time.js';
 import { pageHead, panel } from '../core/page.js';
 import { icon } from '../core/icons.js';
 import { emptyState, errorWords } from '../core/states.js';
+import { watchEdges } from '../core/table.js';
 import { mountScrub } from '../core/scrub.js';
-import { signalLane, unknownSignalLane, seriesLane, laneLoader, dataBounds, DEFAULT_FIELDS, MAX_LANES } from '../core/signals.js';
+import { allSignals, signalLane, unknownSignalLane, seriesLane, laneLoader, dataBounds, DEFAULT_FIELDS, MAX_LANES, firstView } from '../core/signals.js';
 
 export const id = 'signals-chart';
 export const css = true;
 
 const enc = encodeURIComponent;
-const SHOWN = 60; // rows of the picker drawn at once
+// rows of the picker drawn at once; on a phone the list is a plain part of the page (no box to scroll inside the page),
+// so it starts short and grows by a press
+const SHOWN = 60, SHOWN_PHONE = 10;
+const onPhone = () => !!document.documentElement.dataset.phone;
 const int = (v) => (v != null && /^-?\d{1,16}$/.test(String(v)) ? Number(v) : null);
 const parseNames = (q) => [...new Set(String(q?.series || '').split(',').map((s) => s.trim()).filter(Boolean))].slice(0, MAX_LANES);
 
@@ -31,7 +35,7 @@ export async function mount(ctx) {
   let rows = [], rowsError = null;
   const loadRows = async () => {
     try {
-      rows = await ctx.api.list(`${base}/signals/latest`, {}, { limit: 500 }).all({ max: 20000 });
+      rows = await allSignals(ctx, base);
       rowsError = null;
     } catch (e) {
       if (!ctx.alive()) return;
@@ -48,29 +52,30 @@ export async function mount(ctx) {
   let lanes = lanesFor(names);
   const startView = () => {
     const a = int(ctx.query.start), b = int(ctx.query.end);
-    return a != null && b != null && b > a ? [a, b] : [bounds[1] - 6 * HOUR, bounds[1]];
+    return a != null && b != null && b > a ? [a, b] : firstView(bounds, car.now?.at_ms);
   };
 
   /* ---------- the timeline */
-  const box = h('div', { class: 'sc-box' });
+  const box = h('div', { class: 'sig-box' });
   const scrub = mountScrub(box, ctx, {
     tz, bounds, view: startView(), lanes,
     label: `${car.name}: signals over time`,
     load: laneLoader(ctx, base, () => lanes),
     onView: (a, b) => ctx.setQuery({ start: Math.round(a), end: Math.round(b) }),
   });
-  const note = h('p', { class: 'note sc-note' },
+  const note = h('p', { class: 'note sig-note' },
     'Drag to move, scroll or pinch to zoom, tap or point for the values. A line is the mean of each stretch with its lowest and highest values shaded, so short spikes stay visible. ',
     'Named signals show as coloured bands, with a gap where nothing was read.');
 
   /* ---------- the picker */
-  const search = h('input', { class: 'input', type: 'search', placeholder: 'Find a signal, message or value', 'aria-label': 'Find a signal' });
+  const search = h('input', { class: 'input', type: 'search', placeholder: 'Signal, message or value', 'aria-label': 'Find a signal' });
   const chips = h('div', { class: 'scrub-chips', 'aria-label': 'Signals on the timeline', role: 'list' });
-  const hint = h('p', { class: 'note sc-hint' });
-  const list = h('ul', { class: 'sc-list', 'aria-label': 'Signals of this car' });
-  const count = h('span', { class: 'faint sc-count' });
-  const pickerPanel = panel({ title: 'Choose signals', icon: 'signals', cls: 'sc-picker', side: [count, h('label', { class: 'field field--search' }, icon('search', 'ico--sm'), search)] }, list);
-  const timelinePanel = panel({ title: 'Timeline', icon: 'timeline', cls: 'sc-panel', id: 'timeline' }, chips, hint, box, note);
+  const hint = h('p', { class: 'note sig-hint' });
+  const list = h('ul', { class: 'sig-list', 'aria-label': 'Signals of this car' });
+  watchEdges(list, ctx);
+  const count = h('span', { class: 'faint sig-count' });
+  const pickerPanel = panel({ title: 'Choose signals', icon: 'signals', cls: 'sig-picker', side: [count, h('label', { class: 'field field--search' }, icon('search', 'ico--sm'), search)] }, list);
+  const timelinePanel = panel({ title: 'Timeline', icon: 'timeline', cls: 'sig-panel', id: 'timeline' }, chips, hint, box, note);
 
   const lanesColor = (l) => `var(${l.color})`;
   function paintChips() {
@@ -80,13 +85,14 @@ export async function mount(ctx) {
       h('span', { class: 'scrub-chip-name' }, l.label),
       custom ? h('button', { class: 'scrub-chip-x', type: 'button', title: `Take ${l.label} off the timeline`, 'aria-label': `Take ${l.label} off the timeline`, onclick: () => setNames(names.filter((n) => n !== l.id)) }, icon('x', 'ico--sm')) : null)));
     replace(hint, custom
-      ? [`${names.length} of ${MAX_LANES} signals. `, h('button', { class: 'link sc-reset', type: 'button', onclick: () => setNames([]) }, 'Show the usual four again'), '.']
+      ? [`${names.length} of ${MAX_LANES} signals. `, h('button', { class: 'link sig-reset', type: 'button', onclick: () => setNames([]) }, 'Show the usual four again'), '.']
       : 'The usual four, from the stored series. Add signals from the list under the chart to choose your own.');
   }
+  let shown = SHOWN_PHONE; // (a phone's rows so far)
   function paintList() {
     if (rowsError) {
       const w = errorWords(rowsError);
-      replace(list, h('li', { class: 'sc-empty' }, `${w.title}. ${w.text} `, h('button', { class: 'btn btn--sm', type: 'button', onclick: async () => { await loadRows(); if (ctx.alive()) { byName.clear(); rows.forEach((r) => byName.set(r.series, r)); if (names.length) setNames(names, { address: false }); else paintList(); } } }, 'Try again')));
+      replace(list, h('li', { class: 'sig-empty' }, `${w.title}. ${w.text} `, h('button', { class: 'btn btn--sm', type: 'button', onclick: async () => { await loadRows(); if (ctx.alive()) { byName.clear(); rows.forEach((r) => byName.set(r.series, r)); if (names.length) setNames(names, { address: false }); else paintList(); } } }, 'Try again')));
       replace(count, '');
       return;
     }
@@ -97,22 +103,25 @@ export async function mount(ctx) {
     });
     replace(count, words.length ? `${found.length} of ${rows.length}` : `${rows.length} signals`);
     if (!found.length) {
-      replace(list, h('li', { class: 'sc-empty' }, rows.length ? `Nothing holds “${search.value}”. Clear the search to see all ${rows.length}.` : 'No signals yet. They show once the first log of this car has been decoded.'));
+      replace(list, h('li', { class: 'sig-empty' }, rows.length ? `Nothing holds “${search.value}”. Clear the search to see all ${rows.length}.` : 'No signals yet. They show once the first log of this car has been decoded.'));
       return;
     }
     const full = names.length >= MAX_LANES;
-    replace(list, ...found.slice(0, SHOWN).map((s) => {
+    const phone = onPhone(), most = phone ? shown : SHOWN;
+    replace(list, ...found.slice(0, most).map((s) => {
       const on = names.includes(s.series);
-      return h('li', { class: ['sc-row', on && 'is-on'], dataset: { signal: s.series } },
-        h('span', { class: 'sc-row-text' },
-          h('span', { class: 'sc-row-name' }, s.comment || s.series),
-          h('span', { class: 'sc-row-sub' }, h('span', { class: 'mono' }, s.series), h('span', null, s.kind === 'named' ? 'named values' : s.unit || 'number'))),
+      return h('li', { class: ['sig-row', on && 'is-on'], dataset: { signal: s.series } },
+        h('span', { class: 'sig-row-text' },
+          h('span', { class: 'sig-row-name' }, s.comment || s.series),
+          h('span', { class: 'sig-row-sub' }, s.comment && s.comment !== s.series ? h('span', { class: 'mono' }, s.series) : null, h('span', null, s.kind === 'named' ? 'named values' : s.unit || 'number'))),
         h('button', {
           class: ['btn', 'btn--sm', on ? 'btn--primary' : 'btn--ghost'], type: 'button', 'aria-pressed': on ? 'true' : 'false', disabled: !on && full,
           title: on ? `Take ${s.comment || s.series} off the timeline` : full ? `At most ${MAX_LANES} signals` : `Put ${s.comment || s.series} on the timeline`,
           onclick: () => setNames(on ? names.filter((n) => n !== s.series) : [...names, s.series]),
         }, on ? icon('check', 'ico--sm') : icon('plus', 'ico--sm'), on ? 'Added' : 'Add'));
-    }), found.length > SHOWN ? h('li', { class: 'sc-empty' }, `${found.length - SHOWN} more: narrow the search to find them.`) : null);
+    }), found.length <= most ? null
+      : phone ? h('li', { class: 'sig-empty' }, h('button', { class: 'btn btn--sm', type: 'button', onclick: () => { shown += 2 * SHOWN_PHONE; paintList(); } }, icon('chev-d', 'ico--sm'), `Show more (${found.length - most} left)`))
+        : h('li', { class: 'sig-empty' }, `${found.length - most} more: narrow the search to find them.`));
   }
 
   function setNames(next, { address = true } = {}) {
@@ -124,11 +133,11 @@ export async function mount(ctx) {
   }
 
   let timer = null;
-  ctx.on(search, 'input', () => { clearTimeout(timer); timer = setTimeout(() => ctx.alive() && paintList(), 150); });
+  ctx.on(search, 'input', () => { clearTimeout(timer); timer = setTimeout(() => { if (!ctx.alive()) return; shown = SHOWN_PHONE; paintList(); }, 150); });
   ctx.onCleanup(() => clearTimeout(timer));
 
   const head = pageHead({ eyebrow: car.name, title: 'Signals over time', sub: [`Times in ${zoneOwner()}`], purpose: ctx.info.purpose });
-  replace(ctx.view, h('div', { class: 'sc-page' }, head, timelinePanel, pickerPanel));
+  replace(ctx.view, h('div', { class: 'sig-page' }, head, timelinePanel, pickerPanel));
   paintChips(); paintList();
 
   await scrub.ready;

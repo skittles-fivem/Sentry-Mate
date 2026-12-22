@@ -95,7 +95,7 @@ async fn put_health_test(
     let target = crate::ctx::target("car", Some(car), "");
     let name = app.car_name_now(car).await;
     let summary = match pct {
-        Some(p) => format!("Entered the battery health the Service mode showed for a test of {name}: {p} %."),
+        Some(p) => format!("Entered the battery health the Service mode showed for a test of {name}: {p}%."),
         None => format!("Removed the battery health entered for a test of {name}."),
     };
     v.audit(&app, "car-settings-changed", Some(&target), &summary).await?;

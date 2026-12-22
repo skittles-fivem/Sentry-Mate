@@ -228,6 +228,37 @@ for (const pack of BUILTIN_PACKS) {
     }
   });
 
+  test(`${pack}: map settings that could not be read are told as that, and read again`, { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+    const browser = await playwright.chromium.launch({ args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+    const server = await devServer(pack);
+    try {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' });
+      const body = png();
+      await context.route((u) => !u.href.startsWith(server.origin), (route) => route.abort());
+      await context.route(TILE_HOSTS, (route) => route.fulfill({ status: 200, contentType: 'image/png', body, headers: { 'access-control-allow-origin': '*' } }));
+      let failing = true;
+      await context.route((u) => u.pathname === '/api/v1/maps/config', (route) => (failing
+        ? route.fulfill({ status: 503, json: { error: { code: 'busy', message: 'Busy.' } } }) : route.continue()));
+      const page = await context.newPage();
+      await page.goto(`${server.origin}/cars/c1`);
+      const note = page.locator('.map-empty').first();
+      await note.waitFor({ timeout: 30000 });
+      assert.match(await note.textContent(), /The map settings could not be read/);
+      assert.doesNotMatch(await note.textContent(), /No map tiles yet/);
+      assert.deepEqual(await note.getByRole('button').allTextContents(), ['Try again'], 'no button that changes the map for everyone');
+      await note.getByRole('button', { name: 'Try again' }).click();
+      await note.getByRole('alert').waitFor({ timeout: 10000 });
+      failing = false;
+      await note.getByRole('button', { name: 'Try again' }).click();
+      await page.locator('[data-tiles="raster"]').first().waitFor({ timeout: 30000 });
+      assert.equal(await page.locator('.map-empty').count(), 0);
+      await context.close();
+    } finally {
+      await server.stop();
+      await browser.close();
+    }
+  });
+
   test(`${pack}: a watch account is told to ask an admin; a refusing tile server gives its cause`, { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
     const browser = await playwright.chromium.launch({ args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
     const watch = await devServer(pack, ['--map-tiles', 'none', '--role', 'watch']);
@@ -256,6 +287,42 @@ for (const pack of BUILTIN_PACKS) {
       await err.waitFor({ timeout: 30000 });
       assert.match(await err.textContent(), /tile\.openstreetmap\.org refused them \(403\)/);
       await context.close();
+      // the note lies over the map's foot (its top on a phone): a drive's pins stay on the map and clear of it
+      for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+        const ctx2 = await browser.newContext({ viewport, isMobile: viewport.width < 500, hasTouch: viewport.width < 500 });
+        await ctx2.route(TILE_HOSTS, (route) => route.fulfill({ status: 403, contentType: 'text/plain', body: 'Access blocked', headers: { 'access-control-allow-origin': '*' } }));
+        await ctx2.route((u) => !u.href.startsWith(server.origin) && !TILE_HOSTS.test(u.href), (route) => route.abort());
+        const drives = await (await ctx2.request.get(`${server.origin}/api/v1/cars/c1/drives?limit=1`)).json();
+        const p2 = await ctx2.newPage();
+        await p2.goto(`${server.origin}/cars/c1/drives/${Object.values(drives).find(Array.isArray)[0].id}`);
+        await p2.locator('.map .route-pin--b').waitFor({ timeout: 30000 });
+        await p2.locator('.map [data-tile-error]').waitFor({ timeout: 30000 });
+        await p2.locator('.map').first().evaluate((el) => el.scrollIntoView({ block: 'center' }));
+        await p2.waitForTimeout(500);
+        const pins = await p2.evaluate(() => [...document.querySelectorAll('.map .route-pin')].map((el) => {
+          const r = el.getBoundingClientRect(), top = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+          return `${el.textContent} ${top === el || el.contains(top) ? 'seen' : `under ${top?.className}`}`;
+        }));
+        assert.deepEqual(pins, ['A seen', 'B seen'], `${viewport.width} px`);
+        // nor over a button of the map: zoom, Map / Satellite, a drive's colours, the Overview's Full screen
+        const covered = () => p2.evaluate(() => {
+          const note = document.querySelector('.map [data-tile-error]'), n = note.getBoundingClientRect();
+          const buttons = [...note.closest('.map').parentElement.querySelectorAll('button, a.btn')].map((el) => [el, el.getBoundingClientRect()]).filter(([, r]) => r.width && r.height);
+          return { count: buttons.length, under: buttons.filter(([, r]) => r.left < n.right && r.right > n.left && r.top < n.bottom && r.bottom > n.top).map(([el]) => el.getAttribute('aria-label') || el.textContent) };
+        });
+        for (const path of [null, '/cars/c1']) {
+          if (path) {
+            await p2.goto(`${server.origin}${path}`);
+            await p2.locator('.now-hero .map').first().evaluate((el) => el.scrollIntoView({ block: 'center' }));   // (made once it is in view)
+            await p2.locator('.map [data-tile-error]').first().waitFor({ timeout: 30000 });
+            await p2.waitForTimeout(500);
+          }
+          const { count, under } = await covered();
+          assert.ok(count >= 4, `${viewport.width} px ${path || 'a drive'}: the map has its buttons (${count})`);
+          assert.deepEqual(under, [], `${viewport.width} px ${path || 'a drive'}: the note lies over no button`);
+        }
+        await ctx2.close();
+      }
     } finally {
       await server.stop();
       await browser.close();

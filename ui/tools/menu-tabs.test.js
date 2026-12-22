@@ -67,6 +67,49 @@ test('the tabs lead from each page to the other, and the menu marks the page the
   });
 });
 
+/** An account that never opened a car, whose cars are the first `n` of the made-up ones and a sold one. */
+async function neverOpened(page, n) {
+  await page.route((u) => u.pathname === '/api/v1/me/preferences', async (route) => {
+    if (route.request().method() !== 'GET') { await route.fallback(); return; }
+    const res = await route.fetch();
+    await route.fulfill({ response: res, json: { ...await res.json(), main_car: null, last_car: null } });
+  });
+  await page.route((u) => u.pathname === '/api/v1/cars', async (route) => {
+    const { 'if-none-match': _, ...headers } = route.request().headers();
+    const res = await route.fetch({ headers });
+    const d = await res.json();
+    const items = [...d.items.filter((c) => !c.sold).slice(0, n), ...d.items.filter((c) => c.sold).slice(0, 1)];
+    await route.fulfill({ response: res, json: { ...d, items, next: null, total: items.length } });
+  });
+}
+
+test('an account with one car: a page of the menu opens for it at once, also with no car ever opened', OPTS, async () => {
+  await withPage([], DESKTOP, async ({ page, origin }) => {
+    await neverOpened(page, 1);
+    await page.goto(`${origin}/`);
+    await ready(page, 'fleet');
+    const drives = page.locator('a.nav-link[data-page="drives"]');
+    await page.waitForFunction(() => /^\/cars\/c\d+\/drives/.test(document.querySelector('a.nav-link[data-page="drives"]').getAttribute('href')), null, { timeout: 10000 });
+    assert.equal(await drives.getAttribute('aria-haspopup'), null);
+    await drives.evaluate((a) => a.click());
+    await ready(page, 'drives');
+    assert.equal(await page.locator('dialog.switcher[open]').count(), 0, 'nothing is asked');
+  });
+});
+
+test('an account with two cars and none opened: the menu asks which one', OPTS, async () => {
+  await withPage([], DESKTOP, async ({ page, origin }) => {
+    await neverOpened(page, 2);
+    await page.goto(`${origin}/`);
+    await ready(page, 'fleet');
+    await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
+    const drives = page.locator('a.nav-link[data-page="drives"]');
+    assert.equal(await drives.getAttribute('aria-haspopup'), 'dialog');
+    await drives.evaluate((a) => a.click());
+    await page.locator('dialog.switcher[open]').waitFor({ timeout: 5000 });
+  });
+});
+
 test('the finder finds a page that is a tab', OPTS, async () => {
   await withPage([], DESKTOP, async ({ page, origin }) => {
     await page.goto(`${origin}/cars/c1`);

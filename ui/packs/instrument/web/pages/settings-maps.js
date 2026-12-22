@@ -4,13 +4,14 @@
 // offline map file, address lookup with its rounding and language, and links to other sites. A watch-only
 // account reads them here. Each person's own map colours and map style stay in Settings: Display and units.
 
-import { h, replace, keepFocus } from '../shared/dom.js';
+import { h, replace, keepFocus, settled } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
 import { icon } from '../core/icons.js';
 import { pageHead, pageTabs, panel } from '../core/page.js';
 import { field, showApiError } from '../core/form.js';
 import { isAdmin } from '../core/prefs.js';
 import { flash } from '../core/flash.js';
+import { saveQueue } from '../core/saves.js';
 import { ago } from '../core/fmt.js';
 import { offlineMissing } from './geonames-status.js';
 import { LABELS_TEXT, STYLES_TEXT, presetHosts, OFFLINE_ANCHOR, OFFLINE_STEPS, OFFLINE_NOTE, offlineSummary, offlineFileChoices, showOfflineHelp } from '../shared/maptiles.js';
@@ -20,6 +21,8 @@ export const css = true;
 
 // A language code as address data names it: en, de, pt-BR, zh-Hant.
 const LANG_RE = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
+// A command to copy, in a box of its own; an option of it is never broken after its dashes.
+const command = (s) => h('code', { class: 'offline-cmd' }, s.split(/(--\S+)/).map((x, i) => (i % 2 ? h('span', { class: 'offline-opt' }, x) : breakable(x))));
 // A web address that may break after each slash on a narrow screen (a <wbr> after it).
 const breakable = (s) => s.split('/').flatMap((part, i, all) => (i < all.length - 1 ? [`${part}/`, h('wbr')] : [part]));
 
@@ -70,7 +73,7 @@ export async function mount(ctx) {
       const at = Number(retry) > 1e12 ? Number(retry) : ctx.api.now() + Number(retry);
       bits.push(at <= ctx.api.now() ? ' Next try: at the next address needed.' : ` Next try ${ago(at)}.`);
     }
-    return h('p', { class: 'setting-note' }, icon(geo.online?.last_error || od.download?.state === 'failed' ? 'warn' : 'check', 'ico--sm'), ' ', bits.join(''), ' ', h('a', { href: buildUrl('health'), class: 'panel-link' }, 'Address status in Data health ›'));
+    return h('p', { class: 'setting-note' }, icon(geo.online?.last_error || od.download?.state === 'failed' ? 'warn' : 'check', 'ico--sm'), ' ', bits.join(''), ' ', h('a', { href: buildUrl('health'), class: 'link' }, 'Address status in Data health'));
   }
   function tileStatus(t) {
     const off = maps?.tiles?.offline_data_present;
@@ -78,13 +81,14 @@ export async function mount(ctx) {
     return h('p', { class: 'setting-note' }, icon(off ? 'check' : 'info', 'ico--sm'), off ? ' An offline map file is installed: maps need nothing from outside.' : ' No offline map file yet: maps draw routes and places on a plain background, with a note saying so. See Offline map file below.');
   }
 
-  /* ---- saving: one at a time, so each save sends the version the one before it got back (two quick changes never
-     clash). The page is drawn again once no save waits, no press is half done and no field holds text still being
-     typed, so drawing it never swallows a click or a word. */
-  let last = Promise.resolve(), waiting = 0, owed = false, pressed = false, shown = [];
+  /* ---- saving: one at a time, also once the page is left (core/saves.js). The page is drawn again once no save
+     waits, no press is half done and no field holds text still being typed, so drawing it never swallows a click or a
+     word. */
+  let owed = false, pressed = false, shown = [];
+  const saves = saveQueue(ctx, () => drawOwed());
   const typing = () => shown.some((f) => f.input === document.activeElement && f.input.value !== f.was);
   function drawOwed() {
-    if (!owed || waiting || pressed || typing() || !ctx.alive()) return;
+    if (!owed || saves.waiting || pressed || typing() || !ctx.alive()) return;
     owed = false;
     const wrong = shown.filter((f) => f.error());
     keepFocus(body, paint);
@@ -104,8 +108,7 @@ export async function mount(ctx) {
   // whose text this save sends or takes the place of; a text refused in another field stays, with its reason
   function patch(change, what, fields = [], settles = fields) {
     const sent = fields.map((f) => f.input.value);
-    waiting++;
-    const run = last.then(async () => {
+    return saves.run(async () => {
       try {
         server = await ctx.api.patch('settings', { version: server.version, ...(typeof change === 'function' ? change() : change) });
         owed = true;
@@ -119,9 +122,7 @@ export async function mount(ctx) {
         if (fields.length) showApiError({ fields, setMessage: (t) => t && flash(t, { kind: 'error' }) }, e); else flash(`Could not save: ${e.message}`, { kind: 'error' });
         return false;
       }
-    }).finally(() => { waiting--; drawOwed(); });
-    last = run.catch(() => {});
-    return run;
+    });
   }
 
   function paint() {
@@ -159,7 +160,7 @@ export async function mount(ctx) {
           const on = input.checked;
           const kept = () => server.tiles?.styles || maps?.tiles?.allowed_styles || [];
           const next = () => tilePresets.filter((x) => (x.id === p.id ? on : kept().includes(x.id))).map((x) => x.id);
-          if (!(await patch(() => ({ tiles: { styles: next() } }), 'Maps people can switch to'))) input.checked = kept().includes(p.id);
+          if (!(await patch(() => ({ tiles: { styles: next() } }), 'Maps people can switch to'))) settled(input, kept().includes(p.id));
         } });
         return h('div', { class: 'switch-row switch-row--inline tp-style' }, h('span', { class: 'switch' }, input, h('i', { 'aria-hidden': 'true' })), h('label', { for: idText }, p.short || p.name));
       })), null, 'map-styles') : null;
@@ -169,7 +170,8 @@ export async function mount(ctx) {
     const offlineRow = setting('Offline map file', 'A map of your own area kept on this server: maps then need nothing from outside, and no viewer’s browser asks another site for tiles.',
       [h('p', { class: 'setting-note' }, icon(maps?.tiles?.offline_present ? 'check' : 'info', 'ico--sm'), ' ', offlineSummary(maps?.tiles)),
         tFiles ? sChoice('Offline map file', tFiles, t.offline_file || '', (v) => patch({ tiles: { offline_file: v || null } }, 'Offline map file')) : null,
-        h('ol', { class: 'setting-note offline-steps' }, OFFLINE_STEPS.map((x) => h('li', null, x))),
+        h('ol', { class: 'setting-note offline-steps' },
+          OFFLINE_STEPS.map((x) => h('li', null, x.split(/ ?(pmtiles extract .* --\S+) ?/).map((part, i) => (i % 2 ? command(part) : part))))),
         h('p', { class: 'setting-note' }, OFFLINE_NOTE)], null, OFFLINE_ANCHOR);
     const tAttr = field({ label: 'Map credit', name: 'tattr', path: 'tiles.attribution', value: t.attribution || '', hint: 'Shown in the corner of every map, as the source asks.', attrs: { disabled: ro } });
     // checks here first (worded plainly), then the server's own checks under the same field
@@ -192,7 +194,7 @@ export async function mount(ctx) {
     replace(body,
       panel({ title: 'Maps', icon: 'globe', side: roSide },
         setting('Map tiles', 'Offline tiles come from Sentry Mate itself. An online map (the OpenStreetMap street map by default) is asked by each viewer’s browser for the map pictures, so it sees the map area and this server’s address (as Referer, which some tile servers such as OpenStreetMap need; never a page or a car); only turn it on if you accept that.',
-          [sChoice('Map tiles', [['offline', 'Offline'], ['online', 'Online source']], t.mode, (v) => patch({ tiles: { mode: v } }, 'Map tiles', [tUrl], [])), tileStatus(t), tSource, tTerms, tUrl.el, tAttr.el], 'web.shell.map-tiles', 'map-tiles'),
+          [sChoice('Map tiles', [['offline', 'Offline'], ['online', 'Online source']], t.mode, (v) => patch({ tiles: { mode: v } }, 'Map tiles', [tUrl], [])), tileStatus(t), t.mode === 'online' || !tSource ? null : h('p', { class: 'setting-note' }, 'The online map that shows once Online source is picked:'), tSource, tTerms, tUrl.el, tAttr.el], 'web.shell.map-tiles', 'map-tiles'),
         tLabels, tStyles, offlineRow),
       h('div', { class: 'settings-col' },
         panel({ title: 'Addresses', icon: 'pin', side: roSide || h('span', { class: 'faint' }, 'Private by default') },
@@ -212,9 +214,10 @@ export async function mount(ctx) {
     pageHead({ title: ctx.info.title, purpose: ctx.info.purpose }),
     pageTabs('Display and maps', [{ label: 'Display and units', href: buildUrl('settings-display') }, { label: 'Maps and addresses', href: buildUrl('settings-maps'), on: true }]),
     h('div', { class: 'settings-stack' },
-      h('p', { class: 'note saving-note' }, icon(admin ? 'check' : 'lock', 'ico--sm'),
+      // (one line of text with its sign in it: as parts of their own a narrow window gave the sign a line of its own)
+      h('p', { class: 'note saving-note' }, h('span', null, icon(admin ? 'check' : 'lock', 'ico--sm'),
         admin ? ' For everyone on this server. Every change is saved at once; a short note confirms it.' : ' Set by an admin for everyone; shown here to read.',
-        ' Your own map colours and map style: ', h('a', { href: buildUrl('settings-display'), class: 'panel-link' }, 'Settings: Display and units ›')),
+        ' Your own map colours and map style: ', h('a', { href: buildUrl('settings-display'), class: 'link' }, 'Settings: Display and units'), '.')),
       body));
   showOfflineHelp(document.getElementById(OFFLINE_ANCHOR));
   ctx.ready();

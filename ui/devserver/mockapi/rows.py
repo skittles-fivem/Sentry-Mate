@@ -79,7 +79,8 @@ def drive_row(app, h, d, now):
     cut = d.cut_ms is not None
     dist = f["dist_km"]
     energy = f["energy"]
-    whkm = energy / dist * 1000 if dist > 0.05 else None
+    # (under 0.5 km a drive has no consumption of its own: too short for one, as on the server)
+    whkm = energy / dist * 1000 if dist >= 0.5 else None
     tm = d.source == "teslamate"
     legacy = car.profile == "tesla-sx-legacy"
     end_label = "Data stopped here" if cut else ("Driving now" if live else None)
@@ -415,7 +416,7 @@ def _billed_efficiency(row, basis="billed"):
         row["efficiency_pct"] = r(added / grid * 100, 1)
         row["efficiency_basis"] = basis
     elif added and grid and added > 0 and grid > 0 and row["efficiency_note"] is None:
-        row["efficiency_note"] = (f"Energy added and from grid do not fit ({added / grid * 100:.0f} %), "
+        row["efficiency_note"] = (f"Energy added and from grid do not fit ({added / grid * 100:.0f}%), "
                                   "so no efficiency is shown.")
 
 

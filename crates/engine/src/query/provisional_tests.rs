@@ -136,6 +136,72 @@ fn charge(car: CarId, start: u64, end: u64) -> Charge {
     }
 }
 
+/// The whole answer and the short list (`summary=0`) have the rows and the cursor the pass over every row gives, and
+/// the whole answer its summary, the drive under way with them (its time so far is the moment's, so it is left out of
+/// the look).
+fn short_is_whole(k: &Kit, q: &DrivesQuery, paging: &Paging) {
+    let still = |mut rows: Vec<drives::DriveView>| {
+        for v in rows.iter_mut().filter(|v| v.flags.in_progress) {
+            (v.duration_ms, v.speed_avg_kph) = (0, None);
+        }
+        rows
+    };
+    let every = drives::answer(&k.e, k.car, q, paging, true).unwrap().body;
+    let whole = drives::drives(&k.e, k.car, q, paging).unwrap().body;
+    let short = drives::short_list(&k.e, k.car, q, paging).unwrap().body;
+    let rows = still(every.items);
+    assert_eq!(still(short.items), rows, "{q:?} {paging:?}");
+    assert_eq!(still(whole.items), rows, "{q:?} {paging:?}");
+    assert_eq!((&short.next, &whole.next), (&every.next, &every.next), "{q:?} {paging:?}");
+    let (mut summary, want) = (whole.summary, every.summary);
+    assert!(summary.duration_ms.abs_diff(want.duration_ms) < MIN, "{summary:?} {want:?}");
+    summary.duration_ms = want.duration_ms;
+    assert_eq!(summary, want, "{q:?} {paging:?}");
+}
+
+#[test]
+fn the_short_list_has_the_drive_under_way_where_the_whole_answer_has_it() {
+    let k = kit();
+    let now = crate::now_ms();
+    let day = 86_400_000;
+    let old: Vec<Drive> = (1..=3).map(|d| drive(k.car, now - d * day, now - d * day + 20 * MIN)).collect();
+    k.e.db().upsert(k.car, &old).unwrap();
+    let start = now - 10 * MIN;
+    let look = || {
+        for dir in ["asc", "desc"] {
+            let q = DrivesQuery { dir: Some(dir.into()), ..DrivesQuery::default() };
+            let going = DrivesQuery { flags: Some("in_progress".into()), ..q.clone() };
+            let before = DrivesQuery { period: super::Period::new(None, Some(start)), ..q.clone() };
+            for q in [q, going, before] {
+                for limit in [1, 2, 3, 4, 10] {
+                    let mut paging = Paging::first(limit);
+                    loop {
+                        short_is_whole(&k, &q, &paging);
+                        paging.after = drives::short_list(&k.e, k.car, &q, &paging).unwrap().body.next;
+                        if paging.after.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    look();
+    under_way(&k, true, start, now - 5_000);
+    let q = DrivesQuery::default();
+    assert!(drives::short_list(&k.e, k.car, &q, &Paging::first(1)).unwrap().body.items[0].flags.provisional);
+    look();
+    // the history has its row
+    k.e.db().upsert(k.car, &[drive(k.car, start, now - 4 * MIN)]).unwrap();
+    let rows = drives::short_list(&k.e, k.car, &q, &Paging::first(1)).unwrap().body.items;
+    assert!(!rows[0].flags.provisional);
+    look();
+    // (its time runs to now, not to its row's end)
+    let summary = drives::drives(&k.e, k.car, &q, &Paging::first(1)).unwrap().body.summary;
+    assert_eq!(summary.count, 4);
+    assert!(summary.duration_ms >= 70 * MIN, "{summary:?}");
+}
+
 #[test]
 fn a_drive_under_way_the_history_lacks_heads_the_first_page_only_with_no_made_up_figures() {
     let k = kit();

@@ -21,7 +21,7 @@ test('a past fit row says when, the counts, the best layout with its errors, goo
   const a = rowModel(done({ applied: true, applied_ms: 99, applied_by: 'admin' }), when);
   assert.deepEqual([a.applied, a.canApply], ['Applied by admin t99', false]);
   const run = rowModel({ id: '8', state: 'running', percent: 3, days: 30, started_ms: 20 }, when);
-  assert.deepEqual([run.verdict, run.counts, run.canApply, run.canDelete, run.canOpen], ['Running (3 %)', '', false, false, false]);
+  assert.deepEqual([run.verdict, run.counts, run.canApply, run.canDelete, run.canOpen], ['Running (3%)', '', false, false, false]);
   assert.equal(rowModel(done({ p95_m: null }), when).err, '5 m median · over 10 km 95th pct');
 });
 

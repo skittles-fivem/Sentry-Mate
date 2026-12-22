@@ -1,7 +1,8 @@
 /* Settings: Cars (pages/settings-cars.js). The rows use the app's .settings-stack and .setting. */
 .settings-stack > .panel .setting + .setting { margin-top: round(1.25rem, var(--e)); padding-top: round(1.25rem, var(--e)); border-top: 1px solid var(--line); }
 .settings-stack .setting-control .form-row { width: 100%; max-width: round(30rem, var(--e)); }
-.saving-note { display: flex; align-items: center; gap: round(0.375rem, var(--e)); }
+.saving-note { display: flex; align-items: flex-start; gap: round(0.375rem, var(--e)); }
+.saving-note > .ico { flex: none; height: 1lh; } /* (beside the first line) */
 .settings-stack .seg-btn[disabled] { opacity: 0.6; pointer-events: none; }
 
 /* the car picker */
@@ -137,9 +138,6 @@
 :root[data-phone] .sc-src-name { min-width: 0; flex: 1 1 100%; }
 :root[data-phone] .settings-stack .sc-order-foot > .btn { align-self: flex-start; }
 
-/* a key's Rename (can-key-name.js): on a phone the words line up with the name when the button wraps */
-:root[data-phone] .sc-dev > .key-rename { padding-inline: 0; }
-
 /* the Live stream switch of this car's CAN Bridge */
 .sc-live-row { display: flex; align-items: center; flex-wrap: wrap; gap: round(0.5rem, var(--e)) round(1.25rem, var(--e)); margin-top: round(0.75rem, var(--e)); }
 .sc-live-row .switch-row { margin-top: 0; padding: 0; justify-content: flex-start; }
@@ -172,7 +170,7 @@
 /* the fit dialog: a frame of the drawing's shape, the picture moved under it */
 .pic-fit { display: flex; flex-direction: column; align-items: center; gap: round(0.75rem, var(--e)); }
 .pic-fit .form-hint { align-self: stretch; margin: 0; }
-.pic-frame { position: relative; height: min(70dvh, round(35rem, var(--e))); aspect-ratio: 13 / 28; max-width: 100%; overflow: hidden; border: 1px solid var(--line-3); border-radius: round(0.5rem, var(--e));
+.pic-frame { position: relative; height: min(round(down, 70dvh, var(--e)), round(35rem, var(--e))); aspect-ratio: 13 / 28; max-width: 100%; overflow: hidden; border: 1px solid var(--line-3); border-radius: round(0.5rem, var(--e));
   background: repeating-conic-gradient(var(--surface-sunken) 0 25%, var(--bg-1) 0 50%) 0 0 / 16px 16px; touch-action: none; cursor: grab; user-select: none; }
 .pic-frame:active { cursor: grabbing; }
 /* on a phone the sheet is the screen less a margin: the frame leaves room for the hint, the tools and the status line

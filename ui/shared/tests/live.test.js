@@ -273,6 +273,37 @@ test('`settleRead` reads once `nows` came even though its own now came first (mo
   f.stop();
 });
 
+test('a read that fails while the stream is open is made again until it is answered, however many events come', async () => {
+  const api = fakeApi('open');
+  const t = fakeTimers();
+  let loads = 0, status = 503;
+  const seen = [], errors = [];
+  const f = follow(api, { type: 'now', timers: t, pollMs: () => null, onValue: (v, how) => seen.push([how, v.n]), onError: (e) => errors.push(e.status),
+    load: async () => { loads++; if (status) throw Object.assign(new Error('made up'), { status }); return { n: loads }; } });
+  await tick();
+  assert.equal(loads, 1);
+  for (let i = 0; i < 4; i++) { await t.advance(1000); api.fire('now', { n: 0 }); }
+  assert.equal(loads, 1);
+  await t.advance(1000);
+  assert.equal(loads, 2, 'after 5 s, though events came');
+  await t.advance(9999);
+  assert.equal(loads, 2);
+  status = 0;
+  await t.advance(1);
+  assert.equal(loads, 3, 'and 10 s after that');
+  assert.deepEqual(seen.at(-1), ['load', 3]);
+  assert.deepEqual(errors, [503, 503]);
+  await t.advance(600000);
+  assert.equal(loads, 3, 'answered: no more');
+  // what is not there is not asked for again
+  status = 404;
+  await f.refresh();
+  await t.advance(600000);
+  assert.equal(loads, 4);
+  f.stop();
+  assert.equal(t.pending(), 0);
+});
+
 test('status updates while still down keep the planned read', async () => {
   const api = fakeApi('connecting');
   const t = fakeTimers();

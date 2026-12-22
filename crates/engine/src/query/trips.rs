@@ -52,7 +52,8 @@ pub struct TripSpeed {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TripEnergy {
-    pub drive_net: f64,
+    /// Null when the period has drives and none knows its energy.
+    pub drive_net: Option<f64>,
     /// The drives' energy and the parked energy: null when the parked energy is not known.
     pub gross: Option<f64>,
     pub added_ac: f64,
@@ -126,7 +127,8 @@ pub fn trip(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Sco
     let end = b.min(now_ms).max(a);
     let tz = e.day_zone(&c);
     let shown = Shown::new(e, car, None)?;
-    let dx = super::drives::ctx(e, &c)?;
+    let dx = super::drives::ctx_rated(e, &c)?;
+    let odo = super::odometer::of(e, car, None)?;
     // the drives as the drives list shows them: with what the chosen import fills ([`super::gapfill`])
     let gaps = super::gapfill::Gaps::new(e, car, None)?;
     let mut drives: Vec<String> = Vec::new();
@@ -135,6 +137,7 @@ pub fn trip(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Sco
     let mut markers_src = Vec::new();
     // the km of the drives with energy (what Wh/km is over, as in the drives list) and the drives' own time
     let (mut km, mut net, mut km_e, mut drive_ms) = (0.0, 0.0, 0.0, 0u64);
+    let mut with_energy = false;
     let (mut odo_first, mut odo_last) = (None::<f64>, None::<f64>);
     let mut markers: Vec<Marker> = Vec::new();
     let mut first: Option<DriveView> = None;
@@ -148,12 +151,17 @@ pub fn trip(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Sco
             km_e += v.distance_km.unwrap_or(0.0);
         }
         drive_ms += v.duration_ms;
-        if odo_first.is_none() && v.start_odometer_km.is_some() {
-            odo_first = v.start_odometer_km;
+        // (a reading the car's odometer series leaves out, a wrong value, is none of the trip's either)
+        let reads = |t: u64, km: Option<f64>| km.filter(|_| !odo.dropped_at(t));
+        let start_odo = reads(d.start_ms, v.start_odometer_km);
+        let end_odo = reads(d.end_ms.max(d.start_ms), v.end_odometer_km);
+        with_energy |= v.energy_kwh.is_some();
+        if odo_first.is_none() && start_odo.is_some() {
+            odo_first = start_odo;
             odo_first_src = v.value_sources.get("start_odometer_km").cloned().unwrap_or_default();
         }
-        if v.end_odometer_km.is_some() {
-            odo_last = v.end_odometer_km;
+        if end_odo.is_some() {
+            odo_last = end_odo;
             odo_last_src = v.value_sources.get("end_odometer_km").cloned().unwrap_or_default();
         }
         if let Some(p) = &last {
@@ -192,8 +200,11 @@ pub fn trip(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Sco
     let mut by_cur: BTreeMap<String, f64> = BTreeMap::new();
     let (mut priced, mut unpriced) = (0u64, 0u64);
     // a charge that started before the period and runs into it still counts for the time charging
-    each::<Charge>(e, car, a.saturating_sub(7 * DAY_MS), end, None, &shown, false, |ch| {
-        let v = super::charges::view(e, &c, &ch, &cx)?;
+    let from = a.saturating_sub(7 * DAY_MS);
+    // (as the charges list shows them, with what the chosen import fills: a charge's place says what it cost)
+    super::charges::prefill(e, car, from, end, &gaps)?;
+    each::<Charge>(e, car, from, end, None, &shown, false, |ch| {
+        let v = super::charges::view_filled(e, &c, &ch, &cx, &gaps)?;
         kinds.insert(v.id.clone(), v.kind);
         if ch.start_ms < a {
             return Ok(true);
@@ -285,7 +296,9 @@ pub fn trip(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Sco
     } else {
         Some(0.0)
     };
-    let gross = parked_kwh.map(|p| net + p);
+    // (no drive of the period knows its energy: nor does the period, never 0 kWh)
+    let net = (with_energy || first.is_none()).then_some(net);
+    let gross = net.zip(parked_kwh).map(|(n, p)| n + p);
     let hours = |ms: u64| ms as f64 / 3_600_000.0;
     let per_100: Vec<Money> = if km > 1.0 {
         by_cur
@@ -313,14 +326,14 @@ pub fn trip(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Sco
             },
             time_ms: time,
             energy_kwh: TripEnergy {
-                drive_net: r(Some(net), 3).unwrap_or(0.0),
+                drive_net: r(net, 3),
                 gross: r(gross, 3),
                 added_ac: r(Some(ac), 3).unwrap_or(0.0),
                 added_dc: r(Some(dc), 3).unwrap_or(0.0),
                 added_unknown: r(Some(unknown), 3).unwrap_or(0.0),
             },
             wh_per_km: TripWhKm {
-                net: r((km_e > 0.1).then(|| net * 1000.0 / km_e), 1),
+                net: r(net.filter(|_| km_e > 0.1).map(|n| n * 1000.0 / km_e), 1),
                 gross: r(gross.filter(|_| km_e > 0.1).map(|g| g * 1000.0 / km_e), 1),
             },
             cost: TripCost { by_currency: money(by_cur), per_100km: per_100, priced, unpriced },

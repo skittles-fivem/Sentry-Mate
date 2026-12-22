@@ -1,7 +1,8 @@
 // A page opened without a link that warmed it (Back, Forward, another period: here the history API) sends its first
-// reads side by side, in Chromium on the dev API server: with the list of cars (Statistics, Charges) or of places
-// (Drives) held back, the reads that depend on nothing in it are asked for all the same, and once everything is in no
-// address was asked for twice; Back to Drives or Charges with more rows or another order reads the list once, as it was left. Battery's history is asked for while the chart library is held back (until the car opened
+// reads side by side, in Chromium on the dev API server: with the list of cars (Statistics, Charges, Places, the Wall
+// Connector report), of places (Drives) or a slow answer of the page itself (Trip) held back, the reads that
+// depend on nothing in it are asked for all the same, and once everything is in no address was asked for twice;
+// Back to Drives or Charges with more rows or another order reads the list once, as it was left. Battery's history is asked for while the chart library is held back (until the car opened
 // last was saved: that outdates none of it), and Settings:
 // Integrations' Stream Deck link with its first reads. A page's module and style sheet are asked for while its car is
 // held back (Back, Forward) or, on the first page of a browser with no note that it was signed in, while the session
@@ -50,6 +51,11 @@ function devServer(...extra) {
 
 const readyAs = (page, id) => page.waitForFunction((want) => document.documentElement.dataset.ready === want, id, { timeout: 30000 });
 const twice = (urls) => urls.filter((u, i) => urls.indexOf(u) !== i);
+// a path, or a path with some of its parameters ('places?sort=name'), against an address that was asked for
+const asks = (url, want) => {
+  const [a, b] = [url, want].map((x) => new URL(x, 'http://api/'));
+  return a.pathname === b.pathname && [...b.searchParams].every(([k, v]) => a.searchParams.get(k) === v);
+};
 
 // [the address, its page, the read held back, the paths asked for meanwhile, whether to hold it until last_car was saved]
 const PAGES = [
@@ -63,6 +69,14 @@ const PAGES = [
     ['cars/c2/battery/capacity', 'cars/c2/battery-level', 'cars/c2/projected-range', 'cars/c2/parked'], true],
   ['/settings/integrations', 'settings-integrations', (u) => u.pathname === '/api/v1/cars' && u.searchParams.get('sort') === 'name',
     ['integrations/stream-deck']],
+  // (the drives of every car together, the stops, and the table's first page, which is drawn after them)
+  ['/places', 'places', (u) => u.pathname === '/api/v1/cars' && u.searchParams.get('sort') === 'name',
+    ['places/suggestions', 'places?sort=drives', 'visits/places?cars=all', 'places?sort=name&dir=asc&limit=50']],
+  // (the tables at the end of Trip; the Wall Connector's report beside the cars an admin may pick)
+  ['/cars/c1/trip', 'trip', (u) => u.pathname === '/api/v1/cars/c1/trip',
+    ['cars/c1/drives?sort=start&dir=asc&limit=50', 'cars/c1/charges?sort=start&dir=asc&limit=50']],
+  ['/reports/wall-connector', 'wall-connector-report', (u) => u.pathname === '/api/v1/cars' && u.searchParams.get('sort') === 'name',
+    ['wall-connector-report']],
 ];
 
 // the router asks for pages/<id>.css beside pages/<id>.js, without knowing what the module says
@@ -101,13 +115,13 @@ test('a page opened without a warmed link asks for its first reads side by side,
           window.dispatchEvent(new PopStateEvent('popstate', { state: null }));
         }, address);
         const until = Date.now() + 15000;
-        const missing = () => want.filter((p) => !asked.some((u) => u.split('?')[0] === p));
+        const missing = () => want.filter((p) => !asked.some((u) => asks(u, p)));
         while (missing().length && Date.now() < until) await page.waitForTimeout(50);
         assert.deepEqual(missing(), [], 'asked for while the first read is still held back');
         await saved;
         letGo();
         await readyAs(page, id);
-        assert.deepEqual(twice(asked.filter((u) => want.includes(u.split('?')[0]))), [], 'no address twice');
+        assert.deepEqual(twice(asked.filter((u) => want.some((p) => asks(u, p)))), [], 'no address twice');
         // (a warmed page of another length than the table's is another address: twice() does not see it)
         if (id === 'battery') assert.equal(asked.filter((u) => u.split('?')[0] === 'cars/c2/parked').length, 1, 'the parked spells once');
         assert.deepEqual(errors, []);

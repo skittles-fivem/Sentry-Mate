@@ -571,6 +571,71 @@ fn the_overviews_parked_since_is_the_end_of_a_drive_only_the_stream_saw() {
     });
 }
 
+/// All cars shows what the Overview shows: the live stream's charge power, battery % and state over an older reading
+/// of the Tesla API's, and what it shows once the stream stopped. A sold car is shown as stored.
+#[test]
+fn the_list_of_cars_shows_the_live_values_the_overview_shows() {
+    rt().block_on(async {
+        let fresh = 1_500u64;
+        let k = kit_with(Options { workers: 2, live_now_fresh_ms: fresh, ..Options::default() });
+        let car = api_car(&k, "XP7YGCEK0RS");
+        k.engine.idle().await;
+        k.engine.set_live_now_cars([car]);
+        assert!(k.engine.live_can_open(car).is_some());
+        // the last stored reading: charging at 2 kW (at the charger), 61 %
+        let at_ms = now_ms() - 20_000;
+        let sample = model::Sample {
+            t_ms: at_ms,
+            gear: Some(model::Gear::P),
+            charging: Some(true),
+            charge_kind: Some(model::ChargeKind::Ac),
+            charge_power_kw: Some(2.0),
+            soc: Some(61.0),
+            ..Default::default()
+        };
+        let now = model::Now { car, at_ms, state: Some(model::State::Online), sample, ..Default::default() };
+        k.db.set_now(now).unwrap();
+        let both = || {
+            let n = engine::query::now::shown_view(&k.engine, car).unwrap();
+            let l = query_cars(&k.engine, car);
+            assert_eq!(l.now.state, n.state);
+            assert_eq!(l.now.since_ms, n.since_ms);
+            assert_eq!(l.now.at_ms, n.at_ms);
+            assert_eq!(l.now.soc_pct, n.soc_pct.map(|v| v.value));
+            assert_eq!(l.now.plugged, n.charge.plugged.map(|v| v.value));
+            assert_eq!(l.now.charge_power_kw, n.charge.power_kw.map(|v| v.value));
+            (l.now.state, l.now.charge_power_kw)
+        };
+        assert_eq!(both(), ("charging", Some(2.0)));
+        // the stream's frames: 400 V at -2.75 A, 1.1 kW into the pack, and the cable in
+        let t = now_ms();
+        let frames = [
+            live_frame(t, &[("DI_gear", 1.0)]),
+            live_frame(t, &[("BMS_uiChargeStatus", 3.0)]),
+            live_frame(t, &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", -2.75)]),
+            live_frame(t, &[("CP_chargeCableState", 2.0)]),
+        ];
+        assert!(k.engine.live_can_frames(car, &frames));
+        assert_eq!(both(), ("charging", Some(1.1)));
+        let s = engine::query::fleet::summary(&k.engine, &[car]).unwrap();
+        assert_eq!((s.by_state.charging, s.stale), (1, 0));
+        // the stream stops: still the same on both
+        tokio::time::sleep(std::time::Duration::from_millis(fresh + 300)).await;
+        assert_eq!(both().0, "charging");
+        // sold: no stream over it
+        let version = engine::query::fleet::car(&k.engine, car).unwrap().version;
+        let body = serde_json::json!({ "version": version, "sold": true });
+        engine::query::fleet::patch_car(&k.engine, car, body.as_object().unwrap()).unwrap();
+        assert_eq!(query_cars(&k.engine, car).now.charge_power_kw, Some(2.0));
+    });
+}
+
+/// The car's item in the list of cars.
+fn query_cars(e: &Engine, car: CarId) -> engine::query::fleet::CarItem {
+    let list = engine::query::fleet::cars(e, &[car], &Default::default(), &engine::query::Paging::default()).unwrap();
+    list.items.into_iter().next().unwrap()
+}
+
 /// The live feed reads what the car does by the one rule (`live::drives`): CAN frames in P at 1.6 km/h with an
 /// 11.6 kW charge show the car charging on the Overview, with that power and the energy still to add, since the frames
 /// began to say so; P at 1.6 km/h with no charge going on is parked, never driving.

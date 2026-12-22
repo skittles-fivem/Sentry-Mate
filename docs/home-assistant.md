@@ -147,7 +147,8 @@ The position is a separate opt-in, off by default: **Publish the position** unde
 ## Events and automations
 
 Each car has one event entity, `event.sentry_mate_c1_event`, with the event types `drive_started`, `drive_ended`,
-`charge_started` and `charge_ended`. The events go to `sentry-mate/cars/c1/event`, not retained, once each as the
+`charge_started`, `charge_ended`, `software_changed`, `user_present`, `update_offered` and `update_gone`. The events go to
+`sentry-mate/cars/c1/event`, not retained, once each as the
 server records them. A drive's end goes out once the car's data goes on past it. Each one is JSON with
 `event_type`, `car` (the number, `1`), the id as text in `drive` (a drive's) or `charge` (a charge's), times in ISO 8601 UTC, its summary in the
 server's units (named in `units`) and `null` for anything not known. Home Assistant shows these fields as the
@@ -160,8 +161,14 @@ entity's attributes:
 - `charge_started`: `start`, `place`, `kind` (`ac` or `dc`), `start_soc`, `start_range`.
 - `charge_ended` adds `end`, `duration_min`, `energy_added_kwh`, `energy_used_kwh`, `power_max_kw`, `end_soc`,
   `end_range`, `battery_temp_avg`, `outside_temp_avg` and `cost` (in the place's currency).
-- With location publishing on, they also carry `latitude`, `longitude` and `address` (with `start_` and `end_` for a
-  drive).
+- `software_changed`: `update` (its id), `at`, `version` and `version_source`.
+- `user_present`: `at` and `place`, when someone is in the car and nobody was before.
+- `update_offered`: `at`, `version` and `installed_version` (the one the car runs), when an update waits to be installed.
+- `update_gone`: `at`, `version`, `installed_version`, `last_waiting`, `first_gone` and `service_mode`, when an update
+  that waited is gone and the car runs the version it ran before. It is sent once that is sure, some minutes after it
+  went. `service_mode` is `true` when the car said it was in service mode in that time; why it went is not known.
+- With location publishing on, those of a drive, a charge and `user_present` also carry `latitude`, `longitude` and
+  `address` (with `start_` and `end_` for a drive).
 
 An automation for a drive that ended, for Home Assistant's automation editor (Edit in YAML):
 
@@ -275,6 +282,7 @@ The test, and the running publisher's `last_error` in the MQTT status, give one 
 |---|---|---|
 | `no_host` | No broker host is set. | Type the broker's host name or address in **Host**, and save the connection. |
 | `invalid_settings` | The saved settings don't go together. | Check the port, the TLS switch and the pin: a pin or a password needs TLS on. |
+| `settings_unreadable` | The saved settings could not be read. | The server tries again by itself. If it stays, check the data disk. |
 | `connection_refused` | The broker refused the connection, or nothing listens there. | Check the host and the port, and that the broker listens there (8883 with TLS, 1883 without). |
 | `auth_failed` | The user name or password was refused. | Check Sentry Mate's broker user and its password (on Mosquitto, the user in its password file). An ACL never refuses the connection: a missing write there fails silently, see below. |
 | `tls_failed` | TLS failed. | The broker needs TLS 1.3 and a certificate valid for the host. For its own (self-signed) certificate, paste its SHA-256 as the pin. |

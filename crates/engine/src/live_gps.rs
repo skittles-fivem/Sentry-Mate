@@ -44,9 +44,22 @@ fn newest(a: Option<(Sample, Input)>, b: Option<(Sample, Input)>) -> Option<(Sam
     }
 }
 
-/// The newest of `samples` (one input's) with a real fix, and that input.
+/// The newest of `samples` (one input's) with a real fix, and that input. Never a broker's kept copy: it is not known
+/// when the car was there.
 pub(crate) fn newest_fix_in(samples: &[Sample], input: Input) -> Option<(Sample, Input)> {
-    samples.iter().rev().find(|s| fix_of(s).is_some()).map(|s| (s.clone(), input))
+    samples.iter().rev().find(|s| fix_of(s).is_some() && !s.is_kept_copy()).map(|s| (s.clone(), input))
+}
+
+/// [`newest_fix_in`] of stored samples: of two too far from each other for the time between them
+/// ([`timeline::fixes_apart`]), not the newer until another one agrees with it.
+fn newest_sure_fix_in(points: &[Sample], input: Input) -> Option<(Sample, Input)> {
+    let mut fixes = points.iter().rev().filter(|s| !s.is_kept_copy()).filter_map(|s| Some((s, fix_of(s)?))).peekable();
+    while let Some((s, at)) = fixes.next() {
+        if fixes.peek().is_none_or(|(_, before)| !timeline::fixes_apart(*before, at)) {
+            return Some((s.clone(), input));
+        }
+    }
+    None
 }
 
 /// The newest sample with a real fix any API input stored for the car (within two days of its newest data), and that
@@ -59,7 +72,7 @@ pub(crate) fn newest_api_fix(e: &Engine, car: CarId) -> Result<Option<(Sample, I
         let Some(last) = meta.api_times(input).0 else { continue };
         for back in [3_600_000, 2 * DAY_MS] {
             let points = e.input_points(car, input, last.saturating_sub(back), last + 1)?;
-            if let Some(f) = newest_fix_in(&points, input) {
+            if let Some(f) = newest_sure_fix_in(&points, input) {
                 best = newest(best, Some(f));
                 break;
             }
@@ -244,5 +257,11 @@ mod tests {
         assert_eq!(newest(a.clone(), b).map(|x| x.1), Some(Input::TeslamateLocal));
         assert_eq!(newest(a, None).map(|x| x.1), Some(Input::TeslaApi));
         assert!(newest_fix_in(&[sample((1, 0.0, 0.0), None)], Input::TeslaApi).is_none(), "a placeholder fix");
+        // one fix far off is no reason to leave SMO's out; two that agree are
+        let off = |t: u64| sample((API.0 + t, 88.0, API.1), None);
+        let of = |v: &[Sample]| newest_sure_fix_in(v, Input::TeslaApi).map(|x| x.0.t_ms);
+        assert_eq!(of(&[sample(API, None), off(60_000)]), Some(API.0));
+        assert_eq!(of(&[sample(API, None), off(60_000), off(120_000)]), Some(API.0 + 120_000));
+        assert_eq!(of(&[off(0)]), Some(API.0), "the only one there is");
     }
 }

@@ -12,12 +12,12 @@ use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Bytes;
 use hyper::client::conn::http2;
 use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, USER_AGENT as UA};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -30,6 +30,10 @@ pub const USER_AGENT: &str = concat!("SentryMate/", env!("CARGO_PKG_VERSION"), "
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// A connection that says nothing while an answer is waited for is asked after this long whether it is still there,
+/// and taken for dead when it does not answer that in time: both within [`REQUEST_TIMEOUT`].
+const PING_AFTER: Duration = Duration::from_secs(10);
+const PING_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Largest answers read, bytes.
 pub(crate) const CAP_TOKEN: usize = 32 * 1024;
@@ -113,14 +117,31 @@ pub(crate) enum Body<'a> {
     Form(&'a str),
 }
 
+/// A connection kept for the next requests.
+struct Conn {
+    /// Tells it from the one that takes its place.
+    n: u64,
+    send: http2::SendRequest<Full<Bytes>>,
+}
+
+/// The connection a request went out on: its number (0: none yet), and whether it was there before the request.
+#[derive(Default)]
+struct Used {
+    n: AtomicU64,
+    kept: AtomicBool,
+}
+
 /// A client for one account: its own connections, its own counters.
 pub struct Http {
     endpoints: Endpoints,
     h2: Arc<ClientConfig>,
     h1: Arc<ClientConfig>,
     proxy: Option<Proxy>,
-    conns: tokio::sync::Mutex<HashMap<String, http2::SendRequest<Full<Bytes>>>>,
+    conns: tokio::sync::Mutex<HashMap<String, Conn>>,
+    /// Connections made so far: the number of the last one.
+    made: AtomicU64,
     requests: AtomicU64,
+    request_timeout: Duration,
 }
 
 fn tls_config(roots: &Roots, alpn: &[u8]) -> Result<ClientConfig, HttpError> {
@@ -152,8 +173,17 @@ impl Http {
             endpoints,
             proxy,
             conns: tokio::sync::Mutex::new(HashMap::new()),
+            made: AtomicU64::new(0),
             requests: AtomicU64::new(0),
+            request_timeout: REQUEST_TIMEOUT,
         })
+    }
+
+    /// Another wait for an answer than [`REQUEST_TIMEOUT`]. Not in a normal build.
+    #[cfg(feature = "test-endpoints")]
+    pub fn with_request_timeout(mut self, wait: Duration) -> Http {
+        self.request_timeout = wait;
+        self
     }
 
     pub fn endpoints(&self) -> &Endpoints {
@@ -199,27 +229,45 @@ impl Http {
         Ok(tls)
     }
 
-    async fn sender(&self, origin: &Origin) -> Result<http2::SendRequest<Full<Bytes>>, HttpError> {
+    /// The connection to `origin`: the kept one while it is open, else a new one. `used` says which it is.
+    async fn sender(&self, origin: &Origin, used: &Used) -> Result<http2::SendRequest<Full<Bytes>>, HttpError> {
         let key = origin.authority();
         {
             let mut map = self.conns.lock().await;
-            if let Some(s) = map.get(&key) {
-                if !s.is_closed() {
-                    return Ok(s.clone());
+            if let Some(c) = map.get(&key) {
+                if !c.send.is_closed() {
+                    used.n.store(c.n, Ordering::Relaxed);
+                    used.kept.store(true, Ordering::Relaxed);
+                    return Ok(c.send.clone());
                 }
                 map.remove(&key);
             }
         }
+        used.kept.store(false, Ordering::Relaxed);
         let tls = self.tls(origin, true).await?;
-        let (send, conn) = timeout(CONNECT_TIMEOUT, http2::handshake(TokioExecutor::new(), TokioIo::new(tls)))
+        // (asked only while an answer is out: an idle connection sends nothing)
+        let mut h2 = http2::Builder::new(TokioExecutor::new());
+        h2.timer(TokioTimer::new()).keep_alive_interval(PING_AFTER).keep_alive_timeout(PING_TIMEOUT);
+        let (send, conn) = timeout(CONNECT_TIMEOUT, h2.handshake(TokioIo::new(tls)))
             .await
             .map_err(|_| HttpError::Timeout)?
             .map_err(|_| HttpError::Protocol)?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        self.conns.lock().await.insert(key, send.clone());
+        let n = self.made.fetch_add(1, Ordering::Relaxed) + 1;
+        used.n.store(n, Ordering::Relaxed);
+        self.conns.lock().await.insert(key, Conn { n, send: send.clone() });
         Ok(send)
+    }
+
+    /// Lets go of connection `n` to `origin`: the next request makes a new one (a newer one is kept).
+    async fn drop_conn(&self, origin: &Origin, n: u64) {
+        let key = origin.authority();
+        let mut map = self.conns.lock().await;
+        if map.get(&key).is_some_and(|c| c.n == n) {
+            map.remove(&key);
+        }
     }
 
     /// One request to `origin` (`path` starts with `/`), its answer read up to `cap` bytes.
@@ -236,6 +284,11 @@ impl Http {
     }
 
     /// [`Http::request`] asking for another type (an invoice's PDF).
+    ///
+    /// A connection whose request got no answer in time, or broke, is not used again: a link lost without a word (a
+    /// router started again, a new address) leaves it open here for many minutes. A read that went out on a kept
+    /// connection is then sent once more, on a new one. Never a `POST`: Tesla may have taken it (a refresh token
+    /// counts once).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn request_accept(
         &self,
@@ -247,8 +300,24 @@ impl Http {
         cap: usize,
         accept: &'static str,
     ) -> Result<Answer, HttpError> {
-        let wait = if cap > CAP_DATA { REQUEST_TIMEOUT * 3 } else { REQUEST_TIMEOUT };
-        timeout(wait, self.send(origin, post, path, bearer, body, cap, accept)).await.map_err(|_| HttpError::Timeout)?
+        let wait = if cap > CAP_DATA { self.request_timeout * 3 } else { self.request_timeout };
+        let mut again = !post;
+        loop {
+            let used = Used::default();
+            let r = timeout(wait, self.send(origin, post, path, bearer, &body, cap, accept, &used))
+                .await
+                .unwrap_or(Err(HttpError::Timeout));
+            let n = used.n.load(Ordering::Relaxed);
+            if n == 0 || !matches!(r, Err(HttpError::Timeout | HttpError::Protocol)) {
+                return r;
+            }
+            self.drop_conn(origin, n).await;
+            if !again || !used.kept.load(Ordering::Relaxed) {
+                return r;
+            }
+            again = false;
+            tracing::debug!(host = %origin.host, "a kept connection to Tesla was dead: asked again on a new one");
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -258,17 +327,18 @@ impl Http {
         post: bool,
         path: &str,
         bearer: Option<&Secret>,
-        body: Body<'_>,
+        body: &Body<'_>,
         cap: usize,
         accept: &'static str,
+        used: &Used,
     ) -> Result<Answer, HttpError> {
         if !path.starts_with('/') {
             return Err(HttpError::HostNotAllowed);
         }
-        let mut send = self.sender(origin).await?;
+        let mut send = self.sender(origin, used).await?;
         if send.ready().await.is_err() {
-            self.conns.lock().await.remove(&origin.authority());
-            send = self.sender(origin).await?;
+            self.drop_conn(origin, used.n.load(Ordering::Relaxed)).await;
+            send = self.sender(origin, used).await?;
             send.ready().await.map_err(|_| HttpError::Protocol)?;
         }
         let mut req = hyper::Request::builder()

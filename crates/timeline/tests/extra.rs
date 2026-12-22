@@ -112,6 +112,29 @@ fn a_heading_of_0_is_due_north_only_from_a_car_that_sends_other_headings() {
     assert_eq!(s[&602].extra.heading_deg, None, "past ten minutes: no other heading vouches for it");
 }
 
+/// 0x204 of a line `grid` (0 not said, 1 one phase, 2 three phases) with the charger's legs `on`.
+fn legs(grid: f64, on: [f64; 3]) -> [(&'static str, f64); 4] {
+    [("PCS_gridConfig", grid), ("PCS_chgPHAEnable", on[0]), ("PCS_chgPHBEnable", on[1]), ("PCS_chgPHCEnable", on[2])]
+}
+
+/// A charger runs its own legs side by side on a line of one phase: the phases in use are the line's.
+#[test]
+fn the_legs_of_the_charger_on_a_line_of_one_phase_are_one_phase() {
+    let phases = |grid: f64, on: [f64; 3]| {
+        let mut b = Bench::new();
+        for s in 0..12 {
+            b.send(s as f64 + 0.5, 0, 0x204, &legs(grid, on));
+        }
+        b.finish()[&5].extra.charger_phases
+    };
+    assert_eq!(phases(1.0, [1.0; 3]), Some(1.0));
+    assert_eq!(phases(1.0, [1.0, 1.0, 0.0]), Some(1.0));
+    assert_eq!(phases(2.0, [1.0; 3]), Some(3.0));
+    assert_eq!(phases(1.0, [0.0; 3]), Some(0.0));
+    // the line not said: not known by the legs alone
+    assert_eq!(phases(0.0, [1.0; 3]), None);
+}
+
 #[test]
 fn charging() {
     let mut b = Bench::new();
@@ -121,7 +144,7 @@ fn charging() {
         b.send(t, 0, 0x25D, &[("CP_chargeCableState", if late { 0.0 } else { 2.0 }), ("CP_chargeDoorOpen", 1.0)]);
         b.send(t, 0, 0x212, &[("BMS_uiChargeStatus", 3.0)]); // BMS_CHARGING
         b.send(t, 0, 0x333, &[("UI_chargeTerminationPct", 80.0), ("UI_acChargeCurrentLimit", 16.0)]);
-        b.send(t, 0, 0x204, &[("PCS_chgPHAEnable", 1.0), ("PCS_chgPHBEnable", 1.0), ("PCS_chgPHCEnable", 0.0)]);
+        b.send(t, 0, 0x204, &legs(2.0, [1.0, 1.0, 0.0]));
         b.send(t, 0, 0x21D, &[("CP_pilotCurrent", 32.0), ("CP_cableCurrentLimit", 20.0)]);
         // the car's own limit: 0 (none given), then 13.5 A
         b.send(t, 0, 0x13D, &[("CP_acChargeCurrentLimit", if late { 13.5 } else { 0.0 })]);
@@ -820,13 +843,14 @@ fn inlet_sent(s: &model::Sample) -> Option<u64> {
 fn the_battery_coolant_inlet_values_of_0x321_and_its_sna_seen_apart_from_not_sent() {
     let mut b = Bench::new();
     raw(&mut b, 0.5, 0, 0x332, [0; 8]);
-    // each second one 0x321: 0x1F0 = 496, 0x197 = 407, 0x196 = 406, SNA, 0x140 = 320, 0
-    let frames: [[u8; 2]; 6] = [[0xF0, 0x01], [0x97, 0x01], [0x96, 0x01], [0xFF, 0x03], [0x40, 0x01], [0x00, 0x00]];
-    for (k, [lo, hi]) in frames.into_iter().enumerate() {
+    // each second one 0x321: 496, 407, 406, SNA (1023), 320, an empty frame (every bit 0), 1
+    let frames: [u16; 7] = [0x1F0, 0x197, 0x196, 0x3FF, 0x140, 0, 1];
+    for (k, inlet) in frames.into_iter().enumerate() {
+        let [lo, hi] = inlet.to_le_bytes();
         raw(&mut b, k as f64 + 1.5, 0, 0x321, [lo, hi, 0, 0, 0, 0, 0, 0]);
     }
     // then 0x332 alone, past the hold
-    for k in 7..15 {
+    for k in 8..16 {
         raw(&mut b, f64::from(k) + 0.5, 0, 0x332, [0; 8]);
     }
     let s = b.finish();
@@ -837,11 +861,16 @@ fn the_battery_coolant_inlet_values_of_0x321_and_its_sna_seen_apart_from_not_sen
     assert_eq!(got(3), (Some(10.75), sent(3)));
     assert_eq!(got(4), (None, sent(4)), "1023: the car sent it, saying SNA");
     assert_eq!(got(5), (Some(0.0), sent(5)));
-    assert_eq!(got(6), (Some(-40.0), sent(6)));
+    // raw 0 would be -40 °C: what a computer sends before it has written anything, so no reading, like the SNA
+    assert_eq!(got(6), (None, sent(6)), "an empty frame: sent, with no reading");
+    assert_eq!(got(7), (Some(-39.875), sent(7)), "raw 1, the coldest that is a reading");
     // held: the value with the time it was received, not the sample's
-    assert_eq!(got(9), (Some(-40.0), sent(6)));
+    assert_eq!(got(10), (Some(-39.875), sent(7)));
     // past the hold: not sent, which is not an SNA
-    assert_eq!(got(13), (None, None));
+    assert_eq!(got(14), (None, None));
+    // the powertrain's inlet in the same frames, its bits 0 in every one of them: the same rule
+    assert_eq!(s[&7].extra.powertrain_inlet_c, None);
+    assert_eq!(s[&7].extra.signal_ms.get("powertrain_inlet_c").copied(), sent(7));
     // the first second of a log is never a sample, so there is no sample before the first 0x321 to look at
     assert!(!s.contains_key(&0));
 }

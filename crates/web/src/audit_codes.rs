@@ -126,6 +126,7 @@ pub const CODES: &[Code] = &[
     c("export-removed", IMP, Some("export"), "Removed an export file"),
     c("import-cars", IMP, Some("import"), "Matched the cars of an import"),
     c("import-created", IMP, Some("import"), "Started uploading an import"),
+    c("import-currency", IMP, Some("import"), "Set the currency of an import's costs"),
     c("import-discarded", IMP, Some("import"), "Discarded an import"),
     c("import-rows-ignored", IMP, Some("import-hold"), "Left aside imported rows that wait for a car"),
     c("import-rows-moved", IMP, None, "Moved imported rows to another car"),

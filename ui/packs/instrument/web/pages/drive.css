@@ -4,23 +4,24 @@
 .stats-panel { display: flex; flex-direction: column; }
 .drive-figures { display: grid; grid-template-columns: 1fr 1fr; gap: round(1rem, var(--e)) round(1rem, var(--e)); }
 .drive-figures .metric-value { font-size: 1.375rem; }
-.drive-soc { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: round(0.875rem, var(--e)); margin-top: round(1.125rem, var(--e)); padding-top: round(1rem, var(--e)); border-top: 1px solid var(--line); }
+.drive-soc { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: round(0.5rem, var(--e)) round(0.875rem, var(--e)); margin-top: round(1.125rem, var(--e)); padding-top: round(1rem, var(--e)); border-top: 1px solid var(--line); }
 .drive-soc > div { display: flex; flex-direction: column; --LH: round(calc(1.25 * 1em), 2px); }
 .drive-soc > div.r { text-align: right; }
 .drive-soc b { font-family: var(--font-display); font-weight: 500; font-size: 1.375rem; }
-.drive-soc span { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); white-space: nowrap; } /* one line: the range of a drive under way changes as it goes */
-@media (max-width: 30rem) { .drive-soc { grid-template-columns: minmax(0, auto) minmax(2rem, 1fr) minmax(0, auto); } .drive-soc span { white-space: normal; } } /* on a phone the longer "as the car shows" wraps rather than push the page wider */
-.drive-soc .bar { height: round(0.5rem, var(--e)); }
+.drive-soc span { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); }
+.drive-soc .bar { grid-column: 1 / -1; order: 1; height: round(0.5rem, var(--e)); } /* (a row of its own: between the two texts it was a dot) */
 .drive-odo { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: round(0.375rem, var(--e)) round(1rem, var(--e)); margin: round(1rem, var(--e)) 0 0; padding-top: round(0.875rem, var(--e)); border-top: 1px solid var(--line); font-size: max(0.8125rem, var(--fs-floor)); }
 .drive-odo dt { color: var(--text-3); }
 .drive-odo dd { margin: 0; text-align: right; }
 .route-colour { background: var(--surface-ctrl); backdrop-filter: blur(round(0.75rem, var(--e))); }
+/* (an end with no address under its name is as high as one with: the pins A and B keep their distance) */
+.drive-layout .route-end { min-height: round(2.375rem, var(--e)); }
 .hover-marker { width: round(1rem, var(--e)); height: round(1rem, var(--e)); }
 .hover-marker::before { display: none; }
 
 .charts-panel { padding: round(1.125rem, var(--e)) round(1.25rem, var(--e)) round(0.875rem, var(--e)); margin-bottom: var(--gap); }
 .charts-panel .panel-head .row { justify-content: flex-end; }
-.selection { display: flex; flex-wrap: wrap; align-items: flex-end; gap: round(0.75rem, var(--e)) round(1.75rem, var(--e)); padding: round(0.25rem, var(--e)) 0 round(0.875rem, var(--e)); border-bottom: 1px solid var(--line); }
+.selection { display: flex; flex-wrap: wrap; gap: round(0.75rem, var(--e)) round(1.75rem, var(--e)); padding: round(0.25rem, var(--e)) 0 round(0.875rem, var(--e)); border-bottom: 1px solid var(--line); }
 .selection-title { flex-basis: 100%; font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); }
 .drive-charts .chart { height: round(8.5rem, var(--e)); }
 .drive-charts .chart-block[data-series="soc"] .chart, .drive-charts .chart-block[data-series="range"] .chart { height: round(6.5rem, var(--e)); }
@@ -49,9 +50,19 @@
 .drive-lower .hbars + .note { margin-top: round(0.75rem, var(--e)); }
 
 /* ------------------------------------------------------------ phone (<html data-phone>) */
-:root[data-phone] .drive-layout > .map-panel { min-height: round(22rem, var(--e)); }
-:root[data-phone="short"] .drive-layout > .map-panel { min-height: max(60svh, round(15rem, var(--e))); }
+/* the route's ends stand above the map and its colours under it, as on the Overview: over a map this low they covered the route */
+:root[data-phone] .drive-layout > .map-panel { display: flex; flex-direction: column; min-height: 0; }
+:root[data-phone] .drive-layout > .map-panel > .map { position: relative; inset: auto; order: 2; height: round(22rem, var(--e)); }
+:root[data-phone="short"] .drive-layout > .map-panel > .map { height: max(round(down, 60svh, var(--e)), round(15rem, var(--e))); }
+:root[data-phone] .drive-layout > .map-panel > :is(.map-overlay--tl, .map-overlay--br) { position: static; padding: round(0.75rem, var(--e)); }
+:root[data-phone] .drive-layout > .map-panel > .map-overlay--tl { order: 1; }
+:root[data-phone] .drive-layout > .map-panel > .map-overlay--br { order: 3; }
+:root[data-phone] .drive-layout .route-legend { min-width: 0; box-shadow: none; }
+/* the hover readout stays on the map: above the colour row (its buttons, frame and padding) and the map's foot */
+:root[data-phone] .drive-layout > .map-panel > .map-overlay--bl { bottom: calc(round(1rem, var(--e)) + var(--map-foot, 0px) + var(--tap) + 2 * round(0.1875rem, var(--e)) + 2px + 2 * round(0.75rem, var(--e))); }
 :root[data-phone] .drive-odo dd { overflow-wrap: anywhere; }
 :root[data-phone] .chart-note { margin-left: 0; }
-:root[data-phone] .selection { gap: round(0.75rem, var(--e)) round(1.25rem, var(--e)); }
+:root[data-phone] .drive-page .zoom-hint { display: none; } /* (no hover and no double click there) */
+:root[data-phone] .drive-page .selection { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: round(0.75rem, var(--e)) round(1.25rem, var(--e)); }
+:root[data-phone] .drive-page .selection-title { grid-column: 1 / -1; }
 :root[data-phone] .export-extras .check { flex: 0 1 auto; }

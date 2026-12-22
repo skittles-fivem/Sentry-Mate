@@ -1291,6 +1291,53 @@ pub fn decode<P: Point>(body: &[u8]) -> Result<Vec<P>, Error> {
     Ok(points)
 }
 
+/// The points whose time is in one of `windows` (each `[from, to)`, in time order and apart): what [`decode`] gives,
+/// cut to them, without the other rows ever being in memory together. Every row is read and checked all the same (one
+/// not asked for into a point used again and again), so a damaged body is the same error whatever is asked for; and
+/// points out of order are told by the times, as the rows left out are not there to be looked at.
+pub(crate) fn decode_windows<P: Point>(body: &[u8], windows: &[(u64, u64)]) -> Result<Vec<P>, Error> {
+    let (times, mut readers) = parse::<P>(body)?;
+    let in_order = times.windows(2).all(|w| w[0] < w[1]);
+    // the rows asked for, as runs (none of times out of order: that is the error below, after the columns' own)
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    if in_order {
+        for &(from, to) in windows {
+            let first = times.partition_point(|&t| t < from);
+            let end = times.partition_point(|&t| t < to);
+            if first < end {
+                runs.push((first, end));
+            }
+        }
+    }
+    let mut points = Vec::with_capacity(runs.iter().map(|(first, end)| end - first).sum());
+    let mut other = P::default();
+    let mut left = runs.iter();
+    let mut run = left.next();
+    for (row, &t) in times.iter().enumerate() {
+        while run.is_some_and(|r| r.1 <= row) {
+            run = left.next();
+        }
+        if run.is_none_or(|r| row < r.0) {
+            for c in readers.iter_mut() {
+                c.fill(row, &mut other)?;
+            }
+            continue;
+        }
+        let mut p = P::default();
+        p.set_t_ms(t);
+        for c in readers.iter_mut() {
+            c.fill(row, &mut p)?;
+        }
+        fill_derived(&readers, &mut p);
+        points.push(p);
+    }
+    check_finished(&readers)?;
+    match in_order {
+        true => Ok(points),
+        false => Err(corrupt("points out of order")),
+    }
+}
+
 /// Some fields of a run of points, as columns (what a chart wants): `t_ms[i]` goes with `values[f][i]`.
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
 pub struct Fields {
@@ -1337,7 +1384,7 @@ pub(crate) fn field_columns<P: Point>(names: &[&str]) -> Result<Vec<&'static Col
         .collect()
 }
 
-/// Decodes only some fields (and what they are worked out from), as columns.
+/// Decodes only some fields (and what they are worked out from), as columns; no field: the times alone.
 pub fn decode_fields<P: Point>(body: &[u8], names: &[&str]) -> Result<Fields, Error> {
     let wanted = field_columns::<P>(names)?;
     let (times, readers) = parse::<P>(body)?;
@@ -1351,11 +1398,20 @@ pub fn decode_fields<P: Point>(body: &[u8], names: &[&str]) -> Result<Fields, Er
     let mut readers: Vec<ColReader<'_, P>> = readers.into_iter().filter(|c| need.contains(&c.col.tag())).collect();
     let mut out = Fields::new(names);
     out.t_ms = times;
+    // the times alone (which are read whole above) need no row
+    if names.is_empty() {
+        return Ok(out);
+    }
     for (_, v) in out.values.iter_mut() {
         v.reserve(out.t_ms.len());
     }
+    // one point takes every row's values in turn (a whole sample is big to make for each); a value the row before had
+    // and this one has not must not stay in it
+    let mut p = P::default();
     for row in 0..out.t_ms.len() {
-        let mut p = P::default();
+        if row > 0 && readers.iter().any(|c| c.is_present(row - 1) && !c.is_present(row)) {
+            p = P::default();
+        }
         for c in readers.iter_mut() {
             c.fill(row, &mut p)?;
         }

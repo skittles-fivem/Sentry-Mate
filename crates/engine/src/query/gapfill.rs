@@ -40,6 +40,8 @@ pub(crate) struct Gaps<'e> {
     kept: RefCell<Vec<Kept>>,
     /// How many of them at most.
     keep: usize,
+    /// Only the asked part of a day is read, and none kept here ([`Gaps::for_kept_windows`]).
+    asked_only: bool,
 }
 
 impl<'e> Gaps<'e> {
@@ -54,6 +56,7 @@ impl<'e> Gaps<'e> {
             days: Vec::new(),
             kept: RefCell::default(),
             keep: KEPT_DAYS,
+            asked_only: false,
         };
         if filter.is_some() {
             return Ok(g);
@@ -62,8 +65,12 @@ impl<'e> Gaps<'e> {
         let days = e.memo(car, "import-sample-days", crate::memo::On::Imported, 0, || -> QResult<_> {
             let mut out = Vec::new();
             for site in ImportSite::ALL {
-                let d: BTreeSet<u64> =
-                    e.db().days::<Sample>(car, Stream::of_site(site))?.into_iter().map(|d| d.start_ms).collect();
+                let d: BTreeSet<u64> = e
+                    .db()
+                    .days_past_damage::<Sample>(car, Stream::of_site(site))?
+                    .into_iter()
+                    .map(|d| d.start_ms)
+                    .collect();
                 if !d.is_empty() {
                     out.push((site, d));
                 }
@@ -87,6 +94,13 @@ impl<'e> Gaps<'e> {
         self
     }
 
+    /// This filling for work under [`db::keeping_days`], which keeps the days it reads decoded, cut to the work's own
+    /// windows and limited in bytes: the import is read by the same windows as the live data, no whole day of it.
+    pub(crate) fn for_kept_windows(mut self) -> Gaps<'e> {
+        self.asked_only = true;
+        self
+    }
+
     /// Takes the choices as they are now (whether values are filled, which import shows where): a thread works out
     /// many days with one of these, and a choice changed and changed back since it was made must not be in the days
     /// after.
@@ -101,7 +115,7 @@ impl<'e> Gaps<'e> {
     pub(crate) fn key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.on, &self.sites, &self.days).hash(&mut h);
+        (self.on, &self.sites, &self.days, crate::guarding::IMPORTS_JUDGED).hash(&mut h);
         h.finish()
     }
 
@@ -110,13 +124,22 @@ impl<'e> Gaps<'e> {
         self.on
     }
 
-    /// One site's samples of a UTC day (read once, a few days kept).
+    /// One site's samples of a UTC day (read once, a few days kept). A damaged one has none: what the other days fill
+    /// is filled. It is not kept, so each answer that asks for it meets the damage ([`db::Db::damage_met`]).
     fn day(&self, site: ImportSite, day: u64) -> QResult<Rc<Vec<Sample>>> {
         if let Some((_, v)) = self.kept.borrow().iter().find(|(k, _)| *k == (site, day)) {
             return Ok(v.clone());
         }
-        let pts = self.e.db().read_points::<Sample>(self.car, Stream::of_site(site), day, day + DAY)?;
+        let met = self.e.db().damage_met(self.car);
+        let pts = match self.e.points_read(self.car, Stream::of_site(site), day, day + DAY) {
+            Err(err) if err.is_damage() => return Ok(Rc::default()),
+            pts => pts?,
+        };
         let v = Rc::new(pts);
+        // (nor one that was judged without a damaged day beside it)
+        if self.e.db().damage_met(self.car) != met {
+            return Ok(v);
+        }
         let mut kept = self.kept.borrow_mut();
         if kept.len() >= self.keep {
             kept.remove(0);
@@ -126,7 +149,7 @@ impl<'e> Gaps<'e> {
     }
 
     /// Each import site's samples in `[a, b)` that are shown (where both imports cover a span, the chosen one's
-    /// only), TeslaMate's first; sites with none are left out.
+    /// only), TeslaMate's first; sites with none are left out. A damaged day of an import gives none.
     pub(crate) fn import(&self, a: u64, b: u64) -> QResult<Vec<(ImportSite, Vec<Sample>)>> {
         let mut out = Vec::new();
         if a >= b {
@@ -134,6 +157,16 @@ impl<'e> Gaps<'e> {
         }
         for (site, days) in &self.days {
             let mut pts = Vec::new();
+            if self.asked_only {
+                if days.range(a / DAY * DAY..b).next().is_some() {
+                    pts = self.e.points_read_past_damage(self.car, Stream::of_site(*site), a, b)?;
+                    pts.retain(|p| self.sites.shows(*site, p.t_ms));
+                }
+                if !pts.is_empty() {
+                    out.push((*site, pts));
+                }
+                continue;
+            }
             for &d in days.range(a / DAY * DAY..b) {
                 pts.extend(
                     self.day(*site, d)?
@@ -150,7 +183,7 @@ impl<'e> Gaps<'e> {
     }
 
     /// Fills a live drive's null values (its row is otherwise as stored): `(field, site)` of each value filled,
-    /// the API's field names.
+    /// the API's field names. An import's day that is damaged fills nothing, the others what they have.
     pub(crate) fn drive(&self, d: &mut Drive) -> QResult<Filled> {
         if !self.on || d.source != Source::Live || !drive_lacks(d) {
             return Ok(Filled::default());
@@ -357,6 +390,43 @@ mod tests {
         }
         assert_eq!(usual.kept.borrow().len(), 6);
         assert_eq!(apart.kept.borrow().len(), 3);
+    }
+
+    /// Under `db::keeping_days` the import is read by the windows asked for: the same samples, and no whole day kept
+    /// here.
+    #[test]
+    fn filling_in_kept_windows_reads_the_same_and_keeps_no_day() {
+        use super::super::dayparts::tests::{a_car, engine};
+        let (_dir, e) = engine();
+        let car = a_car(&e);
+        let day0 = 1_780_000_000_000 / DAY * DAY;
+        let minute = DAY / 1440;
+        // (the third day has nothing)
+        for d in [0, 1, 3] {
+            let from = day0 + d * DAY;
+            let pts: Vec<Sample> = (0..1440)
+                .map(|m| Sample { t_ms: from + m * minute, soc: Some((m % 100) as f64), ..Sample::default() })
+                .collect();
+            e.db().write_points(car, Source::Teslamate, from, from + DAY, &pts).unwrap();
+        }
+        let usual = Gaps::new(&e, car, None).unwrap();
+        let asked = Gaps::new(&e, car, None).unwrap().for_kept_windows();
+        // two on one day, one over midnight, one into the day with nothing, one on it, one outside the windows kept
+        let hour = 60 * minute;
+        let reads: Vec<(u64, u64)> = [(2, 3), (20, 21), (47, 50), (60, 61), (95, 97), (30, 31)]
+            .map(|(a, b)| (day0 + a * hour + 7, day0 + b * hour))
+            .to_vec();
+        db::keeping_days(reads[..5].to_vec(), 1 << 20, || {
+            for _ in 0..2 {
+                for &(a, b) in &reads {
+                    assert_eq!(asked.import(a, b).unwrap(), usual.import(a, b).unwrap(), "{a} to {b}");
+                }
+            }
+        });
+        assert_eq!(asked.import(reads[0].0, reads[0].1).unwrap()[0].1.len(), 59);
+        assert!(asked.import(reads[3].0, reads[3].1).unwrap().is_empty());
+        assert!(asked.kept.borrow().is_empty());
+        assert!(asked.import(5, 5).unwrap().is_empty());
     }
 
     #[test]

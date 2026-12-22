@@ -91,14 +91,25 @@ class Imports(ServerCase):
         c.error("PUT", f"{url}/cars", 400, "bad_input", body={"items": [{"tm_car": 2, "match": "new", "x": 1}]})
         got = c.json("PUT", f"{url}/cars", {"items": [{"tm_car": 2, "match": "leave_out"}]})
         self.assertEqual([x["match"] for x in got["items"]], ["c3", "leave_out"])
+        c.error("POST", f"{url}/currency", 409, "not_ready", body={"currency": "EUR"})  # not done yet
         started = c.json("POST", f"{url}/start")
-        self.assertEqual((started["status"], started["pass"]), ("importing", 2))
+        self.assertEqual((started["status"], started["pass"], started["currency"]), ("importing", 2, None))
         self.server.app.clock.advance(12_500)
         done = c.get(url)
         self.assertEqual(done["status"], "done")
         rep = done["report"]
         self.assertTrue(rep["imported"])
         self.assertEqual(rep["tables"]["drives"]["imported"], cars[0]["drives"])  # the left-out car is not counted
+        # started without a currency: told it once, and never another one after
+        charges = rep["tables"]["charging_processes"]["imported"]
+        self.assertTrue(charges)
+        self.assertEqual(c.get(f"{url}/currency"), {"import": jid, "currency": None, "charges": charges, "working": False})
+        c.error("POST", f"{url}/currency", 400, "bad_input", body={})
+        c.error("POST", f"{url}/currency", 422, "invalid", body={"currency": "euro"})
+        told = c.json("POST", f"{url}/currency", {"currency": "eur"})
+        self.assertEqual((told["currency"], told["charges"]), ("EUR", 0))
+        self.assertEqual(c.get(url)["currency"], "EUR")
+        c.error("POST", f"{url}/currency", 409, "not_ready", body={"currency": "CHF"})
         self.assertEqual(rep["tables"]["cars"]["imported"], 1)
         self.assertEqual([x["tm_car"] for x in rep["cars"]], [1])  # the left-out car is not in the report
         self.assertEqual([x["match"] for x in c.get(f"{url}/cars")["items"]], ["c3", "leave_out"])  # still matchable

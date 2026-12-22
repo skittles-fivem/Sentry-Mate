@@ -29,6 +29,9 @@
 //! 7. **The messages identified** ([`identified`]): the one list of what is read from a log's frames, which decoding
 //!    goes by, and an old log trimmed to it ([`trim`]).
 //!
+//! 8. **What can't be right** ([`guard`]): the one gate every input's readings pass before they are shown, and what the
+//!    history leaves out by the same rules ([`guard::settle`], [`streamed`]).
+//!
 //! Units are those of `model`: ms since 1970 UTC, km, km/h, kW, kWh, °C, bar; battery power positive out of the pack.
 
 mod calc;
@@ -38,6 +41,7 @@ pub mod facts;
 pub mod firmware;
 pub mod fuse;
 pub mod gapfill;
+pub mod guard;
 pub mod health_test;
 pub mod identified;
 pub mod lv_cells;
@@ -66,8 +70,8 @@ pub use fuse::{
 pub use identified::Identified;
 pub use read::{LogRead, MAX_LOG_SAMPLES, read_log, read_log_with};
 pub use sample::{MAX_LIVE_MESSAGES, SampleBuilder, SampleParams, live_message_ids};
-pub use signals::{CHARGE_PIN_MIN_C, MIN_RECOMMENDED_BAR};
+pub use signals::{CHARGE_PIN_MIN_C, COOLANT_MIN_C, MIN_RECOMMENDED_BAR};
 pub use states::{MAX_CHARGE_CARRY_MS, MIN_ASLEEP_MS, charge_carry_ms, is_settled};
-pub use timeline::{Input, Loss, Params, RULES_VERSION, Timeline, build, charge_id, drive_id};
+pub use timeline::{API_HOLD_MOST_MS, Input, Loss, Params, RULES_VERSION, Timeline, build, charge_id, drive_id};
 pub use vin::{VinCollector, decode_vin};
 pub use window::{Window, rebuild_window};

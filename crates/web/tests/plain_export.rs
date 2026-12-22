@@ -564,7 +564,8 @@ fn walk(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// TeslaFi, answering every read with a new poll of [`VIN`] (each a minute after the one before).
+/// TeslaFi, answering every read with a new poll of [`VIN`] (each a minute after the one before, all of the last half
+/// hour: the poller is driven by the real clock, and a poll dated days ahead of it is none).
 struct OnePoll;
 
 static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -572,7 +573,10 @@ static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 impl teslafi::Feed for OnePoll {
     async fn read(&self, _: &tesla::Secret, _: teslafi::Read) -> Result<teslafi::api::Poll, teslafi::FeedError> {
         let n = POLLS.fetch_add(1, Ordering::SeqCst) + 1;
-        let v = json!({ "data_id": n.to_string(), "Date": format!("2027-01-15 08:{n:02}:00"), "carState": "Idling", "vin": VIN,
+        let clock = accounts::system_clock();
+        let at = clock() - 1_800_000 + n * 60_000;
+        let date = chrono::DateTime::from_timestamp_millis(at as i64).unwrap().format("%Y-%m-%d %H:%M:%S").to_string();
+        let v = json!({ "data_id": n.to_string(), "Date": date, "carState": "Idling", "vin": VIN,
                         "latitude": "1.5", "longitude": "2.5", "battery_level": "70", "odometer": "1000" });
         match v {
             Value::Object(o) => Ok(o),

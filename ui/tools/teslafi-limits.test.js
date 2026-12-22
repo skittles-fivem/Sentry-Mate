@@ -83,7 +83,7 @@ for (const pack of PACKS) {
       assert.deepEqual(errors, []);
       await page.close();
 
-      // the Overview tab's TeslaFi row: requests since midnight UTC, no cap
+      // the Overview tab's TeslaFi row: requests since midnight in the car's zone (Pacific time), no cap
       const o = await open(context, server.origin, '/settings/integrations', {
         '/api/v1/integrations/overview': (b) => { for (const c of b.connections) if (c.kind === 'teslafi') c.today.cap = null; },
       });
@@ -92,7 +92,7 @@ for (const pack of PACKS) {
         return r ? r.innerText : null;
       }, null, { timeout: 30000 }).then((x) => x.jsonValue());
       assert.doesNotMatch(row, CAP_WORDS, `${pack}: the TeslaFi row names a cap:\n${row}`);
-      assert.match(row, /since 0:00 UTC/, `${pack}: the row counts the requests since midnight:\n${row}`);
+      assert.match(row, /since 0:00 P[DS]T/, `${pack}: the row counts the requests since midnight:\n${row}`);
       assert.deepEqual(o.errors, []);
       await context.close();
     } finally {

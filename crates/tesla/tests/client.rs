@@ -7,7 +7,10 @@ mod common;
 use common::{Fake, MemSink, VIN_A, vault};
 use serde_json::json;
 use std::sync::Arc;
-use tesla::{ApiError, AuthError, Client, Http, HttpError, Options, Redirect, Secret, Service, Tesla};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tesla::{AccountState, ApiError, AuthError, Client, Http, HttpError, Options, Redirect, Secret, Service, Tesla};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const NOW: u64 = 1_800_000_000_000;
 
@@ -68,6 +71,64 @@ async fn reads_over_http2_only_on_the_allowed_paths() {
     assert!(!q[1].contains("location_data"));
     // One HTTP/2 connection carried them all.
     assert!(h.requests() >= 5);
+}
+
+/// A relay to `port` on this machine whose first connections can be silenced: they stay open and what is written to
+/// them goes nowhere, as over a link that was lost without a word. Its port, and how many of its connections are
+/// silent.
+async fn relay(port: u16) -> (u16, Arc<AtomicUsize>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let own = l.local_addr().unwrap().port();
+    let silent = Arc::new(AtomicUsize::new(0));
+    let dead = silent.clone();
+    tokio::spawn(async move {
+        let mut n = 0;
+        while let Ok((client, _)) = l.accept().await {
+            let server = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (cr, cw) = client.into_split();
+            let (sr, sw) = server.into_split();
+            for (mut from, mut to) in [(cr, sw), (sr, cw)] {
+                let dead = dead.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(got @ 1..) = from.read(&mut buf).await {
+                        if n >= dead.load(Ordering::SeqCst) && to.write_all(&buf[..got]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            n += 1;
+        }
+    });
+    (own, silent)
+}
+
+/// A link lost without a word: the read that finds it out gets its answer over a new connection, and what may be sent
+/// only once is not sent again by itself but works at the next try.
+#[tokio::test]
+async fn a_dead_connection_is_let_go_and_a_read_asked_again() {
+    let f = Fake::start(true).await;
+    f.add_refresh("r0");
+    let (port, silent) = relay(f.port).await;
+    let e = tesla::Endpoints::fake("localhost", port, None, &f.pem);
+    let h = Arc::new(Http::new(e, None).unwrap().with_request_timeout(Duration::from_secs(2)));
+    let t = tesla::auth::refresh(&h, &Secret::new("r0")).await.unwrap();
+    let c = Client::new(h.clone());
+    assert_eq!(c.products(&t.access).await.unwrap().len(), 2);
+
+    silent.store(1, Ordering::SeqCst);
+    assert_eq!(c.products(&t.access).await.unwrap().len(), 2, "asked again on a new connection");
+    assert_eq!(f.seen().iter().filter(|s| s.path == "/api/1/products").count(), 2);
+
+    // a refresh token counts once: not sent again by itself
+    silent.store(2, Ordering::SeqCst);
+    let asked = h.requests();
+    let r = t.refresh.unwrap();
+    let e = tesla::auth::refresh(&h, &r).await.unwrap_err();
+    assert_eq!(e, AuthError::Unreachable(HttpError::Timeout));
+    assert_eq!(h.requests(), asked + 1);
+    tesla::auth::refresh(&h, &r).await.expect("the next one goes over a new connection");
 }
 
 #[tokio::test]
@@ -132,6 +193,58 @@ async fn no_account_no_connection() {
     assert!(s.hosts().is_empty());
     assert!(s.status().is_empty());
     assert!(f.seen().is_empty());
+}
+
+/// Signing in at Tesla again gives an account whose sign-in stopped working its new tokens; it keeps its name, its
+/// cars and their matches.
+#[tokio::test]
+async fn signing_in_again_repairs_an_account_tesla_refused() {
+    let f = Fake::start(true).await;
+    let (_t, data, v) = vault();
+    let (s, _) = service(&f, &data, v);
+    f.add_refresh("r0");
+    let a = s.add_with_refresh_token("Mine", tesla::Region::Global, Secret::new("r0"), NOW).await.unwrap();
+    // (its poller stopped: it would read with the tokens that still work here)
+    s.stop();
+    let refused = |a: &mut tesla::Account| {
+        a.state = AccountState::SignInNeeded;
+        a.cars[0].matched = Some(tesla::Match::LeaveOut);
+    };
+    s.store().update(&a.id, None, |a, _| refused(a)).unwrap();
+    f.add_refresh("r1");
+    let b = s.add_with_refresh_token("Again", tesla::Region::Global, Secret::new("r1"), NOW).await.unwrap();
+    assert_eq!((b.id.as_str(), b.label.as_str(), b.state), (a.id.as_str(), "Mine", AccountState::Ok));
+    assert_eq!(b.cars[0].matched, Some(tesla::Match::LeaveOut));
+    assert_eq!(s.store().ids(), vec![a.id.clone()], "no second account");
+    assert!(s.running(&a.id));
+    assert_eq!(s.store().credentials(&a.id).unwrap().refresh.expose(), "fake-refresh-2");
+    s.stop();
+}
+
+/// A token of another Tesla account is not put in place of an account's own.
+#[tokio::test]
+async fn a_token_of_another_account_is_not_taken() {
+    let f = Fake::start(true).await;
+    let (_t, data, v) = vault();
+    let (s, _) = service(&f, &data, v);
+    f.add_refresh("r0");
+    let a = s.add_with_refresh_token("Mine", tesla::Region::Global, Secret::new("r0"), NOW).await.unwrap();
+    s.stop();
+    let own = f.state.lock().unwrap().products.clone();
+    f.state.lock().unwrap().products =
+        json!([{"id": 2001, "id_s": "2001", "vehicle_id": 601, "vin": "5YJ3E1EB0PF000003", "state": "asleep"}]);
+    f.add_refresh("r1");
+    let version = s.account(&a.id).unwrap().version;
+    let e = s.replace_token(&a.id, version, Secret::new("r1"), NOW).await.unwrap_err();
+    assert_eq!(e.code(), "other_account");
+    assert_eq!(s.store().credentials(&a.id).unwrap().refresh.expose(), "fake-refresh-1");
+    assert_eq!(s.account(&a.id).unwrap().version, version);
+    // its own cars, one fewer: taken
+    f.state.lock().unwrap().products = json!([own[2]]);
+    f.add_refresh("r2");
+    s.replace_token(&a.id, version, Secret::new("r2"), NOW).await.unwrap();
+    assert_eq!(s.store().credentials(&a.id).unwrap().refresh.expose(), "fake-refresh-3");
+    s.stop();
 }
 
 #[tokio::test]

@@ -712,6 +712,7 @@ pub fn replay_teslafi_drives<R: Read, I: IntoIterator<Item = io::Result<(String,
     let car = plan.car;
     let mut sink = crate::importer::ReplaySink::new(e, plan, model::Source::Teslafi);
     files.import(&mut sink, &teslafi_options(e, s))?;
+    let mut offers = crate::offers::from_rows(sink.take_offers());
     let mut drives = sink.into_drives();
     // read in UTC, as the start said: where an older server read the car's rows as UTC and the server dated them
     // again ([`crate::import_rezone`]), each drive is dated again the same way (each stretch in its own zone), so its
@@ -724,6 +725,10 @@ pub fn replay_teslafi_drives<R: Read, I: IntoIterator<Item = io::Result<(String,
             done.redate_drive(car, d);
         }
         drives.sort_by_key(|d| (d.start_ms, d.id));
+        crate::offers::dated(&mut offers, &|t| done.redate(t));
+    }
+    if let Err(x) = crate::offers::add_replayed(e, car, &offers, &drives) {
+        tracing::warn!("car {car}: the updates its TeslaFi files tell of can't be kept: {x}");
     }
     Ok(drives)
 }

@@ -42,11 +42,11 @@ test('blocked or missing storage: no throw, Automatic, the picked size still ret
 
 test('labels and notes say it is this device only', () => {
   assert.equal(D.deviceSizeLabel(null), 'Automatic');
-  assert.equal(sp(D.deviceSizeLabel(125)), '125 %');
+  assert.equal(sp(D.deviceSizeLabel(125)), '125%');
   assert.deepEqual(D.deviceSizeOptions().map((o) => o.value), ['auto', '80', '90', '100', '110', '125']);
-  assert.match(sp(D.deviceSizeNote(90)), /90 % of the standard size.*Only this browser on this device/);
-  assert.match(sp(D.deviceSizeNote(null, { account: 100, shown: 121 })), /account’s Interface size \(100 %, 121 % on this screen\)/);
-  assert.match(sp(D.deviceSizeNote(null, { account: 100, shown: 100 })), /\(100 %\)\./);
+  assert.match(sp(D.deviceSizeNote(90)), /90% of the standard size.*Only this browser on this device/);
+  assert.match(sp(D.deviceSizeNote(null, { account: 100, shown: 121 })), /account’s Interface size \(100%, 121% on this screen\)/);
+  assert.match(sp(D.deviceSizeNote(null, { account: 100, shown: 100 })), /\(100%\)\./);
 });
 
 test('another tab: the storage event for the key calls back', () => {

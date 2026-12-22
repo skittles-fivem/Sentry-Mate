@@ -352,8 +352,16 @@ fn reprice_kept_once(e: &Engine) -> Result<u64> {
     }
     let cars = crate::query::all_cars(e).map_err(engine_err)?;
     let mut n = 0;
+    // (a damaged charge curve leaves its own charge for the next run, no other place's)
+    let mut damage = None;
     for p in e.places().all() {
-        n += crate::query::places::reprice_invoice_priced(e, &cars, p.id).map_err(engine_err)?;
+        match crate::query::places::reprice_invoice_priced(e, &cars, p.id) {
+            Err(err) if err.is_damage() => damage = damage.or(Some(err)),
+            done => n += done.map_err(engine_err)?,
+        }
+    }
+    if let Some(err) = damage {
+        return Err(engine_err(err));
     }
     records::put(&e.inner.db, NS, TAXED_COSTS, &version)?;
     Ok(n)

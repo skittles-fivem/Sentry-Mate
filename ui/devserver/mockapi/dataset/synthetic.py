@@ -122,7 +122,7 @@ class SyntheticFleet:
             "time_zone": tz, "time_zone_source": "position" if i % 7 else "default", "last_activity_ms": last,
             "now": {
                 "state": st, "since_ms": since, "at_ms": at_ms, "received_ms": received,
-                "stale": now_ms - received > HOUR,
+                "smo_received_ms": received, "stale": now_ms - received > HOUR,
                 "soc_pct": soc, "usable_soc_pct": None, "range_km": round(soc / 100 * full_km, 1),
                 "ideal_range_km": round(soc / 100 * full_km * 1.08, 1),
                 "place": None if st == "driving" else {"id": None, "name": depot[0]},

@@ -1,13 +1,20 @@
 /* Signals over time (pages/signals-chart.js); the timeline itself is core/scrub.js (app.css .scrub). */
-.sc-page { display: flex; flex-direction: column; gap: round(1rem, var(--e)); min-width: 0; }
-.sc-picker .panel-head { flex-wrap: wrap; gap: round(0.5rem, var(--e)); }
-.sc-count { font-size: max(0.78125rem, var(--fs-floor)); }
-.sc-hint { margin: round(0.5rem, var(--e)) 0; }
-.sc-reset { background: none; border: 0; padding: 0; cursor: pointer; font: inherit; }
-.sc-list { list-style: none; margin: 0; padding: 0; max-height: round(15rem, var(--e)); overflow: auto; border-top: 1px solid var(--line); overscroll-behavior: contain; }
-.sc-row { display: flex; align-items: center; justify-content: space-between; gap: round(0.75rem, var(--e)); padding: round(0.375rem, var(--e)) round(0.25rem, var(--e)); border-bottom: 1px solid var(--line); }
-.sc-row-text { display: flex; flex-direction: column; min-width: 0; }
-.sc-row-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sc-row-sub { display: flex; flex-wrap: wrap; gap: round(0.125rem, var(--e)) round(0.625rem, var(--e)); color: var(--text-3); font-size: max(0.78125rem, var(--fs-floor)); }
-.sc-empty { padding: round(0.75rem, var(--e)) round(0.25rem, var(--e)); color: var(--text-3); }
-.sc-panel .sc-note { margin: round(0.5rem, var(--e)) 0 0; }
+.sig-page { --head-gap: round(1rem, var(--e)); display: flex; flex-direction: column; gap: round(1rem, var(--e)); min-width: 0; }
+:root[data-phone] .sig-picker .field--search { width: 100%; }
+.sig-picker .panel-head { flex-wrap: wrap; gap: round(0.5rem, var(--e)); }
+.sig-picker .sig-count { margin-left: auto; }
+.sig-count { font-size: max(0.78125rem, var(--fs-floor)); }
+.sig-hint { margin: round(0.5rem, var(--e)) 0; }
+.sig-reset { background: none; border: 0; padding: 0; cursor: pointer; font: inherit; }
+@media (pointer: coarse) { /* (more to press: up to what the chips above take, down to the chart) */
+  .sig-reset { position: relative; }
+  .sig-reset::after { content: ""; position: absolute; inset: round(-0.3125rem, var(--e)) 0 round(-0.5rem, var(--e)); }
+}
+.sig-list { list-style: none; margin: 0; padding: 0; max-height: round(15rem, var(--e)); overflow: auto; border-top: 1px solid var(--line); overscroll-behavior: contain; }
+:root[data-phone] .sig-list { max-height: none; overflow: visible; }
+.sig-row { display: flex; align-items: center; justify-content: space-between; gap: round(0.75rem, var(--e)); padding: round(0.375rem, var(--e)) round(0.25rem, var(--e)); border-bottom: 1px solid var(--line); }
+.sig-row-text { display: flex; flex-direction: column; min-width: 0; }
+.sig-row-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sig-row-sub { display: flex; flex-wrap: wrap; gap: round(0.125rem, var(--e)) round(0.625rem, var(--e)); color: var(--text-3); font-size: max(0.78125rem, var(--fs-floor)); }
+.sig-empty { padding: round(0.75rem, var(--e)) round(0.25rem, var(--e)); color: var(--text-3); }
+.sig-panel .sig-note { margin: round(0.75rem, var(--e)) 0 0; }

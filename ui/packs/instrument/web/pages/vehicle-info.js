@@ -124,9 +124,10 @@ const howLines = (f, dis) => {
 
 /**
  * The panel. ctx: the car page's. Returns the panel element; it paints from ctx.car and reads the car again
- * after a change.
+ * after a change. onCar(car): the car as the server has it after a change made here (the page's own head names its
+ * model, year and trim too).
  */
-export function vehicleInfoPanel(ctx) {
+export function vehicleInfoPanel(ctx, { onCar = null } = {}) {
   const cid = ctx.car.id;
   let car = ctx.car;
   const body = h('div', { class: 'vi-body' });
@@ -140,8 +141,10 @@ export function vehicleInfoPanel(ctx) {
     const dis = v.disagreements || [];
     const disOf = new Map(dis.map((d) => [d.field, d]));
     const unknownCodes = v.unknown_codes || [];
+    // (the info buttons stand where there is no pointer to hover with: car.css .vi-info)
+    const touch = !!document.documentElement.dataset.phone || matchMedia('(hover: none)').matches;
     replace(body,
-      h('p', { class: 'note vi-intro' }, `How this car was built, as the server works it out. Hover a fact for its source${ctx.admin ? '; Change types the right value' : ''}.`),
+      h('p', { class: 'note vi-intro' }, `How this car was built, as the server works it out. ${touch ? 'Press the info button beside a fact for its source' : 'Hover a fact for its source'}${ctx.admin ? '; Change types the right value' : ''}.`),
       dis.length ? h('div', { class: 'vi-alert', role: 'note' }, icon('warn', 'ico--sm'), h('div', null,
         h('b', null, dis.length === 1 ? 'Two inputs disagree. ' : `Inputs disagree on ${dis.length} facts. `),
         h('ul', { class: 'vi-dis-list' }, dis.map((d) => h('li', null, h('b', null, `${LABEL[d.field] || d.field}: `),
@@ -187,15 +190,20 @@ export function vehicleInfoPanel(ctx) {
   async function patchConfig(config) {
     try {
       car = await ctx.api.patch(`cars/${enc(cid)}`, { version: car.version, config });
+      if (ctx.alive()) onCar?.(car);
     } catch (e) {
       if (e?.code === 'stale_version' || e?.status === 409) {
         car = await ctx.api.get(`cars/${enc(cid)}`).catch(() => car);
         paint();
+        if (ctx.alive()) onCar?.(car);
         e.message = 'Someone else changed this car a moment ago, so nothing was saved. The panel now shows their change: make yours again if it is still needed.';
       }
       throw e;
     }
   }
+
+  // (the page was left: a note says why already, core/router.js, and the dialog goes)
+  const refused = (fl, e) => { if (e?.name === 'AbortError') { fl.busy(false); fl.el.closest('dialog')?.close(); } else fl.setMessage(e?.message || 'That did not work.'); };
 
   // Wheels: a select of the common factory wheels of the car's model and year with their sizes (the one the car
   // names chosen to start with), then Other… (a name and a size); saved with its size in one change
@@ -219,15 +227,14 @@ export function vehicleInfoPanel(ctx) {
     let done = false;
     const save = async (config, said) => {
       await patchConfig(config);
-      if (!ctx.alive()) return;
       done = true;
-      paint();
+      if (ctx.alive()) paint();
       flash(said);
       fl.el.closest('dialog')?.close();
     };
     const forget = typed || size?.source === 'owner' ? h('button', { class: 'btn btn--ghost', type: 'button', onclick: async () => {
       fl.busy(true);
-      try { await save({ wheel: null, wheel_in: null }, 'Wheels: the typed wheel and size are forgotten.'); } catch (e) { fl.setMessage(e?.message || 'That did not work.'); } finally { fl.busy(false); }
+      try { await save({ wheel: null, wheel_in: null }, 'Wheels: the typed wheel and size are forgotten.'); } catch (e) { refused(fl, e); } finally { fl.busy(false); }
     } }, 'Forget the typed wheels') : null;
     const fl = form({
       fields: [pick, nameF, sizeF], submit: 'Save', secondary: forget,
@@ -276,13 +283,12 @@ export function vehicleInfoPanel(ctx) {
     let done = false;
     const save = async (value) => {
       await patchConfig({ [edit.key]: value });
-      if (!ctx.alive()) return;
       done = true;
-      paint();
+      if (ctx.alive()) paint();
       flash(value == null ? `${label}: the typed value is forgotten.` : `${label} saved. It beats every other source.`);
       fl.el.closest('dialog')?.close();
     };
-    const forget = typed ? h('button', { class: 'btn btn--ghost', type: 'button', onclick: async () => { fl.busy(true); try { await save(null); } catch (e) { fl.setMessage(e?.message || 'That did not work.'); } finally { fl.busy(false); } } }, 'Forget the typed value') : null;
+    const forget = typed ? h('button', { class: 'btn btn--ghost', type: 'button', onclick: async () => { fl.busy(true); try { await save(null); } catch (e) { refused(fl, e); } finally { fl.busy(false); } } }, 'Forget the typed value') : null;
     const fl = form({
       fields: [fld], submit: 'Save', secondary: forget,
       async onSubmit(vals) {

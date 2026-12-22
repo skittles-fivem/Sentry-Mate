@@ -470,19 +470,62 @@ fn starts_in(v: &[u64], a: u64, b: u64) -> u64 {
     (v.partition_point(|&t| t < b) - v.partition_point(|&t| t < a)) as u64
 }
 
-/// The positions an import site has in `[a, b)` (read only when two imports tie on drives and charges).
-fn samples_in(e: &Engine, car: CarId, site: ImportSite, a: u64, b: u64) -> QResult<u64> {
+/// The positions an import site has in `[a, b)`, by day (read only when two imports tie on drives and charges), and
+/// whether these are all of them: the days that are damaged are left out.
+fn samples_in(e: &Engine, car: CarId, site: ImportSite, a: u64, b: u64) -> QResult<(BTreeMap<u64, u64>, bool)> {
     const DAY: u64 = 86_400_000;
     let stream = model::Stream::of_site(site);
-    let mut n = 0u64;
-    for d in e.db().days::<model::Sample>(car, stream)? {
+    let (mut out, mut whole) = (BTreeMap::new(), true);
+    let days = match e.db().days::<model::Sample>(car, stream) {
+        Err(err) if err.is_damage() => {
+            whole = false;
+            e.db().days_past_damage::<model::Sample>(car, stream)?
+        }
+        days => days?,
+    };
+    for d in days {
         let (x, y) = (d.start_ms.max(a), d.start_ms.saturating_add(DAY).min(b));
         if x < y {
             // (their times alone: no field is decoded)
-            n += e.db().read_fields::<model::Sample>(car, stream, x, y, &[])?.t_ms.len() as u64;
+            match e.db().read_fields::<model::Sample>(car, stream, x, y, &[]) {
+                Err(err) if err.is_damage() => whole = false,
+                f => {
+                    out.insert(d.start_ms, f?.t_ms.len() as u64);
+                }
+            }
         }
     }
-    Ok(n)
+    Ok((out, whole))
+}
+
+/// The import shown by default over a span where both have as many drives and charges ([`tie_broken`]), kept from the
+/// last time (`car/{car}/import-ties` of [`super::dayparts::NS`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Tie {
+    start_ms: u64,
+    end_ms: u64,
+    site: ImportSite,
+    /// Neither had more positions.
+    same: bool,
+}
+
+/// Which import shows over `[a, b)`, where both have as many drives and charges: the one with more positions. While
+/// days of either are damaged, the one shown before (`kept`), so that no list changes for the damage; with none kept,
+/// the one with more on the days that read in both.
+fn tie_broken(e: &Engine, car: CarId, kept: &[Tie], a: u64, b: u64) -> QResult<Tie> {
+    let (tm, tm_whole) = samples_in(e, car, ImportSite::Teslamate, a, b)?;
+    let (tf, tf_whole) = samples_in(e, car, ImportSite::Teslafi, a, b)?;
+    let whole = tm_whole && tf_whole;
+    if !whole && let Some(k) = kept.iter().find(|k| k.start_ms < b && k.end_ms > a) {
+        return Ok(Tie { start_ms: a, end_ms: b, ..k.clone() });
+    }
+    let sum = |of: &BTreeMap<u64, u64>, other: &BTreeMap<u64, u64>| -> u64 {
+        of.iter().filter(|(d, _)| whole || other.contains_key(*d)).map(|(_, n)| n).sum()
+    };
+    let (x, y) = (sum(&tm, &tf), sum(&tf, &tm));
+    // (as many: the older format, which most owners came from)
+    let site = if x >= y { ImportSite::Teslamate } else { ImportSite::Teslafi };
+    Ok(Tie { start_ms: a, end_ms: b, site, same: x == y })
 }
 
 /// What one import site has: the spans its states, drives and charges cover, and the starts of its drives, its
@@ -498,7 +541,7 @@ struct SiteRows {
 /// The spans where both import sites have history (only when a car has both): where both sites' states, drives and
 /// charges cover the same time, widened over the drives and charges that reach into it (so each starts in the span it
 /// is in), and only where each site has a row starting. Each shows the site `chosen` names for its start, else the
-/// one with more drives and charges, then more positions, then TeslaMate's.
+/// one with more drives and charges, then more positions, then TeslaMate's ([`tie_broken`]).
 fn import_pairs(e: &Engine, car: CarId, chosen: &[Flip]) -> QResult<Vec<Pair>> {
     let both = e.db().entry(car)?.is_some_and(|x| {
         ImportSite::ALL.iter().all(|s| {
@@ -573,6 +616,9 @@ fn import_pairs(e: &Engine, car: CarId, chosen: &[Flip]) -> QResult<Vec<Pair>> {
         }
     }
     let mut out = Vec::new();
+    // the ties broken before, and now
+    let ties_key = format!("car/{car}/import-ties");
+    let (mut before, mut ties) = (None::<Vec<Tie>>, Vec::new());
     for (a, b) in joined(wide) {
         if by.iter().any(|r| starts_in(&r.starts, a, b) == 0) {
             continue;
@@ -582,18 +628,19 @@ fn import_pairs(e: &Engine, car: CarId, chosen: &[Flip]) -> QResult<Vec<Pair>> {
             std::cmp::Ordering::Greater => (ImportSite::Teslamate, "more_drives_and_charges"),
             std::cmp::Ordering::Less => (ImportSite::Teslafi, "more_drives_and_charges"),
             std::cmp::Ordering::Equal => {
-                let (x, y) =
-                    (samples_in(e, car, ImportSite::Teslamate, a, b)?, samples_in(e, car, ImportSite::Teslafi, a, b)?);
-                match x.cmp(&y) {
-                    std::cmp::Ordering::Greater => (ImportSite::Teslamate, "more_samples"),
-                    std::cmp::Ordering::Less => (ImportSite::Teslafi, "more_samples"),
-                    // the older format, which most owners came from
-                    std::cmp::Ordering::Equal => (ImportSite::Teslamate, "tie"),
-                }
+                let kept =
+                    before.get_or_insert_with(|| super::dayparts::read_kept(e, &ties_key, 0).unwrap_or_default());
+                let tie = tie_broken(e, car, kept, a, b)?;
+                let default = (tie.site, if tie.same { "tie" } else { "more_samples" });
+                ties.push(tie);
+                default
             }
         };
         let shown = chosen_for(chosen, a, b).and_then(|f| site_word(&f.shown)).unwrap_or(default);
         out.push(Pair { start_ms: a, end_ms: b, shown, default, reason });
+    }
+    if before.is_some_and(|b| b != ties) {
+        super::dayparts::write_kept(e, &ties_key, 0, &ties);
     }
     Ok(out)
 }
@@ -1229,6 +1276,11 @@ fn last_judged(e: &Engine, car: CarId, meta: &records::CarMeta) -> QResult<Optio
 /// Each list of `/cars/{car}/health` holds at most this many rows (the newest); `*_total` counts them all.
 pub const HEALTH_LIST_MAX: usize = 500;
 
+/// An unknown span shorter than this counts in `unknown_ms` and is not listed.
+const UNKNOWN_LISTED_MS: u64 = 60_000;
+/// Unknown time told in pieces this close together is one span (an API's looks are on whole seconds, a log's are not).
+const UNKNOWN_JOIN_MS: u64 = 1_000;
+
 /// Keeps the newest `HEALTH_LIST_MAX` of a list fed oldest first (roughly: sorted at the end), counting them all.
 struct Newest<T> {
     rows: std::collections::VecDeque<T>,
@@ -1264,8 +1316,11 @@ pub struct Health {
     pub chain_gaps_total: u64,
     pub dropped_frames: Vec<Span>,
     pub dropped_frames_total: u64,
+    /// The time no input and no import knows, joined over breaks of [`UNKNOWN_JOIN_MS`]: those of
+    /// [`UNKNOWN_LISTED_MS`] or more. `end_ms` is null for the one still going on.
     pub unknown_spans: Vec<UnknownSpan>,
     pub unknown_spans_total: u64,
+    /// All of the period's unknown time, the shorter stretches too.
     pub unknown_ms: u64,
     pub logs_waiting: u64,
     /// The logs the server should have but no longer does (see `ingest::missing`), over all the car's keys.
@@ -1279,6 +1334,8 @@ pub struct Health {
     /// The newest stretch where one input's GPS fixes disagreed with another's (`gps_inputs_disagree`): which
     /// inputs, and whose fixes were left out of positions there.
     pub gps_disagreement: Option<crate::GpsDisagreement>,
+    /// Per input, the readings left out of the car's values because they could not be right.
+    pub left_out: Vec<crate::LeftOut>,
     /// The web server fills this from the upload settings.
     pub uploads_enabled: Option<bool>,
 }
@@ -1438,6 +1495,8 @@ fn verdict(e: &Engine, c: &model::Car, meta: &records::CarMeta, now: u64) -> QRe
     let mut reasons = Vec::new();
     let last_seen = meta.newest_ms.or(newest_log);
     let silent = match last_seen {
+        // (nothing new is expected of a car that was sold)
+        _ if super::fleet::is_sold(e, car) => false,
         Some(t) => now.saturating_sub(t) > 24 * super::now::STALE_MS,
         None => !no_upload_expected(e, c, meta)?,
     };
@@ -1512,21 +1571,28 @@ pub fn health(e: &Engine, car: CarId, period: &Period) -> QResult<Scoped<Health>
             why.push(w.clone());
         }
     }
+    // the unknown time of every input and import together, each moment once (told a piece at each row's edge)
     let mut unknown = Newest::new();
     let mut unknown_ms = 0u64;
-    if a < b {
-        super::timeline::each_span(e, car, a, Some(Source::Live), |s| {
-            if s.start_ms >= b {
-                return Ok(false);
+    let until = b.min(now);
+    if a < until {
+        let still = super::reports::still_unknown(e, car)?;
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        let shown = Shown::new(e, car, None)?;
+        super::reports::unknown_spans(e, car, (a, until), &shown, still, |x, y| {
+            unknown_ms += y - x;
+            match spans.last_mut() {
+                Some(s) if x <= s.1.saturating_add(UNKNOWN_JOIN_MS) => s.1 = y,
+                // (one that ended shorter than the list takes gives its place to the next)
+                Some(s) if s.1 - s.0 < UNKNOWN_LISTED_MS => *s = (x, y),
+                _ => spans.push((x, y)),
             }
-            let (x, y) = (s.start_ms.max(a), s.end_ms.min(b));
-            if s.state == State::Unknown && y > x {
-                let (reason, _) = super::timeline::classify(&why, x, y);
-                unknown_ms += y - x;
-                unknown.push(UnknownSpan { start_ms: x, end_ms: Some(y), reason });
-            }
-            Ok(true)
         })?;
+        for (x, y) in spans.into_iter().filter(|(x, y)| y - x >= UNKNOWN_LISTED_MS) {
+            let (reason, _) = super::timeline::classify(&why, x, y);
+            let going = still.is_some() && b >= now && y == until;
+            unknown.push(UnknownSpan { start_ms: x, end_ms: (!going).then_some(y), reason });
+        }
     }
     let mut dropped_rows: Vec<Span> = dropped.rows.into_iter().collect();
     dropped_rows.sort_by_key(|s| s.start_ms);
@@ -1552,6 +1618,7 @@ pub fn health(e: &Engine, car: CarId, period: &Period) -> QResult<Scoped<Health>
             rebuild_pending,
             rebuild_speed: if rebuild_pending { e.rebuild_speed() } else { None },
             gps_disagreement: e.gps_disagreement(car),
+            left_out: e.left_out(car),
             uploads_enabled: None,
         },
     ))
@@ -1608,11 +1675,12 @@ fn data_dir(e: &Engine) -> Option<&Path> {
     e.store().dir().parent()
 }
 
-/// A car's stored CAN logs (sealed, with their sidecars) whose start falls in `[a, b)`, per day of their start in
-/// `tz`: `(date, bytes)`, and the total of every log (the period apart). One look at each file's size in the car's key
+/// A car's stored CAN logs (sealed, with their sidecars) whose start falls in `[a, b)`, per UTC day of their start:
+/// `(date, bytes)`, and the total of every log (the period apart). One look at each file's size in the car's key
 /// folders; logs still arriving are not counted. A finished day packed into one file (see `ingest::store`) counts
-/// whole for the UTC day it is of, when that day meets the period.
-fn log_days(e: &Engine, c: &model::Car, tz: chrono_tz::Tz, a: u64, b: u64) -> (BTreeMap<String, u64>, u64) {
+/// whole for the UTC day it is of, when that day meets the period (so a log's day is the same before and after).
+fn log_days(e: &Engine, c: &model::Car, a: u64, b: u64) -> (BTreeMap<String, u64>, u64) {
+    let utc = crate::tz::zone("UTC");
     let mut days: BTreeMap<String, u64> = BTreeMap::new();
     let mut total = 0u64;
     for key in &c.vehicle_keys {
@@ -1627,7 +1695,7 @@ fn log_days(e: &Engine, c: &model::Car, tz: chrono_tz::Tz, a: u64, b: u64) -> (B
             let name = name.to_string_lossy();
             let log = name.strip_suffix(".json").unwrap_or(&name);
             if let Some(t) = records::name_start_ms(log).filter(|t| *t >= a && *t < b) {
-                *days.entry(crate::tz::date_str(t, tz)).or_default() += m.len();
+                *days.entry(crate::tz::date_str(t, utc)).or_default() += m.len();
             }
         }
         // finished days packed into one file each: the pack's bytes count for its (UTC) day
@@ -1651,9 +1719,8 @@ pub const STORAGE_KINDS: [&str; 4] = ["logs", "series", "curves", "rows"];
 
 /// `/cars/{car}/storage`: the bytes per kind, and per day and kind (newest day first, only days with data; `kinds`
 /// filters the days, the period too: a log by its start, a stored day when it meets the period). Imported days carry
-/// `source: "teslamate"`. Logs are grouped by the viewer's own day, else the car's ([`Engine::day_zone_name`]); a
-/// cursor names that zone. Series and curves are stored per UTC day,
-/// so their rows carry that UTC date. The per-kind bytes are of the whole history.
+/// `source: "teslamate"`. Every date is a UTC day, as the files are kept: logs by their start, series and curves by
+/// the day they are stored under. The per-kind bytes are of the whole history.
 pub fn storage(
     e: &Engine,
     car: CarId,
@@ -1663,7 +1730,6 @@ pub fn storage(
 ) -> QResult<Scoped<Storage>> {
     let c = car_of(e, car)?;
     let (a, b) = period.bounds()?;
-    let tz = e.day_zone(&c);
     let meets = |d: &db::DayInfo| d.start_ms < b && d.start_ms.saturating_add(86_400_000) > a;
     let db = e.db();
     let want: Vec<&str> = match kinds {
@@ -1689,7 +1755,7 @@ pub fn storage(
             model::Stream::WallConnector => "wall_connector",
         };
         let sources = || super::source_refs(&[stream.origin()]);
-        for d in db.days::<model::Sample>(car, stream)? {
+        for d in db.days_past_damage::<model::Sample>(car, stream)? {
             series_b += d.bytes;
             if want.contains(&"series") && d.bytes > 0 && meets(&d) {
                 items.push(StorageDay {
@@ -1701,7 +1767,7 @@ pub fn storage(
                 });
             }
         }
-        for d in db.days::<model::ChargePoint>(car, stream)? {
+        for d in db.days_past_damage::<model::ChargePoint>(car, stream)? {
             curves_b += d.bytes;
             if want.contains(&"curves") && d.bytes > 0 && meets(&d) {
                 items.push(StorageDay {
@@ -1714,7 +1780,7 @@ pub fn storage(
             }
         }
     }
-    let (logs, logs_b) = log_days(e, &c, tz, a, b);
+    let (logs, logs_b) = log_days(e, &c, a, b);
     if want.contains(&"logs") {
         for (date, bytes) in logs {
             items.push(StorageDay {
@@ -1728,7 +1794,7 @@ pub fn storage(
     }
     let rows_b = data_dir(e).map_or(0, |d| files_bytes(&d.join("db").join("cars").join(car.to_string())));
     let order = |s: &str| STORAGE_KINDS.iter().position(|k| *k == s).unwrap_or(9);
-    // (the logs' days are the viewer's: a cursor made in another zone is refused)
+    // (a cursor names the viewer's zone as every paged list's does, though these days are UTC's)
     let sig = format!("storage|{car}|{want:?}|{}|{}", period.sig(), e.zone_sig());
     let page = paginate(
         items,
@@ -1759,7 +1825,7 @@ pub struct Growth {
 pub struct ServerStorage {
     pub kinds: Vec<Kind>,
     pub total_bytes: u64,
-    /// Bytes added on each of the last 30 full UTC days (CAN data of every car: logs, series, curves).
+    /// Bytes added on each of the last 30 full UTC days (every car's live data: logs, series, curves).
     pub growth: Vec<Growth>,
     pub growth_per_day_bytes: Option<u64>,
 }
@@ -1779,25 +1845,28 @@ pub fn server_storage(e: &Engine, now_ms: u64) -> QResult<ServerStorage> {
     };
     let (mut logs, mut series, mut rows, mut imported) = (0u64, 0u64, 0u64, 0u64);
     let data = data_dir(e);
+    // (a damaged month's pack is missing from its month alone)
+    let points = |car: CarId, stream: model::Stream| -> QResult<Vec<db::DayInfo>> {
+        let mut days = db.days_past_damage::<model::Sample>(car, stream)?;
+        days.extend(db.days_past_damage::<model::ChargePoint>(car, stream)?);
+        Ok(days)
+    };
     for car in super::all_cars(e)? {
         let Some(c) = db.car(car)? else { continue };
-        let (days, total) = log_days(e, &c, utc, 0, u64::MAX);
+        let (days, total) = log_days(e, &c, 0, u64::MAX);
         logs += total;
         for (d, b) in &days {
             add(d, *b);
         }
-        for d in db
-            .days::<model::Sample>(car, Source::Live)?
-            .into_iter()
-            .chain(db.days::<model::ChargePoint>(car, Source::Live)?)
-        {
-            series += d.bytes;
-            add(&d.date, d.bytes);
+        // (the car's logs and every API and local TeslaMate it is read from)
+        for stream in model::Stream::LIVE {
+            for d in points(car, stream)? {
+                series += d.bytes;
+                add(&d.date, d.bytes);
+            }
         }
         for stream in model::Stream::IMPORTED {
-            for d in
-                db.days::<model::Sample>(car, stream)?.into_iter().chain(db.days::<model::ChargePoint>(car, stream)?)
-            {
+            for d in points(car, stream)? {
                 imported += d.bytes;
             }
         }
@@ -1806,21 +1875,29 @@ pub fn server_storage(e: &Engine, now_ms: u64) -> QResult<ServerStorage> {
     // the uploaded TeslaMate backups an import keeps (sealed, up to 64 GB each): their own kind, not the server's
     let backups = data.map_or(0, |d| tree_bytes(&d.join("web").join("imports"), 3));
     // the server's own: the fleet list, places, settings, the key/value store, accounts, the audit log, the SMO app
-    // logs and connection readings, the Sentry USB's logs, the web side
+    // logs and connection readings, the Sentry USB's logs, the upload tokens, the Wall Connectors' sessions, the web
+    // side
+    let own_dirs = [
+        "accounts",
+        "audit",
+        "tokens",
+        "web",
+        model::Stream::WallConnector.dir_name(),
+        ingest::app_logs::DIR,
+        ingest::link::DIR,
+        ingest::pi_logs::DIR,
+    ];
     let own = data.map_or(0, |d| {
         files_bytes(&d.join("db"))
             + tree_bytes(&d.join("db").join("kv"), 4)
-            + ["accounts", "audit", "web", ingest::app_logs::DIR, ingest::link::DIR, ingest::pi_logs::DIR]
-                .iter()
-                .map(|x| tree_bytes(&d.join(x), 4))
-                .sum::<u64>()
+            + own_dirs.iter().map(|x| tree_bytes(&d.join(x), 4)).sum::<u64>()
     });
     let own = own.saturating_sub(backups);
     let kinds = vec![
         Kind { kind: "logs", label: "CAN logs (sealed)", bytes: logs },
         Kind { kind: "series", label: "Time series and charge curves", bytes: series },
         Kind { kind: "rows", label: "Drives, charges, states", bytes: rows },
-        Kind { kind: "imported", label: "Imported from TeslaMate", bytes: imported },
+        Kind { kind: "imported", label: "Imported from TeslaMate and TeslaFi", bytes: imported },
         Kind { kind: "server", label: "Accounts, settings and places", bytes: own },
         Kind { kind: "import_uploads", label: "TeslaMate backups uploaded to import", bytes: backups },
         Kind { kind: "tiles", label: "Offline map tiles", bytes: data.map_or(0, |d| tree_bytes(&d.join("maps"), 3)) },

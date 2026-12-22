@@ -79,7 +79,7 @@ export function mountPlot(target, make, data, ctx, onBuild = null, label = null)
     const c = cursorAt();
     u?.destroy();
     const { width, height } = box();
-    u = new uPlot(make(width, height), cur, target);
+    u = new uPlot(inZone(make(width, height), width), cur, target);
     nameChart(target, label, u);
     onBuild?.(u);
     putCursor(c);
@@ -117,6 +117,16 @@ export function mountPlot(target, make, data, ctx, onBuild = null, label = null)
   return plot;
 }
 
+// A chart over a timeAxis() of a zone: its lines stand on that zone's hours and days (uPlot's own are the browser's), and
+// the label of the last one has room at the right edge. Charts stacked over each other all have it, so they stay in line.
+function inZone(opts, width) {
+  const x = opts.axes?.[0];
+  if (!x?.zone) return opts;
+  opts.tzDate ??= (t) => window.uPlot.tzDate(new Date(t * 1000), x.zone);
+  if (Array.isArray(opts.padding) && !opts.axes.some((a) => a.side === 1)) opts.padding[1] = Math.max(opts.padding[1] ?? 0, x.edge(width));
+  return opts;
+}
+
 // The chart's name for a screen reader: the page's label, else the nearest title and the series it draws.
 function nameChart(box, label, u) {
   let name = label;
@@ -140,8 +150,10 @@ function keepTapReadout(target) {
   target.addEventListener('mouseleave', (e) => { if (performance.now() - touched < 1000) e.stopImmediatePropagation(); }, true);
 }
 
-/** Time ticks that read as whole minutes and hours (seconds). */
-export const TIME_INCRS = [60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800, 2592000];
+/** Time ticks that read as whole minutes and hours (seconds). Those between days and months give a narrow chart (a phone)
+    more than one date; those of several months and a year give a long period any at all. */
+export const TIME_INCRS = [60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 259200, 345600, 604800, 1209600, 2592000,
+  5184000, 7776000, 15552000, 31536000];
 
 /**
  * An x axis of times in the car's zone: labels '5:30 PM' within a day, dates for longer spans, with the time
@@ -151,24 +163,39 @@ export const TIME_INCRS = [60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43
 export function timeAxis(tz, { show = true, spanMs = null } = {}) {
   const c = colors();
   const long = spanMs != null && spanMs > 2 * 86400000;
+  const years = spanMs != null && spanMs > 300 * 86400000; // (the same date comes twice: its year is named)
   const label = (t, incr) => (!long ? formatTime(t * 1000, tz)
-    : (incr < 86400 ? formatDateTime : formatDate)(t * 1000, tz, { weekday: false, year: false }));
-  // room for a label: a date with its time is the widest, and only comes where half a day has the room of a date
-  const space = (u, axis, min, max, px) => rpx(!long ? 84 : (px * 43200) / (max - min) >= rpx(96) ? 120 : 96);
+    : (incr < 86400 ? formatDateTime : formatDate)(t * 1000, tz, { weekday: false, year: years }));
+  // room for a label: a date with its time is the widest, and only comes where half a day has the room of a date. On a
+  // narrow chart (a phone) the dates stand closer: 90 days there would else have a line every other month, so one date
+  const space = (u, axis, min, max, px) => {
+    if (!long) return rpx(84);
+    const date = px >= rpx(400) ? 96 : years ? 84 : 72;
+    return rpx((px * 43200) / (max - min) >= rpx(date) ? 120 : date);
+  };
   return {
+    // (for mountPlot, see inZone: half the widest label)
+    zone: tz || null, edge: (width) => rpx(long && (width * 43200000) / spanMs >= rpx(96) ? 44 : years ? 34 : 26),
     stroke: c.axis, font: chartFont(), grid: { stroke: c.grid, width: 1 }, ticks: { show: false },
     gap: rpx(6), space, size: show ? rpx(26) : rpx(2), incrs: TIME_INCRS,
     values: (u, v, axis, room, incr) => v.map((t) => (show ? label(t, incr) : '')),
   };
 }
 
+/** The decimals the numbers of an axis need so that lines `incr` apart never read the same: at least `digits`, at most 3. */
+export function axisDigits(incr, digits = 0) {
+  let d = Math.min(digits, 3);
+  while (d < 3 && Math.abs(Math.round(incr * 10 ** d) - incr * 10 ** d) > 1e-6) d++;
+  return d;
+}
+
 /** A y axis with plain numbers (the unit is in the chart's label). */
-export function valueAxis({ digits = 0, size = 52 } = {}) {
+export function valueAxis({ digits = 0, size = 52, space = 30 } = {}) {
   const c = colors();
   return {
     stroke: c.axis, font: chartFont(), grid: { stroke: c.grid, width: 1 }, ticks: { show: false },
-    gap: rpx(8), size: rpx(size), space: rpx(30),
-    values: (u, v) => v.map((n) => formatNumber(n, { maximumFractionDigits: digits })),
+    gap: rpx(8), size: rpx(size), space: rpx(space),
+    values: (u, v, axis, room, incr) => { const maximumFractionDigits = axisDigits(incr || 1, digits); return v.map((n) => formatNumber(n, { maximumFractionDigits })); },
   };
 }
 
@@ -231,10 +258,10 @@ export async function timeChart(target, ctx, opts) {
 }
 
 /**
- * Bars per day (or any bucket): await barChart(el, ctx, { t_ms, values, kind, color, tz, onCursor }).
- * One bar per value at its time; labels are dates in the zone.
+ * Bars per day (or any bucket): await barChart(el, ctx, { t_ms, values, kind, color, tz, onCursor, scale }).
+ * One bar per value at its time; labels are dates in the zone. scale: true writes the values up the left side.
  */
-export async function barChart(target, ctx, { t_ms, values, kind = null, color = '--live', tz, onCursor = null, label = null }) {
+export async function barChart(target, ctx, { t_ms, values, kind = null, color = '--live', tz, onCursor = null, label = null, scale = false }) {
   const uPlot = await loadUPlot();
   if (!ctx.alive()) return null;
   const xs = t_ms.map((t) => t / 1000);
@@ -244,7 +271,8 @@ export async function barChart(target, ctx, { t_ms, values, kind = null, color =
     const col = cssVar(color);
     return {
       width, height,
-      padding: [rpx(8), rpx(16), 0, rpx(8)], legend: { show: false },
+      // (half a date at either side: the first and the last bar may stand at the very edge)
+      padding: [rpx(8), rpx(22), 0, scale ? 0 : rpx(22)], legend: { show: false },
       cursor: { y: false, points: { show: false }, drag: { x: false, y: false } },
       scales: { x: { time: false, range: (_, a, b) => [a - 43200, b + 43200] }, y: { range: (_, a, b) => [0, Math.max(1, b * 1.12)] } },
       axes: [
@@ -253,7 +281,7 @@ export async function barChart(target, ctx, { t_ms, values, kind = null, color =
           splits: (u) => { const n = xs.length; const step = Math.max(1, Math.ceil(n / Math.max(4, u.width / rpx(110)))); return xs.filter((_, i) => (n - 1 - i) % step === 0); },
           values: (_, sp) => sp.map((v) => formatDate(v * 1000, tz, { weekday: false, year: false })),
         },
-        { show: false },
+        scale ? valueAxis({ size: 44 }) : { show: false },
       ],
       series: [{}, { stroke: col, fill: hexA(col, 0.75), width: 0, paths: uPlot.paths.bars({ size: [0.62, rpx(18), rpx(2)], radius: [0.3, 0], gap: 1 }), points: { show: false } }],
       hooks: { setCursor: onCursor ? [(u) => onCursor(u.cursor.idx)] : [] },

@@ -155,6 +155,29 @@ pub fn off_can(v: &Value) -> model::OffCan {
     }
 }
 
+/// A section of an answer this much older (ms) than its newest one is not of the same moment.
+const SECTION_OLD_MS: u64 = 120_000;
+
+/// Takes the values of the sections much older than the newest one out: an hour-old battery % beside a position of now
+/// would be taken as now's.
+fn drop_old_sections(v: &Value, s: &mut Sample) {
+    let sections = ["drive_state", "charge_state", "climate_state", "vehicle_state"];
+    let newest = sections.iter().filter_map(|x| ms(v, x)).max();
+    let old = |section: &str| ms(v, section).zip(newest).is_some_and(|(t, n)| t.saturating_add(SECTION_OLD_MS) < n);
+    if old("charge_state") {
+        (s.soc, s.range_km, s.ideal_range_km, s.extra.usable_soc) = (None, None, None, None);
+        (s.charging, s.charge_kind, s.charge_power_kw) = (None, None, None);
+        (s.charger_voltage_v, s.charger_current_a, s.extra.charger_phases) = (None, None, None);
+    }
+    if old("climate_state") {
+        (s.outside_temp_c, s.inside_temp_c) = (None, None);
+    }
+    if old("vehicle_state") {
+        s.odometer_km = None;
+        (s.tpms_bar, s.extra.tires_mapped) = ([None; 4], None);
+    }
+}
+
 /// Converts one `vehicle_data` response. `now_ms` is used only when the answer carries no time of its own.
 pub fn reading(v: &Value, now_ms: u64) -> Reading {
     let at =
@@ -176,7 +199,7 @@ pub fn reading(v: &Value, now_ms: u64) -> Reading {
         .filter(|_| charging == Some(true) && fast != Some(true))
         .and_then(model::api_phases);
     let tpms_bar = ["fl", "fr", "rl", "rr"].map(|w| f(v, "vehicle_state", &format!("tpms_pressure_{w}")));
-    let sample = Sample {
+    let mut sample = Sample {
         t_ms: at - at % 1000,
         lat,
         lon,
@@ -211,6 +234,7 @@ pub fn reading(v: &Value, now_ms: u64) -> Reading {
         },
         ..Sample::default()
     };
+    drop_old_sections(v, &mut sample);
     let version = s(v, "vehicle_state", "car_version").and_then(|c| c.split_whitespace().next().map(str::to_string));
     let meta = ApiMeta {
         at_ms: at,
@@ -300,6 +324,21 @@ mod tests {
         assert_eq!(at(json!({"native_latitude": 12.5, "native_longitude": -45.0})), (Some(12.5), Some(-45.0)));
         let both = json!({"latitude": 12.5, "longitude": -45.25, "native_latitude": 1.0, "native_longitude": 2.0});
         assert_eq!(at(both), (Some(12.5), Some(-45.25)));
+    }
+
+    #[test]
+    fn a_section_an_hour_old_is_not_taken_as_now() {
+        let t = 1_700_000_000_000_u64;
+        let v = json!({
+            "drive_state": {"timestamp": t, "latitude": 40.0, "longitude": -20.0},
+            "charge_state": {"timestamp": t - 3_600_000, "battery_level": 80, "battery_range": 200.0},
+            "climate_state": {"timestamp": t - 5_000, "outside_temp": 12.0},
+            "vehicle_state": {"odometer": 1000.0},
+        });
+        let s = reading(&v, t).sample;
+        assert_eq!((s.soc, s.range_km), (None, None));
+        assert_eq!((s.lat, s.outside_temp_c), (Some(40.0), Some(12.0)));
+        assert!(near(s.odometer_km, 1609.344), "a section with no time of its own stays");
     }
 
     #[test]

@@ -630,8 +630,10 @@ pub struct Judged {
 /// while the key is held: it must be quick and never wait (send on a channel, set a flag).
 pub type OnJudged = Arc<dyn Fn(&Judged) + Send + Sync>;
 
-/// Records of all keys kept in memory at most ([`Judge::mirror_size`]): about 1 KB each.
-pub const MIRRORED_RECORDS: usize = 250_000;
+/// Records of all keys kept in memory at most ([`Judge::mirror_size`]), under 1 KB each and only as many as there
+/// are: over two years of one car's full days ([`crate::store::MAX_LOGS_PER_CAR`]). Past it every look at the longest
+/// keys reads their files again. Not as high as the logs a car may have: that would be gigabytes.
+pub const MIRRORED_RECORDS: usize = 1_000_000;
 
 /// A key's records as they are on disk, kept in memory ([`Shared::mirrors`]): its head as of these records (with the
 /// files' stamp then) and every log's record. Changed only with the key held, as the files are; read without holding

@@ -1,16 +1,15 @@
 /* Timeline (pages/timeline.js): filters, the state summary, the strip, the rows. */
-.tl-filters { flex-wrap: wrap; }
-.tl-filters .seg { flex-wrap: wrap; }
-.tl-filters .field--search { width: round(18rem, var(--e)); }
+.tl-filters .seg { flex-wrap: wrap; gap: round(0.375rem, var(--e)); } /* (each one is on or off by itself: a gap between, or they read as one bar) */
+.tl-filters .field--search { flex-basis: round(18rem, var(--e)); max-width: none; }
 /* the place list arrives after the page: the select keeps one width, so the row does not wrap when it does */
 :root:not([data-phone]) .tl-filters .select { width: round(13rem, var(--e)); }
 .tl-summary { margin-bottom: var(--gap); }
 .tl-summary .figures { grid-template-columns: repeat(6, minmax(0, 1fr)); }
 @container page (max-width: 30rem) { .tl-summary .figures.figures { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.metric-value--sm { font-size: 1.125rem; white-space: normal; }
+.metric-value--sm { font-size: 1.125rem; white-space: normal; text-wrap: balance; }
 .tl-rows { padding-bottom: round(0.25rem, var(--e)); overflow: hidden; }
 .tl-rows .tbl-bar { border-bottom: 0; }
-.tl-legend-note { padding: 0 round(1.375rem, var(--e)) round(0.5rem, var(--e)); }
+.tl-legend-note { padding: 0 round(1.25rem, var(--e)) round(0.5rem, var(--e)); }
 .tl-rows .day-head { border-top: 1px solid var(--line); }
 .tl-rows .day-head:first-child { border-top: 0; }
 .tl-rows .tl-item { grid-template-columns: round(11rem, var(--e)) round(1.375rem, var(--e)) minmax(0, 1fr) round(6.5rem, var(--e)) round(1.25rem, var(--e)); }
@@ -18,6 +17,9 @@
 .tl-help { margin-top: var(--gap); }
 .tl-help summary { display: flex; align-items: center; gap: round(0.5rem, var(--e)); cursor: pointer; font-weight: 600; color: var(--text-2); }
 .tl-help summary:hover { color: var(--text); }
+.tl-help summary::-webkit-details-marker { display: none; }
+.tl-help-chev { margin-left: auto; transition: transform 0.15s; }
+.tl-help[open] .tl-help-chev { transform: rotate(180deg); }
 .help-list { display: flex; flex-direction: column; gap: round(0.625rem, var(--e)); margin-top: round(0.875rem, var(--e)); max-width: round(60rem, var(--e)); color: var(--text-2); }
 .help-list b { color: var(--text); font-weight: 600; }
 
@@ -48,12 +50,16 @@
 :root[data-phone] .tl-rows .tl-time { grid-column: 2; grid-row: 1; flex-direction: row; flex-wrap: wrap; align-items: center; column-gap: round(0.375rem, var(--e)); min-height: var(--tap); margin-bottom: round(-0.5rem, var(--e)); white-space: normal; }
 /* the day heading above already names the day */
 :root[data-phone] .tl-rows .tl-day { display: none; }
-:root[data-phone] .tl-rows .tl-dur { grid-column: 3; grid-row: 1; }
+:root[data-phone] .tl-rows .tl-dur { grid-column: 3; grid-row: 1; display: flex; align-items: center; justify-content: flex-end; min-height: var(--tap); margin-bottom: round(-0.5rem, var(--e)); } /* (as the time beside it) */
 :root[data-phone] .tl-rows .tl-body { grid-column: 2 / span 2; grid-row: 2; padding: 0 0 round(0.5rem, var(--e)); }
 :root[data-phone] .tl-rows .row-chev { grid-column: 4; grid-row: 1 / span 2; align-self: stretch; align-items: center; justify-content: center; min-height: var(--tap); }
-:root[data-phone] .tl-rows .tl-body .title { flex-wrap: wrap; align-items: center; column-gap: round(0.625rem, var(--e)); white-space: normal; overflow: visible; }
-:root[data-phone] .tl-rows .tl-kind { align-items: center; min-height: var(--tap); margin-block: round(-0.25rem, var(--e)); }
-:root[data-phone] .tl-rows .tl-what { min-width: 0; white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+/* (the kind and what follows it are one text, so a long route goes on beside the kind instead of under it) */
+:root[data-phone] .tl-rows .tl-body .title { display: block; white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+:root[data-phone] .tl-rows .tl-kind { align-items: center; min-height: var(--tap); margin-block: round(-0.25rem, var(--e)); margin-inline-end: round(0.625rem, var(--e)); vertical-align: middle; }
+:root[data-phone] .tl-rows .tl-what { display: inline; white-space: normal; overflow: visible; }
 :root[data-phone] .tl-rows .tl-body .detail { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+/* (a row without an arrow gives its room to the text: the empty box of the arrow would take a press on a link there) */
+:root[data-phone] .tl-rows span.row-chev { display: none; }
+:root[data-phone] .tl-rows .tl-item:not(:has(> a.row-chev)) .tl-body { grid-column: 2 / span 3; padding-inline-end: round(0.5rem, var(--e)); }
 :root[data-phone] .tl-rows .tl-skel { grid-template-rows: auto; }
 :root[data-phone] .tl-help summary { min-height: var(--tap); }

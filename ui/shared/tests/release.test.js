@@ -15,6 +15,7 @@ test('build label: build number and date, the commit only in the title; no numbe
   assert.equal(r.buildTitle({ build: { dev: true } }), '');
   // a commit but no number: still a dev build by its label
   assert.equal(r.buildLabel({ version: '0.1.0', build: { version: '0.1.0', number: null, short: '2f44a52', dev: false } }, NOW), '0.1.0 · dev build');
+  assert.equal(r.buildLabel(null, NOW), '');
   assert.equal(r.buildDate(Date.UTC(2025, 0, 3), NOW), 'Jan 3, 2025');
 });
 
@@ -73,6 +74,7 @@ test('server updates card: this build, the newest, last checked, in every state 
   assert.equal(r.serverUpdates(about, { enabled: true, status: 'checking' }, NOW).busy, true);
   assert.equal(row(r.serverUpdates(about, null, NOW), 'newest').tone, 'error');
   assert.equal(row(r.serverUpdates({ version: '0.1.0', build: { dev: true } }, null, NOW), 'this').text, '0.1.0 · dev build');
+  assert.equal(row(r.serverUpdates(null, null, NOW), 'this').text, 'Not known'); // (GET /about failed)
   assert.equal(off.doc.href, null);
   assert.equal(r.updatingDoc({ links: { source: 'https://example.org/owner/app/' } }).href, 'https://example.org/owner/app/blob/main/docs/install.md#updating');
 });

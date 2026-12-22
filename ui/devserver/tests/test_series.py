@@ -109,6 +109,15 @@ class Series(ServerCase):
         self.assertEqual(cols["units"]["vehicle_speed"], "km/h")
         self.assertEqual(len(cols["t_ms"]), len(cols["values"]["vehicle_speed"]))
 
+    def test_signals_come_in_one_large_page(self):
+        path = "/api/v1/cars/c1/signals/latest"
+        d = self.c.get(path + "?limit=5000")
+        self.assertIsNone(d["next"])
+        self.assertEqual([x["series"] for x in d["items"]], [x["series"] for x in self.walk(path, limit=7)])
+        for p in (path + "?limit=5001", path + "?limit=0", "/api/v1/cars/c1/timeline?limit=501"):
+            e, _ = self.c.error("GET", p, 400, "bad_input")
+            self.assertIn("limit", e["fields"])
+
     def test_signals_numbers_have_min_and_max(self):
         d = self.c.get(f"/api/v1/cars/c1/signals?series=pack_power,soc_display&from_ms={NOW - 6 * 3_600_000}&max_points=100")
         self.assertEqual(d["kinds"], {"pack_power": "number", "soc_display": "number"})

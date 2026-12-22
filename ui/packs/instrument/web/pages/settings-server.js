@@ -18,7 +18,7 @@
 // "i" or a hover title. Changes are saved through the API with the object's version; a short note
 // confirms each one.
 
-import { h, replace, setVars } from '../shared/dom.js';
+import { h, replace, setVars, settled } from '../shared/dom.js';
 import { compactionProgress, laterCompaction } from '../shared/compaction.js';
 import { TRIM_LABEL, TRIM_ABOUT, TRIM_MIN_DAYS, TRIM_DAYS_WRONG, trimLine, trimWhole, trimDays, trimRemovesMore, trimAsk } from '../shared/cantrim.js';
 import * as state from '../shared/state.js';
@@ -36,6 +36,7 @@ import { codeAttrs, codeValue, CODE_HINT } from '../core/code.js';
 import { cancelBtn as twoCancelBtn, ownPassword as twoOwnPassword, ownCode, ownWrong, recoveryDialog, confirmTwoStep } from './two-step-turn-on.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
+import { saveQueue } from '../core/saves.js';
 import { openDialog, confirmDialog, passwordOk } from '../core/dialog.js';
 import { signOut } from '../core/session.js';
 import { dateTime, date, agoEl, tzName, DASH } from '../core/fmt.js';
@@ -63,6 +64,9 @@ const ROLE_TEXT = {
   watch: 'Sees only the cars on its list and can change only its own preferences and sessions. Can send car commands only where an admin allows it (Car control).',
 };
 const errText = (e) => (e?.fields ? Object.values(e.fields).join(' ') : errorWords(e).text);
+// (the page was left: the router's own note says what was refused, core/router.js counted())
+const isLeft = (e) => e?.name === 'AbortError';
+const THEIRS = 'Someone else changed the server settings meanwhile; this page shows theirs now. Try again.';
 const bytes = (v) => format(v, 'bytes');
 
 // a row: the label and its explanation on the left, the control on the right (the app's .setting)
@@ -117,10 +121,13 @@ function copyValue(text, valueEl, label = 'Copy') {
         if (sel && valueEl) { sel.removeAllRanges(); const r = document.createRange(); r.selectNodeContents(valueEl); sel.addRange(r); }
         said.textContent = 'Selected: press Ctrl+C (on a phone, tap Copy) to copy it.';
       }
-    } }, icon('check', 'ico--sm'), label), said);
+    } }, icon('copy', 'ico--sm'), label), said);
 }
 
 /* ====================================================================== the page */
+
+/** The audit log is read again this long after a change made on the page (several at once: one read). */
+const AUDIT_SOON_MS = 400;
 
 export async function mount(ctx) {
   const admin = ctx.admin;
@@ -147,7 +154,7 @@ export async function mount(ctx) {
       ctx.api.get(CC_OWN).then((c) => { S.carCommands = c; }).catch(() => {}),
       admin ? ctx.api.get(CC_SETTINGS).then((c) => { S.controlUsed = ccInUse(c); }).catch(() => {}) : null,
     ]);
-    Object.assign(S, { settings, network, notices: notices?.items || [], cars });
+    Object.assign(S, { settings, network, notices: notices?.items || null, cars });
   } catch (e) { if (!ctx.alive()) return; ctx.fail(e); return; }
   if (!ctx.alive()) return;
 
@@ -158,8 +165,8 @@ export async function mount(ctx) {
   const clockCar = S.cars.find((c) => c.id === clockId) || null;
   const tz = shownZone(clockCar?.time_zone || ctx.tz);
   const zone = tzName(tz);
-  const zoneText = getAccountZone() ? `${zone}, your own time zone (Settings: Display and units) like the clock at the top`
-    : clockCar?.time_zone ? `${zone}, ${clockCar.name}'s time zone like the clock at the top` : `${zone}, this browser's time zone`;
+  const zoneText = getAccountZone() ? `${zone}, your own time zone (Settings: Display and units)`
+    : clockCar?.time_zone ? `${zone}, ${clockCar.name}'s time zone` : `${zone}, this browser's time zone`;
   const isoNote = `ISO 8601 with its UTC offset, ${tz}`;
 
   /* ---------------------------------------------------------------- how this server is reached */
@@ -213,7 +220,7 @@ export async function mount(ctx) {
             certAdmin ? h('button', { class: 'btn btn--sm', type: 'button', onclick: () => makeCertificate() }, icon('reset', 'ico--sm'), 'Make a new certificate') : null))
         : checkRow('warn', `Host name ${here.host} is not on the certificate`,
           `You opened Sentry Mate as ${here.host}, but the certificate names ${names.join(', ') || 'no host'}. Browsers warn about a name that is not on it. The CAN Bridge is not affected: it pins the certificate's SHA-256 and does not check names.`,
-          admin ? h('button', { class: 'btn btn--sm', type: 'button', onclick: () => addName(here.host) }, icon('plus', 'ico--sm'), `Add ${here.host} to the names`) : null));
+          admin ? h('button', { class: 'btn btn--sm', type: 'button', onclick: () => addName(here.host) }, icon('plus', 'ico--sm'), h('span', { class: 'name-cut', title: `Add ${here.host} to the names` }, `Add ${here.host} to the names`)) : null));
     const portRow = (el) => cover(el, 'docs.env.web.port');
     if (webIn) {
       rows.push(portRow(here.port === webIn.port
@@ -222,9 +229,38 @@ export async function mount(ctx) {
     } else {
       rows.push(portRow(checkRow('info', `Port ${here.port}`, 'The port in your address. An admin sees the ports the server itself listens on.')));
     }
-    rows.push(checkRow('ok', 'At the root of its address', `Sentry Mate always lives at / on its own host name or port, so links never need a path prefix. Behind a shared proxy, give it its own name (such as ${names[0] || 'sentry-mate.local'}) rather than a path.`));
+    // (an example is a name: not localhost, not an address)
+    const example = names.find((n) => n !== 'localhost' && !n.includes(':') && /[a-z]/.test(n)) || 'sentry-mate.local';
+    rows.push(checkRow('ok', 'At the root of its address', `Sentry Mate always lives at / on its own host name or port, so links never need a path prefix. Behind a shared proxy, give it its own name (such as ${example}) rather than a path.`));
     rows.push(checkRow('ok', 'Works from any address', 'There is no list of allowed origins to keep in step: the session cookie is never sent by other sites (SameSite=Strict) and every change carries a header other sites cannot set, so the page works under each of its names.'));
     replace(hostingBox, h('ul', { class: 'ss-checks' }, rows));
+  }
+
+  /* ---------------------------------------------------------------- saving the server's settings */
+  // every part of this page that changes them, in one queue: each change sends the version the one before it got back,
+  // so two switches pressed one after the other never clash (core/saves.js). Refused as changed meanwhile (409), the
+  // settings are read again before the next one goes; e.unread: they could not be
+  const saves = saveQueue(ctx);
+  async function patchNow(change) {
+    try {
+      S.settings = await ctx.api.patch('settings', { version: S.settings.version, ...change });
+      return S.settings;
+    } catch (e) {
+      if (e?.status === 409) { try { S.settings = await ctx.api.get('settings'); } catch (e2) { e.unread = e2; } }
+      throw e;
+    }
+  }
+  const patchServer = (change) => saves.run(() => patchNow(change));
+  /** A switch of them, saved as it is pressed; then it shows what is saved: `isOn()`. */
+  async function saveSwitch(input, change, said, isOn) {
+    input.disabled = true;
+    try {
+      await patchServer(change);
+      flash(said);
+    } catch (e) {
+      if (!isLeft(e)) flash(e.status === 409 ? THEIRS : `Could not save: ${errText(e)}`, { kind: e.status === 409 ? 'info' : 'error' });
+    } finally { input.disabled = false; }
+    settled(input, isOn());
   }
 
   /* ---------------------------------------------------------------- host names for the certificate (Change names, in a dialog) */
@@ -233,7 +269,12 @@ export async function mount(ctx) {
   const nameInput = h('input', { class: 'input ss-name-input', type: 'text', placeholder: 'sentry-mate.local', 'aria-label': 'Host name to add', autocomplete: 'off', spellcheck: 'false', disabled: !admin,
     onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); addDraft(); } } });
   const nameErr = h('p', { class: 'form-error', hidden: true });
-  const saveNames = h('button', { class: 'btn btn--primary btn--sm', type: 'button', disabled: true, onclick: once(() => putNames(draft)) }, 'Save host names');
+  const saveNames = h('button', { class: 'btn btn--primary btn--sm', type: 'button', disabled: true, onclick: once(() => putNames()) }, 'Save host names');
+  // (the names are changed in a dialog, which may be closed by then, and one is added from the page itself)
+  const nameWrong = (text) => {
+    if (!namesBox.isConnected) { flash(`Host names: ${text}`, { kind: 'error' }); return; }
+    replace(nameErr, icon('warn'), text); nameErr.hidden = false;
+  };
   function paintNames() {
     const changed = JSON.stringify(draft) !== JSON.stringify(S.settings.host_names || []);
     saveNames.disabled = !admin || !changed;
@@ -243,15 +284,14 @@ export async function mount(ctx) {
         n.toLowerCase() === here.host ? tag('this address', 'live') : null,
         homeName(n) && !S.settings.cert_private_names ? tag('not in the certificate') : null,
         admin ? h('button', { class: 'btn btn--ghost btn--icon btn--sm', type: 'button', 'aria-label': `Remove ${n}`,
-          onclick: () => { if (savingNames) return; draft = draft.filter((_, j) => j !== i); paintNames(); } }, icon('x', 'ico--sm')) : null))),
+          onclick: () => { draft = draft.filter((_, j) => j !== i); paintNames(); } }, icon('x', 'ico--sm')) : null))),
       admin ? h('div', { class: 'row ss-name-add' }, nameInput,
         h('button', { class: 'btn btn--sm', type: 'button', onclick: () => addDraft() }, icon('plus', 'ico--sm'), 'Add')) : null,
       nameErr,
-      admin ? h('div', { class: 'row' }, saveNames, changed ? h('button', { class: 'btn btn--ghost btn--sm', type: 'button', onclick: () => { if (savingNames) return; draft = [...S.settings.host_names]; paintNames(); } }, 'Undo changes') : null,
+      admin ? h('div', { class: 'row' }, saveNames, changed ? h('button', { class: 'btn btn--ghost btn--sm', type: 'button', onclick: () => { draft = [...S.settings.host_names]; paintNames(); } }, 'Undo changes') : null,
         changed ? h('span', { class: 'setting-note' }, 'Not saved yet.') : null) : h('p', { class: 'setting-note' }, 'Only an admin can change them.'));
   }
   function addDraft() {
-    if (savingNames) return;
     const v = nameInput.value.trim().toLowerCase();
     nameErr.hidden = true;
     if (!v) return;
@@ -273,47 +313,58 @@ export async function mount(ctx) {
     added.forEach((n) => { if (!out.includes(n)) out.push(n); });
     return out.slice(0, 10);
   }
-  // list: the whole list to save. fromDraft: the list is the draft (a save of the panel); otherwise the
-  // draft keeps its unsaved edits on top of the saved list.
-  // one save at a time: a second press (or Add, Undo, a removal) while one runs would send a stale version (409)
-  let savingNames = false;
-  async function putNames(list, { fromDraft = true } = {}) {
-    if (savingNames) return;
-    savingNames = true;
-    try { await putNamesNow(list, { fromDraft }); } finally { savingNames = false; }
-  }
-  async function putNamesNow(list, { fromDraft }) {
-    nameErr.hidden = true;
+  // add: one name on top of the saved list, and the draft keeps its unsaved edits; without it the draft as it is when
+  // its turn comes. What was edited while it was sent stays unsaved.
+  const putNames = (add = null) => saves.run(async () => {
     const before = [...(S.settings.host_names || [])];
+    const list = add ? [...new Set([...before, add])] : [...draft];
+    if (JSON.stringify(list) === JSON.stringify(before)) return;
+    nameErr.hidden = true;
     try {
-      S.settings = await ctx.api.patch('settings', { version: S.settings.version, host_names: list });
-      draft = fromDraft ? [...S.settings.host_names] : mergeDraft(before, S.settings.host_names);
+      await patchNow({ host_names: list });
+      draft = mergeDraft(add ? before : list, S.settings.host_names);
       flash('Host names saved. The public ones go into the next certificate the server makes; the one in use keeps its names until then.');
       paintNames(); paintHosting();
     } catch (e) {
-      if (e.status === 409) {
-        S.settings = await ctx.api.get('settings');
-        draft = mergeDraft(before, S.settings.host_names);
-        paintNames(); paintHosting();
-        flash(fromDraft
-          ? 'Someone else changed the server settings meanwhile. Your additions and removals are kept on top of their list below: check it and save again.'
-          : 'Someone else changed the server settings meanwhile; this page shows theirs now. Try again.', { kind: 'info' });
+      if (isLeft(e)) return;
+      if (isLeft(e.unread)) { flash(THEIRS, { kind: 'info' }); return; }
+      if (e.status !== 409) { nameWrong(errText(e)); return; }
+      if (e.unread) {
+        // (the draft stays: saving again asks again)
+        nameWrong(`Someone else changed the server settings meanwhile, and theirs could not be read: ${errText(e.unread)} ${add ? 'Try again.' : 'Your changes are still here: save again.'}`);
         return;
       }
-      replace(nameErr, icon('warn'), errText(e)); nameErr.hidden = false;
+      draft = mergeDraft(before, S.settings.host_names);
+      paintNames(); paintHosting();
+      flash(add ? THEIRS
+        : 'Someone else changed the server settings meanwhile. Your additions and removals are kept on top of their list below: check it and save again.', { kind: 'info' });
     }
-  }
+  });
   // the button in the check: saves only this name on top of the saved list, never the panel's unsaved edits
   function addName(n) {
     const saved = S.settings.host_names || [];
     if (saved.includes(n)) return;
     if (saved.length >= 10) { flash('The certificate takes up to 10 names. Remove one with Change names under Certificate first.', { kind: 'error' }); return; }
-    putNames([...saved, n], { fromDraft: false });
+    putNames(n);
   }
 
   /* ---------------------------------------------------------------- the certificate, the recovery key and backups */
-  const cert = S.notices.find((n) => n.code === 'certificate_expiring');
-  let keyUnsaved = !!S.notices.find((n) => n.code === 'recovery_key_unsaved');
+  // how it stands, by the server's notices (null: they could not be read)
+  function certRow() {
+    if (!S.notices) return checkRow('info', 'The certificate\'s expiry could not be read', 'Reload the page to read it again.');
+    const cert = S.notices.find((n) => n.code === 'certificate_expired' || n.code === 'certificate_expiring');
+    if (!cert) return checkRow('ok', 'Certificate in order', 'The server reports no problem with its certificate. It keeps the same SHA-256 across restarts, updates and moves, until a new one is made.');
+    const { expires_ms: ends, days } = cert.detail || {};
+    const over = cert.code === 'certificate_expired';
+    const left = over || days == null ? '' : days < 1 ? ' (in less than a day)' : ` (in ${format(days, 'count')} ${days === 1 ? 'day' : 'days'})`;
+    return checkRow('warn', over ? `The certificate expired${ends ? ` ${date(ends, tz)}` : ''}` : `The certificate expires ${ends ? date(ends, tz) : 'soon'}${left}`,
+      certOwn()
+        ? h('span', null, over ? 'Browsers and the CAN Bridges refuse it.' : 'After that browsers and the CAN Bridges refuse the connection.', ' It is your own certificate, so the server cannot make a new one: renew it where you got it, then put the new ', mono('cert.pem'), ' and ', mono('key.pem'), ' in ', mono('data/tls'), ' and start the container again. A new certificate has a new SHA-256: enter it again in each CAN Bridge.')
+        : h('span', null, over ? 'Browsers and the CAN Bridges refuse it. ' : '',
+          certAdmin ? `Make a new one ${over ? 'now' : 'before then'} with Make a new certificate.` : `An admin who sees every car can make a new one${over ? '' : ' before then'}.`,
+          ' A new certificate has a new SHA-256: enter it again in each CAN Bridge.'));
+  }
+  let keyUnsaved = S.notices ? S.notices.some((n) => n.code === 'recovery_key_unsaved') : null;
   const keyBtn = (label, run, kind = '') => h('button', { class: ['btn', 'btn--sm', kind && `btn--${kind}`], type: 'button', onclick: async () => {
     const r = await run(ctx, { tz });
     if (!r || !ctx.alive()) return;
@@ -328,6 +379,7 @@ export async function mount(ctx) {
     if (!keyAdmin) {
       return checkRow('info', 'Recovery key', 'An admin who sees every car sees here whether it is saved away from the server, and can show it again or make a new one.');
     }
+    if (keyUnsaved == null) return checkRow('info', 'Whether the recovery key is saved could not be read', 'Reload the page to read it again.');
     if (keyUnsaved) {
       return checkRow('warn', 'The recovery key is not marked as saved yet',
         h('span', null, 'Until you say it is saved, the server keeps a copy of it in its keys folder. ',
@@ -367,7 +419,7 @@ export async function mount(ctx) {
           admin ? h('button', { class: 'btn btn--ghost btn--sm ss-names-btn', type: 'button', onclick: () => changeNames() }, icon('settings', 'ico--sm'), 'Change names') : null)));
     }
     if (S.network) {
-      rows.push(h('div', { class: 'ss-fact' }, h('dt', null, 'Upload to', tip('The address the CAN Bridge app uploads its logs to: enter it in its upload settings.', 'the CAN Bridge upload address')),
+      rows.push(h('div', { class: 'ss-fact ss-fact--upload' }, h('dt', null, 'Upload to', tip('The address the CAN Bridge app uploads its logs to: enter it in its upload settings.', 'the CAN Bridge upload address')),
         h('dd', null, uploadTo())));
     }
     const told = (c?.names || []).filter(homeName);
@@ -414,6 +466,15 @@ export async function mount(ctx) {
     try { S.network = await ctx.api.get('network'); } catch { S.network = { ...(S.network || {}), certificate: { names: out.names, sha256: out.sha256 }, upload_address: out.upload_address }; }
     if (!ctx.alive()) return;
     readCert(); paintCert(); paintHosting();
+    // (what was wrong with the old one is not said of the new one; not waited for: the new SHA-256 shows at once, also
+    // where this browser does not take the new certificate yet)
+    ctx.api.get('notices', null, { fresh: true }).catch(() => null).then((got) => {
+      if (!ctx.alive()) return;
+      S.notices = got?.items || null;
+      const stands = certRow();
+      certLine.replaceWith(stands);
+      certLine = stands;
+    });
     const v = shaGroups(out.sha256);
     const pin = told && out.tls_pin ? shaGroups(out.tls_pin) : null;
     await openDialog({
@@ -429,14 +490,10 @@ export async function mount(ctx) {
   }
   // one panel: the certificate's figures on the left, how the certificate, the recovery key and the encryption at rest
   // stand on the right (one line each; a warning keeps its words), one above the other when narrow
+  let certLine = certRow();
   const safety = panel({ title: 'Certificate, recovery key and backups', icon: 'lock', pad: true, cls: 'ss-safety', side: admin ? certSide : null },
     h('div', { class: 'ss-safety-grid' }, certBox, h('ul', { class: 'ss-checks ss-status' },
-      cert
-        ? checkRow('warn', `The certificate expires ${cert.detail?.expires_ms ? date(cert.detail.expires_ms, tz) : 'soon'}${cert.detail?.days != null ? ` (in ${format(cert.detail.days, 'count')} days)` : ''}`,
-          certOwn()
-            ? h('span', null, 'After that browsers and the CAN Bridges refuse the connection. It is your own certificate, so the server cannot make a new one: renew it where you got it, then put the new ', mono('cert.pem'), ' and ', mono('key.pem'), ' in ', mono('data/tls'), ' and start the container again. A new certificate has a new SHA-256: enter it again in each CAN Bridge.')
-            : h('span', null, certAdmin ? 'Make a new one before then with Make a new certificate.' : 'An admin who sees every car can make a new one before then.', ' A new certificate has a new SHA-256: enter it again in each CAN Bridge.'))
-        : checkRow('ok', 'Certificate in order', 'The server reports no problem with its certificate. It keeps the same SHA-256 across restarts, updates and moves, until a new one is made.'),
+      certLine,
       checkRow('ok', 'Everything is encrypted at rest',
         h('span', null, 'Logs, the database, tokens and the certificate\'s key are sealed. A backup is a copy of the data folder: it opens only with the key file (kept apart in ', mono('/keys'), ') or the recovery key, so keep those out of the same backup.')),
       keyEl)));
@@ -454,8 +511,8 @@ export async function mount(ctx) {
     'Every change is recorded in the audit log.',
   ].join('\n');
   const youLine = h('p', { class: 'ss-you' }, 'Signed in as ', h('b', null, me.name || DASH), ' ', pill(ROLE[me.role] || me.role || DASH, { tone: me.role === 'admin' ? 'warm' : 'plain' }),
-    ' ', me.cars === 'all' ? 'sees every car' : `sees ${format(Array.isArray(me.cars) ? me.cars.length : 0, 'count')} ${Array.isArray(me.cars) && me.cars.length === 1 ? 'car' : 'cars'}`,
-    h('a', { class: 'ss-help', href: state.buildUrl('help'), title: ACCESS_RULES, 'aria-label': `How access works: ${ACCESS_RULES}` }, icon('question', 'ico--sm')));
+    ' ', h('span', { class: 'nowrap' }, me.cars === 'all' ? 'sees every car' : `sees ${format(Array.isArray(me.cars) ? me.cars.length : 0, 'count')} ${Array.isArray(me.cars) && me.cars.length === 1 ? 'car' : 'cars'}`,
+    h('a', { class: 'ss-help', href: state.buildUrl('help'), title: ACCESS_RULES, 'aria-label': `How access works: ${ACCESS_RULES}` }, icon('question', 'ico--sm'))));
 
   /* ---------------------------------------------------------------- accounts (admin) */
   const carsText = (cars) => {
@@ -620,8 +677,8 @@ export async function mount(ctx) {
           throw e;
         }
         f.el.closest('dialog')?.close();
-        await refreshAccounts();
-        if (ctx.alive()) sayStillOn(a?.name, left);
+        if (ctx.alive()) await refreshAccounts();
+        sayStillOn(a?.name, left); // (said once, so also when the page was left meanwhile)
       },
     });
     openDialog({ title: isNew ? 'Add an account' : `Edit ${a.name}`, body: f.el, actions: [], wide: true });
@@ -638,7 +695,7 @@ export async function mount(ctx) {
         try {
           left = (await ctx.api.send('DELETE', `accounts/${enc(a.id)}`, { confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) }))?.still_on;
         } catch (e) {
-          if (e.code === 'wrong_password' || e.code === 'wrong_two_step' || e.status === 429) throw e;
+          if (isLeft(e) || e.code === 'wrong_password' || e.code === 'wrong_two_step' || e.status === 429) throw e;
           if (e.code === 'wrong_code') { e.code = 'wrong_two_step'; throw e; }
           flash(e.code === 'last_admin' ? 'This is the last admin. Make another account an admin first.' : e.code === 'last_full_admin' ? LAST_FULL_ADMIN : `Could not remove ${a.name}: ${errText(e)}`, { kind: 'error' });
           return false;
@@ -646,10 +703,10 @@ export async function mount(ctx) {
         return true;
       },
     });
-    if (!ok || !ctx.alive()) return;
+    if (!ok) return;
     flash(`${a.name} was removed.`);
-    await refreshAccounts();
-    if (ctx.alive()) sayStillOn(a.name, left);
+    if (ctx.alive()) await refreshAccounts();
+    sayStillOn(a.name, left);
   }
 
 
@@ -667,14 +724,16 @@ export async function mount(ctx) {
   async function turnOnTwoStep() {
     const r = await confirmTwoStep(ctx, me);
     if (r?.already) { await loadTwoStep(); paintTwoStep(); return; }
-    if (!r || !ctx.alive()) return;
+    if (!r) return;
     me.two_step = true;
-    await loadTwoStep();
-    paintTwoStep();
-    paintCarCommands();
-    if (admin) refreshAccounts();
+    if (ctx.alive()) {
+      await loadTwoStep();
+      paintTwoStep();
+      paintCarCommands();
+      if (admin) refreshAccounts();
+    }
     flash('Two-step sign-in is on.');
-    await recoveryDialog(r.codes, 'Your recovery codes');
+    await recoveryDialog(r.codes, 'Your recovery codes'); // (shown once: also when the page was left meanwhile)
   }
   // the password and a code again, then run({ password, code }); the dialog stays open on a wrong one
   function ownAgain({ title, intro, submit, danger = false, run }) {
@@ -695,7 +754,7 @@ export async function mount(ctx) {
     if (danger) f.el.querySelector('button[type="submit"]')?.classList.replace('btn--primary', 'btn--danger');
     const done = openDialog({ title, body: [intro, f.el], actions: [] });
     password.input.focus({ preventScroll: true });
-    return done.then(() => result);
+    return done.then(() => f.running).then(() => result);
   }
   async function newRecoveryCodes() {
     const out = await ownAgain({
@@ -703,10 +762,9 @@ export async function mount(ctx) {
       intro: h('p', null, 'The recovery codes you have now stop working. You get ten new ones, shown once.'),
       submit: 'Make new codes', run: (cred) => ctx.api.post('me/two-step/recovery-codes', cred),
     });
-    if (!out || !ctx.alive()) return;
-    await loadTwoStep();
-    paintTwoStep();
-    await recoveryDialog(out.recovery_codes || [], 'Your new recovery codes');
+    if (!out) return;
+    if (ctx.alive()) { await loadTwoStep(); paintTwoStep(); }
+    await recoveryDialog(out.recovery_codes || [], 'Your new recovery codes'); // (as above)
   }
   async function turnOffTwoStep() {
     const out = await ownAgain({
@@ -844,9 +902,9 @@ export async function mount(ctx) {
     columns: [
       { key: 'device', label: 'Browser', sort: true, render: (s) => h('span', { class: 'row ss-acc' }, s.device || 'Not reported',
         s.this_one ? tag('this browser', 'live') : null, s.id === focusSession ? tag('from the audit log', 'warm') : null) },
-      { key: 'created_ms', label: `Signed in (${zone})`, sort: true, render: (s) => dateTime(s.created_ms, tz), csv: timeColumn(`Signed in (${isoNote})`, 'created_ms', tz) },
+      { key: 'created_ms', label: 'Signed in', sort: true, render: (s) => dateTime(s.created_ms, tz), csv: timeColumn(`Signed in (${isoNote})`, 'created_ms', tz) },
       { key: 'last_seen_ms', label: 'Last used', sort: true, render: (s) => (s.this_one ? 'Now' : agoEl(s.last_seen_ms, tz)), csv: timeColumn(`Last used (${isoNote})`, 'last_seen_ms', tz) },
-      { key: 'act', label: 'End it', csv: false, render: (s) => h('button', { class: 'btn btn--sm', type: 'button', onclick: () => endSession(s) },
+      { key: 'act', label: 'End it', csv: false, render: (s) => h('button', { class: 'btn btn--sm', type: 'button', onclick: once(() => endSession(s)) },
         icon('signout', 'ico--sm'), s.this_one ? 'Sign out here' : 'Sign out') },
     ],
     empty: () => emptyState({ icon: 'check', title: 'No sessions', text: 'Only this browser is signed in.' }),
@@ -860,7 +918,7 @@ export async function mount(ctx) {
       try { await signOut(); flash('Signed out.', { next: true }); state.navigate('/sign-in', { replace: true }); } catch (e) { flash(`Could not sign out: ${errText(e)}`, { kind: 'error' }); }
       return;
     }
-    try { await ctx.api.del(`me/sessions/${enc(s.id)}`); flash(`Signed out ${s.device || 'that browser'}.`); await refreshSessions(); } catch (e) { flash(`Could not end the session: ${errText(e)}`, { kind: 'error' }); }
+    try { await ctx.api.del(`me/sessions/${enc(s.id)}`); flash(`Signed out ${s.device || 'that browser'}.`); await refreshSessions(); } catch (e) { if (!isLeft(e)) flash(`Could not end the session: ${errText(e)}`, { kind: 'error' }); }
   }
   // anyone's own password (PUT /me/password): the current one again, the new one, and the code with two-step
   // sign-in on; the account's other sessions end
@@ -900,7 +958,7 @@ export async function mount(ctx) {
     if (!others) { flash('No other browser is signed in.', { kind: 'info' }); return; }
     const ok = await confirmDialog(`${format(others, 'count')} other ${others === 1 ? 'browser is' : 'browsers are'} signed out now. This browser stays signed in.`, { title: 'Sign out everywhere else?', ok: 'Sign out the others' });
     if (!ok) return;
-    try { const r = await ctx.api.del('me/sessions'); flash(`Signed out ${format(r?.ended ?? others, 'count')} other ${(r?.ended ?? others) === 1 ? 'session' : 'sessions'}.`); await refreshSessions(); } catch (e) { flash(`Could not sign out the others: ${errText(e)}`, { kind: 'error' }); }
+    try { const r = await ctx.api.del('me/sessions'); flash(`Signed out ${format(r?.ended ?? others, 'count')} other ${(r?.ended ?? others) === 1 ? 'session' : 'sessions'}.`); await refreshSessions(); } catch (e) { if (!isLeft(e)) flash(`Could not sign out the others: ${errText(e)}`, { kind: 'error' }); }
   }
 
   /* ---------------------------------------------------------------- audit log (admin) */
@@ -951,6 +1009,22 @@ export async function mount(ctx) {
       : emptyState({ icon: 'book', title: 'Nothing recorded yet', text: 'Each sign-in and each change appears here as it happens.' })),
   }) : null;
 
+  // each change made on this page is an entry of the log: it is read again a moment after one was saved, whichever panel
+  // (or dialog) of the page saved it; the rows stay and the new ones come in on top
+  let auditSoon = null;
+  if (auditTable) {
+    for (const verb of ['send', 'post', 'put', 'patch', 'del']) {
+      const run = ctx.api[verb];
+      ctx.api[verb] = async (...a) => {
+        const out = await run(...a);
+        clearTimeout(auditSoon);
+        auditSoon = setTimeout(() => { if (ctx.alive()) Promise.resolve(auditTable.reload()).catch(() => {}); }, AUDIT_SOON_MS);
+        return out;
+      };
+    }
+    ctx.onCleanup(() => clearTimeout(auditSoon));
+  }
+
   /* ---------------------------------------------------------------- storage and compaction (admin) */
   // A compact panel: one row of figures (on disk, free, saved by compaction, the last pass) and Compact now, then
   // the space by kind (shared/storage.js): one row per group with its size, a bar and its share; a group opens to
@@ -992,9 +1066,9 @@ export async function mount(ctx) {
   // trimming old CAN logs: the days (sent when it is turned on, or at once while it is on) and the switch, and one line
   // of fixed height with how it stands (shared/cantrim.js); the logs kept whole and why are behind the "i"
   const trimNow = () => S.settings?.can_trim || { enabled: false, days: TRIM_MIN_DAYS };
-  const trimDaysIn = h('input', { class: 'input input--sm st-trim-in', type: 'text', inputmode: 'numeric', maxlength: '5', id: 'ss-trim-days', autocomplete: 'off', onchange: () => trimDaysTyped() });
+  const trimDaysIn = h('input', { class: 'input input--sm st-trim-in', type: 'text', inputmode: 'numeric', maxlength: '5', id: 'ss-trim-days', autocomplete: 'off', value: String(trimNow().days), onchange: () => trimDaysTyped() });
   const trimState = h('label', { for: 'ss-trim' });
-  const trimInput = h('input', { type: 'checkbox', id: 'ss-trim', role: 'switch', 'aria-label': TRIM_LABEL, onchange: () => trimSwitched() });
+  const trimInput = h('input', { type: 'checkbox', id: 'ss-trim', role: 'switch', 'aria-label': TRIM_LABEL, checked: trimNow().enabled, onchange: () => trimSwitched() });
   const trimWholeEl = h('span', { class: 'st-trim-whole' });
   const trimTip = tip(h('span', null, TRIM_ABOUT, ' ', trimWholeEl), TRIM_LABEL);
   const trimText = h('p', { class: 'st-trim-line' });
@@ -1048,7 +1122,7 @@ export async function mount(ctx) {
     const last = !c || c.finished_ms == null ? 'Not yet' : c.last_saved_bytes ? `${bytes(c.last_saved_bytes)} freed` : 'Nothing left to pack';
     const num = (v) => (v == null ? DASH : bytes(v));
     morphChildren(storFigs, [
-      fig('On disk', num(d?.total_disk_bytes), 'Everything below, as it lies on disk.'),
+      fig('On disk', num(d?.total_disk_bytes), 'Everything below, in whole disk blocks: small files take more than their size.'),
       fig('Free', num(d?.free_bytes), 'Room left on the disk for new data.'),
       fig('Saved', num(c?.saved_bytes), 'What compaction has freed in all.'),
       fig('Last pass', last, c?.finished_ms != null ? `Finished ${dateTime(c.finished_ms, tz)} (${zone}).` : 'No pass has finished yet.')]);
@@ -1098,9 +1172,9 @@ export async function mount(ctx) {
   // the setting as it is saved (not touched while a new value is on its way)
   function paintTrimSet() {
     const { enabled, days } = trimNow();
-    trimInput.checked = enabled;
+    settled(trimInput, enabled);
     trimState.textContent = enabled ? 'On' : 'Off';
-    trimDaysIn.value = String(days);
+    settled(trimDaysIn, String(days));
   }
   // how it stands, from the detail or an event: only the texts that changed are written
   function paintTrim() {
@@ -1118,11 +1192,10 @@ export async function mount(ctx) {
     trimBusy = true;
     const send = async (cred) => {
       try {
-        return await ctx.api.patch('settings', { version: S.settings.version, can_trim: want, ...cred });
+        return await patchServer({ can_trim: want, ...cred });
       } catch (e) {
         if (e.status !== 409) throw e;
-        S.settings = await ctx.api.get('settings').catch(() => S.settings);
-        if (ctx.alive()) flash('Someone else changed the server settings meanwhile; this page shows theirs now. Try again.', { kind: 'info' });
+        flash(THEIRS, { kind: 'info' });
         return false;
       }
     };
@@ -1170,7 +1243,7 @@ export async function mount(ctx) {
   function trimDaysTyped() {
     const days = trimDays(trimDaysIn.value);
     if (days == null) {
-      trimDaysIn.value = String(trimNow().days);
+      settled(trimDaysIn, String(trimNow().days));
       flash(TRIM_DAYS_WRONG, { kind: 'error' });
     } else {
       trimDaysIn.value = String(days);
@@ -1234,7 +1307,7 @@ export async function mount(ctx) {
       S.storage = { ...(S.storage || {}), compaction: r.compaction };
       storPollErr = null;
     } catch (e) {
-      if (!ctx.alive()) return;
+      if (isLeft(e) || !ctx.alive()) return;
       flash(`Could not start compaction: ${errText(e)}`, { kind: 'error' });
     }
     takeCompaction(S.storage?.compaction, 'post');
@@ -1269,18 +1342,7 @@ export async function mount(ctx) {
       'aria-label': 'Rebuild automatically when a new server version decodes the stored logs differently',
       onchange: async () => {
         const want = autoInput.checked;
-        autoInput.disabled = true;
-        try {
-          S.settings = await ctx.api.patch('settings', { version: S.settings.version, full_rebuild: { auto: want } });
-          flash(want ? 'Automatic full rebuild on.' : 'Automatic full rebuild off: a notice offers it instead.');
-        } catch (e) {
-          if (e.status === 409) {
-            S.settings = await ctx.api.get('settings').catch(() => S.settings);
-            flash('Someone else changed the server settings meanwhile; this page shows theirs now. Try again.', { kind: 'info' });
-          } else flash(`Could not save: ${errText(e)}`, { kind: 'error' });
-        } finally { autoInput.disabled = false; }
-        if (!ctx.alive()) return;
-        autoInput.checked = autoOn();
+        await saveSwitch(autoInput, { full_rebuild: { auto: want } }, want ? 'Automatic full rebuild on.' : 'Automatic full rebuild off: a notice offers it instead.', autoOn);
         autoState.textContent = autoOn() ? 'On' : 'Off';
       } });
     // the automatic run's switch in the panel's head, the cars made the old way under it, then the block
@@ -1299,22 +1361,22 @@ export async function mount(ctx) {
     paintNames();
     const homeInput = h('input', { type: 'checkbox', name: 'cert-private-names', checked: !!S.settings.cert_private_names, onchange: async () => {
       const want = homeInput.checked;
-      // (one save at a time, with the names': a second one would send a stale version)
-      if (savingNames) { homeInput.checked = !want; return; }
-      savingNames = true; homeInput.disabled = true; nameErr.hidden = true;
-      const before = [...(S.settings.host_names || [])];
-      try {
-        S.settings = await ctx.api.patch('settings', { version: S.settings.version, cert_private_names: want });
-        flash(want ? 'The next certificate holds your home network names too.' : 'The next certificate leaves your home network names out.');
-      } catch (e) {
-        if (e.status === 409) {
-          S.settings = await ctx.api.get('settings').catch(() => S.settings);
+      homeInput.disabled = true; nameErr.hidden = true;
+      await saves.run(async () => {
+        const before = [...(S.settings.host_names || [])];
+        try {
+          await patchNow({ cert_private_names: want });
+          flash(want ? 'The next certificate holds your home network names too.' : 'The next certificate leaves your home network names out.');
+        } catch (e) {
+          if (isLeft(e)) return;
+          if (e.status !== 409) { nameWrong(errText(e)); return; }
           draft = mergeDraft(before, S.settings.host_names || []);
-          flash('Someone else changed the server settings meanwhile; this page shows theirs now. Try again.', { kind: 'info' });
-        } else { replace(nameErr, icon('warn'), errText(e)); nameErr.hidden = false; }
-      } finally { savingNames = false; homeInput.disabled = false; }
+          flash(THEIRS, { kind: 'info' });
+        }
+      });
+      homeInput.disabled = false;
+      settled(homeInput, !!S.settings.cert_private_names);
       if (!ctx.alive()) return;
-      homeInput.checked = !!S.settings.cert_private_names;
       paintNames(); paintCert(); paintHosting();
     } });
     const go = await openDialog({
@@ -1361,7 +1423,7 @@ export async function mount(ctx) {
           !u.on ? [' ', admin ? '(the switch above).' : '(an admin can turn it on).'] : null,
           tip(u.on ? 'Once a day the server asks GitHub whether a newer image is published.' : RELEASE_OFF_TEXT, 'the release check')),
         h('p', { class: 'ss-upd-how' }, 'How to update',
-          tip(h('span', null, 'How to update: ', u.doc.href ? h('a', { class: 'link', href: u.doc.href, target: '_blank', rel: 'noopener noreferrer external' }, u.doc.text) : mono(u.doc.path), '. ', u.how), 'updating')),
+          tip(h('span', null, 'See ', u.doc.href ? h('a', { class: 'link', href: u.doc.href, target: '_blank', rel: 'noopener noreferrer external' }, u.doc.text) : mono(u.doc.path), '. ', u.how), 'updating')),
         admin ? h('button', { class: 'btn btn--sm', type: 'button', disabled: !u.on || busy, title: u.on ? null : 'Turn the release check on first', onclick: updCheckNow },
           icon('reset', 'ico--sm'), busy ? 'Checking…' : 'Check now') : null));
     if (S.release?.status === 'checking' && !updChecking) {
@@ -1376,18 +1438,8 @@ export async function mount(ctx) {
   const relInput = h('input', { type: 'checkbox', id: 'ss-release', role: 'switch', 'aria-label': 'Check for new releases', checked: relOn(), disabled: !admin || !S.settings,
     onchange: async () => {
       const want = relInput.checked;
-      relInput.disabled = true;
-      try {
-        S.settings = await ctx.api.patch('settings', { version: S.settings.version, release_check: { enabled: want } });
-        flash(want ? 'Release check on.' : 'Release check off.');
-      } catch (e) {
-        if (e.status === 409) {
-          S.settings = await ctx.api.get('settings').catch(() => S.settings);
-          flash('Someone else changed the server settings meanwhile; this page shows theirs now. Try again.', { kind: 'info' });
-        } else flash(`Could not save: ${errText(e)}`, { kind: 'error' });
-      } finally { relInput.disabled = false; }
+      await saveSwitch(relInput, { release_check: { enabled: want } }, want ? 'Release check on.' : 'Release check off.', relOn);
       if (!ctx.alive()) return;
-      relInput.checked = relOn();
       relState.textContent = relOn() ? 'On' : 'Off';
       S.release = await ctx.api.get('release').catch(() => S.release);
       if (ctx.alive()) paintUpdates();
@@ -1420,7 +1472,7 @@ export async function mount(ctx) {
         h('p', null, 'From a listed address, a request that names no visitor counts as coming from outside your home network. So never enter the range your own devices at home are in.')],
       run: async (cred) => {
         const list = f.value().split(/[\s,]+/).filter(Boolean);
-        S.settings = await ctx.api.patch('settings', { version: S.settings.version, trusted_proxies: list, ...cred });
+        await patchServer({ trusted_proxies: list, ...cred });
         if (ctx.alive()) { paintProxies(); flash('Reverse proxies saved. They count from now on.'); }
       },
       // (a 409 but for this one says itself what to do: a list that would shut this admin out, a server whose data moved)
@@ -1428,7 +1480,6 @@ export async function mount(ctx) {
         // (the page was left while it was saved: the dialog goes with it)
         if (e?.name === 'AbortError' || !ctx.alive()) return false;
         if (e.code === 'stale_version') {
-          ctx.api.get('settings').then((s) => { S.settings = s; }, () => {});
           f.setError('Someone else changed the server settings meanwhile. Check the list and save again.');
         } else f.setError(errText(e));
         return true;

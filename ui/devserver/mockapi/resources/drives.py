@@ -29,7 +29,7 @@ SORTS = {"start": lambda d: d["start_ms"], "distance": lambda d: d["distance_km"
 def _figure_whkm(d):
     """The consumption a page shows for a drive, or None: a drive still under way, a very short one or one with a
     gap in its data has no figure, so it sorts with the other drives without one (last in either direction)."""
-    if d["flags"].get("in_progress") or (d["distance_km"] or 0) < 1 or d["flags"].get("gap_ms", 0) > 60000:
+    if d["flags"].get("in_progress") or d["flags"].get("gap_ms", 0) > 60000:
         return None
     return d["wh_per_km"]
 
@@ -112,7 +112,7 @@ def _filtered(req, h):
             if q not in text:
                 continue
         if eff == "hill_corrected" and not prov:  # (a provisional row has no efficiency)
-            hill = row["_whkm_hill"]
+            hill = row["_whkm_hill"] if (row["distance_km"] or 0) >= 0.5 else None  # (a very short one has none)
             row["wh_per_km"] = r(hill, 1)
             # the efficiency score follows the same basis: rated consumption against the hill-corrected one
             rated = h.car.rated_wh_per_km
@@ -141,12 +141,16 @@ def list_drives(req):
     h = req.history()
     sort = req.enum("sort", tuple(SORTS), "start")
     d = req.enum("dir", ("asc", "desc"), "desc")
+    short = req.enum("summary", ("0", "1"), "1") == "0"  # the summary left out, for a page that shows a few drives
+    if short and sort != "start":
+        raise bad_input({"summary": "0 only in a list sorted by start."})
     from ..conventions import nk
     history, rows = provisional_split(req.app, _filtered(req, h) if h else [], sort)
     rev = d == "desc"
     items, nxt = page(req, rows, key=lambda x: (nk(SORTS[sort](x), rev), x["start_ms"], x["id"]), reverse=rev)
     eff = req.enum("efficiency", ("plain", "hill_corrected"), "plain")
-    return {"car": req.car, "time_zone": req.tz(), "items": items, "next": nxt, "summary": summary(history, eff)}
+    out = {"car": req.car, "time_zone": req.tz(), "items": items, "next": nxt}
+    return out if short else dict(out, summary=summary(history, eff))
 
 
 def _drive(req):
@@ -475,7 +479,7 @@ def drive_stats(req):
     tz = req.day_tz()
     end = min(b, req.now)
     empty = {"car": req.car, "time_zone": tz, "from_ms": a, "to_ms": max(a, end), "count": 0, "distance_km": 0.0,
-             "energy_kwh": 0.0,
+             "energy_kwh": 0.0, "without_energy": 0,
              "median_distance_km": None, "per_day": [], "days": 0,
              "max_speed": {"period": None, "last_30d": None, "last_7d": None}, "speed_bands": [],
              "projection": {"per_month_km": None, "per_year_km": None, "basis_days": 0}, "top_destinations": []}
@@ -546,6 +550,7 @@ def drive_stats(req):
         "car": req.car, "time_zone": tz, "from_ms": a, "to_ms": max(a, end), "count": len(rows),
         "distance_km": r(dist, 3),
         "energy_kwh": r(sum(x["energy_kwh"] or 0 for _, x in rows), 3),
+        "without_energy": sum(x["energy_kwh"] is None for _, x in rows),
         "median_distance_km": r(median([x["distance_km"] for _, x in rows]), 3),
         "per_day": [per[k] for k in sorted(per)], "days": len(per),
         "max_speed": {"period": best, **windows},
@@ -580,7 +585,10 @@ def _logbook_book(req, h, a, b):
         return got
     rows = []
     totals = {k: {"drives": 0, "distance_km": 0.0} for k in PURPOSES + ("none",)}
-    prev_end, prev_end_ms = None, None
+    # (the first row follows the drive before the period, if there is one)
+    before = [cached_drive_row(req, h, d) for d in _drives(req, h, 0, a)[-1:]]
+    prev_end = before[0]["end_odometer_km"] if before else None
+    prev_end_ms = before[0]["end_ms"] if before else None
     for i, d in enumerate(drives, 1):
         x = cached_drive_row(req, h, d)
         p = x["purpose"] or {}
@@ -598,7 +606,7 @@ def _logbook_book(req, h, a, b):
             "duration_ms": x["duration_ms"], "purpose": p.get("value"), "relation": p.get("relation"),
             "note": p.get("note"), "purpose_source": p.get("source"), "purpose_rule": p.get("rule"),
             "in_progress": x["end_ms"] is None, "continuity_gap_km": gap,
-            "prev_end_ms": prev_end_ms if i > 1 else None,
+            "prev_end_ms": prev_end_ms,
         })
         prev_end_ms = x["end_ms"]
         t = totals[p.get("value") or "none"]
@@ -801,7 +809,9 @@ def trip(req):
     net = sum(x["energy_kwh"] or 0 for x in drows)
     # Wh/km over the drives with energy, as the drives list; the speed over the drives' own time
     dist_e = sum(x["distance_km"] or 0 for x in drows if x["energy_kwh"] is not None)
-    gross = net + parked_kwh
+    if drows and all(x["energy_kwh"] is None for x in drows):
+        net = None  # no drive knows its energy: nor does the period
+    gross = None if net is None else net + parked_kwh
     by_cur = {}
     priced = unpriced = 0
     for c in crows:

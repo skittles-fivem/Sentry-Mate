@@ -58,7 +58,7 @@ def _filtered(req, car_ids):
     q = (req.q("q") or "").strip().lower()
     min_cost = req.float_param("min_cost", None, 0, 1e9)
     incl_unpriced = req.bool_param("include_unpriced", False)
-    min_dur = req.float_param("min_duration_min", None, 0, 100000)
+    min_dur = req.float_param("min_duration_min", None, 0, 1e6)
     source = S.canon(req.enum("source", S.FILTER_WORDS, "all"))
     flags = req.list_param("flags", ("gap", "in_progress"))
     rows = []
@@ -329,11 +329,17 @@ def _band(soc):
     return f"{b * 10}-{b * 10 + 10}"
 
 
+def _end_band(soc):
+    """The band a charge ended in, closed at its top: 80 % is in 70-80 (only more than 80 % is above it)."""
+    b = max(0, min(9, int(-(-soc // 10)) - 1))
+    return f"{b * 10}-{b * 10 + 10}"
+
+
 def _stats_rows(req):
     car_ids = req.cars() if "car" not in req.params else [req.car]
     a, b = req.period()
     places = _place_ids(req)
-    min_dur = req.float_param("min_duration_min", None, 0, 100000)
+    min_dur = req.float_param("min_duration_min", None, 0, 1e6)
     rows = []
     for cid in car_ids:
         h = req.ds.history(cid)
@@ -397,7 +403,7 @@ def charging_stats(req):
             le = local_dt(x["end_ms"], x["_tz"])
             heat_e[le.weekday()][le.hour] += 1
         sb[_band(x["start_soc_pct"])] = sb.get(_band(x["start_soc_pct"]), 0) + 1
-        eb[_band(x["end_soc_pct"])] = eb.get(_band(x["end_soc_pct"]), 0) + 1
+        eb[_end_band(x["end_soc_pct"])] = eb.get(_end_band(x["end_soc_pct"]), 0) + 1
     bands = [f"{i * 10}-{i * 10 + 10}" for i in range(10)]
     runs = []
     cur = None

@@ -74,6 +74,12 @@ pub trait ImportReplay: Send + Sync {
     /// The imported drives of `car` the kept uploads give, and what they could not; `Err`: they can't be looked at
     /// now ([`Unavailable`]).
     fn drives(&self, engine: &Engine, car: CarId) -> std::result::Result<Replayed, Unavailable>;
+
+    /// Reads the TeslaFi uploads of `car` again for the updates their rows told of, which are kept as they are read
+    /// ([`crate::offers`]).
+    fn updates(&self, engine: &Engine, car: CarId) -> std::result::Result<(), Unavailable> {
+        self.drives(engine, car).map(drop)
+    }
 }
 
 /// Something a repair could not give back.
@@ -187,7 +193,26 @@ pub(crate) fn covers(r: &RepairReport, cleared_ms: u64, from_ms: u64, to_ms: u64
 impl Engine {
     /// Gives the engine the way to read the imports' kept uploads again (the web server does, at its start).
     pub fn set_import_replay(&self, r: Arc<dyn ImportReplay>) {
-        *lock(&self.inner.replay) = Some(r);
+        let owed = {
+            let mut replay = lock(&self.inner.replay);
+            *replay = Some(r);
+            self.inner.updates_look_owed.swap(false, Ordering::SeqCst)
+        };
+        if owed {
+            self.send(crate::Work::UpdatesLook);
+        }
+    }
+
+    /// [`Engine::import_replay`] for work that must not wait for the web side (it would hold a worker, and the engine
+    /// from its rest, for as long as none comes): `None` while it is not there. Is one still to come, the look at the
+    /// kept uploads for updates ([`crate::offers::fill_from_uploads`]) is asked for again once it is.
+    pub(crate) fn import_replay_now(&self) -> Option<Arc<dyn ImportReplay>> {
+        let replay = lock(&self.inner.replay);
+        if replay.is_none() && self.inner.replay_expected.load(Ordering::SeqCst) {
+            // (noted with the lock held: the web side comes after this, and finds it, or was found above)
+            self.inner.updates_look_owed.store(true, Ordering::SeqCst);
+        }
+        replay.clone()
     }
 
     /// Says a web side will give the way to read the imports' kept uploads ([`Engine::set_import_replay`]): called

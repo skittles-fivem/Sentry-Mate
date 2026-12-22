@@ -1,6 +1,5 @@
 /* Schedules (pages/schedules.js) */
-.sc-page { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
-.sc-page .page-head { margin-bottom: 0; }
+.sc-page { --head-gap: var(--gap); display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
 .sc-chips { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)) round(0.875rem, var(--e)); }
 .sc-age { font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); }
 .sc-top:empty { display: none; }
@@ -100,7 +99,7 @@
 .sc-choice { align-self: flex-start; }
 .sc-fold > summary { cursor: pointer; font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); }
 .sc-fold > summary + * { margin-top: round(0.625rem, var(--e)); }
-.sc-daytimes { display: grid; grid-template-columns: repeat(auto-fill, minmax(round(9rem, var(--e)), 1fr)); gap: round(0.625rem, var(--e)); }
+.sc-daytimes { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(9rem, var(--e))), 1fr)); gap: round(0.625rem, var(--e)); }
 .sc-daytime span { display: block; font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); }
 .sc-daytime .input:disabled { opacity: 0.45; }
 .sc-pin { display: flex; flex-direction: column; gap: round(0.625rem, var(--e)); margin-top: round(0.5rem, var(--e)); }

@@ -150,13 +150,14 @@ test('the page\'s style sheet stands behind app.css, and waits for it to be ther
 
 test('the address says before the first paint what the router says of its page later', async () => {
   const { ROUTES } = await import(pathToFileURL(path.join(UI_DIR, 'shared', 'state.js')).href);
-  const { PAGES } = await import(pathToFileURL(path.join(WEB, 'core', 'pages.js')).href);
+  const { PAGES, showsPeriod } = await import(pathToFileURL(path.join(WEB, 'core', 'pages.js')).href);
+  assert.ok(showsPeriod(PAGES.find((p) => p.id === 'health'), 'c1') && !showsPeriod(PAGES.find((p) => p.id === 'health'), null), 'the whole server has no period');
   for (const worker of [false, true]) {
     for (const { page, pattern } of ROUTES) {
       const info = PAGES.find((p) => p.id === page);
       for (const end of pattern === '/' ? [''] : ['', '/']) {
         const { root } = run(pattern.replace(/:\w+/g, 'c%201') + end, { worker });
-        assert.equal('data-has-period' in root, !!info.period, `${pattern}: a period`);
+        assert.equal('data-has-period' in root, showsPeriod(info, pattern.includes(':car')), `${pattern}: a period`);
         assert.equal(root['data-screen'], info.bare ? 'bare' : undefined, `${pattern}: without the frame`);
       }
     }

@@ -37,6 +37,7 @@
 use crate::api::{ApiError, CarState, Tesla, Vehicle};
 use crate::auth::AuthError;
 use crate::convert::{self, ApiMeta, Reading};
+use crate::http::HttpError;
 use crate::pull::{Phase, PullDesk, PullOutcome, PullState, WAKE_LOOK_FIRST_MS, WAKE_LOOK_MAX_MS, WAKE_WAIT_MS};
 use crate::store::{
     Account, AccountCar, AccountState, Credentials, Elsewhere, ErrorInfo, Location, Match, Pacing, Renewal, Renewed,
@@ -58,8 +59,10 @@ const NEXT_MS: u64 = 1;
 /// After several records in a row that can't be the car's, no stream is opened for this long (ms), or until the car
 /// stops driving: polling goes on alone.
 const BAD_STREAM_REST_MS: u64 = 10 * 60_000;
-/// A record's time further than this (ms) from the server's or the car's last one is no time of it.
+/// A record's time further than this (ms) before the car's last answer is no time of it ...
 const RECORD_OFF_MS: u64 = 3_600_000;
+/// ... nor one further than this (ms) ahead of it and of the server.
+const RECORD_AHEAD_MS: u64 = 120_000;
 
 /// The same values beside the samples are told again once a reading is this much newer than the one last told (ms):
 /// a value read a minute ago is a minute old, not as old as its last change.
@@ -91,6 +94,8 @@ pub trait Sink: Send + Sync + 'static {
     /// Values beside the samples (version, settings, charger): each time they change, and while they stay the same
     /// about once a minute as the car is read, so their time says how old they are.
     fn meta(&self, car: CarId, meta: &ApiMeta) -> Result<(), SinkError>;
+    /// Readings of the car were left out, as they can't be its own.
+    fn left_out(&self, _car: CarId, _readings: u64) {}
     /// The account's state changed (for an audit entry or an event).
     fn account_changed(&self, _account: &Account) {}
     /// Tesla started limiting the account's requests (a 429 after none): nothing is asked before `until_ms`. Once per
@@ -360,6 +365,8 @@ struct CarPoll {
     bad_records: u32,
     /// Said in the log for the stream open now.
     bad_said: bool,
+    /// The newest second of the stream's records so far, those that count merged.
+    second: Option<Sample>,
     /// No stream is opened before this: the last one's records were not the car's.
     no_stream_until_ms: u64,
     last_error: Option<ErrorInfo>,
@@ -391,6 +398,7 @@ impl CarPoll {
             known: Known::default(),
             bad_records: 0,
             bad_said: false,
+            second: None,
             no_stream_until_ms: 0,
             last_error: None,
             dc: false,
@@ -418,7 +426,7 @@ impl CarPoll {
     /// ([`Known::against`]), or a time far from that answer's and the server's (`now_ms`).
     fn out_of_step(&self, s: &Sample, now_ms: u64) -> Option<&'static str> {
         let said = self.known.at_ms.unwrap_or(now_ms);
-        if s.t_ms > now_ms.max(said).saturating_add(RECORD_OFF_MS) || s.t_ms.saturating_add(RECORD_OFF_MS) < said {
+        if s.t_ms > now_ms.max(said).saturating_add(RECORD_AHEAD_MS) || s.t_ms.saturating_add(RECORD_OFF_MS) < said {
             return Some("time");
         }
         self.known.against(s)
@@ -773,12 +781,23 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             let c = &mut self.cars[i];
             let mut over = d.bad;
             let mut kept = Vec::with_capacity(d.samples.len());
+            let mut refused = 0;
             for s in d.samples {
                 let Some(field) = c.out_of_step(&s, now_ms) else {
                     c.bad_records = 0;
-                    kept.push(s);
+                    // (the second so far: the same second again with the newer values merged in)
+                    let second = match c.second.take() {
+                        Some(mut x) if x.t_ms == s.t_ms => {
+                            crate::stream::merge(&mut x, s);
+                            x
+                        }
+                        _ => s,
+                    };
+                    kept.push(second.clone());
+                    c.second = Some(second);
                     continue;
                 };
+                refused += 1;
                 c.bad_records += 1;
                 over |= c.bad_records >= BAD_IN_A_ROW;
                 if !std::mem::replace(&mut c.bad_said, true) {
@@ -795,6 +814,11 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
                 c.stream = None;
                 c.no_stream_until_ms = now_ms.saturating_add(BAD_STREAM_REST_MS);
                 tracing::warn!(account = %self.id, "Tesla's stream is closed for a while: its records can't be used");
+            }
+            if refused > 0
+                && let Some(car) = c.car
+            {
+                self.sink.left_out(car, refused);
             }
             // (only a record that counts is hearing from the car)
             if let Some(last) = kept.last() {
@@ -876,13 +900,21 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
     /// Does what is due at `now_ms`; returns when to come back. `None`: the account is gone, stop.
     pub async fn tick(&mut self, now_ms: u64) -> Option<u64> {
         // the server's clock was set back (a wrong clock corrected, a machine resumed): every due time moves back as
-        // far, else nothing would be read until the clock had caught up with the old times
-        if self.now_ms > now_ms.saturating_add(60_000) {
-            let back = self.now_ms - now_ms;
+        // far, else nothing would be read until the clock had caught up with the old times. At the first tick the
+        // clock is behind the last request saved (it was set back while the server was stopped)
+        let first = self.now_ms == 0;
+        let before = if first { self.last_request_ms.unwrap_or(0) } else { self.now_ms };
+        if before > now_ms.saturating_add(60_000) {
+            let back = before - now_ms;
             let earlier = |t: &mut u64| *t = t.saturating_sub(back);
             earlier(&mut self.list_next_ms);
             earlier(&mut self.backoff_until_ms);
             earlier(&mut self.rate_limited_until_ms);
+            earlier(&mut self.last_ok_written_ms);
+            if let Some(t) = &mut self.last_request_ms {
+                earlier(t);
+            }
+            self.inv.clock_back(back);
             for c in &mut self.cars {
                 earlier(&mut c.next_data_ms);
                 earlier(&mut c.quiet_until_ms);
@@ -891,6 +923,14 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
                 }
                 c.last_seen = None;
             }
+        }
+        if first {
+            // (and no saved wait is longer than one can be)
+            let longest = now_ms.saturating_add(MAX_WAIT_MS);
+            self.backoff_until_ms = self.backoff_until_ms.min(longest);
+            self.rate_limited_until_ms = self.rate_limited_until_ms.min(longest);
+            let (check, wait) = (self.cadence.invoice_check_ms, self.cadence.invoice_error_max_ms.max(MAX_WAIT_MS));
+            self.inv.cap(now_ms, check, wait);
         }
         self.now_ms = now_ms;
         let next = self.tick_inner(now_ms).await;
@@ -1857,16 +1897,18 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             .collect()
     }
 
+    /// The PDF to ask for next and when: of those due the ones never tried first (oldest first), so one that fails
+    /// each time holds up no other, then the one tried longest ago.
     fn invoice_pdf_next(&self, now_ms: u64) -> Option<(u64, PdfWanted)> {
         self.sink
             .invoice_pdfs_wanted(&self.id)
             .into_iter()
             .map(|w| {
-                let at = self.inv.pdf_failed.get(&w.0).map_or(now_ms, |(t, _)| *t);
-                (at, w)
+                let tried = self.inv.pdf_failed.get(&w.0).map(|(t, _)| *t);
+                (tried, w)
             })
-            .filter(|(at, _)| *at != u64::MAX)
-            .min_by_key(|(at, _)| *at)
+            .min_by_key(|(tried, _)| (tried.map_or(now_ms, |t| t.max(now_ms)), *tried))
+            .map(|(tried, w)| (tried.unwrap_or(now_ms), w))
     }
 
     /// When the next invoice request is due (none: invoices off, nothing to read, or no VIN known yet).
@@ -1971,7 +2013,7 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             Err(e) => {
                 // pages may count from 1: a refused page 0 says so
                 let refused = matches!(e, ApiError::NotFound | ApiError::Tesla { status: 400..=499 });
-                if page == 0 && self.inv.first_page.is_none() && refused {
+                if page == 0 && self.inv.first_page != Some(0) && refused {
                     self.inv.first_page = Some(1);
                     for b in self.inv.backfill.values_mut() {
                         b.next_page = b.next_page.max(1);
@@ -1986,7 +2028,7 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             }
         };
         self.unauthorized_once = false;
-        if self.inv.first_page.is_none() {
+        if self.inv.first_page.is_none() || page == 0 {
             self.inv.first_page = Some(page);
         }
         let found = self.found(&p, tid);
@@ -2047,10 +2089,12 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             }
             return Ok(());
         }
-        // 2. the daily check (or the look after a DC charge): the first pages, until one brings nothing new
+        // 2. the daily check (or the look after a DC charge): the first pages, until one brings nothing new. From
+        // page 0 also when it was refused before: a refusal that was only a passing error had left it out, and is
+        // made good here; one that is refused again costs that one request
         if !self.inv.checking.is_empty() || now_ms >= self.inv.next_check_ms {
             if self.inv.checking.is_empty() {
-                self.inv.checking = vehicles.iter().map(|v| (v.0.clone(), first)).collect();
+                self.inv.checking = vehicles.iter().map(|v| (v.0.clone(), 0)).collect();
             }
             let Some((tid, page)) = self.inv.checking.iter().next().map(|(t, p)| (t.clone(), *p)) else {
                 return Ok(());
@@ -2087,20 +2131,45 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
                     self.inv.pdf_failed.remove(&key);
                     self.inv.note_ok();
                 }
-                Ok(false) | Err(_) => self.pdf_failed(&key, now_ms),
+                Ok(false) => self.pdf_failed(&key, now_ms),
+                // this server's trouble, not the PDF's: not counted as a try
+                Err(e) => {
+                    tracing::warn!(account = %self.id, error = %e, "a Tesla invoice's PDF could not be stored");
+                    let (first, max) = (self.cadence.invoice_error_first_ms, self.cadence.invoice_error_max_ms);
+                    self.inv.note_error(err("store_failed", "the PDF could not be stored", now_ms), first, max);
+                    self.pdf_behind(&key, now_ms);
+                }
             },
-            Err(e @ (ApiError::Unauthorized | ApiError::RateLimited { .. })) => self.invoice_error(&e, now_ms)?,
-            Err(ApiError::Http(e)) => self.invoice_error(&ApiError::Http(e), now_ms)?,
+            Err(e @ (ApiError::Unauthorized | ApiError::RateLimited { .. })) => {
+                // (a 401 has the token renewed and this PDF asked again; one after that may be of this PDF alone)
+                if e == ApiError::Unauthorized && self.unauthorized_once {
+                    self.pdf_behind(&key, now_ms);
+                }
+                self.invoice_error(&e, now_ms)?;
+            }
+            // (too large is the PDF's own doing, and stays so)
+            Err(ApiError::Http(HttpError::TooLarge)) => self.pdf_failed(&key, now_ms),
+            Err(ApiError::Http(e)) => {
+                self.pdf_behind(&key, now_ms);
+                self.invoice_error(&ApiError::Http(e), now_ms)?;
+            }
             Err(_) => self.pdf_failed(&key, now_ms),
         }
         Ok(())
     }
 
-    /// An invoice Tesla would not give (or that is not a PDF): tried again a day later, at most a few times.
+    /// An invoice Tesla would not give (or that is not a PDF): tried again a day later, after a few times a month
+    /// later.
     fn pdf_failed(&mut self, key: &str, now_ms: u64) {
-        let tries = self.inv.pdf_failed.get(key).map_or(0, |(_, n)| *n) + 1;
-        let at = if tries >= crate::invoices::PDF_TRIES { u64::MAX } else { now_ms + crate::invoices::PDF_RETRY_MS };
-        self.inv.pdf_failed.insert(key.to_string(), (at, tries));
+        use crate::invoices::{PDF_RETRY_LATE_MS, PDF_RETRY_MS, PDF_TRIES};
+        let tries = self.inv.pdf_failed.get(key).map_or(0, |(_, n)| *n).saturating_add(1);
+        let wait = if tries >= PDF_TRIES { PDF_RETRY_LATE_MS } else { PDF_RETRY_MS };
+        self.inv.pdf_failed.insert(key.to_string(), (now_ms.saturating_add(wait), tries));
+    }
+
+    /// A PDF whose request broke, no fault of the PDF as far as is known: due as before, but after the others.
+    fn pdf_behind(&mut self, key: &str, now_ms: u64) {
+        self.inv.pdf_failed.entry(key.to_string()).or_default().0 = now_ms;
     }
 }
 

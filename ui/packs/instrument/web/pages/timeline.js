@@ -21,7 +21,7 @@ import { activityStrip, KINDS as STRIP_KINDS } from '../core/strip.js';
 import { openCarSwitcher } from '../core/carswitch.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
-import { when, ago, statePill, spotText, dateTime } from '../core/fmt.js';
+import { when, ago, statePill, spotText, dateTime, joinParts, lastKnown } from '../core/fmt.js';
 import { srcText, srcTitle, isImported, hasKind } from '../core/source.js';
 import { firstReads, takeLeftList, timelineFilters, timelineStatesRead, timelineActivityRead, timelineOverlapsRead, timelineQuery, timelineList, TIMELINE_PAGE as PAGE } from '../core/first-reads.js';
 
@@ -37,6 +37,8 @@ const KIND = {
   parked: { word: 'Parked', plural: 'Parked', icon: 'park', state: 'parked' },
   gap: { word: 'Gap', plural: 'Gaps', icon: 'question', state: 'unknown' },
   update: { word: 'Update', plural: 'Updates', icon: 'chip', state: 'updating' },
+  update_offered: { word: 'Update offered', plural: 'Updates offered', icon: 'chip', state: 'updating' },
+  update_gone: { word: 'Update gone', plural: 'Updates gone', icon: 'chip', state: 'updating' },
   health_test: { word: 'Battery health test', plural: 'Battery health tests', icon: 'battery', state: 'charging' },
 };
 const KIND_COUNT = Object.keys(KIND).length;
@@ -84,7 +86,7 @@ export function timelineRow(r, { car, tz, compact = false }) {
   const end = r.end_ms;
   const tripHref = state.buildUrl('trip', { car, period: { from: r.start_ms, to: end ?? null } });
   const detailHref = r.ref?.drive ? state.buildUrl('drive', { car, drive: r.ref.drive }) : r.ref?.charge ? state.buildUrl('charge', { car, charge: r.ref.charge })
-    : r.kind === 'update' ? (r.detected_by === 'fingerprint' && r.ref?.update ? `${state.buildUrl('software', { car, period: { from: r.start_ms - 3600000, to: (r.end_ms ?? r.start_ms) + 3600000 } })}#fp-${r.ref.update}` : state.buildUrl('software', { car })) : null;
+    : r.ref?.update_offer ? `${state.buildUrl('software', { car })}#updates-offered` : r.kind === 'update' ? (r.detected_by === 'fingerprint' && r.ref?.update ? `${state.buildUrl('software', { car, period: { from: r.start_ms - 3600000, to: (r.end_ms ?? r.start_ms) + 3600000 } })}#fp-${r.ref.update}` : state.buildUrl('software', { car })) : null;
   const est = r.energy_basis === 'estimated';
   let title, detail;
   const bits = [];
@@ -97,7 +99,7 @@ export function timelineRow(r, { car, tz, compact = false }) {
     const out = r.flags?.outcome;
     title = [h('span', null, out === 'ongoing' ? 'Service mode test, going on' : out === 'aborted' ? 'Service mode test, aborted' : 'Service mode test')];
     bits.push(...seg, r.flags?.nfp_before_kwh != null && r.flags?.nfp_after_kwh != null ? `full pack ${format(r.flags.nfp_before_kwh, 'energy')} → ${format(r.flags.nfp_after_kwh, 'energy')}` : null,
-      r.flags?.service_health_pct != null ? `${formatNumber(r.flags.service_health_pct, { maximumFractionDigits: 1 })} % in Service mode` : null);
+      r.flags?.service_health_pct != null ? `${formatNumber(r.flags.service_health_pct, { maximumFractionDigits: 1 })}% in Service mode` : null);
   } else if (r.kind === 'charge') {
     title = [h('span', null, 'Charging at '), placeLink(r.start) || h('span', null, 'an unknown spot')];
     bits.push(r.flags?.health_test ? 'part of the battery health test' : null, r.energy_delta_kwh != null ? `${format(r.energy_delta_kwh, 'energy')} added${est ? ' (estimated)' : ''}` : null, r.range_delta_km != null ? `${sign(r.range_delta_km, 'range')} range` : null,
@@ -107,17 +109,22 @@ export function timelineRow(r, { car, tz, compact = false }) {
     const pm = r.parked_ms || {};
     bits.push(pm.asleep ? `asleep ${formatDuration(pm.asleep)}` : null, pm.awake ? `awake ${formatDuration(pm.awake)}` : null,
       pm.awake_vehicle_bus_only ? `vehicle bus only ${formatDuration(pm.awake_vehicle_bus_only)}` : null, pm.unknown ? `unknown ${formatDuration(pm.unknown)}` : null,
-      r.energy_delta_kwh != null ? `${format(Math.abs(r.energy_delta_kwh), 'energy')} used${est ? ' (estimated)' : ''}` : null);
+      r.energy_delta_kwh != null ? `${format(Math.abs(r.energy_delta_kwh), 'energy')} ${r.energy_delta_kwh > 0 ? 'more in the pack' : 'used'}${est ? ' (estimated)' : ''}` : null);
   } else if (r.kind === 'gap') {
     // where the gap began and, when the car moved, where it ended: both open the place editor
     const a = placeLink(r.start), b = r.end ? placeLink(r.end) : null;
     title = [a, a && b ? h('span', { class: 'tl-arrow', 'aria-hidden': 'true' }, ' → ') : null, b, a || b ? h('span', { class: 'tl-place' }, ' · ') : null,
       h('span', null, 'No data'), r.distance_km ? h('span', { class: 'tl-place' }, ` · moved ${format(r.distance_km, 'distance')}`) : null];
     bits.push(GAP[r.gap_reason] || 'No data for this time.', r.distance_km ? 'The car moved, but no drive was recorded.' : null);
+  } else if (r.kind === 'update_offered' || r.kind === 'update_gone') {
+    title = [h('span', null, r.version || 'An update')];
+    bits.push(r.kind === 'update_gone' ? 'it waited and is gone without installing: last seen waiting, then first seen gone' : 'first seen waiting');
   } else if (r.detected_by === 'fingerprint') {
     // a "Tesla update installed" found from the modules' firmware fingerprints: named only once someone names it
     title = [h('span', { class: 'tl-fp' }, 'Tesla update installed'), h('span', { class: 'tl-place' }, ` · ${r.version || 'not named yet'}`)];
-    bits.push(r.changed_modules?.length ? `changed: ${r.changed_modules.map((m) => FP_MODULE[m] || m).join(', ')}` : null,
+    // (the row runs from the last reading of the old firmware to the first of the new one: when, not how long)
+    bits.push(end != null ? `some time between ${dateTime(r.start_ms, tz)} and ${dateTime(end, tz)}` : null,
+      r.changed_modules?.length ? `changed: ${r.changed_modules.map((m) => FP_MODULE[m] || m).join(', ')}` : null,
       r.version_source === 'build_match' ? 'named from an earlier update with the same fingerprints'
         : r.version && r.named_by !== 'owner' && FP_NAMED[r.version_source] ? FP_NAMED[r.version_source] : !r.version ? 'the car does not send the version name; it can be named on Software' : null);
   } else {
@@ -133,7 +140,7 @@ export function timelineRow(r, { car, tz, compact = false }) {
     if (r.outside_avg_c != null) bits.push(`${format(r.outside_avg_c, 'temperature')} outside`);
     if (r.odometer_km != null) bits.push(`odometer ${format(r.odometer_km, 'odometer')}`);
   }
-  detail = bits.filter(Boolean).join(' · ');
+  detail = joinParts(bits);
   const awake = r.kind === 'parked' && r.awake_reasons?.length ? r.awake_reasons.map((x) => AWAKE_WORD[x] || x.replace(/_/g, ' ')) : null;
   const t0 = formatTime(r.start_ms, tz), t1 = end ? formatTime(end, tz) : 'now';
   // where the entry's data came from is its hover title, not a line of its own
@@ -145,9 +152,9 @@ export function timelineRow(r, { car, tz, compact = false }) {
       h('span', { class: 'title' },
         detailHref ? h('a', { class: 'tl-kind', href: detailHref, title: `Open the ${k.word.toLowerCase()}` }, icon(k.icon, 'ico--sm'), k.word) : h('span', { class: 'tl-kind' }, icon(k.icon, 'ico--sm'), k.word),
         h('span', { class: 'tl-what' }, title)),
-      detail ? h('span', { class: 'detail' }, detail) : null,
+      detail.length ? h('span', { class: 'detail' }, detail) : null,
       awake ? h('span', { class: 'detail tl-awake' }, `Kept awake by ${awake.join(', ')}`) : null),
-    h('span', { class: 'tl-dur' }, r.duration_ms != null ? formatDuration(r.duration_ms) : end ? formatDuration(end - r.start_ms) : ''),
+    h('span', { class: 'tl-dur' }, r.detected_by === 'fingerprint' ? '' : r.duration_ms != null ? formatDuration(r.duration_ms) : end ? formatDuration(end - r.start_ms) : ''),
     detailHref ? h('a', { class: 'row-chev', href: detailHref, 'aria-label': `Open the ${k.word.toLowerCase()}` }, icon('chev-r')) : h('span', { class: 'row-chev' }));
 }
 
@@ -221,8 +228,9 @@ export async function mount(ctx) {
   function paintNow() {
     const st = live.state || (cur.state === 'online' ? 'parked' : cur.state) || 'unknown';
     const since = live.since_ms ?? cur.since_ms;
-    replace(nowSlot, statePill(st, { lg: true, stale: !!live.stale }));
-    nowExplain.textContent = [since ? `since ${when(since, tz)}` : null, live.stale ? 'last known; no upload for over an hour' : null,
+    const old = lastKnown(live, ctx.api.now());
+    replace(nowSlot, statePill(st, { lg: true, stale: old }));
+    nowExplain.textContent = [since ? `since ${when(since, tz)}` : null, old && st !== 'unknown' ? `last known; no new data for over ${live.stale ? 'an hour' : 'a day'}` : null,
       st === 'unknown' ? 'no recent log, so the state is not known (not the same as asleep)' : null].filter(Boolean).join(' · ');
   }
   // When the page is built again for rows that changed. Every log says so, about once a minute while the car is awake,
@@ -277,7 +285,7 @@ export async function mount(ctx) {
         h('div', { class: 'metric' }, h('span', { class: 'metric-label' }, 'Asleep'), h('span', { class: 'metric-value' }, format(share.asleep, 'percent')), h('span', { class: 'explain' }, 'both buses quiet')),
         h('div', { class: 'metric' }, h('span', { class: 'metric-label' }, 'Awake'), h('span', { class: 'metric-value' }, format(share.awake, 'percent')), h('span', { class: 'explain' }, 'driving included')),
         h('div', { class: 'metric' }, h('span', { class: 'metric-label' }, 'Unknown'), h('span', { class: 'metric-value' }, format(share.unknown, 'percent')), h('span', { class: 'explain' }, 'no log, paused or failed check'))),
-      h('p', { class: 'note' }, 'The shares overlap on purpose (parked time includes asleep time), so they need not add up to 100 %.'));
+      h('p', { class: 'note' }, 'The shares overlap on purpose (parked time includes asleep time), so they need not add up to 100%.'));
     summaryWait.replaceWith(summary);
   };
 
@@ -377,7 +385,7 @@ export async function mount(ctx) {
   }
 
   const help = h('details', { class: 'panel panel-pad tl-help' },
-    h('summary', null, icon('question', 'ico--sm'), 'Why does a car stay awake?'),
+    h('summary', null, icon('question', 'ico--sm'), 'Why does a car stay awake?', icon('chev-d', 'ico--sm tl-help-chev')),
     h('ul', { class: 'help-list' },
       h('li', { cover: 'faq.no-sleep.log-timeline' }, h('b', null, 'What normal looks like. '), 'After a drive the car stays awake for a while, then the vehicle bus and the chassis bus go quiet and the row turns to asleep. Short awake spells while parked are normal (the car checks its 12 V battery).'),
       h('li', { cover: 'faq.no-sleep.state-image' }, h('b', null, 'Reading the strip. '), 'Hatched blue is asleep, solid blue is parked and awake, striped blue is awake with only the vehicle bus, grey is unknown. A long solid stretch while parked means something kept the car awake; the parked row says what.'),
@@ -395,7 +403,7 @@ export async function mount(ctx) {
     ovNote.hidden = false;
   };
   function overlapNote() {
-    const where = h('p', { class: 'note tl-legend-note tl-src-note', title: car.sources?.length ? `${car.name}, all its history: ${srcText(car)}` : null }, 'Hover an entry to see where its data came from; its own page has the details.');
+    const where = h('p', { class: 'note tl-legend-note tl-src-note', title: car.sources?.length ? `${car.name}, all its history: ${srcText(car)}` : null }, document.documentElement.dataset.phone ? 'The page of a drive or charge says where its data came from.' : 'Hover an entry to see where its data came from; its own page has the details.');
     return [where, ovNote];
   }
 

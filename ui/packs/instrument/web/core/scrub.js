@@ -35,7 +35,7 @@
 // The arithmetic is in core/scrubmath.js (pure); the styles are in app.css (.scrub).
 
 import { h } from '../shared/dom.js';
-import { convert, format, onUnitsChange } from '../shared/units.js';
+import { convert, format, onUnitsChange, unitLabel } from '../shared/units.js';
 import { formatNumber } from '../shared/i18n.js';
 import { formatDateTime } from '../shared/time.js';
 import { whenNear } from '../shared/lazy.js';
@@ -106,7 +106,7 @@ export function mountScrub(target, ctx, opts = {}) {
     h('div', { class: 'scrub-nav' },
       btn('earlier', 'Earlier', () => step(-0.5), icon('chev-l', 'ico--sm')),
       btn('later', 'Later', () => step(0.5), icon('chev-r', 'ico--sm')),
-      btn('out', 'Zoom out', () => zoomBy(2), h('span', { class: 'scrub-glyph', 'aria-hidden': 'true' }, '−')),
+      btn('out', 'Zoom out', () => zoomBy(2), icon('minus', 'ico--sm')),
       btn('in', 'Zoom in', () => zoomBy(0.5), icon('plus', 'ico--sm'))),
     h('div', { class: 'scrub-presets', role: 'group', 'aria-label': 'How much time to show' }, ...presetBtns),
     range);
@@ -230,7 +230,8 @@ export function mountScrub(target, ctx, opts = {}) {
     c.textAlign = 'left';
     c.fillStyle = th.text2;
     c.font = chartFont(11, 600);
-    const title = l.unit && l.type === 'line' && !l.kind ? `${l.label} (${l.unit})` : l.label;
+    const unit = l.type !== 'line' ? '' : l.kind ? unitLabel(l.kind) : l.unit; // (the unit its scale is in)
+    const title = unit && !l.label.endsWith(unit) ? `${l.label} (${unit})` : l.label;
     c.fillText(fit(c, title, Math.max(rpx(20), plotW() - vw - rpx(14))), pad.l + rpx(2), ty);
     c.textBaseline = 'alphabetic';
   }

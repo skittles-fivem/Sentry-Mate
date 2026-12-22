@@ -218,7 +218,8 @@
   function isApp(l) { return l.rel === 'stylesheet' && /\/app\.css(?:[?#]|$)/.test(l.href); }
   try {
     var script = document.currentScript, sw = navigator.serviceWorker, root = document.documentElement, id = pageAt(location.pathname);
-    if (PERIOD.indexOf(id) >= 0) root.setAttribute('data-has-period', '');
+    // (the health page of the whole server, /system, has none: core/pages.js showsPeriod)
+    if (PERIOD.indexOf(id) >= 0 && !/^\/system\/?$/.test(location.pathname)) root.setAttribute('data-has-period', '');
     if (BARE.indexOf(location.pathname.split('/').filter(Boolean).join('/')) >= 0) root.setAttribute('data-screen', 'bare');
     if (!script || !id || (sw && sw.controller)) return;
     var base = script.src.slice(0, script.src.lastIndexOf('/') + 1);

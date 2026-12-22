@@ -82,7 +82,8 @@ const KIND = {
 };
 const kindWord = (k) => KIND[k]?.[0] || String(k).replace(/_/g, ' ');
 const n0 = (v) => (v == null ? DASH : formatNumber(Math.round(v)));
-const pct = (v) => (v == null ? DASH : `${formatNumber(v, { maximumFractionDigits: v >= 99.95 || v === 0 ? 0 : 1 })}${NBSP}%`);
+const errs = (v) => `${n0(v)} ${v === 1 ? 'error' : 'errors'}`;
+const pct = (v) => (v == null ? DASH : `${formatNumber(v, { maximumFractionDigits: v >= 99.95 || v === 0 ? 0 : 1 })}%`);
 const at = (ms) => (ms == null ? DASH : dateTime(ms, LOCAL));
 const zone = () => tzName(LOCAL);
 
@@ -96,8 +97,9 @@ export function rel(ms, now) {
 }
 // the next poll: "in 30 s"; once its time has come, "due now" (the server polls, this page only reads)
 const nextText = (c, now) => {
-  if (c.next_ms == null) return c.status === 'off' ? 'Nothing planned' : c.unit === 'messages' ? 'As they come' : 'None planned';
-  return c.next_ms <= now ? 'Next: due now' : `Next ${rel(c.next_ms, now)}`;
+  if (c.next_ms == null) return c.status === 'off' ? 'Nothing planned' : c.unit === 'messages' ? 'As they come' : 'Nothing planned';
+  // (never "in 0 s")
+  return c.next_ms - now < 500 ? 'Next: due now' : `Next ${rel(c.next_ms, now)}`;
 };
 const paceText = (c) => {
   const every = c.pace_s != null ? `every ${formatDuration(c.pace_s * 1000)}` : null;
@@ -191,7 +193,9 @@ function connRow(onLink, onOpen, opens) {
   let kindsKey = '';
   const up = cell('co-up', 'Uptime 24 h / 7 d');
   const sp = spark();
-  const spc = h('div', { class: 'co-c co-spc' }, h('span', { class: 'co-k' }, 'Last 24 h'), sp.el, h('span', { class: 'co-s co-sp-axis', 'aria-hidden': 'true' }, h('span', null, '24 h ago'), h('span', null, 'now')));
+  // (a day with nothing in it says so: an empty strip looks like a chart that failed to load)
+  const spFrom = h('span', null, '24 h ago'), spTo = h('span', null, 'now');
+  const spc = h('div', { class: 'co-c co-spc' }, h('span', { class: 'co-k' }, 'Last 24 h'), sp.el, h('span', { class: 'co-s co-sp-axis', 'aria-hidden': 'true' }, spFrom, spTo));
   // a click on a kind of error opens its own page: the router follows the link's address, so it is set for that click
   // a click on the row opens the connection's own view (what came in on it); on a kind of error, that kind's page
   // whether this row opens the connection's own view (an admin of some cars has only a CAN Bridge's)
@@ -241,12 +245,15 @@ function connRow(onLink, onOpen, opens) {
     setText(ok.v, d.success_pct == null && w.success_pct == null ? 'No tries' : `${pct(d.success_pct)} / ${pct(w.success_pct)}`);
     setText(ok.s, !d.errors && !w.errors ? 'No errors' : `Errors ${n0(d.errors)} / ${n0(w.errors)}`);
     paintKinds(d, w);
-    setAttr(ok.el, 'title', `Last 24 h: ${n0(d.ok)} of ${n0(d.count)} worked, ${n0(d.errors)} errors${d.expected ? `, ${n0(d.expected)} asked of the car again (not errors)` : ''}. Last 7 days: ${n0(w.ok)} of ${n0(w.count)}, ${n0(w.errors)} errors${w.expected ? `, ${n0(w.expected)} asked of the car again` : ''}.`);
+    setAttr(ok.el, 'title', `Last 24 h: ${n0(d.ok)} of ${n0(d.count)} worked, ${errs(d.errors)}${d.expected ? `, ${n0(d.expected)} asked of the car again (not errors)` : ''}. Last 7 days: ${n0(w.ok)} of ${n0(w.count)}, ${errs(w.errors)}${w.expected ? `, ${n0(w.expected)} asked of the car again` : ''}.`);
     const u = c.uptime || {};
     setText(up.v, u.day_pct == null && u.week_pct == null ? DASH : `${pct(u.day_pct)} / ${pct(u.week_pct)}`);
-    setText(up.s, u.week_pct == null ? 'Off all week' : 'Not in a problem');
+    setText(up.s, u.week_pct == null ? 'Off all week' : 'time without a problem');
     setAttr(up.el, 'title', 'The share of the last 24 h and 7 days not inside a problem.');
     sp.paint(c);
+    const quiet = !(c.hourly || []).some((x) => x.count || x.errors);
+    setText(spFrom, quiet ? 'Nothing in 24 h' : '24 h ago');
+    setText(spTo, quiet ? '' : 'now');
   }
   // the errors by kind (24 h / 7 d, 7 d alone when the day has none), then the logs the server asked the car for again
   function paintKinds(d, w) {
@@ -354,7 +361,7 @@ export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null,
   const el = h('div', { class: 'co-wrap' },
     panel({ title: 'Connections', icon: 'pulse', cls: 'co-panel', side: fresh },
       totalsEl,
-      h('p', { class: 'note co-note' }, 'Every connection the server keeps. Idle means quiet as expected (the car asleep or parked), not broken. Open a row to see what comes in on it, live, with a link to its settings. It changes here as it changes on the server.'),
+      h('p', { class: 'note co-note' }, 'Every connection the server keeps. Idle means quiet as expected (the car asleep or parked), not broken. Open a row to see its settings and what comes in on it, live. The figures here change as they change on the server.'),
       h('div', { class: 'co-table' }, head, list)),
     panel({ title: 'Problems in the last 7 days', icon: 'warn', cls: 'co-prob-panel', side: probCount, cover: 'conn.overview.problems' },
       probBox.el, probEmpty,
@@ -388,7 +395,7 @@ export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null,
     probBox.el.hidden = !ps.length;
     probBox.edge();
     const open = ps.filter((p) => !p.resolved).length;
-    setText(probCount, ps.length ? `${open} ongoing · ${ps.length} in all` : 'None');
+    setText(probCount, ps.length ? `${open} ongoing · ${ps.length} in all` : '');
     tick();
   }
   function tick() {
@@ -439,7 +446,7 @@ export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null,
       onData?.(d);
     } catch (e) { if (e?.name !== 'AbortError' && ctx.alive()) { failedAt = now(); failErr = e; tick(); } }
   }
-  return { el, load, start, refresh };
+  return { el, load, start, refresh, get live() { return !!live?.live; } }; // (live: the stream is open)
 }
 
 /* ---------------------------------------------------------------------- Data health: the card that leads here */
