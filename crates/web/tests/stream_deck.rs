@@ -976,6 +976,50 @@ async fn a_live_feeds_frames_stand_in_for_the_now_and_the_live_stream_sends_each
     assert!(gone.contains("no_link"), "{gone}");
 }
 
+/// As many live streams as [`web::resources::stream_deck::LIVE_STREAMS`] are open at once, and one more is asked to
+/// wait. The other routes answer as before, a wrong token is still told only that it is wrong, and the place of a
+/// stream that is closed is free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_so_many_live_streams_are_open_at_once() {
+    const LIVE: &str = "/api/v1/deck/live?car=c1";
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
+    let auth = format!("Bearer {token}");
+    let client = d.s.client();
+    let mut open = Vec::new();
+    for n in 1..=web::resources::stream_deck::LIVE_STREAMS {
+        let mut st = client.open_stream(LIVE, &[("Authorization", &auth)]).await;
+        let first = web::testkit::read_until(&mut st, "event: now", 10_000).await;
+        assert!(first.starts_with("HTTP/1.1 200") && first.contains("event: now"), "stream {n}: {first}");
+        open.push(st);
+    }
+    // (read as a stream too: were it opened, its answer would not end)
+    let mut more = client.open_stream(LIVE, &[("Authorization", &auth)]).await;
+    let r = web::testkit::read_until(&mut more, "throttled", 10_000).await;
+    assert!(r.starts_with("HTTP/1.1 429") && r.contains("throttled"), "{r}");
+    assert!(r.to_ascii_lowercase().contains("\r\nretry-after: 5\r\n"), "{r}");
+    drop(more);
+    let r = d.read(LIVE, "smd_wrong").await;
+    assert_eq!((r.status, r.code().as_deref()), (401, Some("bad_token")), "{}", r.text());
+    assert_eq!(d.read(READ, &token).await.status, 200);
+
+    // one closed: the next opens as soon as the server saw it
+    drop(open.pop());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut st = client.open_stream(LIVE, &[("Authorization", &auth)]).await;
+        let first = web::testkit::read_until(&mut st, "\r\n\r\n", 10_000).await;
+        if first.starts_with("HTTP/1.1 200") {
+            break;
+        }
+        assert!(first.starts_with("HTTP/1.1 429"), "{first}");
+        assert!(std::time::Instant::now() < until, "the place is not free again: {first}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(d.read(READ, &token).await.status, 200);
+}
+
 /// A car whose frames each change a key's text, far faster than the live stream's gap, gets a frame at most every
 /// LIVE_GAP_MS (50 ms: twenty a second), and not fewer than the gap allows by much: the stream keeps up, and the work
 /// of one stream stays bounded however fast the frames come.

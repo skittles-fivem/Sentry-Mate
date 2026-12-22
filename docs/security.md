@@ -17,11 +17,11 @@
 ## Security
 
 - TLS 1.3 only on the upload port; plain HTTP and older TLS are refused. The certificate is self-signed and made on
-  first start, its private key sealed in the vault; the app pins it by SHA-256. An admin can make a new one from the
-  web pages (Settings → Server and access, with the password again and the two-step code): it is written beside the
-  old one and renamed into place, so a power cut never leaves none, and it is never made over the owner's own
-  certificate or while a move is under way. Each CAN Bridge then needs the new SHA-256, each paired Sentry USB the new
-  pin, and the Stream Deck a new link.
+  first start, its private key sealed in the vault; the app pins it by SHA-256. An admin who sees every car can make a
+  new one from the web pages (Settings → Server and access, with the password again and the two-step code): it is
+  written beside the old one and renamed into place, so a power cut never leaves none, and it is never made over the
+  owner's own certificate or while a move is under way. Each CAN Bridge then needs the new SHA-256, each paired Sentry
+  USB the new pin, and the Stream Deck a new link, whichever car they belong to: an admin of some cars can't make one.
 - Anyone who can reach a port can read the certificate, without signing in. One the server makes names `localhost` and
   the public host names only: names and addresses of the home network (a private or link-local address, a name without
   a dot or under `.local`, `.lan`, `.home`, `.internal` and the like) are left out, unless an admin turns on *Put home
@@ -83,7 +83,7 @@
   car could otherwise upload into another car's history, block its log names or pair its own signing key with it. Wrong tokens are rate limited per address; a right
   token is never refused because of wrong ones.
 - **The Stream Deck link** (Settings → Integrations, admins only, off until made) reads live values without signing
-  in, so it is kept narrow: its token opens `GET /api/v1/deck/now[/<stat>]` and `GET /api/v1/deck/wall-connector[/<connector>[/<stat>]]`
+  in, so it is kept narrow: its token opens `GET /api/v1/deck/now[/<stat>]`, `GET /api/v1/deck/live` and `GET /api/v1/deck/wall-connector[/<connector>[/<stat>]]`
   and nothing else (no session is read there, and no other route reads the token), it answers only the cars the admin picked (another car, by id or name,
   answers `404 no_such_car` exactly as a car that does not exist), and it never answers a position, place or
   address. A Wall Connector is on it only when the connector names cars and all of them are the link's, or names none
@@ -99,7 +99,8 @@
   get a notice. The token is 32 random bytes, shown once;
   the server keeps only its SHA-256 (sealed in `web/stream-deck.sealed`) and compares in constant time. The right
   token may ask 240 times a minute; wrong tokens are counted per address (20 in 10 minutes, then `429`) and never
-  slow the right one down. With no link on, every token is answered as a wrong one, so a stranger can't tell whether
+  slow the right one down. Its live streams (`deck/live`: the same values, sent as they change) are at most 16 at once, and one
+  whose reader takes nothing for 15 s is ended, so what they ask of the server is bounded too. With no link on, every token is answered as a wrong one, so a stranger can't tell whether
   there is a link. Like every route it answers only over TLS. The link carries `pin=cert:<SHA-256>` of the
   server's certificate: the plugin checks each connection's certificate against it before it sends the token (in
   the `Authorization` header), and refuses a plain `http://` link unless it is `127.0.0.1` or `::1`. A plain export
@@ -244,6 +245,11 @@
   hard to use from outside: argon2id makes each guess slow, the throttles above stop a guessing loop after a few
   tries, the web UI is HTTPS only (a password never crosses the network in the clear), and two-step sign-in (or the
   "two-step from outside" rule) puts a code from an app after the password.
+- **A missing list of cars or two-step rule gives nobody more.** An account limited to some cars whose list is missing
+  sees no car, stays limited, and is told of in a notice until an admin sets its cars again. When the file of the
+  two-step rule is missing, the rule the audit log says was set last is put back, and that is written in the audit log.
+  Only where the audit log is gone or damaged too can the rule be lost; damage is then said in the server's log
+  ([what to do](install.md#the-list-of-accounts-or-of-signed-in-devices-is-damaged)).
 - **Changes ask again.** Every account and two-step change (a new account, a role, a password, a car list, turning
   someone's two-step sign-in off, new recovery codes, the two-step rule), and each server change that can lock a
   device out or hand data on (a move code, an export file, the recovery key, a new certificate, MQTT publishing more
@@ -263,7 +269,9 @@
   (Reverse proxies; [how to](install.md#behind-a-reverse-proxy)): then the last address in its `X-Forwarded-For`
   that is not itself a listed proxy is who asks, for the home-network rule, the waits after wrong passwords, the request
   limits, the audit log and the list of sessions. What a visitor wrote into the header stands further left and is never
-  used. A listed proxy that names nobody counts as outside. A change of the list counts at once: every open live stream
+  used. A listed proxy that names nobody counts as outside, and so does a request whose last address in `X-Real-IP` or
+  `Forwarded` is neither a home-network address nor a listed proxy: those two never say who asks, they can only take
+  trust away. A change of the list counts at once: every open live stream
   ends, and the page opens its next one under the new list. From every other address the header is never believed, with
   one exception that only takes trust away: a request from the home network counts as outside when the last address in
   any of `X-Forwarded-For`, `X-Real-IP` and `Forwarded` is not a home-network address. (Any one is enough: a proxy that
@@ -599,6 +607,9 @@ The server can tell its admins when a newer image is published (Settings → Ser
 This version writes growing files in a newer format (format 2) as soon as it opens them to add to, from its first
 start. Older versions can't open that format, so once it has run on a data folder, going back to an older image
 needs a backup of the data folder made before the upgrade ([Backups](install.md#backups)).
+
+The same goes for the lists of cars of the accounts: an account that was limited to some cars and is then given every car
+keeps its file, which now says "every car". An older version can't read that, and doesn't let that account in.
 
 ## The export without encryption
 

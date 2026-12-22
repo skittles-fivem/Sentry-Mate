@@ -5,7 +5,7 @@
 
 import * as state from '../shared/state.js';
 import { h, replace, setVars, cssVar, steady } from '../shared/dom.js';
-import { format, convert, unitLabel, getUnits, rangeSeries, rangeFromWord, KM_PER_MI } from '../shared/units.js';
+import { format, convert, unitLabel, getUnits, rangeSeries, rangeFromWord } from '../shared/units.js';
 import { formatTime, formatDate, formatDuration, zoneName, dayRange, dayKey, zonedParts, shapeTimes } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
@@ -17,6 +17,7 @@ import { loadUPlot, mountPlot, timeAxis, valueAxis, colors, areaFill, hexA } fro
 import { rpx } from '../core/display.js';
 import { TYRES, val, spotText } from '../core/fmt.js';
 import { srcMark, isImported, apiOnly } from '../core/source.js';
+import { firstReads, driveRead, trackRead, seriesFields, seriesRead } from '../core/first-reads.js';
 
 export const id = 'drive';
 export const css = true;
@@ -47,21 +48,10 @@ const exportName = (carName, ms, tz) => {
   return `${String(carName).replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'car'}-drive-${p.year}-${z(p.month)}-${z(p.day)}-${z(p.hour)}${z(p.minute)}`;
 };
 
-// The page's reads; prefetch() warms the same ones when a link here is under the pointer.
-const driveBase = (ctx) => `cars/${encodeURIComponent(ctx.car.id)}/drives/${encodeURIComponent(ctx.state.drive)}`;
-// speed bands of 10 in the viewer's own unit: 10 km/h, or 10 mph (16.09344 km/h)
-const driveRead = (ctx) => ctx.api.get(driveBase(ctx), { speed_band_kph: getUnits().distance === 'mi' ? 10 * KM_PER_MI : 10 });
-const trackRead = (ctx, opts) => ctx.api.get(`${driveBase(ctx)}/track`, { extensions: 'speed,power' }, opts);
-// the range read: the ideal one beside the range the car shows when the viewer chose ideal, so a car that gives no
-// ideal range (a Model 3/Y's CAN) shows the car's own range rather than nothing
-const seriesFields = () => ['speed_kph', 'power_kw', 'soc_pct', 'usable_soc_pct', ...(getUnits().range === 'ideal' ? ['ideal_range_km'] : []), 'range_km', 'energy_remaining_kwh', 'elevation_m', 'outside_c', 'cabin_c', 'setpoint_left_c', 'setpoint_right_c', 'odometer_km', 'tyre_fl_kpa', 'tyre_fr_kpa', 'tyre_rl_kpa', 'tyre_rr_kpa', 'lat', 'lon', 'accuracy_m', 'battery_heat_kw', 'climate', 'fan_level'];
-// (by the drive's id: the server knows its span, so the series is asked for beside the drive, not after it)
-const seriesRead = (ctx, opts) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/series`, { drive: ctx.state.drive, fields: seriesFields().join(','), max_points: 3600 }, opts);
+// (the page's reads are in core/first-reads.js)
 export async function prefetch(ctx) {
   mapAhead();
-  const first = Promise.all([driveRead(ctx), trackRead(ctx), Promise.resolve().then(loadUPlot).catch(() => null)]);
-  // (its fields go by the viewer's range, not known yet on the very first page: mount() asks for it there)
-  await Promise.all([first, ctx.prefs ? seriesRead(ctx) : null]);
+  await Promise.all([firstReads('drive', ctx), Promise.resolve().then(loadUPlot).catch(() => null)]);
 }
 
 export async function mount(ctx) {

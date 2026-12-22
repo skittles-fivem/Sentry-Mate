@@ -17,8 +17,8 @@
 import { h, steady } from '../shared/dom.js';
 
 export const SOURCE_FILTER = [['', 'Every source'], ['smo', 'SMO'], ['tesla_api', 'Tesla API'], ['teslafi_api', 'TeslaFi (live)'], ['teslamate_local', 'Local TeslaMate (live)'], ['import', 'Imported'], ['import:teslamate', 'Imported from TeslaMate'], ['import:teslafi', 'Imported from TeslaFi']];
-// the old filter words still work on the server: read them from an old address as the new ones
-export const filterWord = (v) => ({ can: 'smo', teslamate: 'import:teslamate', all: '' }[v] ?? v ?? '');
+// the old filter words, read as the new ones (it stands with the pages' first reads, which are made with it)
+export { filterWord } from './first-reads.js';
 export const FILTER_WORDS = { smo: 'SMO data only', tesla_api: 'Tesla API data only', teslafi_api: 'data from TeslaFi only', teslamate_local: 'data from local TeslaMate only', import: 'imported history only', 'import:teslamate': 'history imported from TeslaMate only', 'import:teslafi': 'history imported from TeslaFi only' };
 /** The options of a source select, with the value in use always among them (so the select never hides a filter). */
 export function sourceOptions(v) {

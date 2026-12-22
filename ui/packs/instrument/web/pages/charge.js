@@ -223,8 +223,8 @@ export async function mount(ctx) {
       onclick: async () => {
         try {
           const saved = await setPrice({ client: ctx.api, placeId: c.place?.id || null, spot: c.place?.id ? null : { name: c.address?.short || placeLabel(c), lat: c.position.lat, lon: c.position.lon }, cls: PRICE_CLS });
-          if (saved) { flash(`Prices at ${saved.name} saved.`, { next: true }); ctx.reload(); }
-        } catch (e) { flash(`Could not set the price: ${e.message}`, { kind: 'error' }); }
+          if (saved && ctx.alive()) { flash(`Prices at ${saved.name} saved.`, { next: true }); ctx.reload(); }
+        } catch (e) { if (ctx.alive()) flash(`Could not set the price: ${e.message}`, { kind: 'error' }); }
       },
     }, icon('settings', 'ico--sm'), c.place?.id ? 'Set price' : 'Save place and set price') : null);
   const mapPanel = h('section', { class: 'panel map-panel charge-map', 'aria-label': 'Where it charged', cover: ['cd.map.location', 'web.charge-cost.map'] },
@@ -307,7 +307,11 @@ export async function mount(ctx) {
   // tiered prices: each step with its range of the cycle's kWh, the split in one line, and the cycle
   const stepName = (p) => (p.from_kwh != null ? `${p.rate}: ${TI.stepLabel(p.from_kwh, p.to_kwh)}` : p.rate);
   const steps = TI.stepParts(bd);
-  const cycleNote = bd.cycle ? ` Tiered price: ${TI.splitText(steps, cur)}. This billing cycle (from ${formatDate(bd.cycle.start_ms, place?.time_zone || tz, { weekday: false })}) had ${format(bd.cycle.before_kwh, 'energy')} before this charge${price?.tiers?.base_kwh ? `, household use of ${format(price.tiers.base_kwh, 'energy')} included` : ''}; a time-of-use rate still sets the price of its hours.` : '';
+  // the server prices in the place's own zone, else the car's, whatever zone the account shows times in (a place that
+  // could not be read: its zone is not known, so neither it nor the cycle's day is named)
+  const priceTz = place?.time_zone || car.time_zone || tz;
+  const cycleFrom = bd.cycle && !placeErr ? ` (from ${formatDate(bd.cycle.start_ms, priceTz, { weekday: false })})` : '';
+  const cycleNote = bd.cycle ? ` Tiered price: ${TI.splitText(steps, cur)}. This billing cycle${cycleFrom} had ${format(bd.cycle.before_kwh, 'energy')} before this charge${price?.tiers?.base_kwh ? `, household use of ${format(price.tiers.base_kwh, 'energy')} included` : ''}; a time-of-use rate still sets the price of its hours.` : '';
   const breakdown = dataTable(ctx, {
     title: 'How the cost was made', icon: 'stats', rows: parts, cls: 'cost-table',
     columns: [
@@ -321,7 +325,7 @@ export async function mount(ctx) {
     csv: { filename: csvFilename(car.name, 'charge', day, 'cost'), columns: [{ label: 'Rate', value: (p) => p.rate }, { label: `Per kWh (${cur})`, value: (p) => p.per_kwh }, { label: `Per minute (${cur})`, value: (p) => p.per_minute }, { label: 'Energy (kWh)', value: (p) => p.kwh }, { label: 'Minutes', value: (p) => p.minutes }, { label: `Cost (${cur})`, value: (p) => p.cost }] },
     empty: () => emptyState({ title: 'No parts', text: cost?.source === 'free_supercharging' ? 'Free Supercharging: nothing to pay.' : cost ? 'This cost is one amount with no rates.' : 'There is no cost to break down yet.' }),
     note: cost?.source === 'tesla_invoice' || cost?.source === 'teslafi' ? `The fees on the ${invoiceSourceLabel(cost.source === 'teslafi' ? 'teslafi' : 'tesla')}${cost.tax != null ? ' and its tax, as billed, tax included' : cost.tax_note ? `, before tax (${taxNoteWords(cost.tax_note)})` : ', as billed'}.`
-      : cost?.source === 'tariff' ? `Each rate of the place price for the time it applied, in the car's time zone (${zone})${bd.gap_ms ? `; ${formatDuration(bd.gap_ms)} without data is priced at the rate around it` : ''}.${cycleNote}` : null,
+      : cost?.source === 'tariff' ? `Each rate of the place price for the time it applied${placeErr ? '' : `, in ${place?.time_zone ? "the place's" : "the car's"} time zone (${zoneName(t0, priceTz)})`}${bd.gap_ms ? `; ${formatDuration(bd.gap_ms)} without data is priced at the rate around it` : ''}.${cycleNote}` : null,
   });
 
   const facts = kv([

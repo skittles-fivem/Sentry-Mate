@@ -16,7 +16,8 @@
 // Leaving a page cancels everything it started (ctx.api, ctx.on, ctx.every, ctx.events, ctx.onCleanup).
 //
 // Fast page changes: a link under the pointer (or touched, or focused) gets its page ready ahead (warm():
-// the module, the car and the page's own first reads, see prefetch() in core/README.md), and once the first
+// the module, the chart library, the car and, beside the module, the page's first reads, see core/first-reads.js and
+// prefetch() in core/README.md), as the first page of a visit does; and once the first
 // page is drawn the main sections' modules load while the browser is idle. A page that may show kept answers
 // (not the settings forms) takes them at once for its first reads; <html data-stale> marks them until they
 // are checked, and a page whose answers changed is built again in place, like a live refresh.
@@ -31,6 +32,7 @@ import { setPeriodShown } from './period.js';
 import { pageInfo } from './pages.js';
 import * as frame from './frame.js';
 import * as session from './session.js';
+import { firstReads } from './first-reads.js';
 import { forgetSorts } from './table.js';
 import { noticesLoaded } from './notices.js';
 import { errorState, statePanel, loadingPage } from './states.js';
@@ -51,10 +53,17 @@ const MAIN = ['car', 'drives', 'drive', 'charges', 'battery', 'statistics', 'tim
 const LIGHT = new Set(['car', 'battery', 'fleet']);
 let lightAsked = false;
 const loadLight = () => { lightAsked = true; globalThis.document?.fonts?.load?.('300 1em "SM Inter Display"').catch(() => {}); };
+// the mono face the same way: the pages that draw with it themselves (fonts.test.js looks; any page's error code is in
+// it too, and may swap late)
+const MONO = new Set(['car', 'fleet', 'drives', 'charges', 'health', 'help', 'import', 'pi-logs', 'places', 'signals-chart', 'software', 'settings-app-log', 'settings-cars', 'settings-car-control', 'settings-integrations', 'settings-server', 'setup', 'two-step-setup']);
+let monoAsked = false;
+const loadMono = () => { monoAsked = true; globalThis.document?.fonts?.load?.('400 1em "SM JetBrains Mono"').catch(() => {}); };
 // pages that may show kept answers at once (marked stale until checked): not forms
 // (kept answers first are on again: the first draw is built off screen and a page drawn again from the fresh answers
 // is swapped in at once, and the jump check, ui/tools/jumps.js, passes with them)
 const takesStale = (id) => !BARE.has(id) && !/^(settings-|import$)/.test(id);
+// the place editor is a form too: built again under the reader it would forget that something typed is not saved
+const isEditor = (s) => s.page === 'places' && (s.query?.place != null || s.query?.new != null);
 const pageModule = (id) => import(`../pages/${id}.js`);
 const pageSheetHref = (id) => new URL(`../pages/${id}.css`, import.meta.url).href;
 // a page's module, with its style sheet asked for beside it, not after it (every page has one; it stays off until the
@@ -67,9 +76,21 @@ function pageFiles(id) {
   if (parts.has(id)) preloadModules(parts.get(id).map((p) => new URL(`../${p}`, import.meta.url).href));
   return pageModule(id);
 }
+// The chart library, for the pages that are not ready without it: asked for beside the page's module (core/chart.js,
+// which comes with the module, runs it from the same addresses), once, and not for the pages that load on idle. Only
+// preloaded: loadUPlot() has to be there when the script runs
+const CHARTS = new Set(['car', 'drive', 'charge', 'charges', 'battery', 'statistics']);
+let chartsAsked = false;
+function chartFiles(id) {
+  if (chartsAsked || !CHARTS.has(id) || globalThis.uPlot) return;
+  chartsAsked = true;
+  for (const [file, as] of [['uPlot.iife.min.js', 'script'], ['uPlot.min.css', 'style']]) {
+    document.head.append(h('link', { rel: 'preload', as, href: new URL(`../vendor/uplot/${file}`, import.meta.url).href }));
+  }
+}
 // Files only fetched on idle, after the main sections, so that the browser (or the service worker) has them: nothing of
-// them is compiled or run for a page most visits never open. The light face, where no page asked for it, and for an
-// admin Integrations (its connections' settings make it the largest page), without the chunks the pages before brought
+// them is compiled or run for a page most visits never open. The light and the mono face, where no page asked for them,
+// and for an admin Integrations (its connections' settings make it the largest page), without the chunks the pages before brought
 const fetchFile = (path) => fetch(new URL(`../${path}`, import.meta.url), { priority: 'low' }).then((r) => r.arrayBuffer());
 function idleFiles() {
   const big = 'settings-integrations';
@@ -78,7 +99,7 @@ function idleFiles() {
     const have = new Set([...opened].flatMap((id) => parts.get(id) || []));
     return Promise.all([`pages/${big}.js`, `pages/${big}.css`, ...(parts.get(big) || []).filter((p) => !have.has(p))].map(fetchFile));
   };
-  return [() => (lightAsked ? null : fetchFile('fonts/interdisplay-light.woff2')), ...(isAdmin() ? [files] : [])];
+  return [() => (lightAsked ? null : fetchFile('fonts/interdisplay-light.woff2')), () => (monoAsked ? null : fetchFile('fonts/jetbrainsmono-regular.woff2')), ...(isAdmin() ? [files] : [])];
 }
 const left = new Map();  // address -> where the window was scrolled on that page, for Back / Forward
 let popped = false;      // the address change under way is Back / Forward
@@ -185,13 +206,18 @@ export function startRouter() {
   // was signed in reads nothing, but its page's files are asked for all the same: they are the same for everyone
   const first = state.current();
   if (!first) return;
-  if (signedInHint()) warm(first).catch(() => {});
+  if (signedInHint()) warm(first, { priority: 'auto' }).catch(() => {});
   else if (pageInfo(first.page) && !BARE.has(first.page)) pageFiles(first.page).catch(() => {}); // (mount() says what fails)
 }
 
-// A link to s may be followed: load its page's module and style sheet, its car, and the first reads the page
-// asks for (the page's own prefetch(ctx), with the same ctx mount() will get), so it draws at once.
-async function warm(s) {
+// The time zone of the car a page with no car takes its days from: the preferred one (Main car, else the last opened)
+const zoneAmong = (items) => { const id = state.preferredCar(items); return items.find((c) => c.id === id)?.time_zone || null; };
+
+// A link to s may be followed: load its page's module and style sheet, the chart library where it draws with it, its
+// car, and the first reads the page asks for (with the same ctx mount() will get), so it draws at once. The reads of
+// core/first-reads.js go out beside the module; the page's own prefetch(ctx) takes those and adds what follows from them.
+// reads: options for all of them (the first page of a visit wants them now, not at a link's low priority)
+async function warm(s, reads = null) {
   const id = s.page;
   const info = pageInfo(id);
   if (!info || BARE.has(id) || getMe()?.two_step_setup_only) return; // (behind the wall nothing is read ahead)
@@ -199,6 +225,10 @@ async function warm(s) {
   // a file that fails while the car is still being read is not an error nobody handles: whoever warms waits for
   // modP below and takes its failure there (and the page itself loads the file again, see mount())
   modP.catch(() => {});
+  chartFiles(id);
+  // (its faces too: in before the page is drawn, so its text does not swap under the reader)
+  if (LIGHT.has(id)) loadLight();
+  if (MONO.has(id)) loadMono();
   let car = null;
   if (s.car) {
     // a car page may show a map: its tile settings, as core/map.js reads them
@@ -206,14 +236,25 @@ async function warm(s) {
     car = await api.prefetch(api.apiPath`cars/${s.car}`, null, { maxAgeMs: 15000 });
     if (!car) return;
   }
-  const tz = shownZone(car?.time_zone || fallbackZone); // the account's own zone when it chose one
+  // who is signed in, before anything else is read: the units, the time zone and what the account may see are in the
+  // reads' addresses. On the first page the check is under way: the page's mount, queued before this, began it
+  await null;
+  const who = session.status() ?? await Promise.resolve(session.pending()).catch(() => null);
+  if (!who?.signedIn || getMe()?.two_step_setup_only) return; // (nothing to read, or the page says what is wrong)
+  const ahead = prefetchApi(api, reads);
+  let zone = car?.time_zone || fallbackZone;
+  // (a page with a period but no car: the days of the preferred car, as mount() works them out)
+  if (!car && info.period) zone = zoneAmong((await ahead.page('cars', { sort: 'custom', limit: 50 }, { maxAgeMs: 60000 }))?.items || []) || fallbackZone;
+  if (!session.status()?.signedIn) return; // (signed out meanwhile)
+  const tz = shownZone(zone); // the account's own zone when it chose one
   const period = periodOf(s, info, tz, { warming: true });
-  const mod = await modP;
-  if (typeof mod.prefetch !== 'function') return;
-  await mod.prefetch({
+  const ctx = {
     id, info, state: s, query: s.query, car, carId: s.car, tz, period, params: period ? periodParams(period) : {},
-    api: prefetchApi(api), me: getMe(), prefs: getPrefs(), admin: isAdmin(), prefetching: true,
-  });
+    api: ahead, me: getMe(), prefs: getPrefs(), admin: isAdmin(), prefetching: true,
+  };
+  firstReads(id, ctx).catch(() => {}); // (the page asks for them itself)
+  const mod = await modP;
+  if (typeof mod.prefetch === 'function') await mod.prefetch(ctx);
 }
 
 /** Build the current page again (after signing in, after a change that affects everything). */
@@ -457,7 +498,11 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   if (wall) s = { ...s, car: null, period: null };
   // (the clean-up of what was there is handed to the stage alone: this page's own functions must not hold it)
   let finishOld = both(dropStage(live), unmountCurrent(live));
-  if (!live) { unready(); setStale(false); forgetSorts(); if (LIGHT.has(s.page)) loadLight(); }
+  if (!live) {
+    unready(); setStale(false); forgetSorts();
+    if (LIGHT.has(s.page)) loadLight();
+    if (MONO.has(wall ? 'two-step-setup' : s.page)) loadMono();
+  }
   // the page builds itself again for its own address (Places' list and its editor): the control that had the
   // focus goes away with the old drawing (or lost it already, a Save button disabled while its request ran), and
   // the focus must not be left on <body>: the page gets it, as on a move to another page
@@ -498,7 +543,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   const noticesIn = firstMount && !BARE.has(id) ? Promise.race([noticesLoaded, new Promise((r) => { setTimeout(r, NOTICES_MS); })]) : null;
   // kept answers at once for the first reads (after a reload: the service worker's); the page is built again
   // in place when one of them changed
-  const tracker = !live && takesStale(id) ? api.staleTracker({
+  const tracker = !live && takesStale(id) && !isEditor(s) ? api.staleTracker({
     // only a page the service worker serves: with none (the first visit, a browser without one) the worker's
     // answer would be a second request for the same read to the server
     worker: firstMount && !!globalThis.navigator?.serviceWorker?.controller,
@@ -573,6 +618,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     // (a page left meanwhile: its file that failed must not load its address over the page opened since)
     return pageFiles(id).catch((e) => { if (alive()) throw e; return new Promise(() => {}); });
   };
+  if (!live) chartFiles(id);
   const builtBefore = !buildChanged();
   const files = live ? null : loadPage(load);
   files?.catch(() => {});
@@ -602,9 +648,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     // a page with a period but no car (Travel): days are the preferred car's days (Main car, else the last opened)
     try {
       const p = await scope.page('cars', { sort: 'custom', limit: 50 }, { maxAgeMs: 60000 });
-      const id = state.preferredCar(p.items);
-      const pick = p.items.find((c) => c.id === id);
-      if (pick?.time_zone) setFallbackZone(pick.time_zone);
+      setFallbackZone(zoneAmong(p.items));
     } catch (err) {
       if (api.isAbort(err) || !alive()) return;
     }
@@ -650,6 +694,8 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     alive,
     onCleanup(f) { cleanups.push(f); return f; },
     dropCleanup(f) { const i = cleanups.indexOf(f); if (i >= 0) cleanups.splice(i, 1); },
+    // f is asked before the reader moves to another page: true, or a promise of whether to go on (unsaved edits)
+    beforeLeave(f) { cleanups.push(state.setLeaveCheck(f)); },
     // f runs just before the page is built again for a new day: what the reader put on it is kept for the next one
     onDay(f) { onDay = f; },
     on(target, type, f, opts) { const off = on(target, type, f, opts); cleanups.push(off); return off; },
@@ -731,6 +777,8 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
       // the new page is built in one task of tens of ms (its tables, charts and maps), and its swap waits for the scroll
       // to rest anyway: building it then takes no frame from a scroll
       if (scrolling()) { refreshWaits = true; afterScroll(again); return; }
+      // it ends this page's requests: not while a dialog waits for its answer, nor under the price editor, whose save is one
+      if (document.querySelector('dialog[open][data-busy], dialog.pp-dialog[open]')) { refreshWaits = true; setTimeout(again, 1000); return; }
       mount(state.current(), { keepScroll: true, live: true });
     },
   };

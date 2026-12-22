@@ -5,15 +5,22 @@
 //! temperatures, the statistics by month), so what it keeps is exactly what a request would keep; their per-day work
 //! goes a few days at a time, after any page's ([`crate::query::workers`]).
 //!
+//! The statistics come first: the first opening of that page after a restart waits the longest. After a start they
+//! are worked out for the cars most recently active before the logs waiting are decoded, without decoding a log for
+//! them ([`statistics_first`]).
+//!
 //! One pass at a time; a car asked for meanwhile waits for the next pass. A failure only means a page makes the part
 //! itself.
 
-use crate::query::{Period, battery, reports, series};
+use crate::query::pack_logs::{light, panic_words};
+use crate::query::{Period, QResult, battery, reports, series};
 use crate::{Engine, lock, now_ms};
 use model::CarId;
 use std::collections::BTreeSet;
 
 const DAY: u64 = 86_400_000;
+/// Cars whose statistics are worked out before the logs waiting are decoded.
+const FIRST_CARS: usize = 4;
 
 /// What waits for the next pass.
 #[derive(Default)]
@@ -58,7 +65,7 @@ impl Engine {
             if let Err(p) = r {
                 // (outside a car's working out: none runs now, so the next ask starts a pass again)
                 lock(&e.inner.warm).running = false;
-                tracing::error!("long periods: {}", crate::query::pack_logs::panic_words(p.as_ref()));
+                tracing::error!("long periods: {}", panic_words(p.as_ref()));
             }
         });
     }
@@ -80,7 +87,16 @@ fn passes(e: &Engine) {
     };
     loop {
         // the logs waiting (a start's, an upload's) first: their decoding needs the cores more
-        while e.queued() > 0 {
+        // (all but a few cars' statistics, once a pass over every car is asked for)
+        let mut begun = false;
+        loop {
+            if !begun && lock(&e.inner.warm).every_car {
+                begun = true;
+                statistics_first(e);
+            }
+            if e.queued() == 0 {
+                break;
+            }
             if e.is_stopping() {
                 return stopped();
             }
@@ -99,21 +115,58 @@ fn passes(e: &Engine) {
             if e.is_stopping() {
                 return stopped();
             }
-            let t = std::time::Instant::now();
-            // (a car whose working out panics is that car's failure alone: the pass goes on with the other cars, and
-            // later passes still run)
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::query::workers::in_background(|| warm_car(e, car))
-            })) {
-                Ok(Ok(())) => tracing::debug!("car {car}: long periods worked out in {:?}", t.elapsed()),
-                Ok(Err(err)) => tracing::debug!("car {car}: long periods not worked out ahead: {err}"),
-                Err(p) => tracing::error!(
-                    "car {car}: long periods not worked out ahead: {}",
-                    crate::query::pack_logs::panic_words(p.as_ref())
-                ),
-            }
+            alone(car, "long periods", || warm_car(e, car));
         }
     }
+}
+
+/// Runs `work`, a car's part of a pass, behind any page's work. A car whose working out panics is that car's failure
+/// alone: the pass goes on with the other cars, and later passes still run.
+fn alone(car: CarId, what: &str, work: impl FnOnce() -> QResult<()>) {
+    let t = std::time::Instant::now();
+    let done = std::panic::AssertUnwindSafe(|| crate::query::workers::in_background(work));
+    match std::panic::catch_unwind(done) {
+        Ok(Ok(())) => tracing::debug!("car {car}: {what} worked out in {:?}", t.elapsed()),
+        Ok(Err(err)) => tracing::debug!("car {car}: {what} not worked out ahead: {err}"),
+        Err(p) => tracing::error!("car {car}: {what} not worked out ahead: {}", panic_words(p.as_ref())),
+    }
+}
+
+/// Fails as a test asked ([`Warm::panic_car`]).
+#[cfg(test)]
+fn made_up_failure(e: &Engine, car: CarId) {
+    let asked = lock(&e.inner.warm).panic_car == Some(car);
+    assert!(!asked, "a made-up failure working out car {car}'s long periods");
+}
+
+/// The statistics of the cars most recently active, while the logs waiting are still being decoded. No log is decoded
+/// for them (it would take the cores from the very decoding the pass waits for): an answer that needs one ends there,
+/// what it worked out before that stays kept, and the pass over every car makes the rest.
+fn statistics_first(e: &Engine) {
+    let q = db::FleetQuery { search: None, limit: FIRST_CARS, after: None };
+    let Ok(page) = e.db().fleet(&q) else { return };
+    for car in page.cars.iter().map(|c| c.car.id) {
+        if e.is_stopping() {
+            return;
+        }
+        alone(car, "statistics", || {
+            #[cfg(test)]
+            made_up_failure(e, car);
+            let (totals, _) = light(|| reports::totals(e, car, None).map(drop));
+            if e.is_stopping() {
+                return totals;
+            }
+            // (the totals ending early leave the rows to do their part)
+            let (rows, _) = light(|| statistics(e, car));
+            totals.and(rows)
+        });
+    }
+}
+
+/// The Statistics page's answer: a year of months (with the charges' import-filled values, kept per charge, and the
+/// parked spells' reads it needs).
+fn statistics(e: &Engine, car: CarId) -> QResult<()> {
+    reports::car_statistics(e, car, "month", &Period::default(), &crate::query::Paging::first(12)).map(drop)
 }
 
 /// Every car, most recently active first.
@@ -131,11 +184,9 @@ fn every_car(e: &Engine) -> Vec<CarId> {
 }
 
 /// The answers whose day parts the pages read most: over the last year (and the series over the whole history).
-fn warm_car(e: &Engine, car: CarId) -> crate::query::QResult<()> {
+fn warm_car(e: &Engine, car: CarId) -> QResult<()> {
     #[cfg(test)]
-    if lock(&e.inner.warm).panic_car == Some(car) {
-        panic!("a made-up failure working out car {car}'s long periods");
-    }
+    made_up_failure(e, car);
     let now = now_ms();
     let year = Period::new(Some(now.saturating_sub(365 * DAY)), Some(now));
     let q = series::SeriesQuery {
@@ -146,6 +197,8 @@ fn warm_car(e: &Engine, car: CarId) -> crate::query::QResult<()> {
     };
     // (each answer only once the engine is not stopping)
     let go = || !e.is_stopping();
+    // (first; should it fail, the others are still worked out)
+    let rows = if go() { statistics(e, car) } else { Ok(()) };
     if go() {
         series::series(e, car, &q, now)?;
     }
@@ -160,11 +213,7 @@ fn warm_car(e: &Engine, car: CarId) -> crate::query::QResult<()> {
     if go() {
         battery::temperatures(e, car, &year, now)?;
     }
-    if go() {
-        // the charges' import-filled values (kept per charge) and the parked spells' reads the statistics page needs
-        reports::car_statistics(e, car, "month", &Period::default(), &crate::query::Paging::first(12))?;
-    }
-    Ok(())
+    rows
 }
 
 #[cfg(test)]
@@ -256,6 +305,109 @@ mod tests {
             })
             .collect();
         (dir, e, ids)
+    }
+
+    /// What the statistics keep of `car`'s days for its rated consumption, and the days whose pack reading was worked
+    /// out (from their logs).
+    fn statistics_kept(e: &Engine, car: CarId) -> (usize, usize) {
+        let keys = e.db().kv().keys(battery::PACK_NS).unwrap();
+        let of = |what: &str| keys.iter().filter(|k| k.starts_with(&format!("car/{car}/{what}/"))).count();
+        (of("factor"), of("day"))
+    }
+
+    /// An import's state over the days of [`engine_with_days`], so the statistics have a period to show.
+    fn with_a_state(e: &Engine, car: CarId, days: u64) {
+        let day0 = (now_ms() / DAY - 30) * DAY;
+        let span = model::StateSpan {
+            car,
+            state: model::State::Asleep,
+            start_ms: day0,
+            end_ms: day0 + days * DAY,
+            buses: Vec::new(),
+            source: Source::Teslamate,
+            inputs: Default::default(),
+        };
+        e.db().upsert(car, &[db::StateRow { id: 1, span }]).unwrap();
+    }
+
+    /// A decoded log in `car`'s records, whose pack reading nobody worked out.
+    fn with_a_log(e: &Engine, car: CarId) {
+        let at = (now_ms() / DAY - 29) * DAY + DAY / 2;
+        let facts = timeline::LogFacts::new(at, at + 60_000, timeline::Closed::Quiet);
+        let entry = crate::records::LogEntry {
+            key: "made-up".into(),
+            outcome: crate::records::Outcome::Decoded { facts, samples_from_ms: None, samples_to_ms: None, samples: 0 },
+            profile: "tesla-3y".into(),
+            rules: 0,
+            usable: true,
+            status: "verified".into(),
+            reason: None,
+            done_ms: 1,
+            internal_gps: None,
+        };
+        let stamp = chrono::DateTime::from_timestamp_millis(at as i64).unwrap().format("%Y%m%dT%H%M%SZ");
+        let logs = [(format!("made-up_{stamp}_1.log.xz"), entry)].into_iter().collect();
+        let day = crate::records::day_of(at);
+        crate::records::put_day(e.db(), car, day, &crate::records::DayRec { logs, cuts: Vec::new() }).unwrap();
+        let mut meta = crate::records::meta(e.db(), car).unwrap();
+        meta.days.insert(day);
+        crate::records::put_meta(e.db(), car, &meta).unwrap();
+    }
+
+    /// With a log still waiting, a pass over every car works the statistics out (and no long period yet), and ends
+    /// once the engine is stopping.
+    #[test]
+    fn the_statistics_are_worked_out_before_the_logs_waiting_are_decoded() {
+        let (_dir, e, cars) = engine_with_days(1, 3, 30);
+        with_a_state(&e, cars[0], 3);
+        // never started: its queue never drains
+        let rt = Rt(Some(tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap()));
+        *lock(&e.inner.handle) = Some(rt.0.as_ref().unwrap().handle().clone());
+        e.inner.outstanding_add();
+        e.warm(None);
+        let t = Instant::now();
+        while statistics_kept(&e, cars[0]).0 < 3 {
+            assert!(t.elapsed() < Duration::from_secs(30), "the statistics waited for the queue");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(e.warm_asked(), "the pass over every car is still to come");
+        assert_eq!(series_kept(&e, cars[0]), 0, "the long periods wait for the queue");
+        let t = Instant::now();
+        e.stopping();
+        while lock(&e.inner.warm).running {
+            assert!(t.elapsed() < Duration::from_secs(20), "the pass did not end once the engine was stopping");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The statistics worked out before the logs waiting decode none: a car whose answer needs one is left to the pass
+    /// over every car, the others are worked out.
+    #[test]
+    fn the_first_statistics_decode_no_log() {
+        let (_dir, e, cars) = engine_with_days(2, 3, 30);
+        for &car in &cars {
+            with_a_state(&e, car, 3);
+        }
+        with_a_log(&e, cars[1]);
+        statistics_first(&e);
+        assert_eq!(statistics_kept(&e, cars[0]), (3, 0));
+        assert_eq!(statistics_kept(&e, cars[1]), (0, 0), "a log was looked at");
+        // (as the pass over every car does, once the logs waiting are decoded)
+        statistics(&e, cars[1]).unwrap();
+        assert_eq!(statistics_kept(&e, cars[1]), (3, 1), "the later pass reads it");
+    }
+
+    /// A panic while a car's first statistics are worked out is that car's alone.
+    #[test]
+    fn a_panic_in_a_cars_first_statistics_leaves_the_others() {
+        let (_dir, e, cars) = engine_with_days(2, 3, 30);
+        for &car in &cars {
+            with_a_state(&e, car, 3);
+        }
+        lock(&e.inner.warm).panic_car = Some(cars[0]);
+        statistics_first(&e);
+        assert_eq!(statistics_kept(&e, cars[0]).0, 0);
+        assert_eq!(statistics_kept(&e, cars[1]).0, 3);
     }
 
     /// The day parts kept of `car`'s series.

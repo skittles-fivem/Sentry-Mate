@@ -82,7 +82,7 @@ export const appLink = (page, text, params = {}, cls = 'link') => h('a', { class
 /** A small explanatory line: note('Energy is measured at the pack.'). */
 export const note = (...children) => h('p', { class: 'note' }, children);
 
-/** A pill: pill('Plugged in', { tone: 'warm', icon: 'plug' }). tone: live | warm | plain. */
+/** A pill: pill('Plugged in', { tone: 'warm', icon: 'plug' }). tone: live | warm | danger | plain. */
 export const pill = (text, { tone = 'plain', ic = null, lg = false } = {}) =>
   h('span', { class: ['pill', `pill--${tone}`, lg && 'pill--lg'] }, ic ? icon(ic) : h('span', { class: 'dot', 'aria-hidden': 'true' }), text);
 

@@ -1691,14 +1691,19 @@ async fn a_new_certificate_leaves_out_the_names_of_the_home_network() {
     assert_eq!(ok(&mut admin, "/api/v1/settings").await["host_names"], json!([]));
 }
 
-/// `POST /network/certificate`: an admin with the password again; the saved host names go in, `/network` shows the
-/// new SHA-256 at once; refused while a move code waits, and when the server runs with its owner's own
-/// certificate; recorded in the audit log. (No logs: none are needed, and it stays in the fast set.)
+/// `POST /network/certificate`: an admin who sees every car, with the password again; the saved host names go in,
+/// `/network` shows the new SHA-256 at once; refused while a move code waits, and when the server runs with its
+/// owner's own certificate; recorded in the audit log. An admin of some cars is refused, and not told whether another
+/// car is paired. (No logs: none are needed, and it stays in the fast set.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_certificate() {
     let (t, maker) = with_maker().await;
+    let (one, two) = (made_up_car(&t.engine, "Car 1"), made_up_car(&t.engine, "Car 2"));
     let mut admin = t.s.admin().await;
     let mut watch = t.s.watch(&mut admin, &[]).await;
+    let mut some = t.s.admin_of(&mut admin, &[two]).await;
+    // (the password `admin_of` gives its account)
+    let some_pw = "a long enough password here";
     let pw = web::testkit::ADMIN_PASSWORD;
     let before = ok(&mut admin, "/api/v1/network").await;
     let old = before["certificate"]["sha256"].as_str().unwrap().to_string();
@@ -1716,9 +1721,14 @@ async fn a_new_certificate() {
     assert_eq!((r.status, r.code()), (403, Some("wrong_password".into())), "{}", r.text());
     let r = admin.post(path, json!({ "password": pw, "extra": 1 })).await;
     assert_eq!(r.status, 400, "{}", r.text());
+    // an admin of some cars, with their right password: it is every car's certificate
+    let r = some.post(path, json!({ "password": some_pw })).await;
+    assert_eq!((r.status, r.code()), (403, Some("not_allowed".into())), "{}", r.text());
+    let refused = r.text();
     assert_eq!(ok(&mut admin, "/api/v1/network").await["certificate"]["sha256"], json!(old), "nothing changed");
 
     // a paired Sentry USB pins this certificate: said first, before the password is checked
+    assert_eq!(one, 1, "the car paired below");
     let paired = json!({ "cars": { "c1": { "paired": {
         "state": "pinned", "login": "carlink-c1-00000000", "sm_kid": "0011223344556677", "vin_h": "0011223344556677",
         "pi_pub": "spk1:", "pi_kid": "0011223344556677", "pinned_ms": 1 } } } });
@@ -1730,6 +1740,11 @@ async fn a_new_certificate() {
     }
     let r = admin.post(path, json!({ "password": "not it", "paired_pis": true })).await;
     assert_eq!((r.status, r.code()), (403, Some("wrong_password".into())), "{}", r.text());
+    // (an admin of another car only gets the answer they got while no car was paired)
+    for body in [json!({ "password": some_pw }), json!({ "password": some_pw, "paired_pis": true })] {
+        let r = some.post(path, body).await;
+        assert_eq!((r.status, r.text()), (403, refused.clone()));
+    }
     assert_eq!(ok(&mut admin, "/api/v1/network").await["certificate"]["sha256"], json!(old), "nothing changed");
     // (one that needs a repair gets the new pin when it is paired again)
     let mut repair = paired;

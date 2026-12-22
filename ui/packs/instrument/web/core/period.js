@@ -1,12 +1,13 @@
 // The shared period picker in the top bar: presets (24 h, 7 days, 30 days, this year, all), a custom
-// span of whole days, and steps back and forward. Days are the car's own days (its time zone). The
+// span of whole days, and steps back and forward. Days are the car's own days (its time zone), or the
+// account's when it chose a zone of its own. The
 // choice goes into the address (?preset= or ?from=&to=) and stays with the browser tab, so every page
 // that shows a period opens with it. The frame shows it only on pages with a period.
 
 import * as api from '../shared/api.js';
 import * as state from '../shared/state.js';
 import { h, replace } from '../shared/dom.js';
-import { PRESETS, presetLabel, shiftPeriod, isWholeYear, dayRange, periodDays, formatDateRange, zoneName, dayKey } from '../shared/time.js';
+import { PRESETS, presetLabel, shiftPeriod, isWholeYear, dayRange, periodDays, formatDateRange, zoneName, zoneOwner, dayKey } from '../shared/time.js';
 import { icon } from './icons.js';
 import { placePopover } from './popover.js';
 
@@ -39,7 +40,7 @@ export function setPeriodShown(period, tz) {
   const span = period.from_ms != null ? formatDateRange(period.from_ms, Math.max(period.from_ms, (period.to_ms ?? now) - 1), tz, { year: true }) : 'Since the first data';
   btn.querySelector('.period-label').textContent = period.preset === 'custom' ? span : label;
   btn.querySelector('.period-sub').textContent = `${period.preset === 'custom' ? 'Custom' : span} · ${zoneName(now, tz)}`;
-  btn.title = `${label}: ${span}, in the car's time zone (${tz.replace(/_/g, ' ')})`;
+  btn.title = `${label}: ${span}, in ${zoneOwner()} (${tz.replace(/_/g, ' ')})`;
   const back = shiftPeriod(period, -1, { tz, now });
   const fwd = shiftPeriod(period, 1, { tz, now });
   prevBtn.disabled = !back;
@@ -114,5 +115,5 @@ function fill() {
   replace(pop,
     h('div', { class: 'account-menu-label' }, 'Period'),
     presets, custom,
-    h('p', { class: 'period-tz' }, `Days start at midnight in the car's time zone, ${tz.replace(/_/g, ' ')} (${zoneName(api.now(), tz)}).`));
+    h('p', { class: 'period-tz' }, `Days start at midnight in ${zoneOwner()}, ${tz.replace(/_/g, ' ')} (${zoneName(api.now(), tz)}).`));
 }

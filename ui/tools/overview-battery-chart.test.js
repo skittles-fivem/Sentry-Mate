@@ -4,6 +4,7 @@
 // Download CSV has the new columns (mean, lowest, highest) and no Usable, and the panel fits a 390 px phone; with 1 s
 // buckets (no `.min` or `.max`) the CSV's lowest and highest are the mean and the chips the means' own; with no
 // pack readings in the period (a Tesla API only car) the pack's plot and chips are left out and the note says why.
+// A chip keeps its width while the pointer crosses the chart.
 // Browser test in Chromium on the dev server with made-up data.
 // Run: node --test ui/tools/overview-battery-chart.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -263,6 +264,38 @@ test('Overview battery chart: no pack readings in the period (Tesla API only) le
     const note = await txt(panel.locator('p.note'));
     assert.match(note, /Battery voltage and current: none in this period/);
     assert.match(note, /car’s own logs/);
+    assert.deepEqual(faults, []);
+  } finally { await context.close(); }
+});
+
+test('Overview battery chart: a chip keeps its width while the pointer crosses the chart', { skip: SKIP, timeout: 120000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'America/Los_Angeles', serviceWorkers: 'block' });
+  await atServerTime(context, server.origin);
+  const page = await context.newPage();
+  const faults = [];
+  page.on('pageerror', (e) => faults.push(e.message));
+  // currents of every shape one after the other: a sign, one to four digits, with and without a decimal
+  const AMPS = [-0.04, 5.5, -5.5, 9.96, -42, 123.4, -1234];
+  await editSeries(page, (body) => { const a = body.values.pack_a; a.forEach((x, i) => { if (x != null) a[i] = AMPS[i % AMPS.length]; }); });
+  try {
+    await page.goto(`${server.origin}/cars/c1`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
+    const pack = page.locator('.chart--pack');
+    await pack.scrollIntoViewIfNeeded();
+    await pack.locator('canvas').first().waitFor({ timeout: 15000 });
+    const over = pack.locator('.u-over');
+    await over.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(500); // (the page is on whole pixels)
+    const chips = () => page.locator('[aria-label="Battery chart series"] .legend-chip').evaluateAll((els) => els.map((e) => ({ width: e.getBoundingClientRect().width, text: e.querySelector('.legend-val').textContent })));
+    const first = (await chips()).map((c) => c.width);
+    const box = await over.boundingBox(), said = new Set();
+    for (let x = 2; x < box.width - 2; x += 7) {
+      await page.mouse.move(box.x + x, box.y + box.height / 2);
+      const now = await chips();
+      said.add(now[3].text.replace(/\d/g, '0'));
+      assert.deepEqual(now.map((c) => c.width), first, `at ${x} px: ${now.map((c) => c.text).join(', ')}`);
+    }
+    assert.ok(said.size > 3, `currents of several shapes were pointed at: ${[...said].join(', ')}`);
     assert.deepEqual(faults, []);
   } finally { await context.close(); }
 });

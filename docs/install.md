@@ -344,7 +344,7 @@ slow (over 50 ms, with gigabytes in use), the server looks less often, up to eve
   this server can fail.
 - The end of a full rebuild is what sets it. With about 22,500 logs, all inside the Tesla API's days, it is about
   2.6 GB; 4 GiB covers that with room for the logs read ahead on the other cores (measured before that came: an
-  estimated 10 to 20 MB more per thread decoding at a real car's log sizes, 8 threads at most). If the server is killed there, the rebuild carries on after the restart into
+  estimated 10 to 20 MB more per thread decoding at a real car's log sizes, 16 threads at most). If the server is killed there, the rebuild carries on after the restart into
   the same step, and is killed again.
 - A car with no Tesla API, TeslaFi or local TeslaMate data doesn't have that step: 2 GiB is enough for it.
 - Many more logs inside the API's days (a year of both, say) need more: about 100 KB a log. Leave the limit off, or
@@ -832,6 +832,23 @@ What Sentry Mate does then depends on the file:
   changed an account just before, look at its role and its cars. Otherwise it does
   not start, and the log says `the list of accounts, is damaged` (or `is missing
   or empty`): an account, a role or a limit could be lost without a word.
+- **An account's list of cars** (`accounts/cars-<number>.sealed`) **is missing:** it
+  starts, and the account stays limited but sees no car. The log and a notice
+  (*account_cars_missing*) name the account. Set its cars again in *Settings →
+  Server and access → Accounts*, and the notice goes (for an account that is to
+  see no car, give it one, save, and take it away again).
+- **The two-step rule** (`accounts/policy.sealed`) **is missing:** it starts with
+  the rule the audit log says was set last, writes the file again, and says so in
+  the audit log and in its own log. A rule for everyone comes back with the one
+  for outside on too. If the audit log does not read whole and shows no rule that
+  was on, two-step sign-in is required of no one, and the log says so at each
+  start until you set the rule again.
+- **Files named `account-<number>.sealed.unlisted-<time>`** (or `cars-...`) in
+  `accounts`: the list of accounts read whole, and no account in it had that file,
+  as when adding or removing an account was cut off. Sentry Mate moved it aside
+  when it started, and the log names it. Delete it once no account is missing. If
+  you put a newer list of accounts back from a backup, put the account files of
+  the same backup back with it.
 
 To put the accounts back, Docker Compose, in the folder with
 `docker-compose.yml` (**do not delete `index.journal` instead**: without it the

@@ -41,6 +41,9 @@ export async function check() {
 
 export const status = () => known;
 
+/** The check() under way, else null: for a caller that only waits for it (another check() would tell everyone twice). */
+export const pending = () => checking;
+
 /**
  * A safe place to go after signing in: a path inside this app, never another site. The address is read the
  * way the browser reads it ('/\\host' and '/<tab>/host' are other sites to a browser), and only its path,

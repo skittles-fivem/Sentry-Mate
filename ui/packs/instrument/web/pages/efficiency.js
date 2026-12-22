@@ -17,8 +17,8 @@
 import * as state from '../shared/state.js';
 import { h, replace, cssVar, steady, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
-import { format, convert, toMetric, unitLabel, getUnits } from '../shared/units.js';
-import { formatDateTime, formatDate, shapeTimes } from '../shared/time.js';
+import { format, convert, shapeValues, toMetric, unitLabel, getUnits } from '../shared/units.js';
+import { formatDateTime, formatDate, shapeTimes, getAccountZone, zoneOwner } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, csvButton, note, tag } from '../core/page.js';
@@ -56,6 +56,8 @@ export async function mount(ctx) {
     cars: (q.cars || '').split(',').map((s) => s.trim()).filter((s) => s && s !== cid).slice(0, 12),
   };
   let drivesCache = null;
+  // the newest figures, comparison and group asked for: an answer that comes after a newer choice is not drawn
+  let effGen = 0, compareGen = 0, groupGen = 0;
   const groupC = () => round3(toMetric(opt.tgW, 'temperature_delta'));
   const effParams = () => ({ ...ctx.params, min_distance_km: round3(toMetric(opt.minD, 'distance')), temp_group_c: groupC() });
   // the API bins on exact multiples of the width it was sent and rounds the edges it returns to 0.1 °C
@@ -72,7 +74,7 @@ export async function mount(ctx) {
   /* ---------- head and filters */
   const head = cover(pageHead({
     eyebrow: car.name, title: 'Efficiency and temperatures',
-    sub: [period.label, `Times and days in the car’s zone (${tz})`],
+    sub: [period.label, `Times and days in ${zoneOwner()} (${tz})`],
     purpose: 'How much energy driving takes, how the weather changes it, and the temperatures the car saw. Energy is measured by the pack, so no estimate is needed.',
     actions: [h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: 'tp.filter.car', title: 'Show another car on this page' }, icon('car'), 'Switch car')],
   }), ['ef.filter.time_range', 'tp.filter.time_range']); // the period is the top bar's picker
@@ -127,7 +129,7 @@ export async function mount(ctx) {
 
   const paintEff = async () => {
     eff = await effP;
-    if (!ctx.alive()) return;
+    if (!ctx.alive() || effGen) return; // (a filter was changed meanwhile: its own answer draws them)
     paintConsumption(eff);
     paintFactor(eff);
     paintByTemp(eff);
@@ -144,7 +146,7 @@ export async function mount(ctx) {
     span = Math.max(1, toMs - fromMs);
     paintTempSummary();
     const picker = paintCarsPicker();
-    if (opt.group != null) paintGroup(eff);
+    if (opt.group != null && !effGen) paintGroup(eff);
     await uplotP;
     if (!ctx.alive()) return;
     await Promise.all([
@@ -166,14 +168,15 @@ export async function mount(ctx) {
   /* ================================================================ efficiency */
 
   async function refreshEfficiency() {
+    const my = ++effGen;
     replace(groupSlot);
     try {
       const d = await ctx.api.get(`${base}/efficiency`, effParams());
-      if (!ctx.alive()) return;
+      if (my !== effGen || !ctx.alive()) return;
       paintConsumption(d); paintFactor(d); paintByTemp(d);
       if (opt.cars.length) paintCompare().catch(() => null);
     } catch (e) {
-      if (ctx.alive()) replace(byTempSlot, errorState(e, { compact: true, home: false, retry: () => refreshEfficiency() }));
+      if (my === effGen && ctx.alive()) replace(byTempSlot, errorState(e, { compact: true, home: false, retry: () => refreshEfficiency() }));
     }
   }
 
@@ -304,6 +307,7 @@ export async function mount(ctx) {
   }
 
   async function paintGroup(d) {
+    const my = ++groupGen;
     const g = (d.by_temperature || []).find((x) => x.temp_c === opt.group);
     if (!g) { replace(groupSlot); return; }
     replace(groupSlot, panel({ title: `Drives at ${groupLabel(g)}`, icon: 'route', cls: 'ef-group' }, h('p', { class: 'faint' }, 'Loading the drives…')));
@@ -313,7 +317,7 @@ export async function mount(ctx) {
         const items = await ctx.api.list(`${base}/drives`, { ...ctx.params, min_distance_km: effParams().min_distance_km, sort: 'start', dir: 'desc' }, { limit: 200, max: 5000 }).all();
         drivesCache = { key, items };
       }
-      if (!ctx.alive() || opt.group !== g.temp_c) return;
+      if (my !== groupGen || !ctx.alive() || opt.group !== g.temp_c) return;
       const rows = drivesCache.items.filter((x) => inGroup(x, g));
       const off = rows.length !== g.drives;
       const close = h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => openGroup(g, d), title: 'Close this list' }, icon('x', 'ico--sm'), 'Close');
@@ -324,17 +328,17 @@ export async function mount(ctx) {
         columns: [
           { key: 'start', label: 'Start', sort: true, value: (x) => x.start_ms, render: (x) => formatDateTime(x.start_ms, tz, { now: now() }), csv: (x) => x.start_ms },
           { key: 'route', label: 'From and to', render: (x) => `${x.start?.label || x.start?.place || 'Unnamed spot'} → ${x.end?.label || x.end?.place || 'Unnamed spot'}`, csv: (x) => `${x.start?.label || ''} → ${x.end?.label || ''}` },
-          { key: 'temp', label: 'Outside', num: true, sort: true, value: (x) => x.outside_avg_c, render: (x) => format(x.outside_avg_c, 'temperature') },
-          { key: 'dist', label: 'Distance', num: true, sort: true, value: (x) => x.distance_km, render: (x) => format(x.distance_km, 'distance') },
-          { key: 'wh', label: 'Consumption', num: true, sort: true, value: (x) => x.wh_per_km, render: (x) => h('span', null, format(x.wh_per_km, 'efficiency'), x.energy_basis === 'estimated' ? [' ', tag('est.', 'warm')] : null) },
-          { key: 'speed', label: 'Average speed', num: true, sort: true, value: (x) => x.speed_avg_kph, render: (x) => format(x.speed_avg_kph, 'speed') },
+          { key: 'temp', label: 'Outside', num: true, sort: true, value: (x) => x.outside_avg_c, render: (x) => format(x.outside_avg_c, 'temperature'), csv: column('Outside', 'outside_avg_c', 'temperature') },
+          { key: 'dist', label: 'Distance', num: true, sort: true, value: (x) => x.distance_km, render: (x) => format(x.distance_km, 'distance'), csv: column('Distance', 'distance_km', 'distance') },
+          { key: 'wh', label: 'Consumption', num: true, sort: true, value: (x) => x.wh_per_km, render: (x) => h('span', null, format(x.wh_per_km, 'efficiency'), x.energy_basis === 'estimated' ? [' ', tag('est.', 'warm')] : null), csv: column('Consumption', 'wh_per_km', 'efficiency') },
+          { key: 'speed', label: 'Average speed', num: true, sort: true, value: (x) => x.speed_avg_kph, render: (x) => format(x.speed_avg_kph, 'speed'), csv: column('Average speed', 'speed_avg_kph', 'speed') },
         ],
         empty: () => emptyState({ icon: 'route', title: 'No drives in this group', text: 'The list changed since the table was built. Reload the page.' }),
         note: `${n0(rows.length)} ${rows.length === 1 ? 'drive' : 'drives'} whose average outside temperature was in this group. Open one for its route and charts.${off ? ` The table counted ${n0(g.drives)}: drives were added or changed since it was built; reload the page to bring both up to date.` : ''}`,
       });
       replace(groupSlot, t.el);
     } catch (e) {
-      if (ctx.alive()) replace(groupSlot, panel({ title: `Drives at ${groupLabel(g)}`, icon: 'route', cls: 'ef-group' }, errorState(e, { compact: true, home: false, retry: () => paintGroup(d) })));
+      if (my === groupGen && ctx.alive() && opt.group === g.temp_c) replace(groupSlot, panel({ title: `Drives at ${groupLabel(g)}`, icon: 'route', cls: 'ef-group' }, errorState(e, { compact: true, home: false, retry: () => paintGroup(d) })));
     }
   }
 
@@ -374,7 +378,7 @@ export async function mount(ctx) {
     const details = h('details', { class: 'ef-cars-pop' },
       h('summary', { class: 'btn', title: 'Compare this car with others over the same period' }, icon('car', 'ico--sm'), 'Compare cars', count),
       h('div', { class: 'ef-cars-menu glass-card' },
-        h('p', { class: 'faint' }, 'Tick the cars to set beside this one. Each keeps its own time zone.'), search, list,
+        h('p', { class: 'faint' }, `Tick the cars to set beside this one. ${getAccountZone() ? 'All are in your own time zone.' : 'Each keeps its own time zone.'}`), search, list,
         opt.cars.length ? h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => { opt.cars = []; ctx.setQuery({ cars: null }); details.open = false; paintCarsPicker(); paintCompare(); } }, 'This car only') : null));
     replace(carsBox, h('div', { class: 'filter', cover: 'ef.section.per_car' }, h('span', { class: 'form-label' }, 'Cars'), others ? details : h('span', { class: 'faint' }, 'Only one car')));
     function toggleCar(id, on) {
@@ -386,18 +390,19 @@ export async function mount(ctx) {
   }
 
   async function paintCompare() {
+    const my = ++compareGen;
     if (!opt.cars.length) { replace(compareSlot); return; }
     const ids = [cid, ...opt.cars];
     replace(compareSlot, panel({ title: 'Compare cars', icon: 'car', cls: 'ef-compare' }, h('p', { class: 'faint' }, 'Loading the other cars…')));
     const cars = await Promise.all(ids.map((i) => (i === cid ? Promise.resolve(car) : ctx.api.get(`cars/${enc(i)}`).catch(() => null))));
-    if (!ctx.alive()) return;
+    if (my !== compareGen || !ctx.alive()) return;
     // only the cars this account can open: /compare answers 404 for the whole request if one is hidden
     const seen = ids.filter((i, k) => cars[k]?.name);
     const [effs, cmp] = await Promise.all([
       Promise.all(ids.map((i, k) => (cars[k]?.name ? ctx.api.get(`cars/${enc(i)}/efficiency`, effParams()).catch(() => null) : null))),
       ctx.api.get('compare', { cars: seen.join(','), metric: 'wh_per_km', min_distance_km: effParams().min_distance_km, ...ctx.params }).catch((e) => ({ error: e })),
     ]);
-    if (!ctx.alive()) return;
+    if (my !== compareGen || !ctx.alive()) return;
     const rows = ids.map((i, k) => ({ id: i, name: cars[k]?.name || null, color: CAR_COLORS[k % CAR_COLORS.length], e: effs[k] })).filter((r) => r.name);
     const missing = ids.length - rows.length;
     const best = Math.min(...rows.map((r) => r.e?.net_wh_per_km ?? Infinity));
@@ -505,7 +510,7 @@ export async function mount(ctx) {
       const b = h('button', { class: 'legend-chip', type: 'button', 'aria-pressed': 'true', title: 'Show or hide this line', cover: s.cover },
         h('i', { class: ['legend-swatch', k === 'setpoint' && 'is-dashed'], vars: { '--c': `var(${s.color})` } }), h('span', null, s.label),
         // the room of the widest value it can show, so pointing at the chart resizes no chip
-        steady(h('b', { class: 'legend-val' }, ''), ['—', ...raw[k].map((x) => format(x, 'temperature'))]));
+        steady(h('b', { class: 'legend-val' }, ''), ['—', ...shapeValues(raw[k], 'temperature').map((x) => format(x, 'temperature'))]));
       b.addEventListener('click', () => { const vis = b.getAttribute('aria-pressed') !== 'true'; b.setAttribute('aria-pressed', String(vis)); plot.p?.u?.setSeries(idx + 1, { show: vis }); });
       return b;
     });

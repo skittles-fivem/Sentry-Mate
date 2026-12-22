@@ -14,7 +14,7 @@
 
 import * as state from '../shared/state.js';
 import { h, replace, keepFocus, cover } from '../shared/dom.js';
-import { formatDate, formatTime, formatDuration, dayKey, MINUTE } from '../shared/time.js';
+import { formatDate, formatTime, formatDuration, dayKey, MINUTE, zoneOwner } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, figures } from '../core/page.js';
@@ -81,7 +81,7 @@ export async function mount(ctx) {
   const pdfHref = () => ctx.api.url(path, { ...ctx.params, format: 'pdf' });
   const pdfLink = h('a', {
     class: 'btn', href: pdfHref(), download: `logbook-${cid}.pdf`,
-    title: 'A plain landscape table for a tax office: times in the car’s zone, the warnings about missing distance and the totals per purpose.',
+    title: `A plain landscape table for a tax office: times in ${zoneOwner()}, the warnings about missing distance and the totals per purpose.`,
   }, icon('download', 'ico--sm'), 'Download PDF');
   const head = cover(pageHead({
     eyebrow: car.name, title: 'Logbook',
@@ -214,7 +214,9 @@ export async function mount(ctx) {
   }
 
   function continuityCell(r) {
-    if (r.continuity_gap_km == null) return h('span', { class: 'cell-text' }, h('span', { class: 'faint', title: 'The first drive of the period has nothing before it to compare with.' }, 'first'));
+    if (r.continuity_gap_km == null) return h('span', { class: 'cell-text' }, r.seq === 1
+      ? h('span', { class: 'faint', title: 'The first drive of the period has nothing before it to compare with.' }, 'first')
+      : h('span', { class: 'faint', title: 'No odometer reading to compare with.' }, 'not known'));
     if (!hasGap(r)) return h('span', { class: 'cell-text lb-ok', title: 'This drive starts where the one before ended.' }, h('span', null, icon('check', 'ico--sm'), ' adds up'));
     return h('span', { class: 'cell-text' },
       h('a', { class: 'lb-gap', href: gapHref(r), title: 'The odometer moved between the drive before and this one while nothing was logged. Opens the timeline at that time.' },
@@ -229,7 +231,7 @@ export async function mount(ctx) {
       render: (r) => h('a', { class: 'link lb-seq', href: state.buildUrl('drive', { car: cid, drive: r.drive }), title: 'Open this drive' }, formatNumber(r.seq)),
     },
     {
-      key: 'start_ms', label: 'When', sort: 'seq', firstDir: 'asc', cover: ['dt.col.start_time', 'dt.col.end_time'], title: 'The day, the start time and the end time of the drive, in the car’s time zone.',
+      key: 'start_ms', label: 'When', sort: 'seq', firstDir: 'asc', cover: ['dt.col.start_time', 'dt.col.end_time'], title: `The day, the start time and the end time of the drive, in ${zoneOwner()}.`,
       render: (r) => h('span', { class: 'cell-text' }, h('span', { class: 'main nowrap' }, formatDate(r.start_ms, tz, { year: true })),
         h('span', { class: 'sub nowrap' }, h('span', { title: 'Start' }, formatTime(r.start_ms, tz)), ' – ',
           r.end_ms == null ? h('span', { class: 'lb-now' }, 'driving now')
@@ -430,12 +432,17 @@ export async function mount(ctx) {
     } catch (err) { flash(err?.message || 'The rule could not be removed.', { kind: 'error' }); }
   }
 
-  let busy = null;
+  let busy = null, again = false;
   function refresh() {
-    if (busy) return busy;
-    // (the rows are drawn again: the button that had the focus, a drive's purpose, has it again in the new row)
-    busy = keepFocus(ctx.view, () => Promise.all([loadLogbook(true), loadRules()]).catch((err) => { if (ctx.alive()) flash(err?.message || 'The logbook could not be loaded again.', { kind: 'error' }); }))
-      .finally(() => { busy = null; });
+    // (one under way may have read before what this one is for, a purpose just saved: it reads once more at its end)
+    if (busy) { again = true; return busy; }
+    busy = (async () => {
+      try { do {
+        again = false;
+        // (the rows are drawn again: the button that had the focus, a drive's purpose, has it again in the new row)
+        await keepFocus(ctx.view, () => Promise.all([loadLogbook(true), loadRules()]).catch((err) => { if (ctx.alive()) flash(err?.message || 'The logbook could not be loaded again.', { kind: 'error' }); }));
+      } while (again && ctx.alive()); } finally { busy = null; }
+    })();
     return busy;
   }
 

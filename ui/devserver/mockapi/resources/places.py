@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import math
+import re
 
 from .. import derive, placing
 from ..conventions import page
@@ -19,7 +20,6 @@ from ..dataset import places as P
 from ..errors import bad_input, conflict, invalid, not_found
 from ..rows import charge_cost
 from ..util import date_str, haversine_m, not_plain_text, r, trimmed, valid_zone
-from .charges import CURRENCIES
 
 KINDS = ("home", "work", "charger", "service", "other")
 FIELDS = ("name", "kind", "lat", "lon", "radius_m", "time_zone", "price", "prices")
@@ -194,7 +194,7 @@ def check_price(price, bad, rule):
     cur = price.get("currency")
     if not isinstance(cur, str):
         bad["price.currency"] = "Required: a currency code such as USD."
-    elif cur not in CURRENCIES:
+    elif not re.fullmatch("[A-Z]{3}", cur):  # the real server takes any code of three letters
         rule["price.currency"] = "A currency code such as USD, CAD or EUR."
     for k, top in (("per_kwh", 10), ("per_minute", 100)):  # the real server's limits
         v = price.get(k)

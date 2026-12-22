@@ -16,8 +16,8 @@
 import * as state from '../shared/state.js';
 import { h, svg, replace, cssVar, steady, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
-import { format, formatMoney, convert, toMetric, unitLabel, getUnits } from '../shared/units.js';
-import { formatDateTime, formatDate, formatTime, formatDuration, startOf, toIsoZoned, shapeTimes } from '../shared/time.js';
+import { format, formatMoney, convert, shapeValues, toMetric, unitLabel, getUnits } from '../shared/units.js';
+import { formatDateTime, formatDate, formatTime, formatDuration, startOf, toIsoZoned, shapeTimes, zoneOwner } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, csvButton, note, tag, kv } from '../core/page.js';
@@ -29,11 +29,11 @@ import { field, form, showApiError } from '../core/form.js';
 import { flash } from '../core/flash.js';
 import { rpx } from '../core/display.js';
 import { srcMark, srcText, srcShort } from '../core/source.js';
+import { firstReads, batteryReads, batteryOpts, historyReads, levelRead, projectedParams, parkedParams, PARKED_PAGE, LIFE_KINDS } from '../core/first-reads.js';
 import { onRows } from '../shared/live.js';
 import { prefetchApi } from '../shared/prefetch.js';
 import { packCard } from './battery-pack.js';
 const CL_IDLE = 'Point at the chart for the values at a time.';
-const LIFE_KINDS = ['smo', 'tesla_api', 'teslafi_api', 'teslamate_local', 'import'];
 const LIFE_WORDS = { smo: 'SMO', smo_live: 'the live stream', tesla_api: 'the Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'local TeslaMate', import: 'imported history' };
 
 export const id = 'battery';
@@ -42,22 +42,6 @@ export const css = true;
 const enc = encodeURIComponent;
 const DAY = 86400000;
 const pct = (v, digits = 0) => format(v, 'percent', { digits });
-// the few of a line's values whose text with one decimal can have a shape of its own (steady()): the lowest, the highest,
-// and one of each sign, count of digits and whether it is a whole number, not each of its hundreds
-function shapeNumbers(values) {
-  const known = values.filter((v) => typeof v === 'number' && Number.isFinite(v));
-  if (!known.length) return [];
-  const seen = new Map();
-  let lo = known[0], hi = known[0];
-  for (const v of known) {
-    if (v < lo) lo = v;
-    if (v > hi) hi = v;
-    const tenths = Math.round(v * 10);
-    const key = `${tenths < 0}|${String(Math.trunc(Math.abs(tenths) / 10)).length}|${tenths % 10 === 0}`;
-    if (!seen.has(key)) seen.set(key, v);
-  }
-  return [...seen.values(), lo, hi];
-}
 const n0 = (v) => (v == null ? '—' : formatNumber(v, { maximumFractionDigits: 0 }));
 
 const NEW_SOURCE = {
@@ -119,70 +103,22 @@ const REASONS = {
 };
 const ENERGY_METHOD = { counter: 'pack energy counters', bms_energy: 'pack energy reading', range: 'range change (estimated)' };
 
-// The calls that start at once: [battery, efficiency, totals, settings, totals of each input]. prefetch() warms
-// the same ones when a link here is under the pointer.
-function firstReads(ctx) {
-  const base = `cars/${enc(ctx.car.id)}`;
-  return [
-    ctx.api.get(`${base}/battery`), ctx.api.get(`${base}/efficiency`), ctx.api.get(`${base}/totals`), ctx.api.get(`${base}/settings`),
-    ...LIFE_KINDS.map((k) => ctx.api.get(`${base}/totals`, { source: k })),
-  ];
-}
-// the section controls of the address, and the history sections' reads
-const optsOf = (q) => ({
-  capX: q.cap_x === 'odometer' ? 'odometer' : 'time',
-  capGroup: q.cap_group === 'day' ? 'day' : 'charge',
-  clBucket: q.cl_bucket === 'hour' || q.cl_bucket === 'day' ? q.cl_bucket : null,
-  clMoving: q.cl_moving !== '0',
-  clWindow: q.cl_window === '30d' ? '30d' : '7d',
-  prBucket: ['hour', 'day', 'week'].includes(q.pr_bucket) ? q.pr_bucket : 'auto',
-  minH: [0, 1, 3, 6, 12, 24].includes(Number(q.min_h)) ? Number(q.min_h) : 0,
-});
-// (All time asks from 0, the start of the history: how long that is only the answer says, so the server picks the bucket
-// unless days were chosen)
-const levelBucket = (opt, from, to) => (from === 0 ? (opt.clBucket === 'day' ? 'day' : null) : opt.clBucket && !(opt.clBucket === 'hour' && to - from > 62 * DAY) ? opt.clBucket : (to - from <= 31 * DAY ? 'hour' : 'day'));
-const levelRead = (ctx, opt, from, to) => ctx.api.get(`cars/${enc(ctx.car.id)}/battery-level`, { from_ms: from, to_ms: to, bucket: levelBucket(opt, from, to), moving: opt.clMoving ? 'true' : 'false', window: opt.clWindow });
-function projectedParams(ctx, opt, nowMs) {
-  const p = ctx.period, params = { ...ctx.params };
-  if (opt.prBucket !== 'auto') params.bucket = opt.prBucket; else params.max_points = 600;
-  const span = (p.to_ms ?? nowMs) - (p.from_ms ?? nowMs - 365 * DAY);
-  const hourTooFine = span > 62 * DAY;
-  if (params.bucket === 'hour' && hourTooFine) { delete params.bucket; params.max_points = 600; }
-  return { params, hourTooFine };
-}
-const parkedParams = (ctx, opt) => ({ ...ctx.params, ...(opt.minH ? { min_hours: opt.minH } : {}) });
-// The history sections' first reads, as they make them once the chart library is in.
-function historyReads(ctx) {
-  const base = `cars/${enc(ctx.car.id)}`, opt = optsOf(ctx.query), p = ctx.period, now = ctx.api.now();
-  return [
-    ctx.api.get(`${base}/battery/capacity`, { group: opt.capGroup, x: opt.capX, limit: 500 }), // the first page of collect()
-    ctx.api.get(`${base}/battery/capacity`, { group: 'month', x: opt.capX, limit: 500 }),
-    levelRead(ctx, opt, p.from_ms ?? 0, p.to_ms ?? now),
-    ctx.api.get(`${base}/projected-range`, projectedParams(ctx, opt, now).params),
-    ctx.api.pager(`${base}/parked`, parkedParams(ctx, opt), { limit: 50 }).more(), // the parked table (50 a page)
-  ];
-}
-export function prefetch(ctx) {
-  return Promise.all([
-    ...firstReads(ctx), Promise.resolve().then(loadUPlot).catch(() => null),
-    ctx.api.get(`cars/${enc(ctx.car.id)}/now`).catch(() => null), // the Pack card's read
-    ...historyReads(ctx),
-  ]);
-}
+// (the page's first reads, the history sections' queries and the options of the address are in core/first-reads.js)
+export const prefetch = (ctx) => Promise.all([firstReads('battery', ctx), Promise.resolve().then(loadUPlot).catch(() => null)]);
 
 export async function mount(ctx) {
   const car = ctx.car, cid = car.id, tz = ctx.tz, base = `cars/${enc(cid)}`;
   const period = ctx.period;
   const q = ctx.query;
   const now = () => ctx.api.now();
-  const opt = optsOf(q);
+  const opt = batteryOpts(q);
 
   // Every call starts at once and each section paints when its own answers are in: until then a panel of its
   // kind with a grey block keeps its place, so the page shows what it has instead of waiting for the slowest call.
   // (a warm /battery may be from before the page's events are heard: it is asked for now as well, and its battery % and
   // energy drawn when it brings another answer; with no warm one the first read joins this one: one request)
   const freshBat = ctx.api.get(`${base}/battery`, null, { fresh: true }).catch(() => null);
-  const [batP, effRead, totalsRead, settingsRead, ...bySrc] = firstReads(ctx);
+  const [batP, effRead, totalsRead, settingsRead, ...bySrc] = batteryReads(ctx);
   // the Pack card: its own read of the car's Now (a failure is the card's, not the page's)
   const pack = packCard(ctx, ctx.api.get(`${base}/now`));
   // (a read that failed is kept: its figures are said as not loaded, not as "not worked out" or as dashes alone)
@@ -222,7 +158,7 @@ export async function mount(ctx) {
     purpose: 'Health, capacity and range describe the whole life of the car. Charge level, projected range and parked drain follow the period.',
     actions: [
       h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: ['bh.filter.car', 'cl.filter.car', 'pr.section.per_car', 'vd.section.per_car'], title: 'Show another car on this page' }, icon('car'), 'Switch car'),
-      h('a', { class: 'btn', href: state.buildUrl('statistics', { query: { cars: 'all', metric: 'capacity' } }), title: 'Capacity and range of several cars side by side' }, icon('stats'), 'Compare cars'),
+      h('a', { class: 'btn', href: state.buildUrl('statistics', { query: { cars: 'all' } }), title: 'Distance, energy and cost of several cars side by side' }, icon('stats'), 'Compare cars'),
     ],
   }), ['cl.filter.time_range', 'pr.filter.time_range', 'vd.filter.time_range']); // the period is the top bar's picker
 
@@ -308,7 +244,9 @@ export async function mount(ctx) {
     const factor = eff?.factor ? (toIdeal ? fr.ideal_wh_per_km : fr.rated_wh_per_km) : null;
     const ring = healthRing(health, warranty);
     const pk = bat.pack || {};
-    const packLine = pk.replaced_ms != null ? h('p', { class: 'note bat-note' }, icon('info', 'ico--sm'), ` Pack replaced on ${formatDate(pk.replaced_ms, tz, { weekday: false, month: 'long' })} (${pk.source === 'owner' ? 'typed by the owner' : "detected from the pack's readings"}).`) : null;
+    // (a typed date is midnight in the car's own zone; a detected replacement is a moment, shown as every other)
+    const packTz = pk.source === 'owner' ? ctx.car.time_zone || tz : tz;
+    const packLine = pk.replaced_ms != null ? h('p', { class: 'note bat-note' }, icon('info', 'ico--sm'), ` Pack replaced on ${formatDate(pk.replaced_ms, packTz, { weekday: false, month: 'long' })} (${pk.source === 'owner' ? 'typed by the owner' : "detected from the pack's readings"}).`) : null;
     const notesEl = (bat.notes || []).filter((c) => NOTES[c]).map((c) => h('p', { class: ['note', 'bat-note', /cold|lfp/.test(c) && 'warn'] }, icon(/cold|lfp/.test(c) ? 'warn' : 'info', 'ico--sm'), NOTES[c]));
     const readingsWord = cap.readings == null ? '' : ` (${n0(cap.readings)} ${cap.readings === 1 ? 'reading' : 'readings'})`;
     const capPanel = panel({ title: 'Capacity and health', icon: 'battery', cls: 'bat-cap', cover: 'shots.battery-health' },
@@ -387,7 +325,7 @@ export async function mount(ctx) {
       pack.el), // last: it spans all 12 columns, so every tier's rows above it still add up to 12
     h('div', { class: 'bat-history-head' },
       h('h2', { class: 'section-title' }, 'In the period'),
-      h('span', { class: 'faint' }, `${period.label}. Times in the car’s zone. Shaded blue: asleep (the battery holds). Grey: unknown, no log.`)),
+      h('span', { class: 'faint' }, `${period.label}. Times in ${zoneOwner()}. Shaded blue: asleep (the battery holds). Grey: unknown, no log.`)),
     clPanel, prPanel, vdSlot));
 
   for (const slot of [capChartSlot, clSlot, prSlot, vdSlot]) slot.append(h('div', { class: 'skel skel--block', 'aria-hidden': 'true' }));
@@ -725,7 +663,7 @@ export async function mount(ctx) {
     if (opt.clMoving) data.push(mv.mean || xs.map(() => null), mv.median || xs.map(() => null), mv.p7_5 || xs.map(() => null), mv.p92_5 || xs.map(() => null));
     data.push(lim);
     // each value in its chip gets the room of the widest it can show, so pointing at the chart resizes no chip
-    entries.forEach((e, k) => chips[k].querySelector('.steady').fit(['—', ...shapeNumbers(data[e.index] || []).map((v) => pct(v, 1))]));
+    entries.forEach((e, k) => chips[k].querySelector('.steady').fit(['—', ...shapeValues(data[e.index] || [], 'percent', { digits: 1 }).map((v) => pct(v, 1))]));
     plot.p = mountPlot(plotEl, make, data, ctx);
     clSlot.querySelector('.cl-cursor').textContent = CL_IDLE;
   }
@@ -845,7 +783,7 @@ export async function mount(ctx) {
   async function paintParked() {
     const sumEl = h('div', { class: 'vd-summary' });
     const minSel = h('select', { class: 'select', 'aria-label': 'Shortest parked spell', cover: 'vd.filter.min_idle',
-      onchange: (e) => { opt.minH = Number(e.currentTarget.value); ctx.setQuery({ min_h: opt.minH || null }); t.reload(params()); } },
+      onchange: (e) => { opt.minH = Number(e.currentTarget.value); ctx.setQuery({ min_h: opt.minH || null }); t.reload(params(), { asked: true }); } },
     [[0, 'Any length'], [1, 'At least 1 h'], [3, 'At least 3 h'], [6, 'At least 6 h'], [12, 'At least 12 h'], [24, 'At least 24 h']].map(([v, l]) => h('option', { value: v, selected: v === opt.minH }, l)));
     const params = () => parkedParams(ctx, opt);
     const tripHref = (r) => state.buildUrl('trip', { car: cid, period: { from: r.start_ms, to: r.end_ms ?? now() } });
@@ -871,7 +809,7 @@ export async function mount(ctx) {
       csv: { label: 'Awake reasons', value: (r) => [(r.cold ? 'cold pack' : null), ...(r.awake_reasons || []).map((x) => REASONS[x] || x)].filter(Boolean).join('; ') } },
       ];
     const t = dataTable(ctx, {
-      title: 'Parked drain', icon: 'park', path: `${base}/parked`, params: params(), cls: 'vd-table', csvName: 'parked-drain', box: 'Parked spells', autoMore: true,
+      title: 'Parked drain', icon: 'park', path: `${base}/parked`, params: params(), limit: PARKED_PAGE, cls: 'vd-table', csvName: 'parked-drain', box: 'Parked spells', autoMore: true,
       // the CSV is built here from every spell (all pages), with readable times, the chosen units and reasons
       csv: false,
       side: h('span', { class: 'vd-side' }, h('label', { class: 'vd-min' }, h('span', { class: 'faint' }, 'Show'), minSel),
@@ -886,8 +824,14 @@ export async function mount(ctx) {
       columns,
       empty: () => emptyState({ icon: 'park', title: 'No parked spells in this period', text: opt.minH ? `None was at least ${opt.minH} h long. Choose Any length, or a longer period.` : 'The car did not stay parked off a charger in this period. Choose a longer period.' }),
       onPage: (pg) => { if (pg.summary) paintSummary(pg.summary); },
+      onError: () => paintSummary(null),
     });
+    // (null: the list could not be loaded, so the figures of the list before go too)
     function paintSummary(s) {
+      if (!s) {
+        replace(sumEl, ['Parked spells', 'Energy lost while parked', 'Per day parked', 'What it cost'].map((l) => metric(l, null, null, { size: 'sm', why: 'Could not be loaded', explain: 'the list could not be loaded' })));
+        return;
+      }
       replace(sumEl,
         metric('Parked spells', s.spells, 'count', { size: 'sm', explain: `${formatNumber(s.hours ?? 0, { maximumFractionDigits: 0 })} h parked off a charger in the period` }),
         metric('Energy lost while parked', s.energy_kwh, 'energy', { size: 'sm', explain: 'Measured at the pack.' }),

@@ -286,20 +286,38 @@ export function openPriceEditor({ client, place, admin = true, cls = {}, currenc
       const send = typedBody(list);
       const errs = checkPrices(send);
       if (Object.keys(errs).length) { say(Object.values(errs).join(' ')); return; }
-      saveBtn.disabled = true;
+      say('');
+      busy(true);
       try {
         saved = await client.patch(`places/${encodeURIComponent(place.id)}`, { version: place.version, prices: send });
-        dlg.close();
       } catch (e) {
-        saveBtn.disabled = false;
         say(e?.fields ? Object.values(e.fields).join(' ') : e?.message || 'The prices were not saved.');
+      } finally { busy(false); }
+      // (its page was left meanwhile, which ended the request: there is nothing to put right in it any more)
+      if (saved || dlg.hasAttribute('data-page-left')) dlg.close();
+      else if (dlg.open && !dlg.contains(document.activeElement)) saveBtn.focus(); // (a disabled button loses the focus)
+    }
+
+    // While the prices are being saved the dialog stays and takes no press, or the answer would be lost with it: not
+    // whether they were saved, nor why they were not.
+    const isBusy = () => dlg.hasAttribute('data-busy');
+    function busy(on) {
+      dlg.toggleAttribute('data-busy', on);
+      for (const b of dlg.querySelectorAll('button')) {
+        if (on) { if (!b.disabled) { b.disabled = true; b.dataset.busyOff = ''; } } else if ('busyOff' in b.dataset) { b.disabled = false; delete b.dataset.busyOff; }
       }
     }
 
-    dlg.addEventListener('cancel', (e) => { if (editing) { e.preventDefault(); paintList(); } });
+    dlg.addEventListener('cancel', (e) => { if (isBusy()) e.preventDefault(); else if (editing) { e.preventDefault(); paintList(); } });
+    // (a browser lets a cancel be held back only once between two gestures: Escape itself is held back while busy, and
+    // a dialog closed all the same opens again)
+    dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isBusy()) e.preventDefault(); });
     dlg.addEventListener('close', () => {
+      if (isBusy() && dlg.isConnected) { dlg.showModal(); return; }
       dlg.remove();
-      if (back && typeof back.focus === 'function' && back.isConnected) back.focus();
+      // (the page was left: the next one has the focus already)
+      const left = dlg.hasAttribute('data-left') || dlg.hasAttribute('data-page-left');
+      if (!left && back && typeof back.focus === 'function' && back.isConnected) back.focus();
       resolve(saved);
     });
     paintList();

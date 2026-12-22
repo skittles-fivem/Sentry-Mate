@@ -6,7 +6,7 @@ The owner's instruction: find every problem and bug in every page and every feat
 
 How it was done: the code was split into areas (below). In each round one hunter per area listed every feature, route, endpoint and job of its area and tried to break each one (edge cases, hostile input, concurrency, data correctness, every page at phone, laptop, 1440p and 4K sizes, light and dark, each interface size). A second pass then tried to refute every finding against the code and the docs; only what it could reproduce counted. Each confirmed bug got a failing test first where that was feasible, then the fix.
 
-State: rounds 1 to 6 done, and the owner's reports from the real server in the same weeks. Round 2: its 41 earlier reports all confirmed and fixed but two kept as limits, 13 more found and fixed. Round 3: 18 found, 17 fixed, 1 kept. Round 4 (a review of every round-3 change and the flows no round had driven): 8 found, all fixed. Round 5 (six angles at once, with what changed from 2026-11-25 first): 12 fixed, 5 left open, 4 refuted. Round 6 (the same angles, round 5's own changes first): 16 fixed, 4 more left open, 4 refuted. The owner asked for two rounds, so the hunt stops after round 6 whatever it found. Round 4 still found bugs, so by the owner's stop rule the hunt ended there; the owner then asked for two rounds more (5 and 6). From round 1: 172 bugs fixed, 11 found and open, 39 archived with their pack, 12 reports refuted. The owner's reports are all fixed but one in part: the full rebuild's cost a log on their server is lower now where it grew with the history, and its windows, which their server's Rebuild speed line showed taking 85 % of it, are built once per day of logs; what that gives there is read on their server.
+State: rounds 1 to 8 done, and the owner's reports from the real server in the same weeks. Round 2: its 41 earlier reports all confirmed and fixed but two kept as limits, 13 more found and fixed. Round 3: 18 found, 17 fixed, 1 kept. Round 4 (a review of every round-3 change and the flows no round had driven): 8 found, all fixed. Round 5 (six angles at once, with what changed from 2026-11-25 first): 12 fixed, 5 left open, 4 refuted. Round 6 (the same angles, round 5's own changes first): 16 fixed, 4 more left open, 4 refuted. The owner asked for two rounds, so the hunt stops after round 6 whatever it found. Round 4 still found bugs, so by the owner's stop rule the hunt ended there; the owner then asked for two rounds more (5 and 6). From round 1: 172 bugs fixed, 11 found and open, 39 archived with their pack, 12 reports refuted. The owner's reports are all fixed but one in part: the full rebuild's cost a log on their server is lower now where it grew with the history, and its windows, which their server's Rebuild speed line showed taking 85 % of it, are built once per day of logs; what that gives there is read on their server. Rounds 7 and 8 (one evening, by reading, each find checked by a second reader): 8 and 22 found, all fixed.
 
 - [The owner's five decisions](#the-owners-five-decisions)
 - [Round 2](#round-2)
@@ -14,6 +14,8 @@ State: rounds 1 to 6 done, and the owner's reports from the real server in the s
 - [Round 4](#round-4)
 - [Round 5](#round-5)
 - [Round 6](#round-6)
+- [Round 7](#round-7)
+- [Round 8](#round-8)
 - [Reported by the owner from the real server](#reported-by-the-owner-from-the-real-server)
 - [Found and not fixed](#found-and-not-fixed)
 - [Archived with their pack](#archived-with-their-pack)
@@ -271,6 +273,29 @@ The same six angles again, each told to review round 5's own changes in its area
 Refuted in round 6: a re-dating answer with no car dated and only errors read as done before (the server answers 409 then); a pause and Start now between the days step and the switch (pack readings left out are worked out again when asked); a live datum kept waiting by a whole rebuild in place (it got the lock after 2 or 3 logs of 40, five runs of five); a comma-decimal position with exactly three decimals read as a thousand (true, but only dropped, and nothing shows TeslaFi writes positions so). Not taken further, being guesses: a basic-format offset (`+0100`) in TeslaMate's times (TeslaMate writes `Z` or `+00:00`), a partial Tesla answer read as parked, a TeslaFi charge at 0,0.
 
 Checked in round 6 and found working: round 5's live-work handoff (no deadlock, called without the car's lock, the counter kept on every path), the switch done counted as a car done, the decoding carried on after a pause and Start now, `moves_nothing` (every kind of data a re-dating moves), the retry's rotation over the days passed over, the window growth, a decimal comma through `amount`, the re-dating's follow-up errors, the audit entries' "(from ...)" read back for zones with `+` and `_` and the server's default; TeslaMate's units and its `nil`, the Tesla API's units, the zone code at midnight gaps and 23- and 25-hour days, the MQTT settings' rules, every admin write's password and role rules, the settings' rules.
+
+## Round 7
+
+2026-12-21. What changed since round 6 first (the Tesla stream, log trimming, sign-in safety, the new pages, car control), then values that age. 8 found, all fixed:
+
+- Values the Tesla API sends beside its samples (lock, tyres, version) aged out while Tesla was still being read. They are handed on again with the time of the newest reading.
+- A parked car kept its last driving speed when only an API read it, and "parked since" could start again.
+- MQTT kept the last CAN word for the cable, the charge status and Service Mode after a newer input said otherwise. The Now page and MQTT go by one rule now (`agreed`, `put_agreed` in `query/now.rs`).
+- With two API inputs, an installed update could still read as waiting.
+- A cost typed per kWh was worked out over the row's raw energy, not over the energy the page shows.
+- Files of an account whose creation was cut off stayed for good.
+- The amber pills had lost their colour, and Help left out the link to Controls for a car with no paired Sentry USB.
+
+## Round 8
+
+2026-12-21. The whole app by journeys, by time and time zones, and by how the pages are used, round 7's own changes included. 22 found, all fixed:
+
+- **Values:** local TeslaMate's lock, windows and update aged out while it still read the car; a cable last seen on CAN stayed plugged in after a drive only an API saw; an old CAN charge limit, climate and keep-climate word hid a newer one; the cabin's preconditioning was shown as the battery's.
+- **Time:** Statistics named the wrong month or day when the account has a zone of its own (Travel had the same fault); a charge's cost note named the wrong zone; the Overview's charging chart left out a charge that began over 12 hours before the period; a typed pack replacement showed a day early; "usually starts at" was wrong around midnight; pages called the account's own zone the car's.
+- **Use:** a filter whose list failed kept the old rows as if they were the answer; the price editor lost its save to a live refresh, could be closed mid-save, and hid a currency outside its list; unsaved edits of a place were lost without a question; answers of an older filter could replace the newer one (Efficiency, Fleet's pins, the Logbook); the Logbook, the Timeline and Battery said things their rows did not show.
+- **Journeys:** a sold car still got TeslaFi's "no new data" notice; the audit log called costs "entered" that nobody had typed.
+
+The page tests of these rounds found one more: a live refresh that came before a table's first answer threw that answer away, so the page said it was ready with nothing drawn, and jumped after (`core/table.js`). And the place editor is never built again under the reader.
 
 ## Reported by the owner from the real server
 

@@ -14,6 +14,10 @@ pub const MAX_CAR_ID: usize = 9;
 /// At most one `ApiMeta` per car this often.
 pub const META_EVERY_MS: u64 = 10_000;
 
+/// The same `ApiMeta` values are handed on again once TeslaMate's newest message about the car is this much newer
+/// (ms): TeslaMate sends only what changed, so while it reads the car, the values it sent last still hold.
+pub const META_AGAIN_MS: u64 = 60_000;
+
 /// A new latitude (or longitude) waits this long for its other half (TeslaMate sends them as two topics, a few
 /// milliseconds apart) before a sample is made. After it the sample goes out without a position (a new latitude is
 /// never paired with the longitude of an earlier position), and the half stays open: when the other half comes, the
@@ -298,6 +302,9 @@ pub struct Car {
     last_emit_ms: u64,
     last_meta_ms: u64,
     pub last_message_ms: Option<u64>,
+    /// When TeslaMate last sent something new of the car: not the broker's kept copies ([`Car::apply_as`]), whose age
+    /// is not known.
+    last_new_ms: u64,
     /// When the current burst of messages began (the first after a [`SETTLE_MS`] quiet gap).
     burst_since_ms: u64,
     /// Which half of the position changed since the last whole one (latitude, longitude), and since when.
@@ -474,6 +481,9 @@ impl Car {
     /// this time: the car's own figure since may be another.
     pub fn apply_as(&mut self, name: &str, payload: &str, retained: bool, now_ms: u64) -> Applied {
         self.replaying = retained;
+        if !retained {
+            self.last_new_ms = now_ms;
+        }
         let a = self.apply_one(name, payload, now_ms);
         self.replaying = false;
         a
@@ -601,14 +611,27 @@ impl Car {
         due
     }
 
-    /// The `ApiMeta` values when one changed, at most every [`META_EVERY_MS`].
+    /// The `ApiMeta` values when one changed, at most every [`META_EVERY_MS`]; the same ones again, with the time of
+    /// TeslaMate's newest message, once that is [`META_AGAIN_MS`] newer and TeslaMate reaches the car (a lock that
+    /// stays as it is must not look as old as its last change; a sleeping car's keeps its age). Those wait for the
+    /// end of the burst of messages: one that wakes the car can start with its state, the lock that changed after it.
     pub fn take_meta(&mut self, now_ms: u64) -> Option<ApiMeta> {
-        if !self.meta_dirty || (self.last_meta_ms != 0 && now_ms < self.last_meta_ms + META_EVERY_MS) {
+        if self.last_meta_ms != 0 && now_ms < self.last_meta_ms.saturating_add(META_EVERY_MS) {
             return None;
         }
+        let at_ms = if self.meta_dirty {
+            now_ms
+        } else {
+            let read = self.state().and_then(api_state) == Some(ApiState::Online);
+            let newer = self.last_new_ms >= self.last_meta_ms.saturating_add(META_AGAIN_MS);
+            if self.last_meta_ms == 0 || !read || !newer || now_ms < self.settled_at() {
+                return None;
+            }
+            self.last_new_ms
+        };
         self.meta_dirty = false;
         self.last_meta_ms = now_ms;
-        Some(ApiMeta { at_ms: now_ms, ..self.meta.clone() })
+        Some(ApiMeta { at_ms, ..self.meta.clone() })
     }
 
     /// What TeslaMate says of the car's state, from when it first said so until now, while it said so in the last
@@ -949,6 +972,58 @@ mod tests {
         assert_eq!(c.apply("location", "null", 3_000), Applied::Nothing);
         assert_eq!(c.meta.display_name.as_deref(), Some("Made-up car"));
         assert!(c.state().is_none());
+    }
+
+    const T: u64 = 1_790_000_000_000;
+
+    /// Two hours of a car that stands locked in `state`, one message of another value every five minutes (`retained`:
+    /// the broker's kept copies): the times and locks handed on after the first.
+    fn two_quiet_hours(state: &str, retained: bool) -> Vec<(u64, Option<bool>)> {
+        let mut c = Car::default();
+        c.apply("state", state, T);
+        c.apply("locked", "true", T);
+        assert_eq!(c.take_meta(T).map(|m| (m.at_ms, m.off_can.locked)), Some((T, Some(true))));
+        let mut told = Vec::new();
+        for i in 1..=24u64 {
+            let at = T + i * 300_000;
+            c.apply_as("inside_temp", &format!("{}.5", 10 + i), retained, at);
+            told.extend(c.take_meta(at + 1_000).map(|m| (m.at_ms, m.off_can.locked)));
+            assert!(c.take_meta(at + 120_000).is_none(), "nothing new since: not again");
+        }
+        told
+    }
+
+    #[test]
+    fn values_that_stay_the_same_are_as_new_as_teslamates_last_message() {
+        let each: Vec<_> = (1..=24u64).map(|i| (T + i * 300_000, Some(true))).collect();
+        assert_eq!(two_quiet_hours("online", false), each);
+    }
+
+    #[test]
+    fn the_brokers_kept_copies_give_the_values_no_new_time() {
+        assert!(two_quiet_hours("online", true).is_empty());
+    }
+
+    #[test]
+    fn a_sleeping_cars_values_get_no_new_time() {
+        assert!(two_quiet_hours("asleep", false).is_empty());
+    }
+
+    /// A car that wakes because it was unlocked: its state comes a moment before its lock, and the lock from before
+    /// its sleep is not handed on in between as new.
+    #[test]
+    fn values_from_before_a_sleep_are_not_new_while_the_wake_is_still_coming_in() {
+        let mut c = Car::default();
+        c.apply("state", "online", T);
+        c.apply("locked", "true", T);
+        assert!(c.take_meta(T).is_some());
+        c.apply("state", "asleep", T + 60_000);
+        let woke = T + 7_200_000;
+        c.apply("state", "online", woke);
+        assert!(c.take_meta(woke).is_none(), "the rest of the burst is still to come");
+        c.apply("locked", "false", woke + 10);
+        let m = c.take_meta(woke + 10).unwrap();
+        assert_eq!((m.at_ms, m.off_can.locked), (woke + 10, Some(false)));
     }
 
     #[test]

@@ -438,6 +438,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 headers = dict(res.headers)
                 if cookie:
                     headers["Set-Cookie"] = cookie
+                # (a file of JSON, a drive's route say, is tagged like any other JSON answer)
+                if m == "GET" and res.status == 200 and is_json(res.content_type) and "Cache-Control" not in headers \
+                        and not sensitive(path) and self.tag(res.body, headers):
+                    return self.send(304, b"", None, headers, api=True)
                 return self.send(res.status, res.body, res.content_type, headers, api=True)
             if req.csv:
                 name = path.rstrip("/").split("/")[-1] or "data"
@@ -451,14 +455,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             status = 201 if m in ("POST", "PUT") and isinstance(res, dict) and res.pop("_created", False) else 200
             headers = {"Set-Cookie": cookie} if cookie else {}
             body = json_bytes(_strip(res))
-            if m == "GET" and status == 200 and not sensitive(path):
-                tag = tagged(body)
-                headers.update({"ETag": tag, "Cache-Control": "private, no-cache"})
-                if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
-                    return self.send(304, b"", None, headers, api=True)
+            if m == "GET" and status == 200 and not sensitive(path) and self.tag(body, headers):
+                return self.send(304, b"", None, headers, api=True)
             return self.send(status, body, "application/json; charset=utf-8", headers, api=True)
         except ApiError as e:
             return self.send_error_obj(e, cookie)
+
+    def tag(self, body, headers):
+        """Puts a JSON answer's tag in `headers`: whether the request names it already (then the answer is a 304)."""
+        tag = tagged(body)
+        headers.update({"ETag": tag, "Cache-Control": "private, no-cache"})
+        return tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]
 
     def sse(self, req, cookie):
         app = self.app
@@ -616,6 +623,11 @@ SECRET_PARTS = ("token", "key", "setup", "/me", "two-step", "session", "auth", "
 def sensitive(path: str) -> bool:
     p = path.lower()
     return any(w in p for w in SECRET_PARTS)
+
+
+def is_json(content_type) -> bool:
+    mime = (content_type or "").split(";")[0].strip().lower()
+    return mime == "application/json" or mime.endswith("+json")
 
 
 def tagged(body: bytes) -> str:

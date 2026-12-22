@@ -244,8 +244,8 @@ fn cost_live(e: &Engine, c: &Car, ch: &Charge, live: bool) -> QResult<Option<Cos
         return Ok(Some(free));
     }
     if let Some(k) = kept.filter(|k| !live || k.source == "manual") {
-        // (a rate typed per kWh or per minute is over the charge as it is now)
-        return Ok(Some(costs::typed_now(k, ch)));
+        // (a rate typed per kWh or per minute is over the charge as it is now, with the energy its page shows)
+        return Ok(Some(costs::typed_now(k, ch, |grid| costs::typed_kwh(e, ch, grid, live))));
     }
     if ch.source == Source::Live {
         // an ended charge that had no cost when a place change was saved has none until the background run prices it
@@ -1818,7 +1818,8 @@ pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
     // the same gaps the lists mark (the records' and the chain's), so a charge reads alike in both
     let end = ch.end_ms.max(ch.start_ms + 1);
     let gaps = holes_in(&holes(e, &c, ch.start_ms, end)?, ch.start_ms, end);
-    let kept = cost_live(e, &c, &ch, x.live == Some(ch.id))?;
+    let live = x.live == Some(ch.id);
+    let kept = cost_live(e, &c, &ch, live)?;
     let minutes = ch.end_ms.saturating_sub(ch.start_ms) as f64 / 60_000.0;
     let cost_breakdown = match &kept {
         Some(k) if k.source == "manual" => Breakdown {
@@ -1827,12 +1828,9 @@ pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
                 per_kwh: if k.mode.as_deref() == Some("per_kwh") { k.entered } else { None },
                 per_minute: if k.mode.as_deref() == Some("per_minute") { k.entered } else { None },
                 kwh: r(
-                    if let Some(b) = k.billed {
-                        Some(b.kwh)
-                    } else if k.energy_basis.as_deref() == Some("grid") {
-                        ch.energy_used_kwh.or(ch.energy_added_kwh)
-                    } else {
-                        ch.energy_added_kwh
+                    match k.billed {
+                        Some(b) => Some(b.kwh),
+                        None => costs::typed_kwh(e, &ch, k.energy_basis.as_deref() == Some("grid"), live),
                     },
                     3,
                 ),

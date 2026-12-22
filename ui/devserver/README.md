@@ -351,7 +351,8 @@ it with `DELETE`), `--export fail` fails it at 55 % with problem `no_space`.
 
 **A new certificate**: `POST /api/v1/network/certificate { password }` answers `{ names, sha256, tls_pin, upload_address }`
 with `localhost` and the saved host names and a made-up SHA-256 (a new one each time), which `/network` shows from
-then on. `409 move_under_way` while a move code waits or a copy runs, `409 moved` after a move, and
+then on. `403 not_allowed` for an admin of some cars, before anything else;
+`409 move_under_way` while a move code waits or a copy runs, `409 moved` after a move, and
 `409 paired_pis` (unless `paired_pis: true`) while a car is paired with its Sentry USB, as with `--carlink-login`, and
 `409 own_certificate` (before the password is checked) when the server runs with the owner's own certificate:
 `--own-certificate`, or the store's `cert_own` (tests). `/network` then says `certificate.own: true`, and only

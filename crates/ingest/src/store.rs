@@ -11,6 +11,8 @@
 //! <can>/<vehicleKey>/uploading/<name>.part             a file still arriving (sealed records, see vault::records)
 //! <can>/<vehicleKey>/uploading/<name>.part.json        what that upload promised: length, SHA-256, when it started
 //! <can>/<vehicleKey>/uploading/<name>.sealing          the finished file being sealed, renamed into place when done
+//!                                                      (a file that came whole in one chunk is only ever this: it has
+//!                                                      no part, and is written once)
 //! <can>/<vehicleKey>/uploading/<name>.trim.sealing     a trimmed log being written, renamed over the log once it read
 //!                                                      back (`packs/<YYYY-MM-DD>.pack.trim.tmp`: a pack with some)
 //! <can>/<vehicleKey>/uploading/<name>.part.to-v2       a part from before the vault's format 2 being written again
@@ -361,6 +363,15 @@ struct Paths {
     sealing: PathBuf,
 }
 
+impl Paths {
+    /// Drops all that arrived of the upload.
+    fn discard(&self) {
+        for f in [&self.part, &self.meta, &self.sealing] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -416,16 +427,6 @@ fn vault_err(e: vault::Error) -> ApiError {
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, ApiError> + Send + 'static) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(f).await.map_err(ApiError::server)?
-}
-
-/// The names of the parts in a car key's `uploading/` folder `dir`.
-fn uploading_in(dir: &Path) -> HashSet<String> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str().and_then(|f| f.strip_suffix(".part")).map(str::to_string))
-        .collect()
 }
 
 impl Inner {
@@ -1212,6 +1213,26 @@ impl Inner {
         self.vault.write_file(&file, &label, &bytes).map_err(vault_err)
     }
 
+    /// The names of a car key's files still arriving: its parts, and the files that came whole and are being sealed at
+    /// this moment (a `.sealing` nobody is writing is what a crash left, no upload).
+    fn uploading(&self, key: &str) -> HashSet<String> {
+        let car_dir = self.dir.join(key);
+        let up_dir = car_dir.join(UPLOADING);
+        let mut names: HashSet<String> = std::fs::read_dir(&up_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(|f| f.strip_suffix(".part")).map(str::to_string))
+            .collect();
+        let busy: Vec<String> = lock(&self.busy)
+            .iter()
+            .filter(|f| f.parent() == Some(car_dir.as_path()))
+            .filter_map(|f| f.file_name()?.to_str().map(str::to_string))
+            .collect();
+        names.extend(busy.into_iter().filter(|n| up_dir.join(format!("{n}.sealing")).exists()));
+        names
+    }
+
     /// Unfinished uploads of a car: its `uploading/` folder holds only those (a few files), never its logs.
     fn parts_of(up_dir: &Path) -> usize {
         std::fs::read_dir(up_dir)
@@ -1312,7 +1333,7 @@ impl Inner {
                 return Err(ApiError::new(507, "no_space", "There is not enough free space for this file."));
             }
             let car_lock = self.locks.get(&p.key);
-            let _car = lock(&car_lock);
+            let car = lock(&car_lock);
             let logs = self.logs_of(&p.key, &p.car_dir, true)?;
             if !n.sidecar && !replacing && logs >= self.max_logs_per_car as u64 {
                 let max = self.max_logs_per_car;
@@ -1332,6 +1353,11 @@ impl Inner {
                 .received(0));
             }
             std::fs::create_dir_all(&p.up_dir)?;
+            if body.len() as u64 == length {
+                // (it takes the car's lock again once it is sealed)
+                drop(car);
+                return self.receive_whole(name, &n, &p, body, sha256, replacing);
+            }
             let _ = std::fs::remove_file(&p.part);
             let meta = PartMeta { length, sha256: sha256.to_string(), started_ms: now_ms() };
             let bytes = serde_json::to_vec(&meta).map_err(ApiError::server)?;
@@ -1362,6 +1388,60 @@ impl Inner {
         self.seal(name, &n, &p, records, length, sha256, replacing)
     }
 
+    /// Whether a file whose last byte arrived may be kept: it is the file the app hashed (`same`), and by its bytes
+    /// (all of a sidecar's, a log's first) it is what its name says.
+    fn check_arrived(n: &LogName, same: bool, bytes: &[u8]) -> Result<(), ApiError> {
+        if !same {
+            return Err(ApiError::new(
+                422,
+                "sha256_mismatch",
+                "The file arrived different from its SHA-256; it was discarded. Upload it again from offset 0.",
+            )
+            .received(0));
+        }
+        // the form the server keeps a trimmed log in is never taken from outside
+        if !n.sidecar && bytes.starts_with(trimmed::MAGIC) {
+            return Err(ApiError::new(422, "bad_log", "That is not a CAN Bridge log; it was discarded.").received(0));
+        }
+        if n.sidecar && serde_json::from_slice::<serde_json::Value>(bytes).is_err() {
+            return Err(ApiError::new(422, "bad_sidecar", "The sidecar is not JSON; it was discarded.").received(0));
+        }
+        Ok(())
+    }
+
+    /// A file that came whole in its first chunk (nothing of it was here): checked in memory, then sealed once as the
+    /// finished file, no part of it written before. A failure leaves nothing: it was never said to be here, and is sent
+    /// again from offset 0.
+    fn receive_whole(
+        &self,
+        name: &str,
+        n: &LogName,
+        p: &Paths,
+        body: &[u8],
+        sha256: &str,
+        replacing: bool,
+    ) -> Result<Received, ApiError> {
+        // (what is left of an upload before it that lost all it had: this one starts it over)
+        let _ = std::fs::remove_file(&p.part);
+        let _ = std::fs::remove_file(&p.meta);
+        Inner::check_arrived(n, hex::encode(Sha256::digest(body)) == sha256, body)?;
+        let r = self.write_sealing(p, body).and_then(|()| self.put_in_place(name, n, p, body.len() as u64, replacing));
+        if r.is_err() {
+            let _ = std::fs::remove_file(&p.sealing);
+        }
+        r
+    }
+
+    /// Seals a whole file's bytes into its `.sealing`, on the disk when it returns.
+    fn write_sealing(&self, p: &Paths, body: &[u8]) -> Result<(), ApiError> {
+        let out = std::fs::File::create(&p.sealing)?;
+        let mut w = self.vault.seal_writer(&p.label, std::io::BufWriter::new(out)).map_err(vault_err)?;
+        w.write_all(body)?;
+        let out = w.finish()?;
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        Ok(())
+    }
+
     /// The last byte arrived: the part is kept only if it is the file the app hashed, sealed again as a finished file.
     /// A failure here that is no fault of the file (an I/O error) leaves the part whole: the next chunk seals it.
     #[allow(clippy::too_many_arguments)]
@@ -1375,20 +1455,10 @@ impl Inner {
         sha256: &str,
         replacing: bool,
     ) -> Result<Received, ApiError> {
-        let received = length;
-
-        // the last byte: kept only if it is the file the app hashed, sealed again as a finished file
-        let discard = |tmp: Option<&Path>| {
-            let _ = std::fs::remove_file(&p.part);
-            let _ = std::fs::remove_file(&p.meta);
-            if let Some(t) = tmp {
-                let _ = std::fs::remove_file(t);
-            }
-        };
         let tmp = &p.sealing;
         let mut hash = Sha256::new();
         let mut side = Zeroizing::new(Vec::new());
-        // a log's first bytes: the form the server keeps a trimmed log in is never taken from outside
+        // a log's first bytes
         let mut head = Vec::with_capacity(trimmed::MAGIC.len());
         {
             let out = std::fs::File::create(tmp)?;
@@ -1403,29 +1473,31 @@ impl Inner {
                 w.write_all(piece)
             });
             if let Err(e) = r {
-                discard(Some(tmp));
+                p.discard();
                 return Err(vault_err(vault::unwrap_io(e)));
             }
             let out = w.finish()?;
             out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         }
-        if hex::encode(hash.finalize()) != sha256 {
-            discard(Some(tmp));
-            return Err(ApiError::new(
-                422,
-                "sha256_mismatch",
-                "The file arrived different from its SHA-256; it was discarded. Upload it again from offset 0.",
-            )
-            .received(0));
+        let bytes = if n.sidecar { side.as_slice() } else { head.as_slice() };
+        if let Err(e) = Inner::check_arrived(n, hex::encode(hash.finalize()) == sha256, bytes) {
+            p.discard();
+            return Err(e);
         }
-        if head == trimmed::MAGIC {
-            discard(Some(tmp));
-            return Err(ApiError::new(422, "bad_log", "That is not a CAN Bridge log; it was discarded.").received(0));
-        }
-        if n.sidecar && serde_json::from_slice::<serde_json::Value>(&side).is_err() {
-            discard(Some(tmp));
-            return Err(ApiError::new(422, "bad_sidecar", "The sidecar is not JSON; it was discarded.").received(0));
-        }
+        self.put_in_place(name, n, p, length, replacing)
+    }
+
+    /// Puts a file sealed and checked in its `.sealing` in its place among the car's finished ones: a bad copy it
+    /// replaces aside first, and on the disk (its folder too) before the upload is said to be complete.
+    fn put_in_place(
+        &self,
+        name: &str,
+        n: &LogName,
+        p: &Paths,
+        length: u64,
+        replacing: bool,
+    ) -> Result<Received, ApiError> {
+        let tmp = &p.sealing;
         let car_lock = self.locks.get(&p.key);
         let _car = lock(&car_lock);
         // the count before this log is in place (a car counted from its folder now must not count it twice)
@@ -1450,7 +1522,7 @@ impl Inner {
                     r => r.map_err(ApiError::server),
                 };
                 if let Err(e) = kept {
-                    discard(Some(tmp));
+                    p.discard();
                     return Err(e);
                 }
             }
@@ -1459,7 +1531,7 @@ impl Inner {
             }
         }
         // the car's first file: its folder's own entry is on the disk before the upload is said to be complete (an error
-        // leaves the part whole, sealed by the next chunk)
+        // leaves the part whole, sealed by the next chunk; a file that came whole is sent again)
         if !replacing && self.logs_of(&p.key, &p.car_dir, false)? == 0 {
             vault::disk::sync_dir(&self.dir)?;
             if let Some(data) = self.dir.parent() {
@@ -1467,7 +1539,8 @@ impl Inner {
             }
         }
         vault::disk::rename(tmp, &p.file)?;
-        discard(None);
+        let _ = std::fs::remove_file(&p.part);
+        let _ = std::fs::remove_file(&p.meta);
         if let Ok(d) = std::fs::File::open(&p.car_dir) {
             let _ = d.sync_all();
         }
@@ -1484,7 +1557,7 @@ impl Inner {
                 Some(log) => !self.finished(log),
                 None => true,
             };
-        Ok(Received { received, length, complete: true, already: false, replaced: replacing, orphan })
+        Ok(Received { received: length, length, complete: true, already: false, replaced: replacing, orphan })
     }
 
     /// Whether a file was last written longer than `ms` ago.
@@ -1695,13 +1768,14 @@ impl Store {
         self.0.receive(name, body, offset, length, sha256, false)
     }
 
-    /// The logs (and sidecars) of a car key still arriving: the names of its `uploading/` parts.
+    /// The logs (and sidecars) of a car key still arriving, by name: its parts in `uploading/`, and those that came
+    /// whole and are being sealed now.
     pub async fn uploading(&self, key: &str) -> HashSet<String> {
         if !crate::ledger::valid_key(key) {
             return HashSet::new();
         }
-        let dir = self.0.dir.join(key).join(UPLOADING);
-        blocking(move || Ok(uploading_in(&dir))).await.unwrap_or_default()
+        let (inner, key) = (self.0.clone(), key.to_string());
+        blocking(move || Ok(inner.uploading(&key))).await.unwrap_or_default()
     }
 
     /// [`Store::uploading`] on this thread (a blocking one).
@@ -1709,7 +1783,7 @@ impl Store {
         if !crate::ledger::valid_key(key) {
             return HashSet::new();
         }
-        uploading_in(&self.0.dir.join(key).join(UPLOADING))
+        self.0.uploading(key)
     }
 
     /// The bad copies of a car key kept in `quarantine/` (log and sidecar names), in name order.

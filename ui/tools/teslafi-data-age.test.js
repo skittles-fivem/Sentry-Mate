@@ -2,7 +2,7 @@
 // TeslaFi's data is stamped with TeslaFi's own time, so a connection that polls without errors can still give old
 // data. Under the live inputs line the page says whose problem it is: TeslaFi has had no new data from the car for N h
 // (its side), or its times are read in the wrong zone (the account's setting), and says nothing for current data or a
-// sleeping car. Thresholds as the server's: 2 h without new data, a fresh poll stamped an hour or more off.
+// sleeping or sold car. Thresholds as the server's: 2 h without new data, a fresh poll stamped an hour or more off.
 // Run: node --test ui/tools/teslafi-data-age.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is not installed.
 'use strict';
 
@@ -89,6 +89,14 @@ for (const pack of PACKS) {
       // a sleeping car is silent as expected; current data says nothing
       assert.equal(await note(context, server.origin, nowMs, { last: -6 * HOUR, came: -6 * HOUR, state: 'asleep', shown: false }), '', `${pack}: asleep`);
       assert.equal(await note(context, server.origin, nowMs, { last: -50_000, came: -45_000, state: 'parked', shown: false }), '', `${pack}: current`);
+
+      // a sold car: nothing of it is taken any more, so neither is said (the same old data as the first)
+      const cars = `${server.origin}/api/v1/cars/c3`;
+      const { version } = await (await context.request.get(cars)).json();
+      const sold = await context.request.patch(cars, { headers: { 'X-Sentry-Mate': '1' }, data: { version, sold: true } });
+      assert.equal(sold.status(), 200, await sold.text());
+      assert.equal(await note(context, server.origin, nowMs, { last: -6 * HOUR, came: -6 * HOUR + MIN, state: 'parked', shown: false }), '', `${pack}: sold, nothing new`);
+      assert.equal(await note(context, server.origin, nowMs, { last: -MIN - 6 * HOUR, came: -MIN, state: 'parked', shown: false }), '', `${pack}: sold, the zone`);
       await context.close();
     } finally {
       await server.stop();

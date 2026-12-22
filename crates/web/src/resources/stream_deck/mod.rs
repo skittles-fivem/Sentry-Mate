@@ -20,7 +20,9 @@
 //!   age's words, a value older than 2 minutes, `stale`), at most every
 //!   [`LIVE_GAP_MS`]: while the car's live feed streams (its frames, in memory only), as soon as a frame changes a
 //!   value; else as its Now changes. Counts once against [`PER_MINUTE`]; ends after [`LIVE_STREAM_S`] (event
-//!   `again`: the plugin opens the next at once), or when the deck link stops working (event `gone`).
+//!   `again`: the plugin opens the next at once), or when the deck link stops working (event `gone`). At most
+//!   [`LIVE_STREAMS`] are open at once (`429` for one more, the token checked first), and one whose reader takes
+//!   nothing for 15 s is ended, so its place is free again.
 //!
 //! While a car's live feed streams ([`super::live_link`]), its values are put over the Now by the Now's own rules
 //! ([`engine::query::now::with_live`], for [`engine::Options::live_now_fresh_ms`] after its newest frame, 15 s, the
@@ -76,6 +78,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 use vault::Vault;
 
 /// Where the token is read (below `/api/v1`): the route and everything under it.
@@ -88,7 +91,13 @@ pub const LIVE_PATH: &str = "/deck/live";
 pub const LIVE_GAP_MS: u64 = 50;
 /// A live stream is ended after this (s): the plugin opens the next at once.
 pub const LIVE_STREAM_S: u64 = 600;
-/// A comment line on a quiet live stream this often (s), so nothing in between closes it.
+/// Live streams open at once, at most, for the whole server: a computer's plugin opens one for all its car keys.
+/// Together they work out at most this many times what one may ([`LIVE_GAP_MS`]).
+pub const LIVE_STREAMS: usize = 16;
+/// How long (s) a request for one more live stream than that is told to wait.
+const LIVE_FULL_S: u64 = 5;
+/// A comment line on a quiet live stream this often (s), so nothing in between closes it; and how long a frame waits
+/// for a reader that takes none before the stream is ended.
 const LIVE_KEEP_S: u64 = 15;
 /// While a live stream's last answer was live, it looks again this often (ms) with no frame or Now to wake it: the
 /// car's stream may have stopped.
@@ -183,11 +192,15 @@ pub struct Deck {
     path: PathBuf,
     vault: Arc<Vault>,
     mem: Mutex<Mem>,
+    /// The places of the live streams ([`LIVE_STREAMS`]). Beside `mem`, which a new link starts again: a stream of the
+    /// old link keeps its place until it has ended.
+    live: Arc<Semaphore>,
 }
 
 impl Deck {
     pub fn open(dir: &std::path::Path, vault: Arc<Vault>) -> Deck {
-        Deck { path: dir.join(FILE), vault, mem: Mutex::new(Mem::default()) }
+        let live = Arc::new(Semaphore::new(LIVE_STREAMS));
+        Deck { path: dir.join(FILE), vault, mem: Mutex::new(Mem::default()), live }
     }
 
     fn mem(&self) -> std::sync::MutexGuard<'_, Mem> {
@@ -891,6 +904,13 @@ fn event(name: &str, data: &Value) -> axum::body::Bytes {
     axum::body::Bytes::from(format!("event: {name}\ndata: {data}\n\n"))
 }
 
+/// Hands a frame to a live stream's body. `false`: the stream is over, its body gone or its reader taking nothing for
+/// [`LIVE_KEEP_S`].
+async fn pass_on(tx: &tokio::sync::mpsc::Sender<axum::body::Bytes>, frame: axum::body::Bytes) -> bool {
+    let wait = std::time::Duration::from_secs(LIVE_KEEP_S);
+    matches!(tokio::time::timeout(wait, tx.send(frame)).await, Ok(Ok(())))
+}
+
 /// `GET /deck/live`: `deck/now`'s answer each time what the keys show of it changes ([`faces`]: a stat's text, its age).
 async fn live_stream(
     State(app): State<AppState>,
@@ -905,13 +925,17 @@ async fn live_stream(
     let (t, q) = (token.clone(), p.clone());
     let first = app.blocking_reads(move |app| now_answer(app, conn.ip, t, &q)).await?;
     let car = first["car"]["id"].as_str().and_then(ids::parse_car).ok_or_else(ApiError::no_such_car)?;
+    // (after the first answer: only the right token is told that the places are taken, or takes one)
+    let place = app.deck.live.clone().try_acquire_owned().map_err(|_| ApiError::throttled(LIVE_FULL_S))?;
     let (tx, out) = tokio::sync::mpsc::channel::<axum::body::Bytes>(8);
     tokio::spawn(async move {
         use tokio::sync::broadcast::error::RecvError;
         use tokio::time::{Duration, Instant};
+        // (given back when this task ends, however it does)
+        let _place = place;
         let began = Instant::now();
         let end = began + Duration::from_secs(LIVE_STREAM_S);
-        if tx.send(event("now", &first)).await.is_err() {
+        if !pass_on(&tx, event("now", &first)).await {
             return;
         }
         let mut last = faces(&first);
@@ -948,11 +972,11 @@ async fn live_stream(
             };
             let now = Instant::now();
             if now >= end {
-                let _ = tx.send(event("again", &json!({ "after_s": 0 }))).await;
+                pass_on(&tx, event("again", &json!({ "after_s": 0 }))).await;
                 return;
             }
             if now >= keep {
-                if tx.send(axum::body::Bytes::from_static(b": keep\n\n")).await.is_err() {
+                if !pass_on(&tx, axum::body::Bytes::from_static(b": keep\n\n")).await {
                     return;
                 }
                 keep = now + Duration::from_secs(LIVE_KEEP_S);
@@ -976,13 +1000,13 @@ async fn live_stream(
                 Ok(v) if faces(&v) != last => {
                     last = faces(&v);
                     last_live = v["live"] == true;
-                    if tx.send(event("now", &v)).await.is_err() {
+                    if !pass_on(&tx, event("now", &v)).await {
                         return;
                     }
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    let _ = tx.send(event("gone", &json!({ "code": err.code }))).await;
+                    pass_on(&tx, event("gone", &json!({ "code": err.code }))).await;
                     return;
                 }
             }
@@ -1099,6 +1123,29 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.starts_with(TOKEN_PREFIX) && a.len() == TOKEN_PREFIX.len() + 43, "{a}");
         assert_eq!(sha256_hex("x").len(), 64);
+    }
+
+    /// A frame waits a while for a slow reader, and not for ever for one that takes nothing: the stream then ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_live_stream_does_not_wait_for_ever_for_its_reader() {
+        let frame = || event("now", &json!({}));
+        let wait = std::time::Duration::from_secs(LIVE_KEEP_S);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        assert!(pass_on(&tx, frame()).await, "there is room");
+        let began = tokio::time::Instant::now();
+        assert!(!pass_on(&tx, frame()).await, "nothing was taken");
+        assert_eq!(began.elapsed().as_secs(), LIVE_KEEP_S);
+        // one frame taken before the wait is over
+        let slow = async {
+            tokio::time::sleep(wait / 2).await;
+            rx.recv().await
+        };
+        let (passed, taken) = tokio::join!(pass_on(&tx, frame()), slow);
+        assert!(passed && taken.is_some());
+        drop(rx);
+        let began = tokio::time::Instant::now();
+        assert!(!pass_on(&tx, frame()).await, "the reader is gone");
+        assert_eq!(began.elapsed().as_secs(), 0, "seen at once");
     }
 
     #[test]

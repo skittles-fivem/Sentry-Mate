@@ -12,7 +12,12 @@
 //   --nav      after the warm load of the car page, in-app navigation to every other page of --pages (a click on the
 //              pack's own link to it where there is one, else the router's history.pushState + popstate), each
 //              timed from the click to the new view being ready (rows with phase "nav")
-//     [--device phone|laptop] [--scroll]
+//     [--device phone|laptop] [--scroll] [--no-return]
+//
+// After the cold and the warm load (and --nav) each page is loaded once more with the site's service worker stopped
+// just before (phase "return"): a person coming back after a while, when the browser has long stopped the idle worker,
+// so its memory is empty and it starts again before it answers anything. Waiting would not do: a browser does not stop
+// a worker a debugger is attached to, and throttleWorkers() attaches one. --no-return leaves these loads out.
 //
 // --device laptop: 1440 x 900 at 1x, no touch, CPU 2x slower (a mid laptop), no network throttling unless --latency
 // is given (a server on the home network). --scroll: after each load, the list on the page (the box holding its first
@@ -83,13 +88,18 @@ const DEVICE = DESKTOP || LAPTOP ? { viewport: { width: 1440, height: 900 }, dev
   : { viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true,
     userAgent: 'Mozilla/5.0 (Linux; Android 13; Phone) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36' };
 
-// every pack shares ui/packs/*/web/shared/state.js's ROUTES; "settings" is Settings: Display and units
+// every pack shares ui/packs/*/web/shared/state.js's ROUTES; "settings" is Settings: Display and units; "fleet" is All
+// cars, where the installed app starts. (car, drive, charge) => path
 const PATHS = {
+  fleet: () => '/',
   car: (c) => `/cars/${c}`,
   drives: (c) => `/cars/${c}/drives`,
   charges: (c) => `/cars/${c}/charges`,
   battery: (c) => `/cars/${c}/battery`,
   drive: (c, d) => `/cars/${c}/drives/${d}`,
+  charge: (c, d, ch) => `/cars/${c}/charges/${ch}`,
+  thermal: (c) => `/cars/${c}/thermal`,
+  timeline: (c) => `/cars/${c}/timeline`,
   statistics: (c) => `/cars/${c}/statistics`,
   logbook: (c) => `/cars/${c}/logbook`,
   settings: () => '/settings/display',
@@ -329,23 +339,50 @@ async function scrollRun(page) {
   }, ROW_SELECTOR).catch((e) => ({ error: String(e) }));
 }
 
+// Stops every service worker of the browser, from a blank page (the page before could wake its worker again at once
+// with a request). Whether all of them stopped: null when there is none.
+async function stopWorkers(page, cdp) {
+  await page.goto('about:blank');
+  const running = new Map();
+  const on = (e) => { for (const v of e.versions) running.set(v.versionId, v.runningStatus); };
+  cdp.on('ServiceWorker.workerVersionUpdated', on);
+  try {
+    // (it tells of the workers there are, then of each change)
+    await cdp.send('ServiceWorker.enable');
+    await new Promise((r) => setTimeout(r, 200));
+    if (!running.size) return null;
+    await cdp.send('ServiceWorker.stopAllWorkers');
+    const all = () => [...running.values()].every((s) => s === 'stopped');
+    for (let i = 0; i < 50 && !all(); i++) await new Promise((r) => setTimeout(r, 100));
+    return all();
+  } finally {
+    cdp.off('ServiceWorker.workerVersionUpdated', on);
+    await cdp.send('ServiceWorker.disable').catch(() => {});
+  }
+}
+
 // The network conditions on every service worker of the browser too (the page's CDP session cannot reach them):
-// the browser's own CDP endpoint, auto-attached to each new target, which waits until it is set. Returns close().
+// the browser's own CDP endpoint, auto-attached to each new target, which waits until it is set. Returns close(), and
+// again(): the same for the workers attached before, once they were stopped (one that starts again under the session it
+// had is no new target, and may wait to be let go too; what is sent meanwhile reaches it as it starts).
 async function throttleWorkers(port, net) {
   const v = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
   const ws = new WebSocket(v.webSocketDebuggerUrl);
   await new Promise((res, rej) => { ws.addEventListener('open', res); ws.addEventListener('error', rej); });
   let id = 0;
   const pend = new Map();
+  const workers = new Set();
   const send = (method, params = {}, sessionId) => new Promise((res) => {
     const i = ++id; pend.set(i, res); ws.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) }));
   });
   ws.addEventListener('message', async (m) => {
     const d = JSON.parse(m.data);
     if (d.id && pend.has(d.id)) { pend.get(d.id)(d); pend.delete(d.id); return; }
+    if (d.method === 'Target.detachedFromTarget') { workers.delete(d.params.sessionId); return; }
     if (d.method !== 'Target.attachedToTarget') return;
     const { sessionId, targetInfo } = d.params;
     if (targetInfo.type === 'service_worker') {
+      workers.add(sessionId);
       await send('Network.enable', {}, sessionId);
       const r = await send('Network.emulateNetworkConditions', net, sessionId);
       if (r.error) console.error('service worker not throttled:', r.error.message);
@@ -354,7 +391,17 @@ async function throttleWorkers(port, net) {
   });
   const r = await send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
   if (r.error) throw new Error('Target.setAutoAttach: ' + r.error.message);
-  return () => { try { ws.close(); } catch { /* gone */ } };
+  return {
+    close: () => { try { ws.close(); } catch { /* gone */ } },
+    // (not waited for: the answers come once the workers run)
+    again: () => {
+      for (const s of workers) {
+        send('Network.enable', {}, s);
+        send('Network.emulateNetworkConditions', net, s);
+        send('Runtime.runIfWaitingForDebugger', {}, s);
+      }
+    },
+  };
 }
 
 async function main() {
@@ -368,27 +415,32 @@ async function main() {
   const car = args.car || cars.items[0].id;
   const drives = await (await auth.request.get(BASE + `/api/v1/cars/${car}/drives?limit=5`, { headers: h })).json().catch(() => ({ items: [] }));
   const drive = args.drive || (drives.items && drives.items[0] && drives.items[0].id);
+  const charges = PAGES.includes('charge') && !args.charge
+    ? await (await auth.request.get(BASE + `/api/v1/cars/${car}/charges?limit=5`, { headers: h })).json().catch(() => ({ items: [] })) : null;
+  const charge = args.charge || charges?.items?.[0]?.id;
+  if (PAGES.includes('charge') && !charge) throw new Error(`car ${car} has no charge to open (--charge ID, or leave the page out)`);
   const cookies = (await auth.storageState()).cookies;
   const about = await (await auth.request.get(BASE + '/api/v1/about', { headers: h })).json().catch(() => ({}));
   const results = { label: LABEL, base: BASE, when: new Date().toISOString(), server_version: about.version || null,
-    build: about.build || null, car, cars: cars.items.length,
+    build: about.build || null, car, cars: cars.items.length, pages: PAGES,
     conditions: { desktop: DESKTOP, laptop: LAPTOP, throttled: !args['no-throttle'], network_throttled: THROTTLE_NET, service_worker_throttled: !args['no-throttle'] && THROTTLE_NET && !args['no-sw-throttle'], cpu_throttling_rate: CPU, network: NET, device: { ...DEVICE, userAgent: undefined }, quiet_ms: QUIET, timeout_ms: TIMEOUT,
       ttu: 'max(main view ready: content, no aria-busy, no placeholders; last resource responseEnd excl. /api/v1/events), after ' + QUIET + ' ms network quiet',
-      warm: 'second page.goto of the same URL in the same page and persistent profile (fresh profile folder per pack/page) (HTTP cache warm; packs answer Cache-Control: no-cache, so 304 revalidations)' },
+      warm: 'second page.goto of the same URL in the same page and persistent profile (fresh profile folder per pack/page) (HTTP cache warm; packs answer Cache-Control: no-cache, so 304 revalidations)',
+      return: args['no-return'] ? null : 'a load after the warm one (and --nav) with every service worker stopped over CDP just before, from a blank page' },
     runs: [] };
   for (const pack of PACKS) {
     const pr = await auth.request.patch(BASE + '/api/v1/me/preferences', { headers: h, data: { ui_pack: pack } });
     if (!pr.ok()) { console.error(`pack ${pack}: ${pr.status()} ${await pr.text()}`); continue; }
     const got = (await pr.json()).ui_pack;
     for (const pg of PAGES) {
-      const url = BASE + PATHS[pg](car, drive);
+      const url = BASE + PATHS[pg](car, drive, charge);
       // a persistent profile in a new empty folder: an empty disk cache, like a phone's browser (an incognito
       // context's in-memory cache does not keep maplibre-gl.mjs, 1.1 MB, for the warm load)
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sm-perf-'));
       const swNet = !args['no-throttle'] && THROTTLE_NET && !args['no-sw-throttle'];
       const dport = 20000 + Math.floor(Math.random() * 20000);
       const ctx = await chromium.launchPersistentContext(dir, { ignoreHTTPSErrors: true, args: ['--ignore-certificate-errors', ...(swNet ? [`--remote-debugging-port=${dport}`] : [])], ...DEVICE });
-      const unthrottle = swNet ? await throttleWorkers(dport, NET) : null;
+      const swThrottle = swNet ? await throttleWorkers(dport, NET) : null;
       await ctx.addCookies(cookies);
       await ctx.addInitScript(INIT);
       // a browser that was signed in at its last page, its cache emptied since (shared/prefetch.js SIGNED_IN_KEY)
@@ -401,25 +453,31 @@ async function main() {
         await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU });
         if (THROTTLE_NET) await cdp.send('Network.emulateNetworkConditions', NET);
       }
-      for (const phase of ['cold', 'warm']) {
+      const run = async (phase) => {
         if (phase === 'warm') await new Promise((r) => setTimeout(r, Number(args['warm-pause'] || 0)));
+        const stopped = phase === 'return' ? await stopWorkers(page, cdp) : undefined;
+        if (phase === 'return') swThrottle?.again();
         const r = await load(page, cdp, url);
+        if (phase === 'return') r.worker_stopped = stopped;
         if (args.scroll) r.scroll = await scrollRun(page);
         const row = { pack, pack_served: got, page: pg, phase, ...r };
         results.runs.push(row);
-        console.log(`${pack.padEnd(10)} ${pg.padEnd(8)} ${phase} rows=${r.rows_ms}ms list=${r.list_ms}ms dom_rows=${r.dom_rows} nodes=${r.dom_nodes}${r.scroll ? ` fps=${r.scroll.fps} slow=${r.scroll.slow_frames} p95=${r.scroll.p95_ms}ms` : ''} ttu=${r.ttu_ms}ms ready=${r.view_ready_ms}ms page=${r.page_ms}ms after_ready=${r.after_ready} fcp=${r.fcp_ms}ms ${(r.bytes / 1024).toFixed(1)}KiB req=${r.requests_static}+${r.requests_api}api dup=${r.dup_api_gets} lt=${r.long_tasks}/${r.long_tasks_ms}ms ${JSON.stringify(r.protocols)}${r.timed_out ? ' TIMEOUT ' + r.blocker : ''}`);
-      }
+        console.log(`${pack.padEnd(10)} ${pg.padEnd(8)} ${phase} rows=${r.rows_ms}ms list=${r.list_ms}ms dom_rows=${r.dom_rows} nodes=${r.dom_nodes}${r.scroll ? ` fps=${r.scroll.fps} slow=${r.scroll.slow_frames} p95=${r.scroll.p95_ms}ms` : ''} ttu=${r.ttu_ms}ms ready=${r.view_ready_ms}ms page=${r.page_ms}ms after_ready=${r.after_ready} fcp=${r.fcp_ms}ms ${(r.bytes / 1024).toFixed(1)}KiB req=${r.requests_static}+${r.requests_api}api dup=${r.dup_api_gets} lt=${r.long_tasks}/${r.long_tasks_ms}ms ${JSON.stringify(r.protocols)}${r.timed_out ? ' TIMEOUT ' + r.blocker : ''}${stopped === false ? ' WORKER NOT STOPPED' : ''}`);
+      };
+      await run('cold');
+      await run('warm');
       if (args.nav && pg === PAGES[0]) {
         for (const to of PAGES.slice(1)) {
-          const r = await navigate(page, cdp, BASE, PATHS[to](car, drive));
+          const r = await navigate(page, cdp, BASE, PATHS[to](car, drive, charge));
           const row = { pack, pack_served: got, page: to, phase: 'nav', ...r };
           results.runs.push(row);
           console.log(`${pack.padEnd(10)} ${to.padEnd(8)} nav ttu=${r.ttu_ms}ms via=${r.via} ${(r.bytes / 1024).toFixed(1)}KiB req=${r.requests_static}+${r.requests_api}api${r.timed_out ? ' TIMEOUT ' + r.blocker : ''}`);
           // back to the first page, ready, before the next one
-          await navigate(page, cdp, BASE, PATHS[PAGES[0]](car, drive));
+          await navigate(page, cdp, BASE, PATHS[PAGES[0]](car, drive, charge));
         }
       }
-      unthrottle?.();
+      if (!args['no-return']) await run('return');
+      swThrottle?.close();
       await ctx.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -438,19 +496,20 @@ function table(res) {
   s += c.desktop ? 'Desktop 1440x900 @1x, no CPU or network throttling.\n'
     : c.laptop ? `Laptop 1440x900 @1x, CPU x${c.cpu_throttling_rate}, ${c.network_throttled ? `network latency ${c.network.latency} ms` : 'no network throttling'}.\n`
     : `Phone 390x844 @3x, CPU x${c.cpu_throttling_rate}, network latency ${c.network.latency} ms, down ${c.network.downloadThroughput} B/s, up ${c.network.uploadThroughput} B/s.\n`;
-  s += `TTU = ${c.ttu}. Warm = ${c.warm}.\n\n`;
+  s += `TTU = ${c.ttu}. Warm = ${c.warm}.${c.return ? ` Return = ${c.return}.` : ''}\n`;
+  s += `Pages (every mean is over these): ${res.pages.join(', ')}.\n\n`;
   s += '| pack | page | phase | TTU ms | view ready ms | page ms | FCP ms | rows ms | list ms | dom rows | nodes | fps | slow frames | KiB | static req | api req | 304 | dup GETs | long tasks (n / ms) | proto |\n';
   s += '|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n';
   for (const r of res.runs) {
     s += `| ${r.pack} | ${r.page} | ${r.phase} | ${r.timed_out ? 'timeout' : r.ttu_ms} | ${r.view_ready_ms ?? '-'} | ${r.page_ms ?? '-'} | ${r.fcp_ms ?? '-'} | ${r.rows_ms ?? '-'} | ${r.list_ms ?? '-'} | ${r.dom_rows ?? '-'} | ${r.dom_nodes ?? '-'} | ${r.scroll?.fps ?? '-'} | ${r.scroll?.slow_frames ?? '-'} | ${(r.bytes / 1024).toFixed(1)} | ${r.requests_static} | ${r.requests_api} | ${r.not_modified} | ${r.dup_api_gets} | ${r.long_tasks} / ${r.long_tasks_ms} | ${Object.keys(r.protocols).join(',')} |\n`;
   }
   // per pack means
-  s += '\n| pack | phase | mean TTU ms | mean KiB | mean requests | total dup GETs |\n|---|---|---:|---:|---:|---:|\n';
-  for (const p of [...new Set(res.runs.map((r) => r.pack))]) for (const ph of ['cold', 'warm', 'nav']) {
+  s += '\n| pack | phase | mean TTU ms | mean view ready ms | mean FCP ms | mean KiB | mean requests | total dup GETs |\n|---|---|---:|---:|---:|---:|---:|---:|\n';
+  for (const p of [...new Set(res.runs.map((r) => r.pack))]) for (const ph of ['cold', 'warm', 'nav', 'return']) {
     const rs = res.runs.filter((r) => r.pack === p && r.phase === ph);
     if (!rs.length) continue;
     const mean = (f) => rs.reduce((a, r) => a + (f(r) || 0), 0) / rs.length;
-    s += `| ${p} | ${ph} | ${Math.round(mean((r) => r.ttu_ms))} | ${mean((r) => r.bytes / 1024).toFixed(1)} | ${mean((r) => r.requests).toFixed(1)} | ${rs.reduce((a, r) => a + r.dup_api_gets, 0)} |\n`;
+    s += `| ${p} | ${ph} | ${Math.round(mean((r) => r.ttu_ms))} | ${ph === 'nav' ? '-' : Math.round(mean((r) => r.view_ready_ms))} | ${ph === 'nav' ? '-' : Math.round(mean((r) => r.fcp_ms))} | ${mean((r) => r.bytes / 1024).toFixed(1)} | ${mean((r) => r.requests).toFixed(1)} | ${rs.reduce((a, r) => a + r.dup_api_gets, 0)} |\n`;
   }
   const dups = res.runs.filter((r) => r.dup_api_list.length);
   if (dups.length) {

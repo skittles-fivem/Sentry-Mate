@@ -65,7 +65,7 @@ import { MB_BASE } from '../shared/mqttbroker.js';
 import { connectionsOverview, STATUS as CONN_STATUS, reasonText } from './conn-overview.js';
 import { connectionView } from './conn-detail.js';
 import { WC_BASE } from '../shared/wallconnector.js';
-import { DECK_BASE } from '../shared/streamdeck.js';
+import { firstReads, integrationsReads, preferredRead } from '../core/first-reads.js';
 
 export const id = 'settings-integrations';
 export const css = true;
@@ -167,8 +167,8 @@ const VALUES = [
   ['mqtt.ideal-battery-range-km', 'range_ideal', 'Ideal range', 'distance', 'published', 'The car’s ideal range (a Model S/X’s 0x338; an API input’s)', 'A Model 3/Y’s CAN has none: its 0x33A UI_idealRange is a counter, not a range.'],
   ['mqtt.battery-level', 'soc', 'Battery level', '%', 'published', 'State of charge as the screen shows it (0x33A UI_uSOE, else 0x292 SOCUI292; an API’s battery_level once CAN has sent none for 10 minutes)', 'Never worked out from the pack’s energy or the range.'],
   ['mqtt.usable-battery-level', 'soc_usable', 'Usable battery level', '%', 'published', 'Usable state of energy (0x33A UI_uSOE), else worked out from the pack’s energies (0x352)', 'Lower than the plain level when the pack is cold.'],
-  ['mqtt.plugged-in', 'plugged_in', 'Plugged in', 'true / false', 'published', 'Charge cable state (0x25D CP_chargeCableState)', 'A cable is in, charging or not. Charger still says ac or dc.'],
-  ['mqtt.charging-state', 'charge_status', 'Charging status', null, 'published', 'Charge status word (0x212 BMS_uiChargeStatus)', 'One of disconnected, no_power, about_to_charge, charging, complete or stopped.'],
+  ['mqtt.plugged-in', 'plugged_in', 'Plugged in', 'true / false', 'published', 'Charge cable state (0x25D CP_chargeCableState), else an API input', 'A cable is in, charging or not. Charger still says ac or dc.'],
+  ['mqtt.charging-state', 'charge_status', 'Charging status', null, 'published', 'Charge status word (0x212 BMS_uiChargeStatus), else an API input', 'One of disconnected, no_power, about_to_charge, charging, complete or stopped.'],
   ['mqtt.charge-energy-added', 'charge_energy_added', 'Energy added', 'kWh', 'published', 'The pack’s lifetime charge counter (0x3D2)', 'The lifetime counter: it only grows. charge_ended carries what each charge added.'],
   ['mqtt.charge-limit-soc', 'charge_limit', 'Charge limit', '%', 'published', 'Charge request (0x333 UI_chargeTerminationPct)', ''],
   ['mqtt.charge-port-door-open', 'charge_port_open', 'Charge port open', 'true / false', 'published', 'Charge port (0x25D CP_chargeDoorOpen)', ''],
@@ -187,9 +187,9 @@ const VALUES = [
   ['mqtt.active-route-payload-routing', 'energy_at_destination', 'Energy at destination', 'kWh', 'published', 'Trip planning (0x082 UI_energyAtDestination)', 'While navigating; destination and minutes are not on CAN.'],
   ['mqtt.active-route-payload-idle', 'navigating', 'Navigating', 'true / false', 'published', 'Trip planning (0x082), map data (0x238)', 'A plain false with no destination, not an error text.'],
   ['mqtt.center-display-state', 'display_mode', 'Display mode', null, 'published', 'Display on (0x00C), modes (0x284), keep climate (0x2F3)', 'Named modes: off, on, sentry, dog, camp. Not bare numbers.'],
-  ['mqtt.service-mode', 'service_mode', 'Service mode', 'true / false', 'published', 'Vehicle modes (0x284 UIserviceMode284)', ''],
+  ['mqtt.service-mode', 'service_mode', 'Service mode', 'true / false', 'published', 'Vehicle modes (0x284 UIserviceMode284), else the Tesla API', ''],
   // what Sentry Mate publishes that the list above has no row for
-  [null, 'service_mode_plus', 'Service Mode Plus', 'true / false', 'published', 'Vehicle modes (0x284 bit 36)', 'A technician’s laptop with Tesla’s Toolbox is or was connected. True only in service mode.'],
+  [null, 'service_mode_plus', 'Service Mode Plus', 'true / false', 'published', 'Vehicle modes (0x284 bit 36), else the Tesla API', 'A technician’s laptop with Tesla’s Toolbox is or was connected. True only in service mode.'],
   [null, 'driving', 'Driving', 'true / false', 'published', 'The timeline', 'Sentry Mate extra.'],
   [null, 'charging', 'Charging', 'true / false', 'published', 'Charge status (0x212)', 'Sentry Mate extra.'],
   [null, 'charge_kind', 'Charger type', 'ac / dc', 'published', 'Charger type (0x13D)', 'Sentry Mate extra.'],
@@ -280,25 +280,14 @@ function sw(idText, checked, labelText, onChange, disabled = false) {
 
 /* ====================================================================== the page */
 
-// The first reads; prefetch() warms the same ones when a link here is under the pointer.
-// (the broker settings only for an admin who sees every car: the server answers 403 to another account)
-const seesEveryCar = (ctx) => !!ctx.admin && ctx.me?.cars === 'all';
-const firstReads = (ctx) => [
-  seesEveryCar(ctx) ? ctx.api.get('settings/mqtt') : Promise.resolve(null),
-  ctx.api.get('settings/mqtt/status'),
-  ctx.admin ? ctx.api.get('network') : Promise.resolve(null),
-  ctx.api.get('cars', { sort: 'name', limit: 100 }),
-  // the connections (for the short list of All settings, and to land an old link on its connection's page)
-  seesEveryCar(ctx) ? ctx.api.get('integrations/overview') : Promise.resolve(null),
-];
-const preferredRead = (ctx) => ctx.api.page('cars', { sort: 'custom', limit: 100 }, { maxAgeMs: 30000 });
-export function prefetch(ctx) { return Promise.all([...firstReads(ctx), preferredRead(ctx), ctx.admin ? ctx.api.get(DECK_BASE) : null]); }
+// (the first reads are in core/first-reads.js)
+export const prefetch = (ctx) => firstReads('settings-integrations', ctx);
 
 export async function mount(ctx) {
   const admin = ctx.admin;
   let cfg = null, status = null, net = null, cars = null, conns = null;
   try {
-    const r = firstReads(ctx);
+    const r = integrationsReads(ctx);
     // (a 403 on the settings: this admin's cars were changed since the app loaded; the read-only view, not an error)
     [cfg, status, net, cars, conns] = await Promise.all([
       r[0].catch((e) => (e.status === 403 ? null : Promise.reject(e))), r[1].catch(() => null), r[2].catch(() => null), r[3], r[4].catch(() => null),

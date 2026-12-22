@@ -176,6 +176,9 @@ export async function mount(ctx) {
   readCert();
   // the owner's own certificate (put in data/tls): the server never makes a new one in its place
   const certOwn = () => !!S.network?.certificate?.own;
+  // a new certificate cuts off the devices of every car: only an admin who sees every car makes one (the server answers
+  // 403 to another)
+  const certAdmin = admin && ctx.me?.cars === 'all';
   const ownSteps = () => h('span', null, 'Put the new ', mono('cert.pem'), ' and ', mono('key.pem'), ' in ', mono('data/tls'), ' and start the container again; then enter the new SHA-256 in each CAN Bridge.');
   function paintHosting() {
     const saved = (S.settings.host_names || []).map((n) => n.toLowerCase());
@@ -206,8 +209,8 @@ export async function mount(ctx) {
             `The name is on the server's list of names, but the certificate the server uses now is your own and names ${names.join(', ') || 'no host'}. Browsers keep warning about ${here.host} until your certificate names it too.`,
             admin ? ownSteps() : null)
           : checkRow('info', `Host name ${here.host} is saved, not yet in the certificate`,
-            `The name is on the server's list of names, but the certificate the server uses now names ${names.join(', ') || 'no host'}. Browsers keep warning about ${here.host} until you make a new certificate: the button is here and under Certificate, recovery key and backups.`,
-            admin ? h('button', { class: 'btn btn--sm', type: 'button', onclick: () => makeCertificate() }, icon('reset', 'ico--sm'), 'Make a new certificate') : null))
+            `The name is on the server's list of names, but the certificate the server uses now names ${names.join(', ') || 'no host'}. Browsers keep warning about ${here.host} until ${certAdmin ? 'you make a new certificate: the button is here and under Certificate, recovery key and backups' : 'an admin who sees every car makes a new certificate'}.`,
+            certAdmin ? h('button', { class: 'btn btn--sm', type: 'button', onclick: () => makeCertificate() }, icon('reset', 'ico--sm'), 'Make a new certificate') : null))
         : checkRow('warn', `Host name ${here.host} is not on the certificate`,
           `You opened Sentry Mate as ${here.host}, but the certificate names ${names.join(', ') || 'no host'}. Browsers warn about a name that is not on it. The CAN Bridge is not affected: it pins the certificate's SHA-256 and does not check names.`,
           admin ? h('button', { class: 'btn btn--sm', type: 'button', onclick: () => addName(here.host) }, icon('plus', 'ico--sm'), `Add ${here.host} to the names`) : null));
@@ -380,7 +383,7 @@ export async function mount(ctx) {
         ? h('p', { class: 'ss-cert-own' }, 'This is your own certificate (the ', mono('cert.pem'), ' in ', mono('data/tls'), '), so the server never replaces it. To change it, put the new ', mono('cert.pem'), ' and ', mono('key.pem'), ' there and start the container again. For a certificate the server makes instead, delete ', mono('data/tls/cert.pem'), ' and start it again.')
         : null);
     // (the button keeps its place, and so the focus, when the panel is drawn again)
-    if (certOwn()) certSide.replaceChildren();
+    if (certOwn() || !certAdmin) certSide.replaceChildren();
     else if (!certSide.firstChild) certSide.append(h('button', { class: 'btn btn--sm', type: 'button', onclick: () => makeCertificate() }, icon('reset', 'ico--sm'), 'Make a new certificate'));
   }
   paintCert();
@@ -432,8 +435,8 @@ export async function mount(ctx) {
         ? checkRow('warn', `The certificate expires ${cert.detail?.expires_ms ? date(cert.detail.expires_ms, tz) : 'soon'}${cert.detail?.days != null ? ` (in ${format(cert.detail.days, 'count')} days)` : ''}`,
           certOwn()
             ? h('span', null, 'After that browsers and the CAN Bridges refuse the connection. It is your own certificate, so the server cannot make a new one: renew it where you got it, then put the new ', mono('cert.pem'), ' and ', mono('key.pem'), ' in ', mono('data/tls'), ' and start the container again. A new certificate has a new SHA-256: enter it again in each CAN Bridge.')
-            : h('span', null, 'Make a new one before then with Make a new certificate. A new certificate has a new SHA-256: enter it again in each CAN Bridge.'))
-        : checkRow('ok', 'Certificate in order', 'The server reports no problem with its certificate. It keeps the same SHA-256 across restarts, updates and moves, until you make a new one.'),
+            : h('span', null, certAdmin ? 'Make a new one before then with Make a new certificate.' : 'An admin who sees every car can make a new one before then.', ' A new certificate has a new SHA-256: enter it again in each CAN Bridge.'))
+        : checkRow('ok', 'Certificate in order', 'The server reports no problem with its certificate. It keeps the same SHA-256 across restarts, updates and moves, until a new one is made.'),
       checkRow('ok', 'Everything is encrypted at rest',
         h('span', null, 'Logs, the database, tokens and the certificate\'s key are sealed. A backup is a copy of the data folder: it opens only with the key file (kept apart in ', mono('/keys'), ') or the recovery key, so keep those out of the same backup.')),
       keyEl)));
@@ -1288,7 +1291,8 @@ export async function mount(ctx) {
       staleLine, full.el);
   }
 
-  // Change names: the list for the next certificate, saved here; then, if the server makes its own, a new one
+  // Change names: the list for the next certificate, saved here; then, if the server makes its own and this admin may
+  // have it do so, a new one
   async function changeNames() {
     draft = [...(S.settings.host_names || [])];
     nameInput.value = ''; nameErr.hidden = true;
@@ -1320,7 +1324,7 @@ export async function mount(ctx) {
         namesBox,
         admin && !certOwn() ? h('label', { class: 'check' }, homeInput, h('span', null, 'Put home network names in the certificate too, for every stranger to read. Only a browser told to trust the certificate itself needs them.')) : null,
         certOwn() ? h('p', { class: 'note' }, 'The server runs with your own certificate, so these names go only into a certificate it makes, not into yours. To have browsers accept another name, get a certificate that names it, put its ', mono('cert.pem'), ' and ', mono('key.pem'), ' in ', mono('data/tls'), ' and start the container again.') : null),
-      actions: certOwn() ? [{ label: 'Close', value: null }]
+      actions: certOwn() || !certAdmin ? [{ label: 'Close', value: null }]
         : [{ label: 'Close', value: null }, { label: 'Make a new certificate', value: 'cert', kind: 'primary' }],
     });
     if (go === 'cert' && ctx.alive()) makeCertificate();

@@ -517,7 +517,8 @@ The keys folder:
 **From the web pages (no shell, no restart):** *Settings → Server and access → Certificate, recovery key and
 backups* shows the certificate's SHA-256, the names in it and the CAN Bridge upload address, each with *Copy*.
 *Make a new certificate* makes a new self-signed one for the names saved with *Change names* beside *Names in it*
-(and `localhost`), after your password (and the two-step code when you have it on). Names of the home network (a
+(and `localhost`), after your password (and the two-step code when you have it on). It is offered to an admin who sees
+every car, as devices of every car pin the certificate. Names of the home network (a
 private address, `nas.lan`) are left out, since anyone who reaches a port can read the certificate, unless you tick
 that they go in under *Change names*; the CAN Bridge upload address keeps them either way. Both ports serve it at once,
 and it is kept across restarts. Then put the new SHA-256 in each CAN Bridge's upload settings: until then it refuses

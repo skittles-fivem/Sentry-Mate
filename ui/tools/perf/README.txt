@@ -6,7 +6,8 @@ Files
   idle.js      what an open page costs while nothing is touched, on the dev API server (no seeded server needed):
                node idle.js --pack horizon [--page /cars/c1] [--seconds 120] [--server-args "--rows-every-s 3"];
                main-thread and whole-browser CPU, heap, DOM nodes and listeners over time (a leak shows as a rise)
-  measure.js   the harness: per pack x page, a cold and a warm load on an emulated phone; writes JSON + a markdown table
+  measure.js   the harness: per pack x page, a cold load, a warm load and a return visit on an emulated phone; writes
+               JSON + a markdown table
   setup.js     first-run setup of a freshly seeded server (reads SETUP-CODE.txt, POST /api/v1/setup over HTTPS)
   settled.js   waits until the engine has decoded the seeded logs (drive/charge counts stop changing)
   run.sh       stop/start a given binary on the seeded data folder and run the harness
@@ -43,7 +44,9 @@ repository), D=$P/data, K=$P/keys.
 measure.js options
   --base URL (https://127.0.0.1:10101)  --user owner  --pass '...'  --car c1 (default: first car)
   --packs instrument,logbook,horizon,console,pebble,manager
-  --pages car,drives,drive,charges,battery,statistics,settings,settings-integrations
+  --pages car,drives,drive,charges,battery,statistics,settings,settings-integrations (these when left out; also:
+          fleet, thermal, timeline, charge, logbook). The pages asked for are written into the results: compare means
+          only of runs over the same pages
   --out FILE.json  --md FILE.md  --label NAME  --timeout 90000  --quiet 500
   --cpu 4  --latency 150  --no-throttle  --warm-pause MS  --verbose (every request in the JSON)
   --desktop  1440x900 at 1x, no touch, no CPU or network throttling
@@ -51,6 +54,8 @@ measure.js options
              after a hover and touchstart on it; else history.pushState + popstate), timed in the page's clock from the
              click to the new view ready (its data-ready set again by the page, the path the new one); rows "nav"
   --drive ID the drive page's drive (default: the car's first drive)
+  --charge ID the charge page's charge (default: the car's first charge)
+  --no-return leaves the return visits out (see "return" below)
   --device laptop (1440x900 at 1x, CPU 2x, no network throttling unless --latency)  --scroll (scroll the list: fps)
   --pages logbook (also: the Logbook). rows ms / list ms: first list row painted, from navigation / from the list's
   request; dom rows and nodes at the end. The dev server works too: --base http://127.0.0.1:PORT --user admin
@@ -67,6 +72,12 @@ What is measured (see the header of measure.js for detail)
   cold     a new persistent Chromium profile (empty disk cache) per pack/page, session cookie copied in
   warm     page.goto of the same URL again in that same page (HTTP cache warm; packs answer
            Cache-Control: no-cache + ETag, so static files come back as 304s)
+  return   the same URL once more, last of all, with every service worker stopped just before (ServiceWorker.enable and
+           ServiceWorker.stopAllWorkers over CDP, from a blank page so that the page before does not wake it): a person
+           who comes back after a while. The browser stops an idle worker by itself after half a minute or so, but not
+           one a debugger is attached to, as here, so a pause would measure a warm load again. The files are still kept;
+           the worker's memory of answers is empty and it has to start. worker_stopped in the JSON: true, false (still
+           running after 5 s: the row is a warm one, and the run says WORKER NOT STOPPED) or null (no worker there)
   bytes    sum of encodedDataLength from Network.loadingFinished (headers + body on the wire); split static vs /api/
            (the module worker's own script is sized through Playwright, its response never reaches the page session)
   requests count split static vs /api/ (the SSE stream /api/v1/events counts as one api request, never its bytes)
@@ -92,6 +103,8 @@ What is measured (see the header of measure.js for detail)
               and is not counted (memory_api_gets in the JSON counts those)
 
 Page paths (all packs share ui/packs/*/web/shared/state.js ROUTES):
+  fleet / (All cars, where the installed app starts), thermal /cars/{car}/thermal, timeline /cars/{car}/timeline,
+  charge /cars/{car}/charges/{charge}, logbook /cars/{car}/logbook,
   car /cars/{car}, drives /cars/{car}/drives, drive /cars/{car}/drives/{drive}, charges /cars/{car}/charges,
   battery /cars/{car}/battery, statistics /cars/{car}/statistics, settings-integrations /settings/integrations,
   settings /settings/display ("Settings: Display and units"; no pack has a plain /settings route of its own,

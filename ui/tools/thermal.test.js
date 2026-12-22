@@ -225,6 +225,35 @@ test('without the event stream it is read every second; a server that went away 
   assert.match(await read(page, 'fan_rpm'), /^1111\sRPM$/, 'the last reading stays');
 }));
 
+test('opened by its address it reads its readings once; opened from a link that warmed them, it asks again at once', OPTS, () => withPage(['--live-now', 'live'], { ...LAPTOP, serviceWorkers: 'block' }, async ({ page, origin }) => {
+  await open(page, `${origin}/help`, 'help');
+  const all = [];
+  page.on('request', (r) => { const u = new URL(r.url()); if (/^\/api\/.*\/thermal$/.test(u.pathname)) all.push(u.search); });
+  // (the answer is held until the page has been built up to it: its other read, /now, went out as it began)
+  let began;
+  const mounted = new Promise((r) => { began = r; });
+  page.on('request', (r) => { if (new URL(r.url()).pathname === '/api/v1/cars/c1/now') began(); });
+  await page.route(/\/thermal\?watch=1$/, async (r) => { await mounted; await new Promise((ok) => setTimeout(ok, 1000)); await r.continue(); });
+  await open(page, `${origin}/cars/c1/thermal`);
+  assert.deepEqual(all, ['?watch=1'], 'the router\'s read is the page\'s');
+  await page.unroute(/\/thermal\?watch=1$/);
+  // warmed under the pointer, then opened a while after
+  await page.locator('.sidebar .nav-link', { hasText: 'Overview' }).click();
+  await page.waitForFunction(() => document.documentElement.dataset.ready === 'car');
+  await page.waitForTimeout(10_500); // (the page's own first answer is taken as warm for 10 s: until then the link asks nothing)
+  all.length = 0;
+  const link = page.locator('.sidebar .nav-link', { hasText: 'Thermal' });
+  const warmed = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/cars/c1/thermal');
+  await link.hover();
+  await warmed;
+  await page.waitForTimeout(1000);
+  assert.equal(all.length, 1);
+  await link.click();
+  await page.waitForFunction(() => document.documentElement.dataset.ready === 'thermal');
+  await page.waitForTimeout(700);
+  assert.ok(all.length >= 2 && all.every((q) => q === '?watch=1'), `what changed since was pushed to nobody: ${all}`);
+}));
+
 test('left or hidden, the page stops asking', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
   const reads = counted(page);
   await open(page, `${origin}/cars/c1/thermal`);

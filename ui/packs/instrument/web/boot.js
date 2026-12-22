@@ -22,8 +22,8 @@
 //   values above apply. The theme copy works the same way. core/display.js owns these values
 // after start-up (window.uiRoot is its only link to this file).
 //
-// It also sends the first reads of a browser that was signed in at its last page, before the modules are in (at the
-// end of this file).
+// It also sends the first reads of a browser that was signed in at its last page, before the modules are in, and asks
+// for the first page's own files once the core's are (at the end of this file).
 (function () {
   var root = document.documentElement;
   var KEY = 'sentrymate.interface';
@@ -164,4 +164,87 @@
     });
     window.smEarly = early;
   } catch (e) { /* the modules ask themselves */ }
+})();
+
+// The first page's own files: its module, the chunks it imports and its style sheet. The router (core/router.js) asks for
+// them as it starts, once the core's modules are loaded and run; here they are asked for as soon as the core's bytes are
+// in, so they take little of the line from the first paint. The router's own requests then join these.
+// The core is in when each of its preloads (<link rel="modulepreload">) has loaded or failed; the server writes them, and
+// after them the chunks of each page (<meta name="sentry-mate-page-files">, see pageParts in shared/prefetch.js). Not at
+// the style sheet's load: scripts wait for that sheet, so it may be told only once they have run. Where there are no
+// preloads (the dev server, a browser without them) that load is what there is.
+// Not when a service worker controls the page: the files are in this browser then.
+(function () {
+  // the address -> its page, as shared/state.js ROUTES says (ui/tools/boot-files.test.js looks); an id is a *. The pages
+  // of a signed-out browser (sign-in, setup) are left to the router
+  var PAGES = {
+    '': 'fleet', 'cars/*': 'car', 'cars/*/thermal': 'thermal', 'cars/*/controls': 'controls', 'cars/*/timeline': 'timeline',
+    'cars/*/schedules': 'schedules', 'cars/*/signals-chart': 'signals-chart', 'cars/*/logs/sentry-usb': 'pi-logs',
+    'cars/*/logs': 'logs', 'cars/*/drives': 'drives', 'cars/*/drives/*': 'drive', 'cars/*/trip': 'trip',
+    'cars/*/logbook': 'logbook', 'cars/*/charges': 'charges', 'charges': 'charges', 'cars/*/charges/*': 'charge',
+    'cars/*/battery': 'battery', 'cars/*/efficiency': 'efficiency', 'cars/*/statistics': 'statistics',
+    'statistics': 'statistics', 'travel': 'travel', 'reports/wall-connector': 'wall-connector-report',
+    'cars/*/software': 'software', 'places': 'places', 'settings/cars/*': 'settings-cars',
+    'settings/cars/*/app-log': 'settings-app-log', 'settings/cars': 'settings-cars', 'settings/display': 'settings-display',
+    'settings/maps': 'settings-maps', 'settings/integrations': 'settings-integrations',
+    'settings/car-control': 'settings-car-control', 'settings/server': 'settings-server', 'settings/import': 'import',
+    'cars/*/health': 'health', 'system': 'health', 'help': 'help',
+  };
+  function pageAt(path) {
+    var s = path.split('/').filter(Boolean);
+    var car = s[0] === 'cars' ? 1 : s[0] === 'settings' && s[1] === 'cars' ? 2 : 0;
+    var ids = car ? [car] : [];
+    if (car === 1 && (s[2] === 'drives' || s[2] === 'charges')) ids.push(3);
+    ids.forEach(function (i) { if (s.length > i) { decodeURIComponent(s[i]); s[i] = '*'; } }); // (one that cannot be read is no address)
+    var key = s.join('/');
+    return Object.prototype.hasOwnProperty.call(PAGES, key) ? PAGES[key] : null;
+  }
+  try {
+    var script = document.currentScript, sw = navigator.serviceWorker, id = pageAt(location.pathname);
+    if (!script || !id || (sw && sw.controller)) return;
+    var base = script.src.slice(0, script.src.lastIndexOf('/') + 1);
+    var can = document.createElement('link').relList;
+    var preloads = !!(can && can.supports && can.supports('modulepreload'));
+    var done = [], sheetIn = false;
+    var stop = function () { document.removeEventListener('load', seen, true); document.removeEventListener('error', seen, true); };
+    var link = function (rel, href) {
+      var l = document.createElement('link');
+      l.rel = rel;
+      if (rel === 'stylesheet') {
+        // the very link pageSheet() (shared/prefetch.js) makes, so it finds this one: off until the page is mounted,
+        // and gone when it failed, so it is asked for again
+        l.media = 'not all';
+        l.setAttribute('data-page-css', id);
+        l.addEventListener('load', function () { l.setAttribute('data-loaded', ''); });
+        l.addEventListener('error', function () { l.setAttribute('data-loaded', ''); l.remove(); });
+      }
+      l.href = href;
+      document.head.appendChild(l);
+    };
+    var ask = function (files) {
+      link('modulepreload', base + 'pages/' + id + '.js');
+      link('stylesheet', base + 'pages/' + id + '.css');
+      var pages = files.split(';'), chunks = pages[0].split(' ');
+      pages.slice(1).forEach(function (p) {
+        var w = p.split(' ');
+        if (w[0] === id) w.slice(1).forEach(function (i) { if (/^[\w-]+$/.test(chunks[i] || '')) link('modulepreload', base + 'core/c-' + chunks[i] + '.js'); });
+      });
+    };
+    // (a link's load and error do not bubble: heard on their way down)
+    var seen = function (e) {
+      try {
+        if (document.querySelector('link[data-page-css]')) { stop(); return; } // (the router was first)
+        if (e.target.rel === 'modulepreload') done.push(e.target);
+        else if (e.target.rel === 'stylesheet' && e.type === 'load') sheetIn = true;
+        var core = preloads ? document.querySelectorAll('link[rel="modulepreload"]') : [];
+        var meta = document.querySelector('meta[name="sentry-mate-page-files"]');
+        if (core.length ? !meta : !sheetIn) return;
+        for (var i = 0; i < core.length; i++) if (done.indexOf(core[i]) < 0) return;
+        stop();
+        ask(meta ? meta.content : '');
+      } catch (err) { stop(); /* the router asks */ }
+    };
+    document.addEventListener('load', seen, true);
+    document.addEventListener('error', seen, true);
+  } catch (e) { /* the router asks */ }
 })();

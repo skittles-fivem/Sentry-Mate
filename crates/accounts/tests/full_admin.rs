@@ -173,3 +173,20 @@ fn an_id_asked_for_before_it_is_an_accounts_does_not_break_that_account() {
     let (_, me) = env.sign_in("second", SECOND_PASSWORD, HOME);
     assert!(me.sees(1) && !me.sees(2));
 }
+
+#[test]
+fn an_admin_whose_list_of_cars_is_missing_is_no_admin_of_every_car() {
+    let mut env = Env::new();
+    let (_, owner) = env.owner();
+    let b = second(&env, &owner, Some(vec![1])).id;
+    std::fs::remove_file(env.data.join(format!("accounts/cars-{b}.sealed"))).unwrap();
+    env.reopen();
+    assert_eq!(env.acc.account(b).unwrap().cars, Some(1));
+    let (_, me) = env.sign_in("second", SECOND_PASSWORD, HOME);
+    assert!(!me.sees(1) && !me.sees(2));
+    assert!(car_changes(&env).is_empty());
+    // so the owner is still the only one who sees every car
+    let (_, owner) = env.sign_in("owner", OWNER_PASSWORD, HOME);
+    let r = env.acc.set_cars(&owner, OWNER_PASSWORD, owner.account.id, Some(vec![1]));
+    assert!(matches!(r, Err(Error::LastFullAdmin)));
+}

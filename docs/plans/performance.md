@@ -504,8 +504,8 @@ add up.
    first tap on MQTT publishing does it instead.
 8. **The light display face loads on the three pages that draw with it** (Overview, Battery, All cars) and is fetched on idle, last, for the
    others: 41 KB, about 200 ms of a first visit to any other page. And `ui/tools/fonts/subset.py` cuts the alternates no
-   page can show out of all seven fonts (282 KB, perhaps 140 after; 300 ms of a first paint and up to 800 ms of a first view):
-   **written, not run yet; the files in the pack are still the old ones.**
+   page can show out of all seven fonts (282 KB, 170 after: only alternates went, and every character has the same width and outline as before; run in round 4):
+   its gain is in round 4's table.
 9. **A browser that lost its storage but kept its session** (Safari after some time without a visit) is told by the
    server that it has one (`Server-Timing: signed-in`, on the page of a valid session only), and sends the session's first
    reads from `boot.js` like any other. 150 to 300 ms of such a visit. The harness's cold rows are of this kind, a
@@ -523,6 +523,35 @@ Left alone:
 - **Battery's parked table drawn after ready, and `core/snap.js`:** nothing says yet how much of the long tasks is theirs. A
   profile first.
 - **The Overview ready before its charging curves:** the page below them would move.
+
+#### Round 4: the first page's reads leave without its module (2026-12-21)
+
+Measured on one machine, one build after the other, twice each, means of eleven pages in ms, as in round 3:
+
+| | round 3 | round 4 |
+|---|---|---|
+| Slow phone, first visit, view ready | 3016 | 2467 |
+| Slow phone, first visit, first paint | 1679 | 1833 |
+| Slow phone, first visit, bytes | 459 KB | 352 KB |
+| Slow phone, reload, view ready | 641 | 642 |
+| Slow phone, return visit, view ready | 711 | 718 |
+| Slow phone, to another page, ready to use | 416 | 384 |
+| Computer, first visit, view ready | 254 | 255 |
+| Computer, return visit, view ready | 195 | 192 |
+
+**A first visit on a slow phone gains 18 %**: the Overview 3722 to 2890, Battery 3817 to 2825. A visit with kept files and a
+computer gain nothing that shows. **The first paint of a first visit comes 150 ms later**: more is asked for before it now
+and shares the line. What it paints is the empty frame.
+
+1. **The first reads of a page are in a file of the core** (`core/first-reads.js`), so they are sent beside the page's
+   module and not after it. The page takes the same reads (`reads-ahead.test.js`: each address once).
+2. **The chart library is preloaded for the pages that draw with it**, and `boot.js` asks for the first page's files as
+   soon as the core's preloads are in.
+3. **The fonts without the alternates no page can show**: 282 KB to 170.
+4. **Less work at a page's first draw**: Battery's parked table shows 20 rows first, the pixel snap skips the cells a phone
+   shows as cards, and values are sized from a few shapes (`shapeValues()`), as times are.
+5. On the server, a log is written to disk once when it came in one piece, the answers made ahead use up to 16 threads,
+   and Statistics comes first after a start. Not measured with this table.
 
 # Plan: page speed with a long history
 
@@ -1391,11 +1420,14 @@ and that log is decoded in place as before. Used by the logs found at the start,
 rebuild (`reconcile_car`); a log that arrives alone, and the positions-only rebuild after a GPS layout change, read
 in place as before.
 
-- **Cores:** the machine's cores but one (`available_parallelism() - 1`, eight at most; none on one or two cores).
-  The threads are the rebuild's own, at its nice 10, so the web side and the uploads go first; on the owner's 12
-  threads that is 8.
-- **Memory:** at most two logs a thread read ahead of the one worked on (`AHEAD_PER_THREAD`), so at most 3 x 8 = 24
-  logs in flight on the owner's machine: each a packed log (about 35 KB here; the store takes 64 MB at most) and a
+- **Cores:** the machine's cores but one (`available_parallelism() - 1`, none on one or two cores), 16 at most since
+  2026-12-21 (eight before). The threads are the rebuild's own, at its nice 10, so the web side and the uploads go
+  first; on 12 threads that is 11, on 32 it is 16. A real-size log is some 52 ms of decoding (178,000 frames at
+  294 ns), so a rebuild that waits for its decoding should take about half as long on 16 threads as on 8: an
+  estimate. `PERF_READ_AHEAD=8,16 ... measure_full_rebuild` tells on a machine of more than nine cores; the four
+  cores of a test runner can't.
+- **Memory:** at most two logs a thread read ahead of the one worked on (`AHEAD_PER_THREAD`), so at most 3 x 16 = 48
+  logs in flight: each a packed log (about 35 KB here; the store takes 64 MB at most) and a
   minute's samples, and while one is unpacked its text, bounded by the unpack limit (`logfmt::Limits`, 64 MB). In
   practice a few MB in all.
 - **The same history:** `crates/sentry-mate/src/window_batch.rs`, `logs_read_ahead_on_other_cores_give_the_same_history`:
@@ -1560,9 +1592,9 @@ every full rebuild (and a restart carries the rebuild on into the same step). Tw
   with what it unpacks (it is not allocated at the 64 MiB limit), a columns body is held whole about twice over while
   its frames are made, and a log's minute of samples is small. The busiest made-up log is 227 KB unpacked; the
   owner's logs, at about 311 KB packed, are about 2 MB unpacked: **about 10 to 20 MB per worker** at the owner's
-  sizes (an estimate from those sizes, not measured). The read-ahead decodes on 8 threads at most (up to 24 logs in
-  flight, but a waiting log is only its packed bytes and a minute's samples): about 100 to 200 MB on top of a
-  rebuild's 300 MB.
+  sizes (an estimate from those sizes, not measured). The read-ahead decodes on 16 threads at most (up to 48 logs in
+  flight, but a waiting log is only its packed bytes and a minute's samples): about 160 to 320 MB on top of a
+  rebuild's 300 MB (on eight threads, as before 2026-12-21, half of that).
 
 ## A full rebuild in the owner's shape
 

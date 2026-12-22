@@ -590,6 +590,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .pill--lg { height: round(1.875rem, var(--e)); padding: 0 round(0.8125rem, var(--e)) 0 round(0.6875rem, var(--e)); font-size: 0.84375rem; }
 .pill--plain { --dot: var(--text-3); background: var(--glass); border-color: var(--line-2); }
 .pill--live { --dot: var(--live); }
+.pill--warm { --dot: var(--warm); }
 .pill--danger { --dot: var(--danger); }
 .pill .ico { width: round(0.875rem, var(--e)); height: round(0.875rem, var(--e)); }
 /* a car in service mode or Service Mode Plus (steady) */

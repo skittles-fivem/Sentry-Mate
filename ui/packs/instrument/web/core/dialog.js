@@ -136,9 +136,10 @@ export function openDialog({ title, body = null, actions = [{ label: 'Close', va
  * them over the next page). One whose request is running stays until it ends: its answer is shown only there.
  * A request that ended with the page has no answer: its dialog goes then (closeLeft(), in core/form.js too), and so
  * does one whose action (onClick) ends without being done: the page that has it says so in a note.
+ * The place price editor (shared/prices.js) keeps the same marks (data-busy, data-left, data-page-left).
  */
 export function closeDialogs() {
-  for (const dlg of [...document.querySelectorAll('dialog.dialog[open]')].reverse()) {
+  for (const dlg of [...document.querySelectorAll('dialog.dialog[open], dialog.pp-dialog[open]')].reverse()) {
     if (dlg.hasAttribute('data-busy')) dlg.setAttribute('data-page-left', ''); else closeLeft(dlg);
   }
 }

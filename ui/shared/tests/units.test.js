@@ -2,6 +2,7 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as U from '../units.js';
+import { textShapes } from '../dom.js';
 import { setLocale } from '../i18n.js';
 
 // Text with plain spaces, so the expectations are readable (the module joins number and unit with a
@@ -260,4 +261,26 @@ test('toMetric takes numbers and plain decimal text only', () => {
 test('a kind named like an object property is unknown', () => {
   assert.throws(() => U.format(1, 'constructor'), RangeError);
   assert.throws(() => U.unitLabel('toString'), RangeError);
+});
+
+test('shapeValues: a few of the values, whose texts have every shape the texts of all of them have', () => {
+  const values = [null, undefined, NaN, 0, -0.04, 0.04, 0.35, -0.35, 0.996, 1, 5.5, -5.5, 7.24, 9.4, 9.96, -9.96, 10, 42, -42.5, 99.4, 99.97, -99.97, 100, 398.2, -876.4, 999.4, 999.6, 1234, -1234.5, 12345];
+  const kinds = [['percent'], ['percent', { digits: 1 }], ['range'], ['voltage'], ['current'], ['power'], ['energy'], ['temperature']];
+  for (const prefs of [{ distance: 'km', temperature: 'c' }, { distance: 'mi', temperature: 'f' }]) {
+    U.setUnits(prefs);
+    for (const [kind, opts] of kinds) {
+      const shapes = (list) => textShapes(list.filter((v) => Number.isFinite(v)).map((v) => U.format(v, kind, opts)), 1000).sort();
+      const few = U.shapeValues(values, kind, opts), where = `${kind} ${JSON.stringify(opts ?? {})} in ${prefs.distance}, ${prefs.temperature}`;
+      assert.deepEqual(shapes(few), shapes(values), where);
+      assert.ok(few.every((v) => values.includes(v)), `${where}: the values as they came, not converted`);
+      assert.equal(few.length, shapes(few).length, `${where}: one for each shape`);
+    }
+  }
+  assert.equal(U.shapeValues(Array.from({ length: 700 }, (_, i) => 20 + i / 10), 'percent').length, 1, 'hundreds of samples of two digits: one');
+  // a half rounds up, as in the text: 9.95 has the room of 10.0
+  const halves = [1, 9.95, 99.95, -9.95], texts = (list) => textShapes(list.map((v) => U.format(v, 'voltage', { digits: 1 })), 1000).sort();
+  assert.deepEqual(texts(U.shapeValues(halves, 'voltage', { digits: 1 })), texts(halves));
+  assert.deepEqual(U.shapeValues([], 'power'), []);
+  assert.deepEqual(U.shapeValues(null, 'power'), []);
+  assert.deepEqual(U.shapeValues([null, null], 'power'), []);
 });

@@ -66,6 +66,9 @@ const change = (page, at, body) => page.evaluate(async ([at, body]) => {
   if (!r.ok) throw new Error(`${at}: ${r.status} ${await r.text()}`);
 }, [at, { ...body, confirm_password: PASSWORD }]);
 
+/** Help's link to Controls, at the answer why a command does not reach the car. */
+const helpLink = (page) => page.locator('.qa-item', { hasText: 'Why does a command not reach the car?' }).getByRole('link', { name: 'Controls' });
+
 /** Everything said under the box named `name`. */
 const step = (page, name) => page.locator('.cc-step').filter({ has: page.locator(`input[name="${name}"]`) });
 
@@ -93,6 +96,10 @@ for (const pack of BUILTIN_PACKS) {
         assert.equal(await page.locator('a.nav-link[data-page="controls"]').getAttribute('aria-current'), 'page');
         await page.locator('.page-tabs a', { hasText: 'Commands' }).click();
         await page.waitForFunction(() => document.documentElement.dataset.ready === 'controls');
+        // and Help leads to it too
+        await page.goto(`${fresh.origin}/help`);
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'help');
+        assert.equal(await helpLink(page).count(), 1);
       });
       await t.test('the question that turns a car on', async () => {
         await open(page, server, 'car-control', '?car=c1');
@@ -362,6 +369,20 @@ for (const pack of BUILTIN_PACKS) {
         assert.equal(await p.locator('#car-commands').count(), 0);
         await open(p, watch, 'car-control');
         assert.match(await p.locator('main').innerText(), /Only an admin can see and change car control/);
+      });
+      await t.test('Help leads a watch-only account to Controls only for a car that is paired', async () => {
+        for (const paired of [true, false]) {
+          const p = await browser.newPage({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+          await answer(p, '**/api/v1/account/car-control', (own) => { own.cars = [{ car: 'c1', role: 'viewer', sched: 'none', paired }]; });
+          // (what the account may do is heard on the first page, and kept for the next)
+          await p.goto(`${watch.origin}/cars/c1`);
+          await p.waitForFunction((x) => JSON.parse(localStorage.getItem('sentry-mate:control-access'))?.c1?.paired === x, paired);
+          await p.goto(`${watch.origin}/help`);
+          await p.waitForFunction(() => document.documentElement.dataset.ready === 'help');
+          assert.equal(await p.locator('.qa-item', { hasText: 'Why does a command not reach the car?' }).count(), 1);
+          assert.equal(await helpLink(p).count(), paired ? 1 : 0, `paired: ${paired}`);
+          await p.close();
+        }
       });
     } finally {
       await watch.stop();

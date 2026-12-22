@@ -52,6 +52,8 @@ export const when = (ms, tz) => (ms == null ? DASH : formatWhen(ms, tz, api.now(
 export const dur = (ms) => (ms == null ? DASH : formatDuration(ms));
 /** '5 min ago' against the server's clock. */
 export const ago = (ms) => (ms == null ? DASH : formatRelative(ms, api.now()));
+/** A period's name inside a sentence: 'last 30 days'; days picked by hand keep their capitals ('Nov 1 – 16, 2026'). */
+export const periodInWords = (p) => (p.preset && p.preset !== 'custom' ? p.label.toLowerCase() : p.label);
 /** The zone's short name now: 'PST'. */
 export const tzName = (tz) => zoneName(api.now(), tz);
 /** The zone of the clock at the top on a page without a car: the account's own, else the one of the car it shows

@@ -474,3 +474,85 @@ fn a_crash_while_two_step_sign_in_is_turned_off_does_not_lock_the_account_out() 
     }
     assert!(!env.acc.account(id).unwrap().two_step, "the index says so again");
 }
+
+/// The changes of the two-step rule in the audit log, newest first.
+fn rule_changes(env: &Env) -> Vec<accounts::Entry> {
+    let all = env.audit.list(100, None).unwrap().entries;
+    all.into_iter().filter(|e| e.action == "two-step-policy").collect()
+}
+
+#[test]
+fn a_two_step_rule_whose_file_is_missing_is_put_back() {
+    let on = |everyone, outside| TwoStepPolicy { everyone, outside };
+    // (a rule for everyone holds outside too: it comes back with both on)
+    for (rule, back) in [(on(true, false), on(true, true)), (on(false, true), on(false, true))] {
+        let mut env = Env::new();
+        let (_, owner) = env.owner();
+        let n = NewAccount { name: "guest", password: "a visitor passphrase", role: Role::WatchOnly, cars: None };
+        env.acc.create_account(&owner, OWNER_PASSWORD, n).unwrap();
+        let (_, codes) = turn_on_two_step(&env, &owner, OWNER_PASSWORD);
+        env.acc.set_two_step_policy(&owner, Confirm::new(OWNER_PASSWORD, Some(&codes[0])), rule).unwrap();
+        let file = env.data.join("accounts/policy.sealed");
+        std::fs::remove_file(&file).unwrap();
+        env.reopen();
+        assert_eq!(env.acc.two_step_policy(), back);
+        assert!(file.exists());
+        assert_eq!(env.acc.mended().len(), 1, "{:?}", env.acc.mended());
+        let said = rule_changes(&env);
+        assert_eq!((said.len(), &said[0].account), (2, &None), "the server did it: {said:?}");
+        let r = env.acc.sign_in("guest", "a visitor passphrase", &client(OUTSIDE));
+        assert!(matches!(r, Err(Error::WrongCredentials)));
+        // once; and what the server wrote is read back too, should the file go missing again
+        env.reopen();
+        assert!(env.acc.mended().is_empty());
+        assert_eq!((env.acc.two_step_policy(), rule_changes(&env).len()), (back, 2));
+        std::fs::remove_file(&file).unwrap();
+        env.reopen();
+        assert_eq!(env.acc.two_step_policy(), back);
+    }
+}
+
+/// The words earlier versions wrote of a change of the rule name both parts: the rule comes back just as it was.
+#[test]
+fn a_two_step_rule_in_the_words_of_an_earlier_version_is_put_back() {
+    let word = |on: bool| if on { "on" } else { "off" };
+    for (everyone, outside) in [(true, false), (true, true), (false, true), (false, false)] {
+        let mut env = Env::new();
+        env.owner();
+        let said = format!("for everyone: {}, from outside: {}", word(everyone), word(outside));
+        env.audit.record(Some("owner"), None, "two-step-policy", &said).unwrap();
+        env.reopen();
+        assert_eq!(env.acc.two_step_policy(), TwoStepPolicy { everyone, outside }, "{said}");
+        assert!(env.data.join("accounts/policy.sealed").exists());
+        assert_eq!(env.acc.mended().is_empty(), !everyone && !outside, "{said}: {:?}", env.acc.mended());
+    }
+}
+
+#[test]
+fn a_two_step_rule_that_was_off_or_never_set_stays_off() {
+    let off = TwoStepPolicy::default();
+    // nobody set the server up: nothing is written
+    let mut env = Env::new();
+    let file = env.data.join("accounts/policy.sealed");
+    env.reopen();
+    assert!(!file.exists());
+    // never set
+    let (_, owner) = env.owner();
+    env.reopen();
+    assert_eq!(env.acc.two_step_policy(), off);
+    assert!(file.exists() && env.acc.mended().is_empty() && rule_changes(&env).is_empty());
+    // on, then off
+    env.acc.set_two_step_policy(&owner, OWNER_PASSWORD, TwoStepPolicy { everyone: false, outside: true }).unwrap();
+    env.acc.set_two_step_policy(&owner, OWNER_PASSWORD, off).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    env.reopen();
+    assert_eq!((env.acc.two_step_policy(), rule_changes(&env).len()), (off, 2));
+    assert!(file.exists() && env.acc.mended().is_empty());
+    // an audit log that does not read whole can't say that it was off
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(env.data.join("audit/2027-01.0001.log"), "made up, and long enough for a header").unwrap();
+    env.reopen();
+    assert_eq!(env.acc.two_step_policy(), off);
+    assert!(!file.exists());
+    assert_eq!(env.acc.mended().len(), 1, "{:?}", env.acc.mended());
+}

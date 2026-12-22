@@ -75,7 +75,7 @@ class PlacesRead(ServerCase):
         self.assertIn("lon", e["fields"])
         e, _ = self.c.error("POST", "/api/v1/places", 422, "invalid",
                             body={"name": "x", "lat": 1, "lon": 1, "radius_m": 5, "time_zone": "Mars/Base",
-                                  "price": {"currency": "XXX", "per_kwh": 0.3, "session_fee": -1}})
+                                  "price": {"currency": "Usd", "per_kwh": 0.3, "session_fee": -1}})
         for f in ("radius_m", "time_zone", "price.currency", "price.session_fee"):
             self.assertIn(f, e["fields"])
         e, _ = self.c.error("POST", "/api/v1/places", 422, "invalid",

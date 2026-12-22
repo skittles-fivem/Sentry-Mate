@@ -22,6 +22,14 @@ use std::sync::{Condvar, Mutex};
 /// Logs read ahead at most, per thread.
 pub(crate) const AHEAD_PER_THREAD: usize = 2;
 
+/// Threads that read logs ahead at most, however many cores the machine has.
+const MOST_THREADS: usize = 16;
+
+/// [`Ahead::threads`] on a machine of `cores` cores.
+fn threads_on(cores: usize) -> usize {
+    if cores <= 2 { 0 } else { (cores - 1).min(MOST_THREADS) }
+}
+
 /// A stored log as read: its bytes and its sidecar, `None` when it is not stored.
 pub(crate) type Stored = Option<(zeroize::Zeroizing<Vec<u8>>, serde_json::Value)>;
 
@@ -64,10 +72,9 @@ pub(crate) struct Ahead {
 
 impl Ahead {
     /// Threads that read logs ahead, from the machine's cores: one left for the car's own work and the server's
-    /// other work (the pages, the uploads), eight at most. `0` on one or two cores: logs are read in place.
+    /// other work (the pages, the uploads), [`MOST_THREADS`] at most. `0` on one or two cores: logs are read in place.
     pub(crate) fn threads() -> usize {
-        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        if cores <= 2 { 0 } else { (cores - 1).min(8) }
+        threads_on(std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
     }
 
     /// Runs `work` with `names` (logs of `car`, in the order `work` asks for them) read ahead on `threads` threads
@@ -194,5 +201,16 @@ impl Engine {
             _ => None,
         };
         Read { stored, profile, gps: gps.flatten(), decoded }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logs_are_read_ahead_on_every_core_but_one_sixteen_at_most() {
+        let threads = [1, 2, 3, 4, 9, 16, 17, 32].map(threads_on);
+        assert_eq!(threads, [0, 0, 2, 3, 8, 15, 16, 16]);
     }
 }

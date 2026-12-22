@@ -285,8 +285,16 @@ class StaticAndHeaders(ServerCase):
         st, hd, raw = self.c.request("GET", "/api/v1/cars/c1", headers={"If-None-Match": 'W/"other"'})
         self.assertEqual(st, 200)
         self.assertTrue(raw)
-        # a path that may carry a secret, an error and a change: no-store, untagged
-        for method, path in (("GET", "/api/v1/me"), ("GET", "/api/v1/nothing")):
+        # a drive's route, a file of GeoJSON, as well (a finished drive's stays the same)
+        drives = self.c.get("/api/v1/cars/c1/drives?limit=50")["items"]
+        route = f"/api/v1/cars/c1/drives/{next(d['id'] for d in drives if d['end_ms'] is not None)}/track"
+        st, hd, raw = self.c.request("GET", route)
+        self.assertEqual((st, hd["cache-control"]), (200, "private, no-cache"))
+        self.assertTrue(hd["content-type"].startswith("application/geo+json"))
+        st, _, raw = self.c.request("GET", route, headers={"If-None-Match": hd["etag"]})
+        self.assertEqual((st, raw), (304, b""))
+        # a file of another kind, a path that may carry a secret and an error: no-store, untagged
+        for method, path in (("GET", f"{route}?format=gpx"), ("GET", "/api/v1/me"), ("GET", "/api/v1/nothing")):
             st, hd, _ = self.c.request(method, path)
             self.assertEqual(hd["cache-control"], "no-store", path)
             self.assertNotIn("etag", hd, path)

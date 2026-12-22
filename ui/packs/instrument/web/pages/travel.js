@@ -11,7 +11,7 @@
 //   days, first and last visit, rankings with their counts, and a city picked for its days;
 // - days in a city (GET /visits/days?city=): first and last time seen, drives, charges and places;
 // - places visited (GET /visits/places) with links to save or edit a place, and the recent stops
-//   (GET /visits). Days are counted in each car's own time zone.
+//   (GET /visits). Days are counted in each car's own time zone, or the account's when it chose one.
 // Live: a drive, charge or stop that starts or ends ("rows" events) builds the page again.
 
 import * as state from '../shared/state.js';
@@ -19,7 +19,7 @@ import { h, replace, cssVar, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { format, formatMoney } from '../shared/units.js';
 import { formatNumber, compareText } from '../shared/i18n.js';
-import { startOf, addPeriod, shownZone } from '../shared/time.js';
+import { startOf, addPeriod, shownZone, getAccountZone, zoneOwner } from '../shared/time.js';
 import { dropJumps, lineOf } from '../shared/tracks.js';
 import { icon } from '../core/icons.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
@@ -84,7 +84,7 @@ export async function mount(ctx) {
   const multi = viewCars.length > 1;
   carsParam = chosen === 'all' ? 'all' : viewCars.join(',');
   const carName = (cid) => carById.get(cid)?.name || cid;
-  const carTz = (cid) => carById.get(cid)?.time_zone || ctx.tz;
+  const carTz = (cid) => shownZone(carById.get(cid)?.time_zone || ctx.tz);
   const colorOf = new Map(viewCars.map((cid, i) => [cid, CAR_COLORS[i % CAR_COLORS.length]]));
   const rowTz = (r) => shownZone(r.time_zone || (r.car ? carTz(r.car) : r.cars?.length === 1 ? carTz(r.cars[0]) : ctx.tz));
   const scopeName = chosen === 'all' ? (fleet.length === 1 ? fleet[0].name : `All ${formatNumber(fleet.length)} cars`)
@@ -162,7 +162,7 @@ export async function mount(ctx) {
   icon('reset', 'ico--sm'), 'Load again');
   root.append(cover(pageHead({
     eyebrow: scopeName, title: 'Travel',
-    sub: [period.label, multi ? `days in each car’s own time zone, dates in ${tzName(ctx.tz)}` : `days in ${tzName(ctx.tz)}`, plural(summary.visits ?? 0, 'stop')],
+    sub: [period.label, multi && !getAccountZone() ? `days in each car’s own time zone, dates in ${tzName(ctx.tz)}` : `days in ${tzName(ctx.tz)}`, plural(summary.visits ?? 0, 'stop')],
     actions: [h('span', { class: 'tv-live faint' }, icon('live', 'ico--sm'), 'Updates by itself'), refreshBtn],
   }), ['locations.filter.time_range', 'visited.filter.time_range'])); // the period is the top bar's picker
 
@@ -290,7 +290,7 @@ export async function mount(ctx) {
     metric('Countries', s.countries, 'count', { explain: 'From the offline address of each stop', cover: ['locations.stat.countries', 'visited.stat.countries'] }),
   ]),
   group('When', [
-    metric('Days out', s.days, 'count', { explain: 'Calendar days with a stop, in each car’s own time zone; a day counts once per car', cover: 'visited.stat.days' }),
+    metric('Days out', s.days, 'count', { explain: `Calendar days with a stop, in ${zoneOwner({ each: true })}; a day counts once per car`, cover: 'visited.stat.days' }),
     metric('First visit', s.first_ms != null ? date(s.first_ms, sumTz, { year: true }) : null, null, { explain: s.first_ms != null ? `arrived ${time(s.first_ms, sumTz)}` : null, why: 'no stop in this period', cover: 'visited.stat.first_visit' }),
     metric('Last visit', s.last_ms != null ? date(s.last_ms, sumTz, { year: true }) : null, null, { explain: s.last_ms != null ? `left ${time(s.last_ms, sumTz)}, or still there` : null, why: 'no stop in this period', cover: 'visited.stat.last_visit' }),
     metric('Stops at no saved place', s.unnamed_stops, 'count', { explain: s.unnamed_stops ? `${plural(s.unnamed_stops, 'stop')} counted one by one, however often at the same spot${s.unnamed_spots != null ? ` (${plural(s.unnamed_spots, 'distinct spot')})` : ''}; save one from “Places visited”` : 'Every stop was at a saved place' }),
@@ -458,7 +458,7 @@ export async function mount(ctx) {
     daysTable = dataTable(ctx, {
       title: `Days in ${cityName(city)}`, icon: 'calendar', path: 'visits/days', params: params({ city }), limit: 20, csvName: `travel-days-${cityName(city)}`,
       cover: 'visited.table.city_days', cls: 'tv-tbl', side: cities.items.length > 1 ? citySel : null,
-      note: `One row per day and car${c?.region ? ` in ${c.label}, ${c.region}` : ''}, newest first, in that car’s own time zone. The list follows the city picked on the map, in the rankings or in the city list; click a date for that day’s drives.`,
+      note: `One row per day and car${c?.region ? ` in ${c.label}, ${c.region}` : ''}, newest first, in ${getAccountZone() ? zoneOwner() : 'that car’s own time zone'}. The list follows the city picked on the map, in the rankings or in the city list; click a date for that day’s drives.`,
       noteCover: 'visited.text.city_days_help',
       columns: [
         { key: 'date', label: 'Date', cover: ['visited.city_days.date', 'visited.link.day_drives'],

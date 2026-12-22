@@ -9,8 +9,9 @@ use serde::Serialize;
 /// No upload for longer than this: stale.
 pub const STALE_MS: u64 = 3_600_000;
 
-/// The car's own word of service mode this much older than the Tesla API's gives way to it.
-pub const SERVICE_MODE_GIVES_WAY_MS: u64 = 10 * 60_000;
+/// The car's own word of service mode, the charge limit, climate and keep climate this much older than the Tesla API's
+/// gives way to it.
+pub const CAN_GIVES_WAY_MS: u64 = 10 * 60_000;
 
 /// A value read from the car: `{ value, at_ms, sources: [{ kind, label }] }`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -451,8 +452,7 @@ fn flags_json(f: &FlagVals) -> serde_json::Value {
         "sentry": f.sentry,
         "sentry_event_guess": sentry_event_guess(f.sentry, f.display_on, f.user_present, f.keep_climate.as_ref()),
         "service_mode": f.service_mode,
-        // (the two may be of different inputs or times: never on beside a service mode that is off)
-        "service_mode_plus": f.service_mode_plus.filter(|p| !p.value || f.service_mode.is_none_or(|s| s.value)),
+        "service_mode_plus": plus_beside(f.service_mode_plus, f.service_mode),
         "user_present": f.user_present,
         "keep_climate": f.keep_climate,
         "climate": f.climate,
@@ -476,6 +476,12 @@ fn flags_json(f: &FlagVals) -> serde_json::Value {
         "charge_port_open": f.charge_port_open,
         "display_on": f.display_on,
     })
+}
+
+/// Service Mode Plus as it is shown beside service mode: the two may be of different inputs or times, so never on
+/// beside a service mode that is off.
+fn plus_beside(plus: Option<V<bool>>, service: Option<V<bool>>) -> Option<V<bool>> {
+    plus.filter(|p| !p.value || service.is_none_or(|s| s.value))
 }
 
 /// The climate word of the flags: `precondition`, `on` or `off`.
@@ -936,8 +942,123 @@ pub fn estimated_range_km(e: &Engine, car: CarId, s: &Sample, at: u64) -> QResul
     Ok(recent_wh_km(e, car, at)?.map(|w| kwh * 1000.0 / w))
 }
 
+/// What the Now says where a newer word of another input goes over the car's own on CAN ([`agreed`]).
+struct Agreed {
+    plugged: Option<V<bool>>,
+    /// The charge status word.
+    status: Option<V<&'static str>>,
+    /// The car charges: its input says so, or its status word does and is not out of date.
+    charging_now: bool,
+    charge_port_open: Option<V<bool>>,
+    service_mode: Option<V<bool>>,
+    /// As its input gave it: shown by [`plus_beside`]'s rule.
+    service_mode_plus: Option<V<bool>>,
+}
+
+/// The cable, the charge status, the charge port and service mode of the Now `s` of `at`, for the Now page and MQTT
+/// alike: the car's last word on CAN, unless another input's is clearly newer (the bridge offline or unplugged since).
+/// `t`: when each value was recorded and by which input; `m`: the Tesla API's newest reading while it is current
+/// ([`api_current`]). The CAN words the API's go over by their age are taken out of `s` ([`old_can_by_age`]), so what
+/// else is read from `s` after agrees.
+fn agreed(s: &mut Sample, driving: bool, at: u64, t: &dyn Fn(&str) -> At, m: Option<&tesla::ApiMeta>) -> Agreed {
+    old_can_by_age(&mut s.extra, &|f: &str| t(f).0, m);
+    let s = &*s;
+    let x = &s.extra;
+    let api = m.map_or(At(0, model::Origin::TeslaApi), |m| api_at(m, model::Input::TeslaApi));
+    let by_api = |get: fn(&tesla::ApiMeta) -> Option<bool>| v(m.and_then(get), api);
+    let service_mode = v(x.service_mode, t("extra.service_mode")).or_else(|| by_api(|m| m.service_mode));
+    let service_mode_plus =
+        v(x.service_mode_plus, t("extra.service_mode_plus")).or_else(|| by_api(|m| m.service_mode_plus));
+    // (an older log's word of the cable and the charge gives way to a newer word that the car charges or not)
+    let charging = s.charging == Some(true);
+    let charging_word = v(s.charging, t("charging"));
+    let can_status = v(x.charge_status.as_deref().and_then(charge_status_word), t("extra.charge_status"))
+        .filter(|w| !charge_outdated(w, charging_word));
+    let charging_now = charging || can_status.is_some_and(|w| w.value == "charging");
+    // the Tesla API's own word of the charge while its reading is current, unless the Now's charging says otherwise
+    let api_word = m.and_then(|m| m.charging_state.as_deref()).and_then(api_charge_word);
+    let api_word = api_word.filter(|w| match *w {
+        "charging" => s.charging != Some(false),
+        "disconnected" => !charging_now,
+        _ => true,
+    });
+    let api_charge = v(api_word, api);
+    // (a car that drives is unplugged: the cable a log from before the drive said is in is out since)
+    let drives = match s.gear {
+        Some(Gear::D | Gear::R | Gear::N) => t("gear"),
+        _ => t("speed_kmh"),
+    };
+    let held = v(x.plugged_in, t("extra.plugged_in")).map(|p| {
+        if driving && p.value && drives.0 > p.at_ms.saturating_add(NEWER_MS) {
+            V { value: false, at_ms: drives.0, origin: drives.1 }
+        } else {
+            p
+        }
+    });
+    let plugged = held
+        .or_else(|| v(plugged_now(s, driving, &|f: &str| t(f).0, at), At(at, t("charging").1)))
+        .or_else(|| api_charge.map(|w| V { value: w.value != "disconnected", at_ms: w.at_ms, origin: w.origin }))
+        .map(|p| plugged_agrees(p, charging_word, api_charge));
+    let unplugged = plugged.is_some_and(|p| !p.value);
+    // (not charging alone is no word: a car plugged in and waiting for its start, or done, does not charge either)
+    let status = can_status
+        .filter(|w| plugged.is_none() || (w.value == "disconnected") == unplugged)
+        .or_else(|| v(charging.then_some("charging"), t("charging")))
+        .or_else(|| api_charge.filter(|w| (w.value == "disconnected") == unplugged))
+        .or_else(|| v((s.charging == Some(false) && unplugged).then_some("disconnected"), t("charging")));
+    // (a cable in by a newer word than the port's closed: the port is open)
+    let charge_port_open = v(x.charge_port_open, t("extra.charge_port_open")).map(|o| match plugged {
+        Some(p) if p.value && !o.value && p.at_ms > o.at_ms.saturating_add(NEWER_MS) => p,
+        _ => o,
+    });
+    Agreed { plugged, status, charging_now, charge_port_open, service_mode, service_mode_plus }
+}
+
+/// Whether an API input's values beside its samples are current: read no more than [`STALE_MS`] before the car's Now
+/// of `at`.
+fn api_current(m: &tesla::ApiMeta, at: u64) -> bool {
+    m.at_ms > 0 && m.at_ms.saturating_add(STALE_MS) >= at
+}
+
+/// Puts into a stored Now what the Now page shows where its values alone would mislead: a car in P stands still
+/// ([`crate::pipeline::stands_in_park`]), the cable, the charge status, the charge port and service mode by the newest
+/// word of any input ([`agreed`]), and the charge limit, climate and keep climate of the Tesla API's current reading
+/// where the car sent none or its word gave way.
+fn put_agreed(e: &Engine, car: CarId, n: &mut Now) -> QResult<()> {
+    let db = e.db();
+    let (mut times, mut from) = (records::now_at(db, car)?, records::now_from(db, car)?);
+    crate::pipeline::stands_in_park(&mut n.sample, &mut times, &mut from);
+    let api = records::api_meta(db, car, model::Input::TeslaApi)?.meta;
+    let at = n.at_ms;
+    let t = |f: &str| {
+        let origin = from.get(f).map_or(model::Origin::Smo, |i| model::Origin::from(*i));
+        At(value_time(&times, f, at), origin)
+    };
+    let driving = drives_now(n);
+    let m = Some(&api).filter(|m| api_current(m, at));
+    let a = agreed(&mut n.sample, driving, at, &t, m);
+    let x = &mut n.sample.extra;
+    if let Some(m) = m {
+        x.charge_limit_pct = x.charge_limit_pct.or(m.charge_limit_soc);
+        if x.keep_climate.is_none() {
+            x.keep_climate.clone_from(&m.climate_keeper_mode);
+        }
+        // (one input gives the pair)
+        if x.climate_on.is_none() && m.climate_on.is_some() {
+            (x.climate_on, x.preconditioning_cabin) = (m.climate_on, m.preconditioning);
+        }
+    }
+    x.plugged_in = a.plugged.map(|p| p.value);
+    x.charge_status = a.status.map(|w| w.value.to_string());
+    x.charge_port_open = a.charge_port_open.map(|o| o.value);
+    x.service_mode = a.service_mode.map(|s| s.value);
+    x.service_mode_plus = plus_beside(a.service_mode_plus, a.service_mode).map(|p| p.value);
+    Ok(())
+}
+
 /// The car's stored Now with Sentry Mate's own figures filled in (the range estimate and the Data health verdict),
-/// as MQTT publishes it. `None` before the car sent anything.
+/// as MQTT publishes it, its cable, charge status, charge port, service mode, charge limit and climate as the Now page
+/// shows them ([`put_agreed`]). `None` before the car sent anything.
 pub fn published_now(e: &Engine, car: CarId) -> QResult<Option<Now>> {
     Ok(published_now_read(e, car)?.0)
 }
@@ -947,6 +1068,7 @@ pub fn published_now(e: &Engine, car: CarId) -> QResult<Option<Now>> {
 fn published_now_read(e: &Engine, car: CarId) -> QResult<(Option<Now>, bool)> {
     let Some(mut n) = e.db().entry(car)?.and_then(|x| x.summary.now) else { return Ok((None, false)) };
     n.sample.odometer_km = possible_odometer(n.sample.odometer_km);
+    put_agreed(e, car, &mut n)?;
     // (a figure that can't be worked out now is left out, not the whole Now)
     n.range_estimated_km = estimated_range_km(e, car, &n.sample, n.at_ms).ok().flatten();
     n.healthy = super::system::healthy(e, car).ok();
@@ -1598,20 +1720,34 @@ fn value_time(times: &std::collections::BTreeMap<String, u64>, field: &str, at: 
     }
 }
 
-/// Leaves service mode and Service Mode Plus to the Tesla API's word (`m`, while its reading is current) once that is
-/// more than [`SERVICE_MODE_GIVES_WAY_MS`] newer than the car's own (`can_ms`): the car goes to service with its
-/// bridge unplugged, so its last CAN word would hide the visit, or outlast it. Both go together, so an old Plus stands
-/// beside no newer word.
-fn service_mode_by_age(x: &mut model::SampleExtra, can_ms: u64, m: Option<&tesla::ApiMeta>) {
-    if m.is_some_and(|m| m.service_mode.is_some() && m.at_ms > can_ms.saturating_add(SERVICE_MODE_GIVES_WAY_MS)) {
+/// Leaves service mode, the charge limit, climate and keep climate each to the Tesla API's word (`m`, while its reading
+/// is current) once that is more than [`CAN_GIVES_WAY_MS`] newer than the car's own (`at`: when a value was recorded):
+/// with the bridge offline or unplugged (as at a service visit) the last CAN word would hide what was changed since, or
+/// outlast it. One the API does not give stays the car's. Service mode and Service Mode Plus go together, and climate
+/// and the cabin's preconditioning, so an old half stands beside no newer word. (Sentry's and someone in the car stay
+/// the car's however old: `docs/ui-api.md`.)
+fn old_can_by_age(x: &mut model::SampleExtra, at: &dyn Fn(&str) -> u64, m: Option<&tesla::ApiMeta>) {
+    let Some(m) = m else { return };
+    let older = |f: &str| m.at_ms > at(f).saturating_add(CAN_GIVES_WAY_MS);
+    if m.service_mode.is_some() && older("extra.service_mode") {
         (x.service_mode, x.service_mode_plus) = (None, None);
+    }
+    if m.charge_limit_soc.is_some() && older("extra.charge_limit_pct") {
+        x.charge_limit_pct = None;
+    }
+    if m.climate_keeper_mode.is_some() && older("extra.keep_climate") {
+        x.keep_climate = None;
+    }
+    if m.climate_on.is_some() && older("extra.climate_on") {
+        (x.climate_on, x.preconditioning_cabin) = (None, None);
     }
 }
 
 /// What keeps the car awake as far as its values tell, in the order the page lists them: the car's own word (CAN)
 /// first, the Tesla API's (`m`, while its reading is current) where the car sent none, as the Now's flags read them.
-/// Keep accessory power, the cabin's preconditioning, the battery's keep-warm and doors are the car's alone; a software
-/// update the Tesla API's alone (downloading or installing). Service Mode Plus stands in for service mode, never
+/// Keep accessory power, the battery's preconditioning (the Tesla API's `is_preconditioning` is the cabin's), its
+/// keep-warm and doors are the car's alone; a software update the Tesla API's alone (downloading or installing). The
+/// cabin's preconditioning is one input's word with its climate. Service Mode Plus stands in for service mode, never
 /// beside it.
 pub(crate) fn wake_reasons(x: &model::SampleExtra, m: Option<&tesla::ApiMeta>, charging: bool) -> Vec<&'static str> {
     let on =
@@ -1635,10 +1771,14 @@ pub(crate) fn wake_reasons(x: &model::SampleExtra, m: Option<&tesla::ApiMeta>, c
     if x.accessory_power == Some(true) {
         out.push("accessory_power");
     }
-    if x.climate_on == Some(true) && x.preconditioning_cabin == Some(true) {
+    let (climate, cabin) = match x.climate_on {
+        Some(_) => (x.climate_on, x.preconditioning_cabin),
+        None => m.map_or((None, None), |m| (m.climate_on, m.preconditioning)),
+    };
+    if climate == Some(true) && cabin == Some(true) {
         out.push("preconditioning_cabin");
     }
-    if on(x.preconditioning_battery, |m| m.preconditioning) {
+    if x.preconditioning_battery == Some(true) {
         out.push("preconditioning_battery");
     }
     if x.keep_warm == Some(true) {
@@ -1688,10 +1828,9 @@ pub(crate) fn wake_values_now(
         return Ok(None);
     }
     let api = records::api_meta(db, car, model::Input::TeslaApi)?.meta;
-    let fresh = api.at_ms > 0 && api.at_ms + STALE_MS >= n.at_ms;
-    let m = fresh.then_some(api);
-    let service_at = value_time(&records::now_at(db, car)?, "extra.service_mode", n.at_ms);
-    service_mode_by_age(&mut n.sample.extra, service_at, m.as_ref());
+    let m = Some(api).filter(|m| api_current(m, n.at_ms));
+    let times = records::now_at(db, car)?;
+    old_can_by_age(&mut n.sample.extra, &|f: &str| value_time(&times, f, n.at_ms), m.as_ref());
     Ok(Some((n.at_ms, n.sample.extra, m)))
 }
 
@@ -1724,8 +1863,10 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     s.odometer_km = possible_odometer(s.odometer_km);
     let at = n.as_ref().map_or(0, |n| n.at_ms);
     // each value at the time it was recorded (a value kept from an older log keeps its own time)
-    let times = records::now_at(db, car)?;
-    let from = records::now_from(db, car)?;
+    let mut times = records::now_at(db, car)?;
+    let mut from = records::now_from(db, car)?;
+    // (a Now stored before that rule, of a car asleep since)
+    crate::pipeline::stands_in_park(&mut s, &mut times, &mut from);
     let origin = |f: &str| from.get(f).map_or(model::Origin::Smo, |i| model::Origin::from(*i));
     let t = |f: &str| At(value_time(&times, f, at), origin(f));
     let tm = |f: &str| t(f).0;
@@ -1749,20 +1890,20 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     // before the pins' raw 0 was no reading may still hold, is dropped when it is read
     let pin = |c: Option<f64>| c.filter(|c| *c >= timeline::CHARGE_PIN_MIN_C);
     // each API input's newest values beside its samples, while they are the car's newest, in the order inputs win
-    let fresh = |m: &tesla::ApiMeta| m.at_ms > 0 && m.at_ms + STALE_MS >= at;
     let mut beside: Vec<(At, tesla::ApiMeta)> = Vec::new();
     for input in model::Input::apis() {
         let meta = records::api_meta(db, car, input)?.meta;
-        if fresh(&meta) {
+        if api_current(&meta, at) {
             beside.push((api_at(&meta, input), meta));
         }
     }
     // the Tesla API's alone give the charge limit, the flags and the rest
     let api = records::api_meta(db, car, model::Input::TeslaApi)?;
     let api_at = api_at(&api.meta, model::Input::TeslaApi);
-    let m = fresh(&api.meta).then_some(&api.meta);
+    let m = Some(&api.meta).filter(|m| api_current(m, at));
+    let driving = n.as_ref().is_some_and(drives_now);
     // (before the flags, the reasons and the live stream's basis are made of them, so all three agree)
-    service_mode_by_age(&mut s.extra, tm("extra.service_mode"), m);
+    let agreed = agreed(&mut s, driving, at, &t, m);
     // a value more than one input gives: the first input's with one (the Tesla API's, then local TeslaMate's)
     let first = |get: &dyn Fn(&tesla::ApiMeta) -> Option<f64>, d: i32| {
         beside.iter().find_map(|(at, meta)| vf(get(meta), d, *at))
@@ -1783,7 +1924,6 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         }),
         _ => None,
     };
-    let driving = n.as_ref().is_some_and(drives_now);
     let drive_odometer_km = match &drive {
         Some(d) => d.start_odometer_km,
         None => {
@@ -1824,12 +1964,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
             ]
         }
     };
-    // (an older log's word of the cable and the charge gives way to a newer word that the car charges or not)
-    let charging_word = v(s.charging, t("charging"));
-    let charge_status = v(s.extra.charge_status.as_deref().and_then(charge_status_word), t("extra.charge_status"))
-        .filter(|w| !charge_outdated(w, charging_word));
-    let charge_status = charge_status.map(|w| w.value);
-    let charging_now = charging || charge_status == Some("charging");
+    let Agreed { plugged, status, charging_now, .. } = agreed;
     let can_limit = vf(s.extra.charge_limit_pct, 0, t("extra.charge_limit_pct"));
     let limit_pct = can_limit.or_else(|| m.and_then(|m| vf(m.charge_limit_soc, 0, api_at)));
     // (the Tesla API's limit however old: past_limit judges its age against the %)
@@ -1859,25 +1994,6 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     } else {
         (None, None, None, None, charge_eta::Eta::default())
     };
-    // the Tesla API's own word of the charge while its reading is current, unless the Now's charging says otherwise
-    let api_word = m.and_then(|m| m.charging_state.as_deref()).and_then(api_charge_word);
-    let api_word = api_word.filter(|w| match *w {
-        "charging" => s.charging != Some(false),
-        "disconnected" => !charging_now,
-        _ => true,
-    });
-    let api_charge = v(api_word, api_at);
-    let plugged = v(s.extra.plugged_in, t("extra.plugged_in"))
-        .or_else(|| plugged_now(&s, driving, &tm, at).map(|p| V { value: p, at_ms: at, origin: origin("charging") }))
-        .or_else(|| api_charge.map(|w| V { value: w.value != "disconnected", at_ms: w.at_ms, origin: w.origin }))
-        .map(|p| plugged_agrees(p, charging_word, api_charge));
-    let unplugged = plugged.as_ref().is_some_and(|p| !p.value);
-    // (not charging alone is no word: a car plugged in and waiting for its start, or done, does not charge either)
-    let status = v(charge_status, t("extra.charge_status"))
-        .filter(|w| plugged.is_none() || (w.value == "disconnected") == unplugged)
-        .or_else(|| v(charging.then_some("charging"), t("charging")))
-        .or_else(|| api_charge.filter(|w| (w.value == "disconnected") == unplugged))
-        .or_else(|| v((s.charging == Some(false) && unplugged).then_some("disconnected"), t("charging")));
     let line = on_line(charging_now, plugged.as_ref().map(|p| p.value));
     let charge = ChargeNow {
         status,
@@ -1932,22 +2048,21 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     // make again once it is sent)
     let (set_up_epoch, set_up) = e.api_inputs_set_up_at(car);
     let flag_vals = {
-        // the car's own word (CAN) first, the Tesla API's while its reading is current (service mode's CAN word is
-        // gone from `s` where the API's is clearly newer: [`service_mode_by_age`])
+        // the car's own word (CAN) first, the Tesla API's while its reading is current (service mode's and the charge
+        // port's: [`agreed`])
         let x = &s.extra;
         let can = |value: Option<bool>, f: &str| v(value, t(&format!("extra.{f}")));
         FlagVals {
             sentry: can(x.sentry_mode, "sentry_mode").or_else(|| m.and_then(|m| v(m.sentry_mode, api_at))),
-            service_mode: can(x.service_mode, "service_mode").or_else(|| m.and_then(|m| v(m.service_mode, api_at))),
-            service_mode_plus: can(x.service_mode_plus, "service_mode_plus")
-                .or_else(|| m.and_then(|m| v(m.service_mode_plus, api_at))),
+            service_mode: agreed.service_mode,
+            service_mode_plus: agreed.service_mode_plus,
             user_present: can(x.user_present, "user_present").or_else(|| m.and_then(|m| v(m.user_present, api_at))),
             keep_climate: v(x.keep_climate.clone(), t("extra.keep_climate"))
                 .or_else(|| m.and_then(|m| v(m.climate_keeper_mode.clone(), api_at))),
             climate: v(x.climate_on.map(|on| climate_word(on, x.preconditioning_cabin)), t("extra.climate_on"))
                 .or_else(|| m.and_then(|m| v(m.climate_on.map(|on| climate_word(on, m.preconditioning)), api_at))),
-            battery_preconditioning: can(x.preconditioning_battery, "preconditioning_battery")
-                .or_else(|| m.and_then(|m| v(m.preconditioning, api_at))),
+            // (the car's alone: the Tesla API's `is_preconditioning` is the cabin's, in `climate`)
+            battery_preconditioning: can(x.preconditioning_battery, "preconditioning_battery"),
             keep_warm: can(x.keep_warm, "keep_warm"),
             battery_health_test: super::health_test::now_flag(e, car)?,
             accessory_power: can(x.accessory_power, "accessory_power"),
@@ -1966,11 +2081,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
             ],
             trunk: can(x.trunk_open, "trunk_open"),
             frunk: can(x.frunk_open, "frunk_open"),
-            // (a cable in by a newer word than the port's closed: the port is open)
-            charge_port_open: can(x.charge_port_open, "charge_port_open").map(|o| match charge.plugged {
-                Some(p) if p.value && !o.value && p.at_ms > o.at_ms.saturating_add(NEWER_MS) => p,
-                _ => o,
-            }),
+            charge_port_open: agreed.charge_port_open,
             display_on: can(x.display_on, "display_on"),
         }
     };
@@ -2942,6 +3053,22 @@ mod tests {
         // a frame too short for plus: the API's word of it, only in service mode
         assert_eq!(reasons((on, none), (on, on)), ["service_mode_plus"]);
         assert!(reasons((off, none), (on, on)).is_empty());
+    }
+
+    /// The Tesla API says only that the cabin is preconditioned, with its climate; the car says both, and its own word
+    /// of the climate goes first.
+    #[test]
+    fn preconditioning_is_the_cabins_by_the_tesla_api_and_the_batterys_by_the_car_alone() {
+        let on = Some(true);
+        let api = tesla::ApiMeta { climate_on: on, preconditioning: on, ..Default::default() };
+        let none = model::SampleExtra::default();
+        assert_eq!(wake_reasons(&none, Some(&api), false), ["preconditioning_cabin"]);
+        let off = model::SampleExtra { climate_on: Some(false), ..Default::default() };
+        assert!(wake_reasons(&off, Some(&api), false).is_empty());
+        let battery = model::SampleExtra { preconditioning_battery: on, ..Default::default() };
+        assert_eq!(wake_reasons(&battery, None, false), ["preconditioning_battery"]);
+        let still = tesla::ApiMeta { climate_on: Some(false), preconditioning: on, ..Default::default() };
+        assert!(wake_reasons(&none, Some(&still), false).is_empty());
     }
 
     /// The flag never shows Service Mode Plus on beside a service mode that is off.

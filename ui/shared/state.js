@@ -407,7 +407,42 @@ export function syncFromLocation(u = globalThis.location) {
   return store.set(stateFromUrl(u ?? '/'));
 }
 
+/** The address of the page the store shows (without a #hash). */
+function shownUrl(s = store.get()) {
+  return buildUrl(s.page, { car: s.car, drive: s.drive, charge: s.charge, period: s.periodFromUrl ? s.period : null, query: s.query });
+}
+
 const browserHistory = () => (globalThis.history && typeof globalThis.history.pushState === 'function' ? globalThis.history : null);
+
+let leaveCheck = null, leaveAsked = false; // the page's own question before a move, and whether it is on screen
+
+/**
+ * A page with something unsaved is asked before the reader moves to another page (a link, navigate() that adds an
+ * entry, back / forward): f() gives true to go on, or a promise of whether to. A move that replaces the entry (a
+ * session that ended, a redirect) is the app's own and is not asked about. A move made while the question is on screen
+ * asks f() again: it gives the same promise, or true once nothing is unsaved any more (a save that ended meanwhile).
+ * Returns a function that takes f back.
+ */
+export function setLeaveCheck(f) {
+  leaveCheck = f; leaveAsked = false;
+  return () => { if (leaveCheck === f) leaveCheck = null; };
+}
+
+/** Whether the page holds a move back; go() makes it once the page's answer is yes. */
+function heldBack(go) {
+  const f = leaveCheck;
+  if (!f) return false;
+  const ok = f();
+  if (ok === true) return false;
+  if (leaveAsked) return true; // the question on screen decides
+  leaveAsked = true;
+  Promise.resolve(ok).catch(() => false).then((yes) => {
+    if (leaveCheck !== f) return; // the page was left meanwhile
+    leaveAsked = false;
+    if (yes) { leaveCheck = null; go(); }
+  });
+  return true;
+}
 
 /**
  * Go to a URL inside the app: changes the address (push, or replace with opts.replace), removes
@@ -428,6 +463,7 @@ export function navigate(href, { replace = false } = {}) {
     }
     return store.get();
   }
+  if (!replace && heldBack(() => navigate(href))) return store.get();
   unready();
   if (h) {
     if (replace) h.replaceState(null, '', href); else h.pushState(null, '', href);
@@ -525,7 +561,14 @@ export function startRouting({ root = globalThis.document } = {}) {
   const w = globalThis.window;
   if (!w || !root) return () => {};
   // back / forward, or an in-page #anchor (the browser fires popstate for it too): only another page re-routes
-  const onPop = () => { if (sameRoute(w.location)) { landOnHash(w); return; } unready(); syncFromLocation(); };
+  const onPop = () => {
+    if (sameRoute(w.location)) { landOnHash(w); return; }
+    // held back: the page's own address again, over the entry gone to, so that a yes only has to go back to that one
+    // (a second Back while the question is on screen is put right the same way)
+    const h = browserHistory();
+    if (h && heldBack(() => h.back())) { h.pushState(null, '', shownUrl()); return; }
+    unready(); syncFromLocation();
+  };
   const onClick = (e) => {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;

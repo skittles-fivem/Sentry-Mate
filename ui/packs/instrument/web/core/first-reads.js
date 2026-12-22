@@ -1,0 +1,292 @@
+// The first reads of the pages the router gets ready ahead: who builds their addresses, in one place.
+//
+// The router sends them beside the page's module, not after it (warm() in router.js), so a page opened on a slow line
+// waits for its file and its data at once. The page's own mount() makes the same calls from the same functions: a call
+// with other parameters would warm an answer nobody asks for, and read it twice.
+//   firstReads(id, ctx)   sends the first reads of page `id` once per ctx and resolves to what they brought (null: the
+//                         page has none here). ctx is the one prefetch(ctx) gets; its api only warms answers.
+//   nowRead(ctx), listParams(ctx, f), ...   the reads and queries themselves, which the pages import
+// This module is part of the core, which every page waits for: it imports no page, no chart or map code, only units and
+// time. What a page reads once it knows an answer of these (a charge's curve) stays in the page's prefetch().
+
+import { getUnits, toMetric, KM_PER_MI } from '../shared/units.js';
+import { buckets } from '../shared/time.js';
+
+const enc = encodeURIComponent;
+const DAY = 86400000;
+const carPath = (ctx) => `cars/${enc(ctx.car.id)}`;
+
+// the old source filter words still work on the server: read them from an old address as the new ones
+export const filterWord = (v) => ({ can: 'smo', teslamate: 'import:teslamate', all: '' }[v] ?? v ?? '');
+
+/* ------------------------------------------------------------------ the Overview (car) */
+
+export const nowRead = (ctx, opts) => ctx.api.get(`${carPath(ctx)}/now`, null, opts);
+// the range series read: the ideal one beside the range the car shows when the viewer chose ideal, so a car that gives
+// no ideal range (a Model 3/Y's CAN) shows the car's own range rather than nothing
+const rangeFields = () => (getUnits().range === 'ideal' ? 'ideal_range_km,range_km' : 'range_km');
+export const settingsRead = (ctx) => ctx.api.get('settings', null, { maxAgeMs: 300000 });
+export const todayRead = (ctx) => {
+  const dayStart = buckets(ctx.api.now() - 1, ctx.api.now(), 'day', ctx.tz)[0]?.start_ms;
+  return ctx.api.page(`${carPath(ctx)}/timeline`, { from_ms: dayStart }, { limit: 30 });
+};
+// the charges are asked for from this long before the period (the server filters by their start): a slow charge that
+// began days earlier may still reach into it
+const CHARGE_LOOKBACK_MS = 7 * DAY;
+// the period's figures, charts and strip: [statistics, series, activity, charges]
+export function windowReads(ctx, p = ctx.period) {
+  const base = carPath(ctx);
+  const from = p.from_ms ?? (ctx.api.now() - DAY), to = p.to_ms;
+  const qs = { from_ms: from, to_ms: to };
+  return Object.assign([
+    ctx.api.get(`${base}/statistics`, { period: 'all', ...qs }),
+    ctx.api.get(`${base}/series`, { fields: `soc_pct,${rangeFields()},pack_v,pack_a`, ...qs, max_points: 720 }),
+    ctx.api.get(`${base}/activity`, qs),
+    ctx.api.page(`${base}/charges`, { from_ms: from - CHARGE_LOOKBACK_MS, to_ms: to }, { limit: 12 }),
+  ], { from, to });
+}
+
+/* ------------------------------------------------------------------ Drives */
+
+// The list filters of the address, and the API query they make.
+// a number from the address, or nothing: a word or a number past what a computer holds is not a filter
+const numberOf = (v) => { const n = v === '' || v == null ? NaN : Number(v); return Number.isFinite(n) && n >= 0 ? String(v) : ''; };
+export const driveFilters = (q) => ({
+  places: q.places || '', place_side: q.place_side || 'any', q: q.q || '', min_distance: numberOf(q.min_distance), min_speed: numberOf(q.min_speed),
+  source: filterWord(q.source), flags: q.flags || '', efficiency: q.efficiency || 'plain', exclude: q.exclude || '',
+});
+export const drivesQuery = (ctx, f) => ({
+  ...ctx.params,
+  places: f.places || null, place_side: f.places ? f.place_side : null, q: f.q || null,
+  // (the server refuses more than 1,000 km/h (and a distance of 100,000 km is no drive): a larger number asks for the most it takes, an empty list)
+  min_distance_km: f.min_distance ? Math.min(1e5, +toMetric(+f.min_distance, 'distance').toFixed(3)) : null,
+  min_avg_kph: f.min_speed ? Math.min(1e3, +toMetric(+f.min_speed, 'speed').toFixed(2)) : null,
+  source: f.source || null, flags: f.flags || null, efficiency: f.efficiency,
+});
+export const drivePlacesRead = (ctx) => ctx.api.list('places', { car: ctx.car.id, sort: 'drives' }, { limit: 200 }).all();
+export const patternsRead = (ctx, f) => ctx.api.get(`${carPath(ctx)}/drive-stats`, { ...ctx.params, exclude_places: f.exclude || null });
+
+/* ------------------------------------------------------------------ one drive */
+
+const driveBase = (ctx) => `${carPath(ctx)}/drives/${enc(ctx.state.drive)}`;
+// speed bands of 10 in the viewer's own unit: 10 km/h, or 10 mph (16.09344 km/h)
+export const driveRead = (ctx) => ctx.api.get(driveBase(ctx), { speed_band_kph: getUnits().distance === 'mi' ? 10 * KM_PER_MI : 10 });
+export const trackRead = (ctx, opts) => ctx.api.get(`${driveBase(ctx)}/track`, { extensions: 'speed,power' }, opts);
+// the range read: the ideal one beside the range the car shows when the viewer chose ideal, so a car that gives no
+// ideal range (a Model 3/Y's CAN) shows the car's own range rather than nothing
+export const seriesFields = () => ['speed_kph', 'power_kw', 'soc_pct', 'usable_soc_pct', ...(getUnits().range === 'ideal' ? ['ideal_range_km'] : []), 'range_km', 'energy_remaining_kwh', 'elevation_m', 'outside_c', 'cabin_c', 'setpoint_left_c', 'setpoint_right_c', 'odometer_km', 'tyre_fl_kpa', 'tyre_fr_kpa', 'tyre_rl_kpa', 'tyre_rr_kpa', 'lat', 'lon', 'accuracy_m', 'battery_heat_kw', 'climate', 'fan_level'];
+// (by the drive's id: the server knows its span, so the series is asked for beside the drive, not after it)
+export const seriesRead = (ctx, opts) => ctx.api.get(`${carPath(ctx)}/series`, { drive: ctx.state.drive, fields: seriesFields().join(','), max_points: 3600 }, opts);
+
+/* ------------------------------------------------------------------ Charges */
+
+// The filters of the address, and the API queries they make: base (the period and the cars), the list's and
+// the statistics'.
+export const chargeFilters = (q) => ({
+  places: q.places || '', place_kind: q.place_kind || '', kind: q.kind || '', q: q.q || '', min_cost: q.min_cost || '',
+  unpriced: q.unpriced === '1', min_dur: q.min_dur || '', source: filterWord(q.source), flags: q.flags || '',
+});
+export const chargesBase = (ctx, carsParam) => ({ ...ctx.params, cars: carsParam });
+export const chargesQuery = (ctx, f, carsParam) => ({
+  ...chargesBase(ctx, carsParam), places: f.places || null, place_kind: f.place_kind || null, kind: f.kind || null, q: f.q || null,
+  min_cost: f.min_cost !== '' ? f.min_cost : null, include_unpriced: f.min_cost !== '' && f.unpriced ? 'true' : null,
+  min_duration_min: f.min_dur || null, source: f.source || null, flags: f.flags || null,
+});
+export const chargeStatsQuery = (ctx, f, carsParam) => ({ ...chargesBase(ctx, carsParam), places: f.places || null, min_duration_min: f.min_dur || null });
+export const chargePlacesRead = (ctx) => ctx.api.page('places', { sort: 'visits' }, { limit: 200 });
+export const chargeFleetRead = (ctx) => ctx.api.page('cars', { sort: 'name' }, { limit: 200 });
+// the charging places' query, and the fast-charging curve of one car
+export const placesQuery = (sp, cars) => ({ cars, from_ms: sp.from_ms, to_ms: sp.to_ms, places: sp.places, min_duration_min: sp.min_duration_min });
+// the curve shows all of the car's DC sessions (as TeslaMate does) unless the address says the period's alone
+// (?curve_span=period): no edges is all of the car's history, the period then a mark (its sessions are sent too,
+// past the newest 200, and counted)
+export const curveSpanOf = (q) => (q.curve_span === 'period' ? 'period' : 'all');
+export const curveRead = (ctx, cid, f, span) => ctx.api.get(`cars/${enc(cid)}/charging-stats/dc-curve`, span === 'period'
+  ? { from_ms: ctx.params.from_ms, to_ms: ctx.params.to_ms, places: f.places || null }
+  : { places: f.places || null, mark_from_ms: ctx.params.from_ms, mark_to_ms: ctx.params.to_ms });
+
+/* ------------------------------------------------------------------ Battery */
+
+export const LIFE_KINDS = ['smo', 'tesla_api', 'teslafi_api', 'teslamate_local', 'import'];
+// The calls that start at once: [battery, efficiency, totals, settings, totals of each input].
+export function batteryReads(ctx) {
+  const base = carPath(ctx);
+  return [
+    ctx.api.get(`${base}/battery`), ctx.api.get(`${base}/efficiency`), ctx.api.get(`${base}/totals`), ctx.api.get(`${base}/settings`),
+    ...LIFE_KINDS.map((k) => ctx.api.get(`${base}/totals`, { source: k })),
+  ];
+}
+// the section controls of the address, and the history sections' reads
+export const batteryOpts = (q) => ({
+  capX: q.cap_x === 'odometer' ? 'odometer' : 'time',
+  capGroup: q.cap_group === 'day' ? 'day' : 'charge',
+  clBucket: q.cl_bucket === 'hour' || q.cl_bucket === 'day' ? q.cl_bucket : null,
+  clMoving: q.cl_moving !== '0',
+  clWindow: q.cl_window === '30d' ? '30d' : '7d',
+  prBucket: ['hour', 'day', 'week'].includes(q.pr_bucket) ? q.pr_bucket : 'auto',
+  minH: [0, 1, 3, 6, 12, 24].includes(Number(q.min_h)) ? Number(q.min_h) : 0,
+});
+// (All time asks from 0, the start of the history: how long that is only the answer says, so the server picks the bucket
+// unless days were chosen)
+const levelBucket = (opt, from, to) => (from === 0 ? (opt.clBucket === 'day' ? 'day' : null) : opt.clBucket && !(opt.clBucket === 'hour' && to - from > 62 * DAY) ? opt.clBucket : (to - from <= 31 * DAY ? 'hour' : 'day'));
+export const levelRead = (ctx, opt, from, to) => ctx.api.get(`${carPath(ctx)}/battery-level`, { from_ms: from, to_ms: to, bucket: levelBucket(opt, from, to), moving: opt.clMoving ? 'true' : 'false', window: opt.clWindow });
+export function projectedParams(ctx, opt, nowMs) {
+  const p = ctx.period, params = { ...ctx.params };
+  if (opt.prBucket !== 'auto') params.bucket = opt.prBucket; else params.max_points = 600;
+  const span = (p.to_ms ?? nowMs) - (p.from_ms ?? nowMs - 365 * DAY);
+  const hourTooFine = span > 62 * DAY;
+  if (params.bucket === 'hour' && hourTooFine) { delete params.bucket; params.max_points = 600; }
+  return { params, hourTooFine };
+}
+// the parked table's first page: its box shows about five rows, and the next page comes as its end comes near
+export const PARKED_PAGE = 20;
+export const parkedParams = (ctx, opt) => ({ ...ctx.params, ...(opt.minH ? { min_hours: opt.minH } : {}) });
+// The history sections' first reads, as they make them once the chart library is in.
+export function historyReads(ctx) {
+  const base = carPath(ctx), opt = batteryOpts(ctx.query), p = ctx.period, now = ctx.api.now();
+  return [
+    ctx.api.get(`${base}/battery/capacity`, { group: opt.capGroup, x: opt.capX, limit: 500 }), // the first page of collect()
+    ctx.api.get(`${base}/battery/capacity`, { group: 'month', x: opt.capX, limit: 500 }),
+    levelRead(ctx, opt, p.from_ms ?? 0, p.to_ms ?? now),
+    ctx.api.get(`${base}/projected-range`, projectedParams(ctx, opt, now).params),
+    ctx.api.pager(`${base}/parked`, parkedParams(ctx, opt), { limit: PARKED_PAGE }).more(), // the parked table's first page
+  ];
+}
+
+/* ------------------------------------------------------------------ Statistics */
+
+const GROUP_IDS = ['day', 'week', 'month', 'year', 'all'];
+// the grouping to use when the address names none: about 30 to 60 rows
+function defaultGroup(period) {
+  if (period?.from_ms == null) return 'month';
+  const days = (period.to_ms - period.from_ms) / DAY;
+  if (days <= 45) return 'day';
+  if (days <= 190) return 'week';
+  if (days <= 365 * 4) return 'month';
+  return 'year';
+}
+export const groupOf = (q, period) => (GROUP_IDS.includes(q.group) ? q.group : defaultGroup(period));
+// (names, zones and which are sold: not the cars' `now`, which moves all the time)
+export const statsFleetRead = (ctx) => ctx.api.page('cars', { sort: 'name' }, { limit: 200, except: ['now'] });
+export const statsList = (ctx, path, group, carsParam) => ctx.api.list(path, { ...ctx.params, period: group, cars: carsParam }, { limit: 500 });
+export const mileageList = (ctx, cid, group) => ctx.api.list(`cars/${enc(cid)}/mileage`, { ...ctx.params, group: group === 'all' ? 'month' : group }, { limit: 500 });
+export const longestRead = (ctx, cid) => ctx.api.page(`cars/${enc(cid)}/drives`, { ...ctx.params, sort: 'distance', dir: 'desc' }, { limit: 1 });
+/** How many cars are asked for their mileage and longest drive at once. */
+export const CARS_AT_ONCE = 6;
+
+/* ------------------------------------------------------------------ Thermal */
+
+// (watch: the server pushes what changes from this answer on, for 30 s each time it is asked)
+export const thermalRead = (ctx, opts) => ctx.api.get(`cars/${enc(ctx.carId)}/thermal`, { watch: 1 }, opts);
+
+/* ------------------------------------------------------------------ Settings */
+
+// Display and units: [about, settings, the map settings, the cars]
+export const displayReads = (ctx, { maps = true } = {}) => [
+  ctx.api.get('about', null, { maxAgeMs: 600000 }),
+  ctx.api.get('settings'),
+  maps ? ctx.api.get('maps/config') : null,
+  ctx.api.list('cars', { sort: 'custom', limit: 500 }).all({ max: 5000 }),
+];
+
+// Integrations (the broker settings only for an admin who sees every car: the server answers 403 to another account)
+const seesEveryCar = (ctx) => !!ctx.admin && ctx.me?.cars === 'all';
+export const integrationsReads = (ctx) => [
+  seesEveryCar(ctx) ? ctx.api.get('settings/mqtt') : Promise.resolve(null),
+  ctx.api.get('settings/mqtt/status'),
+  ctx.admin ? ctx.api.get('network') : Promise.resolve(null),
+  ctx.api.get('cars', { sort: 'name', limit: 100 }),
+  // the connections (for the short list of All settings, and to land an old link on its connection's page)
+  seesEveryCar(ctx) ? ctx.api.get('integrations/overview') : Promise.resolve(null),
+];
+export const preferredRead = (ctx) => ctx.api.page('cars', { sort: 'custom', limit: 100 }, { maxAgeMs: 30000 });
+
+/* ------------------------------------------------------------------ what each page asks for first */
+
+const READS = {
+  // -> { now, charges, from, to }: what the second reads are made of (pages/car.js prefetch)
+  async car(ctx) {
+    const w = windowReads(ctx);
+    const [now, , , , , , charges] = await Promise.all([nowRead(ctx), settingsRead(ctx), todayRead(ctx), ...w]);
+    return { now, charges, from: w.from, to: w.to };
+  },
+  // the places, the list's first page as the table asks for it (newest first: the start column's sort), the drives with
+  // missing data, the patterns
+  async drives(ctx) {
+    const path = `${carPath(ctx)}/drives`, f = driveFilters(ctx.query);
+    await Promise.all([
+      drivePlacesRead(ctx), ctx.api.pager(path, { ...drivesQuery(ctx, f), sort: 'start', dir: 'desc' }, { limit: 25 }).more(),
+      ctx.api.pager(path, { ...ctx.params, flags: 'gap,in_progress' }, { limit: 20 }).more(), patternsRead(ctx, f),
+    ]);
+  },
+  async drive(ctx) {
+    // (the series' fields go by the viewer's range: only once it is known)
+    await Promise.all([driveRead(ctx), trackRead(ctx), ctx.prefs ? seriesRead(ctx) : null]);
+  },
+  // one car's charges, or, once the fleet is in, those of the address's cars (none there: nothing is asked)
+  async charges(ctx) {
+    const reads = [chargePlacesRead(ctx), chargeFleetRead(ctx)];
+    const cid = ctx.car ? ctx.car.id : null;
+    let carsParam = null;
+    if (!cid) {
+      const fleet = ((await reads[1])?.items || []).map((c) => c.id), all = !ctx.query.cars || ctx.query.cars === 'all';
+      const ids = all ? fleet : ctx.query.cars.split(',').filter((c) => fleet.includes(c));
+      if (!ids.length) return;
+      carsParam = all ? 'all' : ids.join(',');
+    }
+    const f = chargeFilters(ctx.query), sp = chargeStatsQuery(ctx, f, carsParam);
+    const listPath = cid ? `cars/${enc(cid)}/charges` : 'charges';
+    reads.push(
+      ctx.api.pager(listPath, { ...chargesQuery(ctx, f, carsParam), sort: 'start', dir: 'desc' }, { limit: 25 }).more(), // the table, newest first
+      ctx.api.pager(listPath, { ...chargesBase(ctx, carsParam), flags: 'gap,in_progress' }, { limit: 20 }).more(),
+      ctx.api.get(cid ? `cars/${enc(cid)}/charging-stats` : 'charging-stats', sp), ctx.api.list(listPath, sp, { limit: 500 }).all());
+    // the places tables (no sort of their own), the places map, and one car's settings and curve (with several cars the
+    // charges decide whose curve it is)
+    const pp = placesQuery(sp, cid || carsParam);
+    reads.push(
+      ctx.api.pager('charging-stats/places', { ...pp, sort: 'energy' }, { limit: 10 }).more(),
+      ctx.api.pager('charging-stats/places', { ...pp, sort: 'cost' }, { limit: 10 }).more(),
+      ctx.api.page('charging-stats/places', { ...pp, sort: 'energy' }, { limit: 200 }));
+    if (cid) reads.push(ctx.api.get(`cars/${enc(cid)}/settings`), curveRead(ctx, cid, f, curveSpanOf(ctx.query)));
+    await Promise.all(reads);
+  },
+  async battery(ctx) {
+    await Promise.all([...batteryReads(ctx), nowRead(ctx), ...historyReads(ctx)]); // (/now: the Pack card's read)
+  },
+  // one car's statistics, or, once the fleet is in, those of the address's cars (none there: nothing is asked)
+  async statistics(ctx) {
+    const group = groupOf(ctx.query, ctx.period);
+    const perCar = (cid) => [mileageList(ctx, cid, group).all(), longestRead(ctx, cid)];
+    const fleetP = statsFleetRead(ctx);
+    if (ctx.car) {
+      const cid = ctx.car.id;
+      await Promise.all([fleetP, statsList(ctx, `cars/${enc(cid)}/statistics`, group, null).all(), ...perCar(cid)]);
+      return;
+    }
+    const fleet = ((await fleetP)?.items || []).map((c) => c.id);
+    const all = !ctx.query.cars || ctx.query.cars === 'all';
+    const ids = all ? fleet : ctx.query.cars.split(',').filter((c) => fleet.includes(c));
+    if (!ids.length) return;
+    await Promise.all([statsList(ctx, 'statistics', group, all ? 'all' : ids.join(',')).all(), ...ids.slice(0, CARS_AT_ONCE).flatMap(perCar)]);
+  },
+  async thermal(ctx) { await thermalRead(ctx); },
+  // (not the map settings: a page with a map takes a warmed answer as fresh, and this page is where they change; the
+  // list of packs as shared/packs.js asks for it)
+  async 'settings-display'(ctx) {
+    await Promise.all([...displayReads(ctx, { maps: false }), ctx.api.get('ui-packs')]);
+  },
+  // (the last is DECK_BASE of shared/streamdeck.js, which only this page needs)
+  async 'settings-integrations'(ctx) {
+    await Promise.all([...integrationsReads(ctx), preferredRead(ctx), ctx.admin ? ctx.api.get('integrations/stream-deck') : null]);
+  },
+};
+
+const sent = new WeakMap(); // ctx -> what its page's first reads resolve to
+
+/** The first reads of page `id`, sent once per ctx (see the top). */
+export function firstReads(id, ctx) {
+  if (!Object.hasOwn(READS, id)) return Promise.resolve(null);
+  let p = sent.get(ctx);
+  if (!p) sent.set(ctx, p = READS[id](ctx));
+  return p;
+}

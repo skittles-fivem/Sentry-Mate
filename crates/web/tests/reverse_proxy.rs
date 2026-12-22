@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 //! The web side behind a reverse proxy, over a real TLS server (the test's browser, on this machine, is the proxy):
 //! before the owner names it a header can only make a visitor less trusted; `trusted_proxies` of `/settings` makes its
-//! `X-Forwarded-For` say who asks, ends the streams opened before, and is refused when it would shut out the admin who
-//! saves it. One test for all of it: the list is one for the whole process.
+//! `X-Forwarded-For` say who asks (its other headers can still only take trust away), ends the streams opened before,
+//! and is refused when it would shut out the admin who saves it. One test for all of it: the list is one for the whole
+//! process.
 
 use engine::Engine;
 use serde_json::{Value, json};
@@ -135,6 +136,14 @@ async fn a_visitor_through_a_proxy_is_told_from_one_at_home() {
     assert_eq!(sign_in(&s, &[HOME]).await, 200, "home is not held back");
     assert_eq!(guess(&s, "nobody-else", &["203.0.113.10"]).await, 401, "nor is another visitor");
     assert_eq!(sign_in(&s, &[]).await, 401, "a proxy that names nobody is not at home");
+    // named or not, a proxy whose X-Real-IP is a stranger's is not passing on somebody at home (after the wait that
+    // the refused sign-ins above gave the next one from outside)
+    s.advance(accounts::throttle::FIRST_WAIT_MS + 1_000);
+    let r = s.client().request("POST", "/api/v1/session", Some(body.as_bytes()), &forged).await;
+    assert_eq!(r.status, 401, "{}", r.text());
+    let agreed = [("Content-Type", "application/json"), ("X-Forwarded-For", HOME), ("X-Real-IP", HOME)];
+    let r = s.client().request("POST", "/api/v1/session", Some(body.as_bytes()), &agreed).await;
+    assert_eq!(r.status, 200, "both name somebody at home: {}", r.text());
     let sessions = ask(&mut admin, "GET", "/api/v1/me/sessions", Value::Null, &[HOME]).await.json();
     let items = sessions["items"].as_array().unwrap();
     assert!(items.iter().any(|x| x["address"] == HOME), "the visitor's address, not the proxy's: {sessions}");

@@ -3,8 +3,12 @@
 //! ```text
 //! <dir>/index.journal        who exists: id, name, role, two-step on, interface, car count (a journal)
 //! <dir>/account-<id>.sealed  that account's secrets: password hash, two-step secret, recovery code hashes
-//! <dir>/cars-<id>.sealed     the cars it is limited to (no file: all cars)
+//! <dir>/cars-<id>.sealed     the cars it is limited to (`null`: all cars)
 //! ```
+//!
+//! An account that was never limited has no cars file, and its index line says all cars. Where the index says that an
+//! account is limited and its cars file is not there, the file is missing: the account sees no car, stays limited in the
+//! index, and the owner is told, until its cars are set again.
 //!
 //! The index is small per account and held in memory (a sign-in finds an account by name in O(log n), the admin
 //! count is kept, lists page in name order). Everything else is per account, read when that account is used and
@@ -19,8 +23,7 @@ use crate::error::{Error, Result, corrupt};
 use crate::journal::{self, Journal};
 use crate::role::{CarAccess, Role};
 use crate::{AccountId, AccountView};
-use model::CarId;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use vault::Vault;
@@ -60,11 +63,11 @@ impl Summary {
         }
     }
 
-    /// The same account, with what its own files say of it.
+    /// The same account, with what its own files say of it (a missing cars file says nothing: it stays limited).
     fn as_its_files_say(&self, l: &Loaded) -> Summary {
         Summary {
             two_step: l.secrets.totp.is_some(),
-            cars: l.cars.count().map(|n| n as u64),
+            cars: l.cars.count(self.cars),
             password_needed: l.secrets.password.is_empty(),
             ..self.clone()
         }
@@ -87,15 +90,21 @@ enum IndexEvent {
 /// The index journal's label.
 const INDEX: &str = "accounts/index";
 
+/// Between the name of an account's file and when it was moved aside (ms), in the name of one whose account is not in
+/// the index ([`Files::unlisted_aside`]). Not [`journal::DAMAGED`]: nothing is damaged, and there is no notice of it.
+const UNLISTED: &str = ".unlisted-";
+
 /// The index's lines, taken in one after the other.
 struct Replay {
     by_id: HashMap<AccountId, Summary>,
     next_id: AccountId,
+    /// A line said nothing this version can read: a cut one, or one of a newer version (it may name an account).
+    unread: bool,
 }
 
 impl Replay {
     fn new() -> Replay {
-        Replay { by_id: HashMap::new(), next_id: 1 }
+        Replay { by_id: HashMap::new(), next_id: 1, unread: false }
     }
 
     fn take(&mut self, line: &[u8]) {
@@ -109,7 +118,7 @@ impl Replay {
             }
             Ok(IndexEvent::Next { id }) => self.next_id = self.next_id.max(id),
             // the cut end of an interrupted append
-            Err(_) => {}
+            Err(_) => self.unread = true,
         }
     }
 }
@@ -124,11 +133,24 @@ pub(crate) struct Mended {
     /// The account as the lost line had it, known from the account's own files: to be written again. `None`: the line
     /// was one cut short, and what it was to say is not known.
     pub account: Option<Summary>,
+    /// The lost line may have given that account every car, but its cars file is missing: `account` is as the index had
+    /// it before, limited.
+    pub still_limited: bool,
     /// Where a copy of the damaged index is kept.
     pub kept: PathBuf,
 }
 
-/// Looks at the index before it is opened. One that reads is left alone. One whose last record does not read is cut
+/// What [`mend_index`] found.
+pub(crate) enum Found {
+    /// The index is as it was. The files moved aside because their account is not in it, by their new names.
+    Kept { unlisted: Vec<String> },
+    /// Its end was cut off.
+    Cut(Mended),
+}
+
+/// Looks at the index before it is opened. One that reads is left alone, and files left of an account that is not in
+/// it (one whose index line could not be written, or whose removal stopped before its files were gone) are moved
+/// aside, so that they are not taken for a lost line later. One whose last record does not read is cut
 /// before it only when the account files prove what it said, and that is then to be written again: an account's file is
 /// written before its index line (two-step sign-in, its cars, a password it needed), so a lost line of those is one
 /// account whose files say something else than the index does, and a line that says so is exactly as long as what was
@@ -146,7 +168,8 @@ pub(crate) fn mend_index(
     path: &Path,
     now: u64,
     first_setup_cut: impl FnOnce() -> bool,
-) -> Result<Option<Mended>> {
+) -> Result<Found> {
+    let as_it_is = || Ok(Found::Kept { unlisted: Vec::new() });
     let mut good = Replay::new();
     let (found, torn) = journal::examine(vault, path, INDEX, |l| good.take(l))?;
     let refused = |what: &str| {
@@ -171,17 +194,23 @@ pub(crate) fn mend_index(
         Condition::Whole | Condition::Empty | Condition::Short { .. } if good.by_id.is_empty() => {
             let ids = files.ids()?;
             if ids.is_empty() || (ids == [1] && first_setup_cut()) {
-                return Ok(None);
+                return as_it_is();
             }
             return Err(refused("is missing or empty, though there are accounts"));
         }
-        Condition::Whole | Condition::Empty => return Ok(None),
+        // (only where every line was read: else a file with no account is what shows that one was lost)
+        Condition::Whole if !torn && !good.unread => {
+            return Ok(Found::Kept { unlisted: files.unlisted_aside(&good.by_id, now) });
+        }
+        Condition::Whole | Condition::Empty => return as_it_is(),
         // (too short for a whole line with a damaged length: an append that never ended, cut off as it is opened)
-        Condition::Short { room, .. } if room < line_len(&IndexEvent::Remove { id: 1 })? => return Ok(None),
+        Condition::Short { room, .. } if room < line_len(&IndexEvent::Remove { id: 1 })? => return as_it_is(),
         Condition::Short { .. } if !same_accounts(files, &good)? => {
             return Err(refused("is damaged at its end, and does not hold the same accounts as there are files of"));
         }
-        Condition::Short { end, .. } => return Ok(Some(Mended { account: None, kept: cut(end)? })),
+        Condition::Short { end, .. } => {
+            return Ok(Found::Cut(Mended { account: None, still_limited: false, kept: cut(end)? }));
+        }
         Condition::Header => return Err(refused("is damaged at its start")),
         Condition::Middle => return Err(refused("is damaged in the middle, which a power cut does not do")),
         Condition::Tail { end, plain, .. } => (end, plain),
@@ -190,10 +219,10 @@ pub(crate) fn mend_index(
         Some(lost) => proven_line(files, &good, lost, torn)?,
         None => None,
     };
-    let Some(account) = proven else {
+    let Some((account, still_limited)) = proven else {
         return Err(refused("is damaged at its end, and the account files do not prove what the damaged part said"));
     };
-    Ok(Some(Mended { account: Some(account), kept: cut(end)? }))
+    Ok(Found::Cut(Mended { account: Some(account), still_limited, kept: cut(end)? }))
 }
 
 /// Whether the index has the accounts that have a file, and no other.
@@ -204,13 +233,22 @@ fn same_accounts(files: &Files, index: &Replay) -> Result<bool> {
 
 /// The account a lost index line of `lost` bytes was about, as its files have it ([`mend_index`]). `torn`: a cut line
 /// comes before it, so it started with a newline.
-fn proven_line(files: &Files, good: &Replay, lost: u64, torn: bool) -> Result<Option<Summary>> {
+///
+/// An account whose cars file is missing is no difference by itself, as each start leaves it so. Where nothing else
+/// differs, a lost line as long as one that gives such an account every car is taken for that one (versions that
+/// deleted the file then left this). A missing file proves no such right, so the account comes back as the index has
+/// it, limited, and `true` says so.
+fn proven_line(files: &Files, good: &Replay, lost: u64, torn: bool) -> Result<Option<(Summary, bool)>> {
     if !same_accounts(files, good)? {
         return Ok(None);
     }
-    let mut changed = None;
+    let as_long = |s: &Summary| -> Result<bool> {
+        let line = line_len(&IndexEvent::Put(s.clone()))?;
+        Ok(lost == line + u64::from(torn))
+    };
+    let (mut changed, mut still_limited) = (None, None);
     for s in good.by_id.values() {
-        let l = match files.load(s.id) {
+        let l = match files.load(s.id, s.cars) {
             Ok(Some(l)) => l,
             Ok(None) => return Ok(None),
             Err(e) if e.is_damage() => return Ok(None),
@@ -220,20 +258,24 @@ fn proven_line(files: &Files, good: &Replay, lost: u64, torn: bool) -> Result<Op
         if now != *s && changed.replace(now).is_some() {
             return Ok(None);
         }
+        if l.cars == Cars::Missing && as_long(&Summary { cars: None, ..s.clone() })? {
+            still_limited = Some(s.clone());
+        }
     }
-    let Some(s) = changed else { return Ok(None) };
-    let line = line_len(&IndexEvent::Put(s.clone()))?;
-    Ok((lost == line + u64::from(torn)).then_some(s))
+    match changed {
+        Some(s) => Ok(as_long(&s)?.then_some((s, false))),
+        None => Ok(still_limited.map(|s| (s, true))),
+    }
 }
 
 /// Sets the index right by the accounts' own files, which are written first: a crash or a failed write in between leaves
 /// them apart, and [`mend_index`] takes a difference for the line that was lost. An account whose files can't be read is
-/// left as it is.
+/// left as it is, and one whose cars file is missing stays limited: the index is then all that says so.
 pub(crate) fn follow_the_files(index: &mut Index, files: &Files, vault: &Vault) -> Result<()> {
     let mut all: Vec<Summary> = index.by_id.values().cloned().collect();
     all.sort_by_key(|s| s.id);
     for s in all {
-        let Ok(Some(l)) = files.load(s.id) else { continue };
+        let Ok(Some(l)) = files.load(s.id, s.cars) else { continue };
         let now = s.as_its_files_say(&l);
         if now != s {
             index.put(vault, now)?;
@@ -254,7 +296,7 @@ impl Index {
     pub(crate) fn open(vault: &Vault, path: &Path) -> Result<Index> {
         let mut all = Replay::new();
         let journal = Journal::open(vault, path, INDEX, |line| all.take(line))?;
-        let Replay { by_id, next_id } = all;
+        let Replay { by_id, next_id, .. } = all;
         let by_key = by_id.values().map(|s| (s.key.clone(), s.id)).collect();
         let admins = by_id.values().filter(|s| s.role == Role::Admin).count();
         Ok(Index { by_id, by_key, admins, next_id, journal })
@@ -361,10 +403,36 @@ pub(crate) struct Secrets {
     pub recovery: Vec<String>,
 }
 
+/// What an account's cars file says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Cars {
+    Known(CarAccess),
+    /// The index says that the account is limited, but the file is not there: which cars is not known.
+    Missing,
+}
+
+impl Cars {
+    /// The cars the account may see: none while they are not known.
+    pub(crate) fn access(&self) -> CarAccess {
+        match self {
+            Cars::Known(c) => c.clone(),
+            Cars::Missing => CarAccess::from_list(Some(Vec::new())),
+        }
+    }
+
+    /// The count for the index (`None`: all cars), which stays as `listed` there while the cars are not known.
+    pub(crate) fn count(&self, listed: Option<u64>) -> Option<u64> {
+        match self {
+            Cars::Known(c) => c.count().map(|n| n as u64),
+            Cars::Missing => listed,
+        }
+    }
+}
+
 /// An account as loaded: its secrets and its cars.
 pub(crate) struct Loaded {
     pub secrets: Secrets,
-    pub cars: CarAccess,
+    pub cars: Cars,
 }
 
 pub(crate) enum SlotState {
@@ -377,6 +445,11 @@ pub(crate) enum SlotState {
 /// One account's place in the cache, with its lock.
 pub(crate) struct Slot {
     pub state: Mutex<SlotState>,
+}
+
+/// The account a file of the accounts folder is of: `<kind><id>.sealed`.
+fn id_in(name: &str, kind: &str) -> Option<AccountId> {
+    name.strip_prefix(kind)?.strip_suffix(".sealed")?.parse().ok()
 }
 
 /// The per-account files.
@@ -403,26 +476,58 @@ impl Files {
         let mut out = Vec::new();
         for e in std::fs::read_dir(&self.dir)? {
             let name = e?.file_name();
-            let id: Option<AccountId> =
-                name.to_str().and_then(|n| n.strip_prefix("account-")?.strip_suffix(".sealed")?.parse().ok());
-            out.extend(id);
+            out.extend(name.to_str().and_then(|n| id_in(n, "account-")));
         }
         Ok(out)
     }
 
-    /// The account's files, or `None` if it has none (removed, or never was).
-    pub(crate) fn load(&self, id: AccountId) -> Result<Option<Loaded>> {
+    /// Moves the files of accounts that are not `listed` aside, never deleting one (an index that reads whole may still
+    /// be an older copy, and the file then the only one). Their new names; what can't be moved is tried again by the
+    /// next start.
+    fn unlisted_aside(&self, listed: &HashMap<AccountId, Summary>, now: u64) -> Vec<String> {
+        let Ok(dir) = std::fs::read_dir(&self.dir) else { return Vec::new() };
+        let mut names: Vec<String> = dir
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| {
+                let id = id_in(n, "account-").or_else(|| id_in(n, "cars-"));
+                id.is_some_and(|id| !listed.contains_key(&id))
+            })
+            .collect();
+        names.sort();
+        names
+            .iter()
+            .filter_map(|n| journal::move_aside(&self.dir.join(n), UNLISTED, now).ok())
+            .filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    /// The accounts that have a cars file here.
+    pub(crate) fn with_cars_file(&self) -> Result<HashSet<AccountId>> {
+        let mut out = HashSet::new();
+        for e in std::fs::read_dir(&self.dir)? {
+            let name = e?.file_name();
+            out.extend(name.to_str().and_then(|n| id_in(n, "cars-")));
+        }
+        Ok(out)
+    }
+
+    /// The account's files, or `None` if it has none (removed, or never was). `listed`: how many cars the index says it
+    /// is limited to ([`Files::load_cars`]).
+    pub(crate) fn load(&self, id: AccountId, listed: Option<u64>) -> Result<Option<Loaded>> {
         let Some(raw) = self.vault.read_file(&self.secrets_path(id), &format!("accounts/{id}"))? else {
             return Ok(None);
         };
         let secrets: Secrets = serde_json::from_slice(&raw).map_err(corrupt)?;
-        Ok(Some(Loaded { secrets, cars: self.load_cars(id)? }))
+        Ok(Some(Loaded { secrets, cars: self.load_cars(id, listed)? }))
     }
 
-    pub(crate) fn load_cars(&self, id: AccountId) -> Result<CarAccess> {
+    /// The account's cars. No file is every car only where the index does not say that the account is limited
+    /// (`listed`, its count there): no file is ever deleted to give an account every car.
+    pub(crate) fn load_cars(&self, id: AccountId, listed: Option<u64>) -> Result<Cars> {
         Ok(match self.vault.read_file(&self.cars_path(id), &format!("accounts/{id}/cars"))? {
-            None => CarAccess::All,
-            Some(raw) => CarAccess::from_list(Some(serde_json::from_slice::<Vec<CarId>>(&raw).map_err(corrupt)?)),
+            None if listed.is_some() => Cars::Missing,
+            None => Cars::Known(CarAccess::All),
+            Some(raw) => Cars::Known(CarAccess::from_list(serde_json::from_slice(&raw).map_err(corrupt)?)),
         })
     }
 
@@ -431,14 +536,16 @@ impl Files {
         Ok(self.vault.write_file(&self.secrets_path(id), &format!("accounts/{id}"), &plain)?)
     }
 
-    pub(crate) fn save_cars(&self, id: AccountId, cars: &CarAccess) -> Result<()> {
-        match cars.to_list() {
-            None => remove_if_there(&self.cars_path(id)),
-            Some(list) => {
-                let plain = serde_json::to_vec(&list).map_err(corrupt)?;
-                Ok(self.vault.write_file(&self.cars_path(id), &format!("accounts/{id}/cars"), &plain)?)
-            }
+    /// Writes the account's cars, every car as `null`. An account that sees every car, and that the index did not say
+    /// was limited (`listed`, its count there so far), gets no file unless it has one.
+    pub(crate) fn save_cars(&self, id: AccountId, cars: &CarAccess, listed: Option<u64>) -> Result<()> {
+        let path = self.cars_path(id);
+        let list = cars.to_list();
+        if list.is_none() && listed.is_none() && !path.try_exists()? {
+            return Ok(());
         }
+        let plain = serde_json::to_vec(&list).map_err(corrupt)?;
+        Ok(self.vault.write_file(&path, &format!("accounts/{id}/cars"), &plain)?)
     }
 
     pub(crate) fn delete(&self, id: AccountId) -> Result<()> {
@@ -540,6 +647,35 @@ mod tests {
         assert!(c.map.contains_key(&500));
         c.forget(1);
         assert!(!Arc::ptr_eq(&held, &c.get(1)));
+    }
+
+    #[test]
+    fn a_line_that_says_nothing_known_leaves_the_files_of_unlisted_accounts() {
+        let (_t, data, v) = crate::journal::tests::vault();
+        let v = Arc::new(v);
+        let path = data.join("index.journal");
+        let files = Files::new(data.clone(), v.clone());
+        let mut idx = Index::open(&v, &path).unwrap();
+        let owner = Summary {
+            id: 1,
+            name: "Owner".into(),
+            key: "owner".into(),
+            role: Role::Admin,
+            two_step: false,
+            ui_pack: None,
+            cars: None,
+            created_ms: 0,
+            password_needed: false,
+        };
+        idx.put(&v, owner).unwrap();
+        // (what a newer version might write of an account)
+        idx.journal.append(&v, &[serde_json::json!({ "e": "made-up", "id": 9 })]).unwrap();
+        drop(idx);
+        let stray = data.join("account-9.sealed");
+        std::fs::write(&stray, "made up").unwrap();
+        let found = mend_index(&v, &files, &path, 5, || false).unwrap();
+        assert!(matches!(found, Found::Kept { unlisted } if unlisted.is_empty()));
+        assert!(stray.exists());
     }
 
     #[test]

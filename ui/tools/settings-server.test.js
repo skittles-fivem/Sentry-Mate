@@ -6,7 +6,8 @@
 //   - the page says which names of the home network strangers can read in the certificate in use, and that a new one
 //     leaves them out (and each device then needs the new fingerprint); every host name can be removed and saved;
 //   - with the owner's own certificate (--own-certificate) the page offers no "Make a new certificate" (the server
-//     refuses it there) and says how to change the files instead, also in the "certificate expires" row.
+//     refuses it there) and says how to change the files instead, also in the "certificate expires" row;
+//   - nor to an admin of some cars, in the panel, beside a saved name or in Change names (it is every car's certificate).
 // And its Storage panel in every built-in pack, at desktop size (admins only; folded to one line until opened, the
 // address's #storage opens it):
 //   - the categories of GET /system/storage/detail are grouped by kind, largest first, and the CAN logs group opens
@@ -218,6 +219,53 @@ test('instrument: Settings: Server, the home network names in the certificate', 
     assert.deepEqual(req.postDataJSON().host_names, []);
     assert.deepEqual(errors, []);
     await context.close();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
+/* ------------------------------------------------------------------ who may make a new certificate */
+
+test('instrument: Settings: Server offers a new certificate only to an admin who sees every car', { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+  const server = await devServer('instrument');
+  const browser = await playwright.chromium.launch();
+  const base = `${server.origin}/api/v1`;
+  const headers = { 'X-Sentry-Mate': '1' };
+  try {
+    const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    // the address the page is opened at is saved for the next certificate, and not in the one in use
+    const { version } = await (await every.request.get(`${base}/settings`)).json();
+    const saved = await every.request.patch(`${base}/settings`, { headers,
+      data: { version, host_names: [new URL(server.origin).hostname], cert_private_names: true } });
+    assert.equal(saved.status(), 200, await saved.text());
+    const made = await every.request.post(`${base}/accounts`, { headers,
+      data: { name: 'fleet', password: 'made-up-pass-9', role: 'admin', cars: ['c1'], confirm_password: 'sentry-mate-dev' } });
+    assert.equal(made.status(), 201, await made.text());
+    const some = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const signed = await some.request.post(`${base}/session`, { headers, data: { name: 'fleet', password: 'made-up-pass-9' } });
+    assert.equal(signed.status(), 200, await signed.text());
+    for (const [context, offered] of [[every, true], [some, false]]) {
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.goto(`${server.origin}/settings/server`);
+      await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server', null, { timeout: 30000 });
+      const who = offered ? 'every car' : 'some cars';
+      assert.equal(await certButtons(page), offered ? 2 : 0, `${who}: in the panel's head and beside the saved name`);
+      // (the row's explanation is behind its "i")
+      const text = await page.locator('.ss-host').textContent();
+      assert.match(text, /is saved, not yet in the certificate/, who);
+      assert.equal(/until an admin who sees every car makes a new certificate/.test(text), !offered, who);
+      assert.equal(/until you make a new certificate/.test(text), offered, who);
+      await page.getByRole('button', { name: 'Change names' }).click();
+      const dlg = page.locator('dialog[open]');
+      await dlg.locator('.dialog-actions').getByRole('button', { name: 'Close' }).waitFor();
+      assert.equal(await dlg.getByRole('button', { name: 'Make a new certificate' }).count(), offered ? 1 : 0, `${who}: in Change names`);
+      assert.deepEqual(errors, [], who);
+    }
+    await some.close();
+    await every.close();
   } finally {
     await browser.close();
     await server.stop();

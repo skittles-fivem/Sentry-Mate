@@ -3,7 +3,8 @@
 // - a drive or a charge that ends while its own page loads is shown as finished, not as in progress; the distance and
 //   the energy heard meanwhile are on the page; a finished one is not built again (a drive's series and route, which may
 //   lack its end, are read once more), and one that failed to load stays so;
-// - Travel, Trip, Logbook and Places show the rows that came while they loaded.
+// - Travel, Trip, Logbook and Places show the rows that came while they loaded;
+// - Software is ready with its version drawn, also when an update is heard of before its list is in.
 // Run: node --test ui/tools/rows-while-loading.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -222,6 +223,32 @@ test('a drive under way whose page failed to load is not read over and over', OP
   await page.locator('main [role=alert]').first().waitFor({ timeout: 30000 });
   assert.equal(await rebuilds(page, 'rows', rows('drives')), false);
   assert.equal(reads, 1);
+}));
+
+test('Software: an update heard of while it loads does not leave it ready without its version, and is on it after', OPTS, () => withPage(async (page) => {
+  const asked = gate(), held = gate(), later = gate();
+  let reads = 0;
+  await page.route((u) => u.pathname === '/api/v1/cars/c1/updates', async (route) => {
+    const first = reads++ === 0;
+    const { 'if-none-match': _, ...headers } = route.request().headers();
+    const res = await route.fetch({ headers });
+    const body = await res.json();
+    Object.assign(body.summary, { current_version: first ? '2026.1.1' : '2026.1.2', build_changed_since: null });
+    if (first) asked.settle();
+    await (first ? held : later).done;
+    const { etag: __, ...out } = res.headers();
+    await route.fulfill({ status: 200, headers: out, json: body }).catch(() => {});
+  });
+  await page.goto(`${server.origin}/cars/c1/software`);
+  await asked.done;
+  assert.equal(await send(page, 'rows', rows('updates')), 1, 'the one stream');
+  await send(page, 'rows', rows('updates'));
+  held.settle();
+  await ready(page, 'software');
+  assert.equal(await page.locator('.sw-version-text').innerText(), '2026.1.1', 'the first answer is drawn before the page is ready');
+  later.settle();
+  await page.waitForFunction(() => document.querySelector('.sw-version-text')?.textContent === '2026.1.2', null, { timeout: 15000 });
+  assert.equal(reads, 2, 'the two events are one refresh');
 }));
 
 // the page, a read of its first load, what that read has before and after the change, and the words for the new one

@@ -282,6 +282,25 @@ export function format(value, kind, opts = {}) {
   return opts.unit === false ? p.number : p.text;
 }
 
+/**
+ * The few of `values` (API values) whose format() texts have every shape the texts of all of them have (a sign, the
+ * count of digits, the decimals): what a readout's box is sized from (dom.js steady), without writing the text of each
+ * of a chart's hundreds of samples. For the kinds that are a plain number with a unit, not a duration, bytes or money.
+ * opts as for format(): digits, units. Blanks are left out: pass their dash yourself.
+ */
+export function shapeValues(values, kind, opts = {}) {
+  const seen = new Map();
+  for (const v of values ?? []) {
+    const c = convert(v, kind, opts);
+    if (c == null) continue;
+    const d = opts.digits ?? digitsFor(kind, c, opts);
+    const s = (Math.abs(c) * (1 + 1e-12)).toFixed(d); // (a half rounds up, as format() writes it: 9.95 is 10.0)
+    const key = `${c < 0 && Number(s) !== 0}|${s.length}|${d}`; // (what rounds to 0 is written without a sign)
+    if (!seen.has(key)) seen.set(key, v);
+  }
+  return [...seen.values()];
+}
+
 /** format() for the field of an object, with the kind worked out from the field name. */
 export function formatField(obj, field, opts = {}) {
   const kind = opts.kind ?? kindOf(field) ?? 'number';

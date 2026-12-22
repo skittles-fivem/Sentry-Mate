@@ -128,26 +128,32 @@ pub(crate) fn examine(
 /// Between a damaged file's name and when it was kept aside (ms), in the name of what is kept of it.
 pub(crate) const DAMAGED: &str = ".damaged-";
 
-/// Where a damaged file is kept: `<name>.damaged-<ms>` beside it, a name nothing has yet (nothing kept is replaced).
-fn aside(path: &Path, now: u64) -> Result<PathBuf> {
+/// Where a file is kept aside: `<name><word><ms>` beside it ([`DAMAGED`] for a damaged one), a name nothing has yet
+/// (nothing kept is replaced).
+fn aside(path: &Path, word: &str, now: u64) -> Result<PathBuf> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     (now..now.saturating_add(1000))
-        .map(|ms| path.with_file_name(format!("{name}{DAMAGED}{ms}")))
+        .map(|ms| path.with_file_name(format!("{name}{word}{ms}")))
         .find(|p| !p.exists())
-        .ok_or_else(|| corrupt(format!("{} is damaged and has no free name to be kept under", path.display())))
+        .ok_or_else(|| corrupt(format!("{} has no free name to be kept aside under", path.display())))
 }
 
-/// Moves a damaged journal aside. Where it is kept.
-pub(crate) fn set_aside(path: &Path, now: u64) -> Result<PathBuf> {
-    let to = aside(path, now)?;
+/// Moves a file aside, `word` in its new name. Where it is kept.
+pub(crate) fn move_aside(path: &Path, word: &str, now: u64) -> Result<PathBuf> {
+    let to = aside(path, word, now)?;
     std::fs::rename(path, &to)?;
     sync_dir(path);
     Ok(to)
 }
 
+/// Moves a damaged journal aside. Where it is kept.
+pub(crate) fn set_aside(path: &Path, now: u64) -> Result<PathBuf> {
+    move_aside(path, DAMAGED, now)
+}
+
 /// Keeps a copy of a damaged journal aside, then cuts the journal to its first `end` bytes. Where the copy is kept.
 pub(crate) fn cut_tail(path: &Path, end: u64, now: u64) -> Result<PathBuf> {
-    let to = aside(path, now)?;
+    let to = aside(path, DAMAGED, now)?;
     let copied = std::fs::copy(path, &to)
         .and_then(|_| std::fs::OpenOptions::new().write(true).open(&to))
         .and_then(|f| f.sync_all());

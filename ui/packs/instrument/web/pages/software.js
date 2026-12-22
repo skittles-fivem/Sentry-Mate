@@ -26,7 +26,7 @@
 import * as state from '../shared/state.js';
 import { h, replace, cover, setVars, disclose } from '../shared/dom.js';
 import { column } from '../shared/csv.js';
-import { formatDate, formatTime, formatDateTime, formatDuration, HOUR, shownZone } from '../shared/time.js';
+import { formatDate, formatTime, formatDateTime, formatDuration, HOUR, shownZone, zoneOwner } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, figures, pill, tag } from '../core/page.js';
@@ -215,7 +215,7 @@ export async function mount(ctx) {
 
   const columns = [
     {
-      key: 'start', label: 'Started', cover: 'updates.table.date', title: 'When the update started (the car’s time zone). Opens the timeline around it.',
+      key: 'start', label: 'Started', cover: 'updates.table.date', title: `When the update started (${zoneOwner()}). Opens the timeline around it.`,
       render: (r) => h('span', { class: 'cell-text' },
         h('a', { class: 'main', href: timelineHref(r), title: 'Open the timeline around this update' }, formatDate(r.start_ms, tz, { now: ctx.api.now(), year: true })),
         h('span', { class: 'sub' }, formatTime(r.start_ms, tz))),
@@ -553,7 +553,7 @@ export async function mount(ctx) {
       csv: { label: 'Fingerprint', value: (r) => r.fingerprint || '' },
     },
     {
-      key: 'seen', label: 'From – to', title: 'First and last seen (the car’s time zone); “now” for the one it runs now',
+      key: 'seen', label: 'From – to', title: `First and last seen (${zoneOwner()}); “now” for the one it runs now`,
       render: (r) => h('span', { class: 'cell-text' },
         h('span', null, `${fhDay(r.first_seen_ms)} – ${r.current ? 'now' : fhDay(r.until_ms ?? r.last_seen_ms)}`),
         !r.current && r.until_ms != null && r.last_seen_ms != null ? h('span', { class: 'sub' }, `last seen ${fhDay(r.last_seen_ms)}`) : null),

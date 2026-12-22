@@ -195,7 +195,7 @@ pub struct Options {
     pub rebuild_settle_ms: u64,
     /// Threads that read and decode a car's stored logs ahead while its logs are worked through one after the
     /// other (the logs found at the start, a car rebuilt whole, a full rebuild: [`ahead`]). `0`: each log is read
-    /// in place. By default the machine's cores but one, eight at most, none on one or two cores.
+    /// in place. By default the machine's cores but one, 16 at most, none on one or two cores.
     pub read_ahead: usize,
     /// How far either side of a log a window's bounds are first looked for (ms): the state spans and idle cut points
     /// of that stretch are read, and four times as far each time no bound is found in it (the same bounds however
@@ -3558,6 +3558,67 @@ mod now_again_tests {
         assert!(v.charge.power_kw.is_some(), "{:?}", v.charge);
         let a = e.inner.live.activity(car, n.at_ms);
         assert!(a.as_ref().is_some_and(|a| a.doing == live::Doing::Charging), "{a:?}");
+    }
+
+    /// The car's gear and speed on the Now page, the speed's time, and MQTT's gear and speed.
+    type Moves = (Option<&'static str>, Option<(f64, u64)>, Option<model::Gear>, Option<f64>);
+    fn moves(e: &Engine, car: CarId) -> Moves {
+        let v = query::now::now_view(e, car, crate::query::vehicle::BuildRead::Kept).unwrap();
+        let s = query::now::published_now(e, car).unwrap().unwrap().sample;
+        (v.gear.map(|g| g.value), v.speed_kph.map(|s| (s.value, s.at_ms)), s.gear, s.speed_kmh)
+    }
+
+    /// A car only TeslaFi reads: in D at 48 km/h, then parked, its answer without a speed (and without a gear, or with
+    /// P). The parked car's speed is 0, at the time it was read parked, not the drive's last.
+    #[test]
+    fn a_car_an_api_reads_parked_does_not_keep_its_last_driving_speed() {
+        let at_rest = |t_ms: u64| model::Sample {
+            t_ms,
+            lat: Some(10.5),
+            lon: Some(-20.5),
+            odometer_km: Some(12_345.0),
+            ..model::Sample::default()
+        };
+        for gear in [None, Some(model::Gear::P)] {
+            let (e, car, _rt, _dir) = engine();
+            let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+            let d = model::Sample { gear: Some(model::Gear::D), speed_kmh: Some(48.0), ..at_rest(t0) };
+            api_now(&e, car, model::Input::TeslafiApi, vec![d]);
+            assert_eq!(moves(&e, car), (Some("D"), Some((48.0, t0)), Some(model::Gear::D), Some(48.0)));
+            let t = t0 + 60_000;
+            api_now(&e, car, model::Input::TeslafiApi, vec![model::Sample { gear, ..at_rest(t) }]);
+            assert_eq!(moves(&e, car), (Some("P"), Some((0.0, t)), Some(model::Gear::P), Some(0.0)), "{gear:?}");
+            let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+            assert_eq!(n.sample.speed_kmh, Some(0.0), "stored so: {n:?}");
+        }
+    }
+
+    /// A Now stored before that rule, of a car asleep since: its speed reads 0 with no new sample.
+    #[test]
+    fn a_stored_now_in_park_with_an_older_speed_reads_0() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+        let t = t0 + 60_000;
+        let sample =
+            model::Sample { t_ms: t, gear: Some(model::Gear::P), speed_kmh: Some(48.0), ..model::Sample::default() };
+        let state = Some(model::State::Online);
+        e.inner.db.set_now(model::Now { car, at_ms: t, state, sample, ..model::Now::default() }).unwrap();
+        let times = [("gear", t), ("speed_kmh", t0)].map(|(f, t)| (f.to_string(), t));
+        records::put_now_at(&e.inner.db, car, &times.into_iter().collect()).unwrap();
+        let from = ["gear", "speed_kmh"].map(|f| (f.to_string(), model::Input::TeslafiApi));
+        records::put_now_from(&e.inner.db, car, &from.into_iter().collect()).unwrap();
+        assert_eq!(moves(&e, car), (Some("P"), Some((0.0, t)), Some(model::Gear::P), Some(0.0)));
+    }
+
+    /// SMO's D and speed under a minute old win over an API's parked answer: they stay.
+    #[test]
+    fn an_apis_parked_answer_leaves_smos_speed_of_the_last_minute() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+        smo_drive(&e, car, t0);
+        let parked = model::Sample { t_ms: t0 + 30_000, odometer_km: Some(12_345.0), ..model::Sample::default() };
+        api_now(&e, car, model::Input::TeslaApi, vec![parked]);
+        assert_eq!(moves(&e, car), (Some("D"), Some((40.0, t0)), Some(model::Gear::D), Some(40.0)));
     }
 
     /// SMO's last log said D at 40 km/h; the car parks and charges. TeslaFi half a minute on says P and charging (its

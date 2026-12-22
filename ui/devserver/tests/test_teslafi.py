@@ -176,6 +176,20 @@ class Teslafi(ServerCase):
             self.assertIn("are 6 h before the moment this server reads them", n[0]["message"])
             self.assertEqual(n[0]["detail"], {"account": "fa1", "skew_ms": 6 * 3_600_000, "behind": True})
             self.assertEqual(st()["data"], "time_offset")
+            # the car marked sold: nothing of it is taken any more, so neither is told
+            over = self.server.app.store.car_over
+            before = over.get("c3")
+            over["c3"] = dict(before or {}, sold=True)
+            try:
+                self.assertEqual(codes(), [])
+                a.pop("time_offset_ms")
+                a["data_age_ms"] = 6 * 3_600_000
+                self.assertEqual(codes(), [])
+            finally:
+                if before is None:
+                    over.pop("c3")
+                else:
+                    over["c3"] = before
         finally:
             a.pop("data_age_ms", None)
             a.pop("time_offset_ms", None)

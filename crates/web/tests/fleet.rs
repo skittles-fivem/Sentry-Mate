@@ -592,6 +592,32 @@ async fn damaged_files_of_the_accounts_and_the_audit_log_are_told() {
     assert!(!admin.get("/api/v1/notices").await.text().contains("_damaged"));
 }
 
+/// An account whose list of cars is missing is told to an admin who sees every car, until its cars are set again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_whose_list_of_cars_is_missing_is_told_until_it_is_set() {
+    let s = TestServer::start_with(|b| b.cars(Arc::new(web::FixedCars([1, 2].into_iter().collect())))).await;
+    let mut admin = s.admin().await;
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    s.watch(&mut admin, &[1]).await;
+    assert!(!admin.get("/api/v1/notices").await.text().contains("account_cars_missing"));
+    let all = admin.get("/api/v1/accounts").await.json();
+    let watch = all["items"].as_array().unwrap().iter().find(|a| a["name"] == web::testkit::WATCH).cloned().unwrap();
+    let id = watch["id"].as_str().unwrap();
+    let file = s.dir.path().join(format!("data/accounts/cars-{}.sealed", id.strip_prefix('a').unwrap()));
+    std::fs::remove_file(&file).unwrap();
+    let r = admin.get("/api/v1/notices").await.json();
+    let n = r["items"].as_array().unwrap().iter().find(|n| n["code"] == "account_cars_missing").cloned().unwrap();
+    assert_eq!((n["level"].clone(), n["fix_link"].clone()), (json!("warning"), json!("/settings/server")));
+    assert_eq!(n["detail"], json!({ "accounts": [{ "account": id, "name": web::testkit::WATCH }] }));
+    assert!(!some.get("/api/v1/notices").await.text().contains("account_cars_missing"));
+    let password = web::testkit::ADMIN_PASSWORD;
+    let change = json!({ "version": watch["version"], "cars": ["c2"], "confirm_password": password });
+    let r = admin.patch(&format!("/api/v1/accounts/{id}"), change).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(file.exists());
+    assert!(!admin.get("/api/v1/notices").await.text().contains("account_cars_missing"));
+}
+
 /// Where the vault's keys lie is told to an admin who sees every car alone: not to a watch account, nor to an admin of
 /// some cars.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

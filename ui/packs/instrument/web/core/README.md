@@ -25,10 +25,12 @@ index.html          shell markup only: the icon sprite, #sidebar, #notices, #top
 boot.js             runs in <head> before the first paint: Interface size (this device's own size from
                     sentrymate.device-size when set, else the account's) and theme from this browser's copy; and,
                     in a browser that was signed in at its last page, sends the session's and the car's first
-                    reads (window.smEarly, taken by shared/api.js)
+                    reads (window.smEarly, taken by shared/api.js). Once the core's modules are in it asks for the
+                    first page's module, chunks and style sheet (its table of addresses follows shared/state.js
+                    ROUTES; not where a service worker has the files)
 app.css             tokens, light theme, root size, base, frame, shared components, tiers
 manifest.webmanifest, icons/   the app can be installed (home screen, standalone window)
-core/               the frame and the helpers (this folder)
+core/               the frame and the helpers (this folder); core/first-reads.js builds the pages' first reads
 pages/<id>.js       one module per page id (and sign-in, setup); pages/<id>.css when the page needs its own rules
 shared/             copies of ui/shared/*.js (edit those in ui/shared, then python3 ui/tools/sync_shared.py)
 vendor/             MapLibre GL JS and uPlot, loaded on first use
@@ -80,8 +82,14 @@ page that was left cannot change the address any more (`ctx.setQuery` does nothi
 Fast page changes: a page may export `prefetch(ctx)`. The router calls it when a link to the page is under the
 pointer for 50 ms, touched or focused, with the `ctx` that `mount` will get (car, period, params, query, state,
 me; `ctx.prefetching` is true), but its `ctx.api` only warms answers (`prefetchApi` in `shared/prefetch.js`). It must
-make the same calls as the page's first reads, so build them in one function both use (`firstReads(ctx)` in
-`pages/battery.js`): a call with other parameters warms an answer nobody asks for. A page whose `mount` asks for one
+make the same calls as the page's first reads, so build them in one function both use: a call with other parameters
+warms an answer nobody asks for. What such a page reads first is built in `core/first-reads.js`, not in the page: the
+router sends it beside the page's module (`firstReads(id, ctx)`, once per `ctx`), so a page opened on a slow line does
+not wait for its file before it asks for its data. The page imports the same builders for `mount`, and its `prefetch`
+is `firstReads('<id>', ctx)` and what follows from those answers. That module is part of the core: no page, chart or map
+code in it. Nothing of a page is read before the session is known (`session.pending()`): the units, the time zone and
+what the account may see are in the addresses. The chart library is preloaded the same way for the pages in the router's
+`CHARTS`. A page whose `mount` asks for one
 answer after another also exports `readsAhead = true`: the router then calls `prefetch` as it mounts the page too, so
 Back, Forward and another period send its first reads side by side as well (they stop when the page is left). The router also loads the page's
 module and style sheet then, side by side (so every page needs its `pages/<id>.css`, and `css = true`); a page opened
@@ -90,6 +98,10 @@ first page is drawn the main sections' modules and style sheets load while the b
 checked at the same time, `<html data-stale>` dims the page while one is on screen, and a page whose answers
 changed is built again in place, like a live refresh. On the first page after a reload the service worker's kept
 answers can come first the same way.
+
+Fonts: the light display face (`LIGHT`) and the mono face (`MONO`) are loaded by the router for the pages that draw with
+them, and fetched on idle for the others. A page that starts to use `.mono`, `.key-chip`, `pasteRow` or
+`var(--font-mono)` belongs in `MONO` (`ui/tools/fonts.test.js` says so).
 
 ## `ctx`
 
@@ -115,7 +127,8 @@ answers can come first the same way.
 | `link(page, params)` | A link that carries the car and period (`state.linkTo`). |
 | `setQuery(patch)` | Puts filters in the address (`null` removes one) without rebuilding the page. |
 | `navigate(href)`, `reload()` | Go somewhere; build this page again (keeps the scroll). |
-| `refresh()` | Live data changed (a `rows` event): build the page again off screen, in an invisible box of the view's size, and swap it in whole once it is ready, drawn and its requests are done. The page on screen stays until then, so nothing goes away, shows a skeleton and comes back. While the page on screen is scrolled (and for half a second after) its snap and the swap wait: a new page puts its maps and charts on screen in one task, longer than a frame on a big screen. Asked before `ready()`, or before this page itself is on screen, it waits for that: a finished page is always shown before the next one is built. A page a refresh put on screen then stays at least as long as it took to come (at most 10 s), so its controls work in between. |
+| `beforeLeave(fn)` | `fn` is asked before the reader moves to another page (a link, the menu, `navigate()`, Back): `true` goes on, a promise says whether to (a question about unsaved edits; asked again while it is open, give the same promise). A move that replaces the address (a session that ended) is not asked about. |
+| `refresh()` | Live data changed (a `rows` event): build the page again off screen, in an invisible box of the view's size, and swap it in whole once it is ready, drawn and its requests are done. The page on screen stays until then, so nothing goes away, shows a skeleton and comes back. While the page on screen is scrolled (and for half a second after) its snap and the swap wait: a new page puts its maps and charts on screen in one task, longer than a frame on a big screen. It waits, too, for a dialog whose request is running and for the place price editor: it ends the requests of the page on screen. Asked before `ready()`, or before this page itself is on screen, it waits for that: a finished page is always shown before the next one is built. A page a refresh put on screen then stays at least as long as it took to come (at most 10 s), so its controls work in between. |
 | `#id` in a link | After the page mounts, the router scrolls to the element with that id in the view (below the top bar): `/cars/c1/charges?…#habits`. Give a section an `id` for links to land on it. |
 
 Live data: `ctx.events('now', (ev) => ...)` gets `now` deltas (`ev.data = { car, now }`, merge field by field); a
@@ -174,6 +187,8 @@ const t = dataTable(ctx, {
 });
 ctx.view.append(t.el); await t.ready;     // t.reload(params), t.setParams(patch), t.setRows(rows), t.rows()
 // t.reload() keeps the rows (or the empty state) on screen until the new first page is in; { quiet: false } shows the skeleton
+// t.reload(params, { asked: true }) for a filter the reader changed: when it fails the table says so (a live refresh that fails keeps its rows)
+// t.reload() before the first answer waits for it, so t.ready always means the rows are drawn
 ```
 
 An API list is sorted by the server (`sort` is the API's sort name) and paged by cursor with a "Show more" button;
@@ -409,7 +424,8 @@ Pages are checked with `node ui/tools/check.js --pixel` (see `ui/tools/README.md
   - grows a box outside tables whose width or height ends between two device pixels to the next one (a
     `min-width` / `min-height`), so what follows it starts on a whole pixel;
   - makes each table row a whole number of px high, with an even height inside its cells, and moves a cell
-    centred up and down by a whole px when its content is a pixel or so off the centre the other cells share;
+    centred up and down by a whole px when its content is a pixel or so off the centre the other cells share
+    (only in a row that is a line of cells: a phone's cards get the whole height alone);
   - last, moves a box with a border or a 1 px line that still starts between two device pixels by less than
     half a pixel (`translate`, or `position: relative` for an inline box) onto whole ones.
   Nothing it rounds ends after the page's right edge: at a display scale or a zoom like 110 % the window is no

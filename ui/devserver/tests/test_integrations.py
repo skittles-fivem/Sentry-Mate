@@ -323,6 +323,14 @@ class NewCertificate(ServerCase):
             self.server.app.store.cert_own = False
         self.c.json("POST", path, {"password": "sentry-mate-dev"})
 
+    def test_some_cars_admin(self):
+        path = "/api/v1/network/certificate"
+        some = self.limited_admin(name="cert-fleet", cars=("c1",))
+        before = self.c.get("/api/v1/network")["certificate"]
+        e, _ = some.error("POST", path, 403, "not_allowed", body={"password": "made-up-pass-9"})
+        self.assertIn("every car", e["message"])
+        self.assertEqual(self.c.get("/api/v1/network")["certificate"], before)
+
 
 class NewCertificatePairedPi(ServerCase):
     """A paired Sentry USB pins the certificate: said first, then made with the new pin in the answer."""
@@ -334,6 +342,10 @@ class NewCertificatePairedPi(ServerCase):
         pin = self.c.get("/api/v1/cars/c1/control/pairing")["broker"]["tls_pin"]
         self.c.error("POST", path, 409, "paired_pis", body={"password": "nope"})
         self.c.error("POST", path, 400, "bad_input", body=dict(pw, paired_pis="yes"))
+        # an admin of another car is refused as ever, and not told of the pairing
+        some = self.limited_admin(name="cert-other", cars=("c2",))
+        for more in ({}, {"paired_pis": True}):
+            some.error("POST", path, 403, "not_allowed", body={"password": "made-up-pass-9", **more})
         made = self.c.json("POST", path, dict(pw, paired_pis=True))
         self.assertNotEqual(made["tls_pin"], pin)
         self.assertEqual(self.c.get("/api/v1/cars/c1/control/pairing")["broker"]["tls_pin"], made["tls_pin"])

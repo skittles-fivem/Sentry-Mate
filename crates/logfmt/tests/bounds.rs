@@ -2,7 +2,7 @@
 //! A small file crafted to unpack to far more than a real log of its size is refused or cut, and a read can be
 //! stopped by its caller.
 
-use logfmt::{Format, Limits, RATIO_FLOOR, columns, read_log, read_log_while};
+use logfmt::{Error, Format, Limits, Line, RATIO_FLOOR, columns, read_lines, read_log, read_log_while};
 use std::io::Write;
 
 fn pack(body: &[u8]) -> Vec<u8> {
@@ -101,4 +101,84 @@ fn the_caller_can_stop_a_read() {
     })
     .unwrap();
     assert!(s.truncated && n == 10, "{s:?} {n}");
+}
+
+/// A columns body of one frame, with a note at each of these places.
+fn notes_at(places: &[u64]) -> Vec<u8> {
+    let mut b = columns::MAGIC.to_vec();
+    b.extend_from_slice(b"\x01\x08can0 257");
+    varint(&mut b, places.len() as u64);
+    for &at in places {
+        varint(&mut b, at);
+        b.extend_from_slice(b"\x03# n");
+    }
+    b.extend_from_slice(&[1, 4, 0, 0]);
+    b
+}
+
+#[test]
+fn more_notes_declared_than_the_body_holds_is_refused() {
+    let mut b = columns::MAGIC.to_vec();
+    b.push(0);
+    varint(&mut b, 60_000);
+    for _ in 0..3 {
+        b.push(0);
+        varint(&mut b, 20_000);
+        b.resize(b.len() + 20_000, b'n');
+    }
+    b.push(0);
+    assert!(b.len() > 60_000, "the count is one the body's length allows");
+    let mut lines = 0;
+    let r = columns::decode_until(&b, 1000, |_| {
+        lines += 1;
+        true
+    });
+    assert!(matches!(r, Err(Error::Malformed("cut off"))), "{r:?}");
+    assert!(read_log(&pack(&b), Limits::default(), |_| lines += 1).is_err());
+    assert_eq!(lines, 0, "no line given before the refusal");
+}
+
+#[test]
+fn notes_come_out_where_they_were_written() {
+    let text = "# first\n# second\n(1.000001) can0 257#01\n(1.000002) can0 257#02\n# between\n# between too\n\
+                # and a third\n(1.000003) can1 118#03\n# last\n# the very last";
+    let lines: Vec<&str> = text.lines().collect();
+    let xz = pack(&columns::encode(text.lines().map(str::as_bytes)));
+
+    let mut read = Vec::new();
+    let s = read_log(&xz, Limits::default(), |l| read.push(String::from_utf8(l.to_vec()).unwrap())).unwrap();
+    assert_eq!((s.format, s.lines), (Format::Columns, 10));
+    assert_eq!(read, lines);
+
+    let mut parsed = Vec::new();
+    assert_eq!(read_lines(&xz, Limits::default(), |l| parsed.push(format!("{l:?}"))).unwrap(), s);
+    let want: Vec<String> = lines.iter().map(|l| format!("{:?}", Line::parse(l.as_bytes()))).collect();
+    assert_eq!(parsed, want);
+
+    // stopped among the notes: nothing more is given
+    let mut n = 0;
+    let s = read_log_while(&xz, Limits::default(), |_| {
+        n += 1;
+        n < 6
+    })
+    .unwrap();
+    assert!(s.truncated && n == 6, "{s:?} {n}");
+}
+
+#[test]
+fn notes_out_of_order_or_after_the_last_frame_are_refused() {
+    let read = |places: &[u64]| {
+        let mut lines = 0;
+        let r = columns::decode_until(&notes_at(places), 1000, |_| {
+            lines += 1;
+            true
+        });
+        (r, lines)
+    };
+    let (r, lines) = read(&[0, 0, 1]);
+    assert!(matches!(r, Ok(true)) && lines == 4, "{r:?} {lines}");
+    let (r, lines) = read(&[0, 1, 0]);
+    assert!(matches!(r, Err(Error::Malformed("notes out of order"))) && lines == 0, "{r:?} {lines}");
+    let (r, lines) = read(&[0, 2]);
+    assert!(matches!(r, Err(Error::Malformed("note after the last frame"))) && lines == 0, "{r:?} {lines}");
 }

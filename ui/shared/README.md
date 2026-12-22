@@ -124,7 +124,8 @@ api.on('unauthorized', () => showSignIn());
 `setUnits(prefs)` (takes `/api/v1/me/preferences` or a flat `{ distance, temperature, pressure, range }`),
 `getUnits()`, `onUnitsChange(fn)`, `format(value, kind, opts)`, `parts(value, kind, opts)`, `formatField(obj,
 field)`, `kindOf(field)`, `convert(value, kind)`, `toMetric(value, kind)`, `unitLabel(kind)`,
-`digitsFor(kind, value)`, `formatMoney(amount, currency)`, `formatMoneyList(list)`, `setMissingText(fn)`,
+`digitsFor(kind, value)`, `shapeValues(values, kind, opts)` (the few whose texts have every shape, to size a readout),
+`formatMoney(amount, currency)`, `formatMoneyList(list)`, `setMissingText(fn)`,
 `rangeField(field)`, `rangeValue(obj, field)`, `rangeLabel()`, `KIND_NAMES`.
 
 Kinds and their API unit: `distance`, `odometer`, `range` (km), `length` (m: elevation, accuracy, radius),
@@ -177,7 +178,7 @@ const days = buckets(period.from_ms, period.to_ms, 'day', car.time_zone);
 period, query })`, `parsePeriod(search)`, `periodQuery(period)`, `createStore(initial)`, `store`, `current()`,
 `subscribe(fn)`, `syncFromLocation()`, `sameRoute(url)`, `navigate(href, { replace })`, `linkTo(page, params)`,
 `linkForCar(car)`, `setPeriod(period, { push })`, `setQuery(patch, { push })`, `startRouting()`,
-`tabPeriod()`, `lastCar()`, `rememberCar(id)`, `forgetCar(id)`.
+`setLeaveCheck(fn)`, `tabPeriod()`, `lastCar()`, `rememberCar(id)`, `forgetCar(id)`.
 
 The car is in the path, the period in the query (`?preset=7d` or `?from=<ms>&to=<ms>`). A URL without a
 period uses the one chosen last in this tab; a page with neither uses its own default (`period` is null).
@@ -186,6 +187,8 @@ clicks on in-app links into `navigate()`; subscribe first, it notifies at once. 
 `#hash` on the page shown (an in-page anchor, back / forward between anchors, `navigate()` to the same URL
 with another hash) is no new page: `data-ready` stays, the store does not change, the router scrolls to the
 element and the page can open the part holding it on `hashchange`.
+`setLeaveCheck(fn)` has a page asked before the reader moves to another one (unsaved edits): `fn()` gives `true`, or a
+promise of whether to go on; back and forward put the address back until it is answered.
 
 ```js
 import * as state from './shared/state.js';

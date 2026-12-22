@@ -624,13 +624,11 @@ async function mountEditor(ctx, q) {
     ctx.setCrumbs([{ label: 'All cars', href: '/' }, { label: 'Places', href: listUrl() }, { label: nameText() }]);
     ctx.setTitle(isNew ? 'New place' : nameText(), 'Places');
   };
-  async function leave(e) {
-    e?.preventDefault();
-    if (dirty && !(await confirmDialog('Your changes to this place are not saved. Leave and lose them?', { title: 'Leave without saving?', ok: 'Leave', danger: true }))) return;
-    dirty = false;
-    ctx.navigate(listUrl());
-  }
-  const backLink = h('a', { class: 'back', href: listUrl(), onclick: leave, cover: 'web.geofences.form.back' }, icon('arrow-l', 'ico--sm'), 'All places');
+  // asked before any move to another page (a link, the menu, Back), here or in the frame; a save clears dirty first
+  let asking = null;
+  ctx.beforeLeave(() => !dirty || (asking ||= confirmDialog('Your changes to this place are not saved. Leave and lose them?', { title: 'Leave without saving?', ok: 'Leave', danger: true })
+    .then((ok) => { asking = null; if (ok) dirty = false; return ok; })));
+  const backLink = h('a', { class: 'back', href: listUrl(), cover: 'web.geofences.form.back' }, icon('arrow-l', 'ico--sm'), 'All places');
   ctx.on(window, 'beforeunload', (e) => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
 
   const subs = cur
@@ -663,7 +661,7 @@ async function mountEditor(ctx, q) {
   const detailsFields = [fName, fKind, fRadius, fLat, fLon, fZone];
 
   /* ---------- prices */
-  const fCurrency = field({ label: 'Currency', name: 'currency', type: 'select', value: d.currency, options: CURRENCIES.map((c) => [c, c]), path: 'price.currency' });
+  const fCurrency = field({ label: 'Currency', name: 'currency', type: 'select', value: d.currency, options: [...new Set([d.currency, ...CURRENCIES])].map((c) => [c, c]), path: 'price.currency' });
   const fPerKwh = field({ label: 'Price per kWh', name: 'per_kwh', type: 'number', value: d.per_kwh, path: 'price.per_kwh', attrs: { step: '0.0001', placeholder: 'e.g. 0.31' },
     hint: 'Per kWh of energy the charge took: the grid meter on AC, what the fast charger delivered on DC.' });
   const fPerMin = field({ label: 'Price per minute', name: 'per_minute', type: 'number', value: d.per_minute, path: 'price.per_minute', attrs: { step: '0.0001', placeholder: 'e.g. 0.20' },
@@ -1048,7 +1046,7 @@ async function mountEditor(ctx, q) {
     if (await removePlace(ctx, cur, null)) { dirty = false; ctx.navigate(listUrl()); }
   } }, icon('x', 'ico--sm'), 'Delete place') : null;
   const actions = h('div', { class: 'pl-actions-bar', cover: 'web.geofences.form.save' },
-    saveBtn, h('a', { class: 'btn btn--ghost', href: listUrl(), onclick: leave, cover: 'web.geofences.form.back' }, 'Leave without saving'), h('span', { class: 'grow' }), saveState, delBtn,
+    saveBtn, h('a', { class: 'btn btn--ghost', href: listUrl(), cover: 'web.geofences.form.back' }, 'Leave without saving'), h('span', { class: 'grow' }), saveState, delBtn,
     lock ? h('p', { class: 'faint pl-lock' }, icon('lock', 'ico--sm'), 'View only: an admin can change places.') : null);
 
   function patchBody() {
@@ -1185,7 +1183,7 @@ async function mountEditor(ctx, q) {
       admin && cur ? h('button', { class: 'btn btn--sm', type: 'button', onclick: async () => {
         if (dirty && !(await confirmDialog('Your other changes to this place are not saved. Leave them and edit the prices?', { title: 'Edit prices', ok: 'Edit prices' }))) return;
         const saved = await openPriceEditor({ client: ctx.api, place: cur, cls: PRICE_CLS, currency: usedCurrency });
-        if (saved) { dirty = false; flash('Prices saved.', { next: true }); ctx.reload(); }
+        if (saved && ctx.alive()) { dirty = false; flash('Prices saved.', { next: true }); ctx.reload(); }
       } }, icon('plus', 'ico--sm'), dated.length ? 'Add or change prices by date' : 'Add prices by date') : null),
     dated.length ? h('ul', { class: 'pl-dated-list' }, dated.map((x) => h('li', { class: ['pl-dated-row', x === todayEntry && 'is-now'] },
       h('span', { class: 'pl-dated-from' }, fromWord(x.from)), h('span', null, priceLine(x.price)),

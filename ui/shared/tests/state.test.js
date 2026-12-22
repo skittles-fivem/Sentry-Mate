@@ -295,3 +295,70 @@ test('forgetCar forgets the pack numbering kept under that car id and no other c
   S.forgetCar(null);
   assert.ok(localStorage.getItem('sentrymate.pack-orient.c2'), 'no car named: no car\'s numbering goes');
 });
+
+const answered = () => new Promise((r) => { setTimeout(r, 0); });
+
+test('a page with something unsaved is asked before a move to another page, and holds it until the answer is yes', async () => {
+  S.navigate('/places?place=p5');
+  let asked = 0, answer = null;
+  const off = S.setLeaveCheck(() => { asked++; return new Promise((r) => { answer = r; }); });
+  htmlEl().dataset.ready = 'places';
+  S.navigate('/cars/c1/drives');
+  assert.deepEqual([asked, S.current().page, htmlEl().dataset.ready], [1, 'places', 'places']);
+  assert.deepEqual(historyLog, [['push', '/places?place=p5']]);
+  answer(false);
+  await answered();
+  assert.equal(S.current().page, 'places', 'a no keeps the page');
+  S.navigate('/cars/c1/drives');
+  answer(true);
+  await answered();
+  assert.deepEqual([asked, S.current().page], [2, 'drives']);
+  assert.deepEqual(historyLog.at(-1), ['push', '/cars/c1/drives']);
+  off();
+  // nothing unsaved, a move that replaces the address (a session that ended), and a check taken back
+  const free = S.setLeaveCheck(() => true);
+  S.navigate('/places?place=p5');
+  assert.equal(S.current().page, 'places');
+  free();
+  const held = S.setLeaveCheck(() => { asked++; return Promise.resolve(false); });
+  S.navigate('/sign-in', { replace: true });
+  assert.deepEqual([asked, S.current().page], [2, 'sign-in']);
+  held();
+  S.navigate('/places');
+  assert.deepEqual([asked, S.current().page], [2, 'places']);
+});
+
+test('back with something unsaved puts the address back, and goes back once the answer is yes', async () => {
+  const at = (path) => new URL(path, 'http://127.0.0.1');
+  const heard = {};
+  const w = { location: at('/places?place=p5'), addEventListener: (t, f) => { heard[t] = f; }, removeEventListener() {} };
+  const had = { window: globalThis.window, location: globalThis.location, back: globalThis.history.back };
+  let backs = 0, answer = null;
+  define('window', w);
+  define('location', w.location);
+  globalThis.history.back = () => { backs++; };
+  try {
+    const stop = S.startRouting({ root: { addEventListener() {}, removeEventListener() {} } });
+    assert.equal(S.current().page, 'places');
+    const off = S.setLeaveCheck(() => new Promise((r) => { answer = r; }));
+    const goTo = (path) => { w.location = at(path); define('location', w.location); heard.popstate(); };
+    goTo('/places');
+    assert.deepEqual(S.current().query, { place: 'p5' }, 'the page stays');
+    assert.deepEqual(historyLog.at(-1), ['push', '/places?place=p5']);
+    answer(false);
+    await answered();
+    assert.equal(backs, 0);
+    goTo('/places');
+    answer(true);
+    await answered();
+    assert.equal(backs, 1);
+    goTo('/places'); // the step the yes made
+    assert.deepEqual(S.current().query, {});
+    off();
+    stop();
+  } finally {
+    define('window', had.window);
+    define('location', had.location);
+    globalThis.history.back = had.back;
+  }
+});

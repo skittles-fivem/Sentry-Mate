@@ -177,7 +177,8 @@ pub fn move_notices(data: &Path, vault: &vault::Vault, now_ms: u64, paused: bool
 
 /// What a power cut or a disk fault damaged of the accounts and the audit log, kept as it was: a damaged list of
 /// signed-in devices or of accounts (`accounts_damaged`) and damaged parts of the audit log (`audit_damaged`), each
-/// while the file is there.
+/// while the file is there. And the accounts whose list of cars is missing (`account_cars_missing`), until their cars
+/// are set again.
 fn kept_notices(app: &AppState) -> Vec<Notice> {
     let mut out = Vec::new();
     let kept = app.accounts.kept_aside().unwrap_or_else(|e| {
@@ -203,6 +204,27 @@ fn kept_notices(app: &AppState) -> Vec<Notice> {
             since_ms: Some(last.at_ms),
             fix_link: None,
             detail: Some(json!({ "files": kept })),
+        });
+    }
+    let missing = app.accounts.cars_missing().unwrap_or_else(|e| {
+        tracing::warn!("the accounts folder could not be looked at for missing lists of cars: {e}");
+        Vec::new()
+    });
+    if !missing.is_empty() {
+        let names: Vec<&str> = missing.iter().map(|a| a.name.as_str()).collect();
+        let told = |a: &accounts::AccountView| json!({ "account": crate::ids::account(a.id), "name": a.name });
+        let list: Vec<Value> = missing.iter().map(told).collect();
+        out.push(Notice {
+            code: "account_cars_missing",
+            level: "warning",
+            message: format!(
+                "The list of cars of these accounts is missing: {}. Until you set their cars again, they see no car. \
+                 A failing disk or a backup put back in part can do this, or someone removed the file.",
+                names.join(", ")
+            ),
+            since_ms: None,
+            fix_link: Some("/settings/server".into()),
+            detail: Some(json!({ "accounts": list })),
         });
     }
     let parts = app.accounts.audit().damaged().unwrap_or_else(|e| {

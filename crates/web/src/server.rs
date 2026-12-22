@@ -207,10 +207,11 @@ fn passed_on_for(headers: &HeaderMap, proxies: &[Net]) -> Option<IpAddr> {
     found
 }
 
-/// Whether a proxy nobody listed says that it passes the request on for somebody who is not on the home network (or
-/// says it in a way that can't be read). Any of `X-Forwarded-For`, `X-Real-IP` and `Forwarded` is enough: a proxy that
-/// sets one of them may pass the others on as the visitor wrote them, so none may hide what another says.
-fn from_outside_by_header(headers: &HeaderMap) -> bool {
+/// Whether a header says that the request is passed on for somebody who is neither on the home network nor one of
+/// `proxies`, the owner's list (or says it in a way that can't be read). Any of `X-Forwarded-For`, `X-Real-IP` and
+/// `Forwarded` is enough: a proxy that sets one of them may pass the others on as the visitor wrote them, so none may
+/// hide what another says.
+fn from_outside_by_header(headers: &HeaderMap, proxies: &[Net]) -> bool {
     let forwarded = || {
         entries_from_last(headers, "forwarded").next()?.split(';').find_map(|p| {
             let (k, v) = p.split_once('=')?;
@@ -219,20 +220,23 @@ fn from_outside_by_header(headers: &HeaderMap) -> bool {
     };
     let last = |name: &'static str| entries_from_last(headers, name).next();
     let said = [last("x-forwarded-for"), last("x-real-ip"), forwarded()];
-    said.into_iter().flatten().any(|said| !parse_address(said).is_some_and(is_local))
+    let known = |ip: IpAddr| is_local(ip) || listed(proxies, ip);
+    said.into_iter().flatten().any(|said| !parse_address(said).is_some_and(known))
 }
 
-/// Who asks, and whether from home, for a request on a connection from `peer`. One of the owner's proxies that names
-/// nobody is not at home: there is no telling who it passes on. From any other address the headers are only ever
-/// used against the caller, so making one up gains nothing.
+/// Who asks, and whether from home, for a request on a connection from `peer`. One of the owner's proxies names who
+/// asks in `X-Forwarded-For` alone; one that names nobody is not at home: there is no telling who it passes on. Nor is
+/// one whose other headers say another thing ([`from_outside_by_header`]): they never name who asks, they only take
+/// trust away. From any other address all the headers are only ever used against the caller, so making one up gains
+/// nothing.
 fn who_asks(peer: IpAddr, headers: &HeaderMap, proxies: &[Net]) -> (IpAddr, bool) {
     if listed(proxies, peer) {
         return match passed_on_for(headers, proxies) {
-            Some(ip) => (ip, is_local(peer) && is_local(ip)),
+            Some(ip) => (ip, is_local(peer) && is_local(ip) && !from_outside_by_header(headers, proxies)),
             None => (peer, false),
         };
     }
-    (peer, is_local(peer) && !from_outside_by_header(headers))
+    (peer, is_local(peer) && !from_outside_by_header(headers, &[]))
 }
 
 /// An answer that takes this browser's session away (signed out, ended from afar, expired) also clears what the
@@ -548,6 +552,27 @@ mod tests {
         assert_eq!(ask("127.0.0.1", &[]), (ip("127.0.0.1"), false));
         assert_eq!(ask("127.0.0.1", &["203.0.113.9, unknown"]), (ip("127.0.0.1"), false));
         assert_eq!(ask("127.0.0.1", &["garbage, 192.0.2.3"]), (ip("127.0.0.1"), false));
+        // its other headers never name who asks, but each can say that it is not somebody at home
+        let home = "fd00:2::5";
+        for (xff, name, value, want) in [
+            (home, "x-real-ip", "203.0.113.9", false),
+            (home, "forwarded", "for=203.0.113.9", false),
+            (home, "x-real-ip", "unknown", false),
+            (home, "x-real-ip", home, true),
+            (home, "forwarded", "for=\"[fd00:2::5]:443\"", true),
+            // (another listed proxy, with a public address, stands between)
+            ("fd00:2::5, 192.0.2.3", "x-real-ip", "192.0.2.3", true),
+            ("fd00:2::5, 192.0.2.3", "forwarded", "for=192.0.2.3", true),
+            ("fd00:2::5, 192.0.2.3", "x-real-ip", "192.0.2.77", false),
+        ] {
+            let said = headers(&[("x-forwarded-for", xff), (name, value)]);
+            assert_eq!(who_asks(ip("127.0.0.1"), &said, &proxies), (ip(home), want), "{xff}; {name}: {value}");
+        }
+        // they make nobody at home whom X-Forwarded-For names as a stranger, or not at all
+        let said = headers(&[("x-forwarded-for", "203.0.113.9"), ("x-real-ip", home)]);
+        assert_eq!(who_asks(ip("127.0.0.1"), &said, &proxies), (ip("203.0.113.9"), false));
+        let said = headers(&[("x-real-ip", home)]);
+        assert_eq!(who_asks(ip("127.0.0.1"), &said, &proxies), (ip("127.0.0.1"), false));
         // a private address behind a proxy that is not on the home network is not this home's
         assert_eq!(ask("192.0.2.3", &["fd00:2::5"]), (ip("fd00:2::5"), false));
         // another address is not believed

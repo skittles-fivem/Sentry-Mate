@@ -1,9 +1,12 @@
 //! The server's certificate, as `/network` shows it (`certificate: { names, sha256 }`, `upload_address`), and
-//! `POST /api/v1/network/certificate` (admin): a new self-signed certificate for the saved host names, served on both
-//! ports at once, without a restart. Anyone who reaches a port can read the names in it, so the ones of the home
-//! network (a private address, `nas.lan`) are left out unless the settings say otherwise
+//! `POST /api/v1/network/certificate` (an admin who sees every car): a new self-signed certificate for the saved host
+//! names, served on both ports at once, without a restart. Anyone who reaches a port can read the names in it, so the
+//! ones of the home network (a private address, `nas.lan`) are left out unless the settings say otherwise
 //! ([`settings::next_cert_names`]). Nothing this server is paired with checks the names: the CAN Bridge, the Sentry
 //! USB, the Stream Deck and a move pin the certificate or its key. No certificate is ever renewed without being asked.
+//!
+//! The certificate is the whole server's, and devices of every car pin it: an admin of some cars gets
+//! `403 not_allowed` before anything else is looked at, so the answer says nothing of cars they do not see.
 //!
 //! The program hands the frame a [`Certificates`] service that makes it (the same generator and the same sealing as
 //! the first start, written crash-safely, swapped into both listeners); without one the route is `503 not_ready`.
@@ -103,6 +106,10 @@ pub fn upload_address(app: &AppState, names: &[String]) -> Option<String> {
     Some(format!("https://{host}:{port}/api/can/logs"))
 }
 
+/// Why an admin of some cars makes no new certificate.
+const EVERY_CAR: &str =
+    "A new certificate cuts off every device that pins the old one: only an admin who sees every car can make one.";
+
 /// `409` while a move or a restore into this server runs, while a move code waits here or a new server copies from
 /// here (it pins this certificate).
 fn refuse_if_moving(app: &AppState) -> ApiResult<()> {
@@ -138,6 +145,7 @@ fn refuse_if_pinned(app: &AppState, told: bool) -> ApiResult<()> {
 
 /// `POST /network/certificate` `{ password, two_step?, paired_pis? }` -> `{ names, sha256, tls_pin, upload_address }`.
 async fn renew(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     body.only(&["password", "two_step", "paired_pis"])?;
     let told = body.bool("paired_pis")?.unwrap_or(false);
     // before the password is checked too, so a two-step code is not used up on a change that can't be made

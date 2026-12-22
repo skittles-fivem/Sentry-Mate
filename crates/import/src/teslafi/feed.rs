@@ -147,6 +147,15 @@ pub fn data_id(fields: &BTreeMap<String, String>) -> Option<i64> {
     Row::Map(fields).text(Col::DataId).and_then(|s| s.parse().ok())
 }
 
+/// Whether the cable is in, by the `charging_state` word of an answer; none for a word that does not say.
+fn plugged_in(word: &str) -> Option<bool> {
+    match word.to_ascii_lowercase().as_str() {
+        "disconnected" => Some(false),
+        "charging" | "starting" | "complete" | "stopped" | "nopower" => Some(true),
+        _ => None,
+    }
+}
+
 /// Reads one answer (`fields`: its keys and text values) with `tz` for its wall time. `prev_ms`: the poll before,
 /// for the hour the clocks go back.
 pub fn read(fields: &BTreeMap<String, String>, tz: chrono_tz::Tz, prev_ms: Option<u64>) -> Result<FeedPoll, FeedError> {
@@ -179,6 +188,9 @@ pub fn read_at(
     sample.t_ms = t_ms - t_ms % 1000;
     // (beside the battery %, so the two stay together in the Now; the import of a download keeps it apart)
     sample.extra.usable_soc = p.usable_soc;
+    // (a live poll's word of the cable: a car unplugged since its last CAN log is not shown plugged in for good. The
+    // import of a download keeps none, as it always has)
+    sample.extra.plugged_in = row.text(Col::ChargingState).and_then(|w| plugged_in(&w));
     if sample.charging == Some(false) {
         // (a live poll: the charger's volts and amps 0 while the car does not charge, so the charge's last figures do
         // not stand in the Now and on MQTT; none while that is not known. The import of a download keeps none, as
@@ -317,6 +329,39 @@ mod tests {
         let p = poll::read(&row, super::super::Distance::Mi, super::super::Temperature::C, &mut BTreeMap::new());
         let s = p.sample();
         assert_eq!((s.charging, s.charger_voltage_v, s.charger_current_a), (Some(false), None, None));
+    }
+
+    #[test]
+    fn a_polls_charging_state_says_whether_the_cable_is_in_and_the_imports_does_not() {
+        let answer = |word: Option<&str>| {
+            let mut m = map(&[("Date", "2026-07-04 03:00:00"), ("battery_level", "60")]);
+            if let Some(w) = word {
+                m.insert("charging_state".into(), w.into());
+            }
+            m
+        };
+        for (word, plugged) in [
+            (Some("Disconnected"), Some(false)),
+            (Some("disconnected"), Some(false)),
+            (Some("Charging"), Some(true)),
+            (Some("Starting"), Some(true)),
+            (Some("Complete"), Some(true)),
+            (Some("Stopped"), Some(true)),
+            (Some("NoPower"), Some(true)),
+            (Some("NOPOWER"), Some(true)),
+            (Some("Calibrating"), None),
+            (Some("NULL"), None),
+            (Some(""), None),
+            (None, None),
+        ] {
+            let fields = answer(word);
+            let p = read(&fields, chrono_tz::Tz::UTC, None).unwrap();
+            assert_eq!(p.sample.extra.plugged_in, plugged, "{word:?}");
+            // a download's row (the import) says nothing of the cable, as it always has
+            let row = Row::Map(&fields);
+            let p = poll::read(&row, super::super::Distance::Mi, super::super::Temperature::C, &mut BTreeMap::new());
+            assert_eq!(p.sample().extra.plugged_in, None, "{word:?}");
+        }
     }
 
     #[test]

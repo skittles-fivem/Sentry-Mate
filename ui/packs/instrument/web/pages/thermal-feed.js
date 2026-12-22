@@ -4,7 +4,8 @@
 //   the event stream open:  read every WATCH_MS to stay watching, and once SILENT_MS after the last word while live
 //   the event stream down:  read every second while the car's stream is live, every 15 s otherwise
 //   the page hidden:        nothing is asked, so the server stops pushing; seen again, it is read at once
-// One read at a time, and never more than one a second unless the event stream or the page has just come back.
+// One read at a time, and never more than one a second unless the event stream or the page has just come back, or the
+// page opened with an answer read a while before (recheck): what changed since then was pushed to nobody.
 // Pure: ui/tools/thermal-feed.test.js.
 
 import { READ_IDLE_MS, READ_LIVE_MS, isLive } from './thermal-math.js';
@@ -17,12 +18,13 @@ const HELD = 200;
 /**
  *   car       the car's id; events of other cars are ignored
  *   first     the answer the page has just read
+ *   recheck   true: `first` was read some time before the page was opened, so it is read again at once
  *   read()    a promise of a new answer
  *   events(onEvent(data), onStatus({ state }))   joins the event stream and returns how to leave it
  *   onChange()   the state changed: see body and elapsed()
  * Returns { body, elapsed(), show(visible), stop() }. `body` is never changed in place.
  */
-export function thermalFeed({ car, first, read, events, onChange, visible = true, now = () => performance.now(), setTimeout: setT = (f, ms) => globalThis.setTimeout(f, ms), clearTimeout: clearT = (t) => globalThis.clearTimeout(t) }) {
+export function thermalFeed({ car, first, read, events, onChange, recheck = false, visible = true, now = () => performance.now(), setTimeout: setT = (f, ms) => globalThis.setTimeout(f, ms), clearTimeout: clearT = (t) => globalThis.clearTimeout(t) }) {
   let body = first, came = now(), asked = came, timer = null;
   let up = false, shown = visible, stopped = false;
   // busy: a read is on its way; since it was asked: the events that came (held), whether one was taken, and whether the
@@ -88,7 +90,7 @@ export function thermalFeed({ car, first, read, events, onChange, visible = true
     ask();
   });
   joining = false;
-  plan();
+  if (recheck && shown) ask(); else plan();
   return {
     get body() { return body; },
     elapsed: () => now() - came,

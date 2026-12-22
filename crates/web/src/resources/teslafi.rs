@@ -392,6 +392,8 @@ pub fn notices(app: &AppState) -> Vec<Notice> {
     let Ok(s) = app.service::<TeslafiService>() else { return Vec::new() };
     let status = s.status();
     let now = app.now();
+    let e = app.service::<Engine>().ok();
+    let sold = |car| e.as_ref().is_some_and(|e| engine::query::fleet::is_sold(e, car));
     let mut out: Vec<Notice> = Vec::new();
     for a in s.accounts() {
         out.extend(notice(&a));
@@ -403,13 +405,20 @@ pub fn notices(app: &AppState) -> Vec<Notice> {
             let since = st.and_then(|x| x.last_error.as_ref()).filter(|e| e.code == "rate_limited").map(|e| e.at_ms);
             out.push(rate_notice(&a, until, since));
         }
-        if !a.paused
-            && let Some(st) = st
-        {
-            out.extend(data_notice(&a, teslafi::data_health(st, now)));
+        if let Some(st) = st {
+            out.extend(age_notice(&a, st, st.car.is_some_and(sold), now));
         }
     }
     out
+}
+
+/// The notice of how old the data of the car an account reads now is ([`data_notice`]). None for a paused account, nor
+/// while that car is marked sold (`sold`): nothing of it is taken any more, and TeslaFi may well hear nothing from it.
+fn age_notice(a: &Account, st: &AccountStatus, sold: bool, now_ms: u64) -> Option<Notice> {
+    if a.paused || sold {
+        return None;
+    }
+    data_notice(a, teslafi::data_health(st, now_ms))
 }
 
 /// Whether a vehicle of an account is matched to `car` (it is read for that car), for the car's data sources.
@@ -1431,6 +1440,40 @@ mod tests {
         assert_eq!(n.fix_link.as_deref(), Some("/settings/integrations#teslafi"));
         assert_eq!(n.detail, Some(json!({ "account": "fa1", "last_data_ms": last, "age_ms": 6 * 3_600_000 })));
         assert!(data_notice(&account(), teslafi::DataHealth::Fine).is_none());
+    }
+
+    /// TeslaFi's silence and a wrong zone are told of a car the owner has, never of one marked sold.
+    #[test]
+    fn a_sold_cars_old_teslafi_data_is_no_notice() {
+        const NOW: u64 = 1_800_000_000_000;
+        const HOUR: u64 = 3_600_000;
+        let st = |new_ms: u64, offset_ms: Option<i64>| AccountStatus {
+            account: "fa1".into(),
+            state: AccountState::Ok,
+            mode: teslafi::Mode::Idle,
+            vehicle: Some("fv1".into()),
+            car: Some(7),
+            car_state: Some("Idling".into()),
+            polls_today: 0,
+            rate_limited_until_ms: None,
+            last_request_ms: Some(NOW),
+            next_request_ms: None,
+            last_data_ms: Some(NOW - 6 * HOUR),
+            last_new_ms: Some(new_ms),
+            steady_offset_ms: offset_ms,
+            awake: true,
+            last_ok_ms: Some(NOW),
+            last_error: None,
+            tls: None,
+        };
+        let silent = st(NOW - 6 * HOUR, None);
+        let offset = st(NOW - 60_000, Some(6 * 3_600_000));
+        let code = |st: &AccountStatus, sold: bool| age_notice(&account(), st, sold, NOW).map(|n| n.code);
+        assert_eq!(code(&silent, false), Some("teslafi_no_data"));
+        assert_eq!(code(&offset, false), Some("teslafi_time_offset"));
+        assert_eq!((code(&silent, true), code(&offset, true)), (None, None));
+        let paused = Account { paused: true, ..account() };
+        assert!(age_notice(&paused, &silent, false, NOW).is_none());
     }
 
     #[test]

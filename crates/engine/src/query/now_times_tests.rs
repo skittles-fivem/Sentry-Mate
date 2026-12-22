@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use super::now::{SERVICE_MODE_GIVES_WAY_MS, STALE_MS, now_view};
+use super::now::{CAN_GIVES_WAY_MS, STALE_MS, now_view, published_now};
 use crate::Engine;
 use model::{Car, CarId, Input, Now, Sample};
 use std::sync::Arc;
@@ -107,7 +107,7 @@ fn a_now_with_no_times_at_all_is_one_reading_as_old_as_the_now() {
     assert_eq!(v.battery_inlet_c.unwrap().at_ms, t);
 }
 
-/// The Now's service mode and Service Mode Plus: value, time and input of each.
+/// The Now's service mode and Service Mode Plus: value, time and input of each. MQTT's values are the same.
 type Mode = Option<(bool, u64, String)>;
 fn service_modes(k: &Kit) -> (Mode, Mode) {
     let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
@@ -116,7 +116,37 @@ fn service_modes(k: &Kit) -> (Mode, Mode) {
         let kind = x["sources"][0]["kind"].as_str().map(str::to_owned);
         x["value"].as_bool().zip(x["at_ms"].as_u64()).zip(kind).map(|((v, at), kind)| (v, at, kind))
     };
-    (of("service_mode"), of("service_mode_plus"))
+    let modes = (of("service_mode"), of("service_mode_plus"));
+    let x = published_now(&k.e, k.car).unwrap().unwrap().sample.extra;
+    let shown = (modes.0.as_ref().map(|m| m.0), modes.1.as_ref().map(|m| m.0));
+    assert_eq!((x.service_mode, x.service_mode_plus), shown, "MQTT's beside the Now page's");
+    modes
+}
+
+/// A car awake for two hours that the Tesla API reads each minute, nothing beside its samples changing: what only the
+/// API gives stays on the Now, as new as its last reading.
+#[test]
+fn values_beside_the_samples_that_stay_the_same_stay_current() {
+    const MIN: u64 = 60_000;
+    let k = kit();
+    let last = crate::now_ms() / 1_000 * 1_000 - 30_000;
+    let t = last - 120 * MIN;
+    // the car's last log, before the visit
+    let mut s = frame(t - MIN, 12.0, None);
+    s.extra.service_mode = Some(false);
+    k.e.note_now_live(k.car, &[s], Input::Smo).unwrap();
+    for i in 0..=120 {
+        let at = t + i * MIN;
+        k.e.note_now_live(k.car, &[frame(at, 12.0, None)], Input::TeslaApi).unwrap();
+        let mut meta = tesla::ApiMeta { at_ms: at, ..tesla::ApiMeta::default() };
+        (meta.sentry_mode, meta.service_mode) = (Some(true), Some(true));
+        meta.off_can.locked = Some(true);
+        assert!(k.e.put_api_meta_values(Input::TeslaApi, k.car, meta).unwrap());
+    }
+    assert_eq!(service_modes(&k), (Some((true, last, "tesla_api".to_owned())), None));
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
+    assert_eq!((v.flags["sentry"]["value"].as_bool(), v.flags["sentry"]["at_ms"].as_u64()), (Some(true), Some(last)));
+    assert_eq!(v.off_can.locked.map(|l| (l.value, l.stale)), Some((true, false)));
 }
 
 /// A car whose logs stopped and never said service mode shows the Tesla API's word of it while that is current, with
@@ -147,13 +177,13 @@ fn service_mode_plus_comes_from_the_tesla_api_where_the_car_sent_none() {
     told(t - STALE_MS - 1_000, Some(true), Some(true));
     assert_eq!(service_modes(&k), (None, None));
     // the car's own word, with its own time, also beside an API's a little newer
-    told(t + SERVICE_MODE_GIVES_WAY_MS / 2, Some(true), Some(true));
+    told(t + CAN_GIVES_WAY_MS / 2, Some(true), Some(true));
     let mut s = frame(t + 2_000, 12.0, None);
     (s.extra.service_mode, s.extra.service_mode_plus) = (Some(true), Some(false));
     k.e.note_now_live(k.car, &[s], Input::Smo).unwrap();
     let cans = (by(true, t + 2_000, "smo"), by(false, t + 2_000, "smo"));
     assert_eq!(service_modes(&k), cans);
-    told(t + 2_000 + SERVICE_MODE_GIVES_WAY_MS, Some(false), Some(false));
+    told(t + 2_000 + CAN_GIVES_WAY_MS, Some(false), Some(false));
     assert_eq!(service_modes(&k), cans, "ten minutes newer, not more");
     // the car's last word was on and its logs stopped: the API's newer off ends it
     told(api, Some(false), Some(false));
@@ -171,6 +201,103 @@ fn service_mode_plus_comes_from_the_tesla_api_where_the_car_sent_none() {
     // and one input gives the pair: the API's on with no word of plus shows none of the car's
     told(api, Some(true), None);
     assert_eq!(service_modes(&k), (by(true, api, "tesla_api"), None));
+}
+
+/// The Now's charge limit, climate and keep climate: value and input of each. MQTT's values are the same, and what
+/// keeps the car awake, on the card and in the lists alike, says a keep climate that is on.
+type Words = (Option<(f64, String)>, Option<(String, String)>, Option<(String, String)>);
+fn limit_and_climate(k: &Kit) -> Words {
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
+    let of = |f: &str| {
+        let x = &v.flags[f];
+        let kind = x["sources"][0]["kind"].as_str().map(str::to_owned);
+        x["value"].as_str().map(str::to_owned).zip(kind)
+    };
+    let limit = v.charge.limit_pct.map(|l| (l.value, l.origin.kind().to_owned()));
+    let (climate, keep) = (of("climate"), of("keep_climate"));
+    let x = published_now(&k.e, k.car).unwrap().unwrap().sample.extra;
+    assert_eq!(x.charge_limit_pct, limit.as_ref().map(|l| l.0));
+    let pre = climate.as_ref().map(|c| c.0 == "precondition");
+    assert_eq!((x.climate_on, x.preconditioning_cabin), (climate.as_ref().map(|c| c.0 != "off"), pre));
+    assert_eq!(x.keep_climate, keep.as_ref().map(|c| c.0.clone()));
+    let dog = keep.as_ref().is_some_and(|c| c.0 == "dog");
+    assert_eq!(v.awake_reasons.contains(&"keep_climate_dog"), dog, "{:?}", v.awake_reasons);
+    assert_eq!(super::now::parked_reasons_now(&k.e, k.car).unwrap(), v.awake_reasons);
+    (limit, climate, keep)
+}
+
+/// The bridge went offline and the owner changed the charge limit and turned climate off since: the car's last words
+/// on CAN give way to the Tesla API's once those are more than ten minutes newer, each only to a word the API gives.
+/// Sentry's stays the car's.
+#[test]
+fn an_old_can_charge_limit_and_climate_give_way_to_the_tesla_apis_newer_ones() {
+    let api = crate::now_ms() / 1_000 * 1_000 - 30_000;
+    // the car's last log at `t`, and the Tesla API's sample since (parked)
+    let car = |t: u64| {
+        let k = kit();
+        k.e.note_now_live(k.car, &[log(t)], Input::Smo).unwrap();
+        k.e.note_now_live(k.car, &[frame(api, 12.0, None)], Input::TeslaApi).unwrap();
+        k
+    };
+    fn log(t: u64) -> Sample {
+        let mut s = Sample { gear: Some(model::Gear::P), ..frame(t, 12.0, None) };
+        let x = &mut s.extra;
+        (x.charge_limit_pct, x.sentry_mode, x.keep_climate) = (Some(90.0), Some(true), Some("dog".into()));
+        (x.climate_on, x.preconditioning_cabin) = (Some(true), Some(false));
+        s
+    }
+    let told = |k: &Kit, limit: Option<f64>, climate: Option<bool>, keep: Option<&str>| {
+        let mut rec = crate::records::ApiMetaRec::default();
+        (rec.meta.at_ms, rec.meta.sentry_mode, rec.meta.charge_limit_soc) = (api, Some(false), limit);
+        (rec.meta.climate_on, rec.meta.preconditioning) = (climate, climate);
+        rec.meta.climate_keeper_mode = keep.map(str::to_owned);
+        crate::records::put_api_meta(k.e.db(), k.car, Input::TeslaApi, &rec).unwrap();
+    };
+    let words = |limit: f64, climate: &str, keep: &str, kind: &str| -> Words {
+        let by = |w: &str| Some((w.to_owned(), kind.to_owned()));
+        (Some((limit, kind.to_owned())), by(climate), by(keep))
+    };
+    let cans = words(90.0, "on", "dog", "smo");
+
+    let k = car(api - CAN_GIVES_WAY_MS);
+    told(&k, Some(80.0), Some(false), Some("off"));
+    assert_eq!(limit_and_climate(&k), cans, "ten minutes newer, not more");
+
+    let k = car(api - CAN_GIVES_WAY_MS - 1_000);
+    told(&k, Some(80.0), Some(false), Some("off"));
+    assert_eq!(limit_and_climate(&k), words(80.0, "off", "off", "tesla_api"));
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
+    assert_eq!(v.flags["sentry"]["value"].as_bool(), Some(true), "Sentry's word is the car's however old");
+    assert_eq!(published_now(&k.e, k.car).unwrap().unwrap().sample.extra.sentry_mode, Some(true));
+    // what the API does not give stays the car's
+    told(&k, None, None, None);
+    assert_eq!(limit_and_climate(&k), cans);
+    told(&k, Some(80.0), None, None);
+    let mut mixed = cans.clone();
+    mixed.0 = Some((80.0, "tesla_api".to_owned()));
+    assert_eq!(limit_and_climate(&k), mixed);
+    // the bridge is back: the car's own words again
+    told(&k, Some(80.0), Some(false), Some("off"));
+    k.e.note_now_live(k.car, &[log(api + 5_000)], Input::Smo).unwrap();
+    assert_eq!(limit_and_climate(&k), cans);
+}
+
+/// The Tesla API's preconditioning is the cabin's: it is the climate's word and never the battery's.
+#[test]
+fn the_tesla_apis_preconditioning_is_the_cabins() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 30_000;
+    let s = Sample { gear: Some(model::Gear::P), ..frame(t, 12.0, None) };
+    k.e.note_now_live(k.car, &[s], Input::TeslaApi).unwrap();
+    let mut rec = crate::records::ApiMetaRec::default();
+    (rec.meta.at_ms, rec.meta.climate_on, rec.meta.preconditioning) = (t, Some(true), Some(true));
+    crate::records::put_api_meta(k.e.db(), k.car, Input::TeslaApi, &rec).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
+    assert!(v.flags["battery_preconditioning"].is_null(), "{}", v.flags);
+    assert_eq!(v.flags["climate"]["value"].as_str(), Some("precondition"));
+    assert_eq!(v.awake_reasons, ["preconditioning_cabin"]);
+    let x = published_now(&k.e, k.car).unwrap().unwrap().sample.extra;
+    assert_eq!((x.climate_on, x.preconditioning_cabin, x.preconditioning_battery), (Some(true), Some(true), None));
 }
 
 /// The battery % and the usable % as the Overview, the list of cars and the Battery page give them: the same on all.

@@ -14,11 +14,13 @@ import { h, replace } from '../shared/dom.js';
 import { setAttr, setText } from '../shared/live.js';
 import { DASH, NBSP, onUnitsChange } from '../shared/units.js';
 import { agoEl } from '../core/fmt.js';
+import { firstReads, thermalRead } from '../core/first-reads.js';
 import { flash } from '../core/flash.js';
 import { icon } from '../core/icons.js';
 import { kv, pageHead, panel, pill } from '../core/page.js';
 import { onPrefs, savePrefs } from '../core/prefs.js';
 import { afterScroll, scrolling } from '../core/stage.js';
+import { prefetchApi } from '../shared/prefetch.js';
 import { coolantScale, coolantSize, drawCoolant } from './thermal-coolant.js';
 import { createDrawing, drawingSvg } from './thermal-draw.js';
 import { thermalFeed } from './thermal-feed.js';
@@ -29,7 +31,6 @@ import { OLDER_MS, bottleWords, cabinAirWords, cabinFanWords, defrostWords, flow
 export const id = 'thermal';
 export const css = true;
 
-const pathOf = (cid) => `cars/${encodeURIComponent(cid)}/thermal`;
 const SCREEN_KEY = 'sentry-mate:thermal-screen';
 const keptScreen = () => { try { return localStorage.getItem(SCREEN_KEY); } catch { return null; } };
 const keepScreen = (s) => { try { localStorage.setItem(SCREEN_KEY, s); } catch { /* storage blocked: the address has it */ } };
@@ -97,7 +98,7 @@ function choice(label, options, pick) {
   return { el: h('div', { class: 'seg', role: 'group', 'aria-label': label }, buttons), set(value) { for (const b of buttons) b.setAttribute('aria-pressed', String(b.dataset.pick === value)); } };
 }
 
-export async function prefetch(ctx) { await ctx.api.get(pathOf(ctx.carId)); }
+export const prefetch = (ctx) => firstReads('thermal', ctx);
 
 export async function mount(ctx) {
   const { car, carId: cid, tz } = ctx;
@@ -115,9 +116,14 @@ export async function mount(ctx) {
   });
   ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }).then((n) => { if (!heard && ctx.alive()) setState(n?.state); }, () => {});
   // (with it the server pushes what changes, for 30 s each time it is asked)
-  const read = () => ctx.api.get(pathOf(cid), { watch: 1 }, { fresh: true });
-  let first;
-  try { first = await read(); } catch (e) { ctx.fail(e); return null; }
+  const read = () => thermalRead(ctx, { fresh: true });
+  // the first answer: the one the router asked for beside this module, on its way still or in (at most 10 s old, never
+  // the service worker's older one); a warmed one that failed is asked for again, so the page says what is wrong
+  let warm = true; // in already: it comes within this task (what comes over the network never does), and is asked for again at once
+  const later = setTimeout(() => { warm = false; }, 0);
+  let first = await thermalRead({ ...ctx, api: prefetchApi(ctx.api, { signal: ctx.api.signal, priority: 'auto' }) });
+  clearTimeout(later);
+  if (!first) { try { first = await read(); } catch (e) { ctx.fail(e); return null; } }
   if (!ctx.alive()) return null;
 
   let screen = screenOf(ctx.query, keptScreen()), unit = pressureUnit(ctx.prefs);
@@ -243,7 +249,7 @@ export async function mount(ctx) {
     afterScroll(() => { due = false; if (ctx.alive()) draw(); });
   };
   feed = thermalFeed({
-    car: cid, first, read, visible: !document.hidden, onChange: drawSoon,
+    car: cid, first, read, recheck: warm, visible: !document.hidden, onChange: drawSoon,
     events: (onEvent, onStatus) => ctx.api.events((ev) => onEvent(ev.data), { types: ['thermal'], onStatus }),
   });
   ctx.onCleanup(() => feed.stop());

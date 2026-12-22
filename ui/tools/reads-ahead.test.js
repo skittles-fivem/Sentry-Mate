@@ -8,6 +8,10 @@
 // is; Charges asks for the chart library as it mounts. A browser that was signed in at its last page also has its session's reads under way
 // from boot.js, each sent once; so has one that lost the note but whose page the server marks as a session's
 // (Server-Timing). A drive's series and route are asked for beside the drive, and the map library once the page is ready.
+// On the first page of a browser that was signed in, the page's first reads and the chart library are asked for while the
+// page's own module is still held back (core/first-reads.js), but nothing of the page before the session is known, nor for
+// a signed-out browser or an account that may only set two-step sign-in up; and boot.js asks for the page's module and
+// style sheet while core/app.js is held back.
 // Run: node --test ui/tools/reads-ahead.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -22,12 +26,12 @@ const UI_DIR = path.dirname(__dirname);
 const REPO_DIR = path.dirname(UI_DIR);
 let playwright = null;
 try { playwright = require('playwright'); } catch { /* not installed: skip */ }
-const OPTS = { skip: !playwright && 'Playwright is not installed', timeout: 180000 };
+const OPTS = { skip: !playwright && 'Playwright is not installed', timeout: 420000 };
 
-function devServer() {
+function devServer(...extra) {
   return new Promise((resolve, reject) => {
     const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', 'instrument'),
-      '--port', '0', '--freeze-clock'], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+      '--port', '0', '--freeze-clock', ...extra], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '';
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
     child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });
@@ -103,6 +107,8 @@ test('a page opened without a warmed link asks for its first reads side by side,
         letGo();
         await readyAs(page, id);
         assert.deepEqual(twice(asked.filter((u) => want.includes(u.split('?')[0]))), [], 'no address twice');
+        // (a warmed page of another length than the table's is another address: twice() does not see it)
+        if (id === 'battery') assert.equal(asked.filter((u) => u.split('?')[0] === 'cars/c2/parked').length, 1, 'the parked spells once');
         assert.deepEqual(errors, []);
         await context.close();
       });
@@ -307,6 +313,128 @@ test('a page opened without a warmed link asks for its first reads side by side,
       assert.deepEqual(asked.slice(0, first.length).sort(), [...first].sort(), 'before any other read');
       for (const p of first) assert.equal(asked.filter((u) => u === p).length, 1, `${p} once`);
       assert.deepEqual(errors, []);
+      await context.close();
+    });
+
+    // a browser that was signed in at its last page: { page, got (files), asked (reads) }
+    const signedIn = async (origin = server.origin) => {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+      await context.addInitScript(() => { try { localStorage.setItem('sentrymate.signed-in', '1'); } catch { /* a frame without one */ } });
+      const page = await context.newPage(), asked = [], errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      page.on('request', (r) => { const u = new URL(r.url()); if (u.pathname.startsWith('/api/v1/')) asked.push(u.pathname.slice(8) + u.search); });
+      return { context, page, got: filesOf(page), asked, errors, open: (to) => page.goto(`${origin}${to}`, { waitUntil: 'commit' }) };
+    };
+    const drives = await (await fetch(`${server.origin}/api/v1/cars/c1/drives?limit=50`)).json();
+    const drive = drives.items.find((x) => x.end_ms != null).id;
+    // [the address, its page, reads of its own, whether it draws with the chart library]
+    const FIRST = [
+      ['/cars/c1', 'car', ['cars/c1/now', 'cars/c1/statistics', 'cars/c1/series', 'cars/c1/activity', 'cars/c1/charges', 'cars/c1/timeline'], true],
+      ['/cars/c1/drives', 'drives', ['places', 'cars/c1/drives', 'cars/c1/drive-stats'], false],
+      [`/cars/c1/drives/${drive}`, 'drive', [`cars/c1/drives/${drive}`, `cars/c1/drives/${drive}/track`, 'cars/c1/series'], true],
+      ['/cars/c1/charges', 'charges', ['cars/c1/charges', 'cars/c1/charging-stats', 'charging-stats/places', 'cars/c1/charging-stats/dc-curve'], true],
+      ['/charges', 'charges', ['charges', 'charging-stats', 'charging-stats/places'], true],
+      ['/cars/c1/battery', 'battery', ['cars/c1/battery', 'cars/c1/efficiency', 'cars/c1/battery/capacity', 'cars/c1/projected-range', 'cars/c1/parked'], true],
+      ['/cars/c1/statistics', 'statistics', ['cars/c1/statistics', 'cars/c1/mileage', 'cars/c1/drives'], true],
+      ['/statistics', 'statistics', ['statistics', 'cars/c1/mileage'], true],
+      ['/cars/c1/thermal', 'thermal', ['cars/c1/thermal'], false],
+      ['/settings/display', 'settings-display', ['about', 'ui-packs'], false],
+      ['/settings/integrations', 'settings-integrations', ['settings/mqtt/status', 'integrations/stream-deck'], false],
+    ];
+    // (read again by the page itself: the car now, a health test under way, and readings that came in a while before)
+    const AGAIN = new Set(['cars/c1/now', 'cars/c1/battery', 'cars/c1/thermal']);
+    for (const [address, id, want, charts] of FIRST) {
+      await t.test(`first page ${address}: its first reads do not wait for its module`, async () => {
+        const { context, page, got, asked, errors, open } = await signedIn();
+        const letGo = await hold(page, `/pages/${id}.js`);
+        await open(address);
+        const until = Date.now() + 15000;
+        const missing = () => want.filter((p) => !asked.some((u) => u.split('?')[0] === p));
+        while (missing().length && Date.now() < until) await page.waitForTimeout(50);
+        assert.deepEqual(missing(), [], 'asked for while the module is held back');
+        if (charts) await waitFor(page, got, ['/vendor/uplot/uPlot.iife.min.js', '/vendor/uplot/uPlot.min.css']);
+        else assert.ok(!got.some((p) => p.includes('/uplot/')), 'no chart library for a page without a chart');
+        letGo();
+        await readyAs(page, id);
+        assert.deepEqual(twice(asked.filter((u) => want.includes(u.split('?')[0]) && !AGAIN.has(u.split('?')[0]))), [], 'no address twice');
+        assert.deepEqual(errors, []);
+        await context.close();
+      });
+    }
+
+    await t.test('nothing of the page is read before the account’s preferences are in', async () => {
+      const { context, page, asked, errors, open } = await signedIn();
+      const letGo = await hold(page, '/api/v1/me/preferences');
+      await open('/cars/c1/statistics');
+      const until = Date.now() + 15000;
+      while (!asked.includes('cars/c1') && Date.now() < until) await page.waitForTimeout(50);
+      await page.waitForTimeout(1500);
+      assert.deepEqual(asked.filter((u) => u.startsWith('cars')), ['cars/c1'], 'the zone and the units are in the addresses');
+      letGo();
+      await readyAs(page, 'statistics');
+      assert.deepEqual(twice(asked.filter((u) => /^cars\/c1\/(statistics|mileage)/.test(u))), []);
+      assert.deepEqual(errors, []);
+      await context.close();
+    });
+
+    await t.test('a signed-out browser with an old note, and an account that must set two-step sign-in up, read nothing of the page', async () => {
+      const out = await devServer('--signed-out');
+      try {
+        const { context, page, asked, open } = await signedIn(out.origin);
+        await open('/cars/c1/drives');
+        await readyAs(page, 'sign-in');
+        await page.waitForTimeout(500);
+        assert.deepEqual(asked.filter((u) => u.startsWith('cars/c1/') || u.startsWith('places')), []);
+        await context.close();
+      } finally { await out.stop(); }
+      const { context, page, asked, open } = await signedIn();
+      await page.route((u) => u.pathname === '/api/v1/me', async (route) => {
+        const res = await route.fetch();
+        await route.fulfill({ response: res, json: { ...(await res.json()), two_step_setup_only: true } });
+      });
+      await open('/cars/c1/drives');
+      await readyAs(page, 'two-step-setup');
+      await page.waitForTimeout(500);
+      assert.deepEqual(asked.filter((u) => u.startsWith('cars/c1/') || u.startsWith('places')), []);
+      await context.close();
+    });
+
+    await t.test('Statistics asks for the chart library with its first reads', async () => {
+      const { context, page, got, open } = await signedIn();
+      const letGo = await hold(page, '/api/v1/cars/c1/statistics');
+      await open('/cars/c1/statistics');
+      await waitFor(page, got, ['/vendor/uplot/uPlot.iife.min.js']);
+      letGo();
+      await readyAs(page, 'statistics');
+      await context.close();
+    });
+
+    await t.test('boot.js asks for the first page’s module and style sheet before the router is in', async () => {
+      const { context, page, got, errors, open } = await signedIn();
+      const letGo = await hold(page, '/core/app.js');
+      await open('/cars/c1/efficiency');
+      await waitFor(page, got, EFFICIENCY);
+      letGo();
+      await readyAs(page, 'efficiency');
+      assert.equal(got.filter((p) => p === EFFICIENCY[0]).length, 1, 'the module once');
+      assert.equal(await page.evaluate(() => document.querySelectorAll('link[data-page-css="efficiency"]').length), 1, 'one style sheet');
+      assert.ok(await sheetOn(page, 'efficiency'), 'its style sheet alone is on');
+      assert.deepEqual(errors, []);
+      await context.close();
+    });
+
+    await t.test('a style sheet boot.js asked for that failed is asked for again', async () => {
+      const { context, page, open } = await signedIn();
+      const letGo = await hold(page, '/core/app.js');
+      let n = 0;
+      await page.route((u) => u.pathname === EFFICIENCY[1], (route) => (n++ === 0 ? route.abort('failed') : route.continue()));
+      const failed = page.waitForEvent('requestfailed', { predicate: (r) => new URL(r.url()).pathname === EFFICIENCY[1], timeout: 15000 });
+      await open('/cars/c1/efficiency');
+      await failed;
+      await page.waitForFunction(() => !document.querySelector('link[data-page-css="efficiency"]'), null, { timeout: 15000 });
+      letGo();
+      await readyAs(page, 'efficiency');
+      assert.ok(await page.evaluate(() => document.querySelector('link[data-page-css="efficiency"]').sheet?.cssRules.length > 0), 'the page has its style');
       await context.close();
     });
   } finally {

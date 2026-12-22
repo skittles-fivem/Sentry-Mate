@@ -14,14 +14,14 @@ const state = (seq, values = { a: pair(seq) }, live = { state: 'live', age_ms: 1
 const event = (seq, prev, values = { a: pair(seq) }, car = 'c1') => ({ car, ...state(seq, values), prev });
 
 /** A feed on a clock of its own. reads: the times it read; answer(body) or answer(Error) ends the oldest open read. */
-async function feedOf({ open = true, first = state(10), visible = true } = {}) {
+async function feedOf({ open = true, first = state(10), visible = true, recheck } = {}) {
   const { thermalFeed } = await import(MODULE);
   let t = 0, n = 0;
   const timers = new Map(), reads = [], waiting = [], changes = [];
   let push, status, left = 0;
   const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
   const feed = thermalFeed({
-    car: 'c1', first, visible, now: () => t,
+    car: 'c1', first, visible, recheck, now: () => t,
     setTimeout: (f, ms) => { timers.set(++n, [t + ms, f]); return n; }, clearTimeout: (id) => timers.delete(id),
     read: () => { reads.push(t); return new Promise((ok, no) => waiting.push((v) => (v instanceof Error ? no(v) : ok(v)))); },
     events: (onEvent, onStatus) => { push = onEvent; status = (s) => onStatus({ state: s }); if (open) status('open'); return () => { left++; }; },
@@ -122,6 +122,22 @@ test('the event stream down: every second while live, every 15 s otherwise; a fa
   assert.equal(f.reads.length, 4);
   await f.pass(200);
   assert.equal(f.reads.length, 5);
+});
+
+test('opened with an answer read a while before, it is read again at once, then as always; hidden, not', async () => {
+  const f = await feedOf({ recheck: true });
+  assert.deepEqual(f.reads, [0]);
+  f.push(11, 10);
+  assert.equal(f.feed.body.seq, 11, 'what is pushed meanwhile is taken');
+  await f.answer(state(15));
+  assert.equal(f.feed.body.seq, 15);
+  f.push(16, 15);
+  assert.equal(f.feed.body.seq, 16);
+  await f.pass(1000);
+  assert.equal(f.reads.length, 1);
+  const hidden = await feedOf({ recheck: true, visible: false });
+  await hidden.pass(60_000);
+  assert.deepEqual(hidden.reads, []);
 });
 
 test('hidden or left, nothing is asked; seen again, it is read at once', async () => {

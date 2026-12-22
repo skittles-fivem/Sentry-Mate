@@ -9,7 +9,7 @@
 import * as state from '../shared/state.js';
 import { h, replace, cssVar, steady, cover } from '../shared/dom.js';
 import { format, formatMoney, convert, unitLabel, getUnits, rangeSeries, rangeFromWord } from '../shared/units.js';
-import { formatTime, formatDate, formatDuration, formatDateRange, zoneName, dayKey, addDays, dayRange, startOf, DAY, shapeTimes } from '../shared/time.js';
+import { formatTime, formatDate, formatDuration, formatDateRange, zoneName, dayKey, addDays, dayRange, startOf, DAY, shapeTimes, getAccountZone } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { trackBounds } from '../shared/tracks.js';
@@ -651,7 +651,8 @@ function compareBlock(ctx, car, trip, vsId, vsCar, vsTrip, win, tz) {
     return panel({ title: 'Side by side', icon: 'car', cls: 'trip-compare', side: clear },
       h('p', { class: 'note warn' }, 'The second car could not be loaded: it may be hidden from this account or removed. Pick another car above.'));
   }
-  const otherTz = vsCar.time_zone && vsCar.time_zone !== tz;
+  // (an account with a zone of its own sees both cars' days in it)
+  const otherTz = !getAccountZone() && vsCar.time_zone && vsCar.time_zone !== tz;
   const rows = FIGS.map(([label, get, kind]) => ({ label, kind, a: get(trip), b: get(vsTrip) }));
   const better = (r) => {
     if (!['efficiency'].includes(r.kind) || r.a == null || r.b == null || r.a === r.b) return [null, null];

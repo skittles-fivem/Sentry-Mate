@@ -17,6 +17,7 @@ import { getPrefs, savePrefs, isAdmin, onPrefs } from '../core/prefs.js';
 import { getInterface, onInterface } from '../core/display.js';
 import { sizePicker, followSwitch, sizeNote, devicePicker, deviceNote, themeButtons } from '../core/account.js';
 import { flash } from '../core/flash.js';
+import { firstReads, displayReads } from '../core/first-reads.js';
 import { MAP_COLORS_CHOICES, MAP_COLORS_TEXT, mapStyles, pickStyle } from '../shared/maptiles.js';
 
 export const id = 'settings-display';
@@ -57,14 +58,8 @@ async function savePref(patch, what) {
 
 // The first reads; prefetch() warms them while the session is checked, and when a link here is under the pointer
 // (not the map settings: a page with a map takes a warmed answer as fresh, and this page is where they change)
-const firstReads = (ctx, { maps = true } = {}) => [
-  ctx.api.get('about', null, { maxAgeMs: 600000 }),
-  ctx.api.get('settings'),
-  maps ? ctx.api.get('maps/config') : null,
-  packChoices(ctx.api, { fallback: PACKS, current: (ctx.prefs || getPrefs())?.ui_pack || 'instrument' }),
-  ctx.api.list('cars', { sort: 'custom', limit: 500 }).all({ max: 5000 }),
-];
-export function prefetch(ctx) { return Promise.all(firstReads(ctx, { maps: false }).map((p) => p?.catch(() => null))); }
+// (core/first-reads.js; the list of packs is read by packChoices, from the address it is warmed at there)
+export const prefetch = (ctx) => firstReads('settings-display', ctx);
 
 export async function mount(ctx) {
   // an old link to a section that moved (/settings/display#map-tiles): open it where it is now
@@ -72,7 +67,8 @@ export async function mount(ctx) {
   if (moved) { navigate(moved, { replace: true }); return; }
   const admin = isAdmin();
   let about = null, server = null, maps = null, packList = null, cars = null;
-  [about, server, maps, packList, cars] = await Promise.all(firstReads(ctx).map((p) => p.catch(() => null)));
+  const packsP = packChoices(ctx.api, { fallback: PACKS, current: (ctx.prefs || getPrefs())?.ui_pack || 'instrument' });
+  [about, server, maps, cars, packList] = await Promise.all([...displayReads(ctx), packsP].map((p) => p.catch(() => null)));
   if (!ctx.alive()) return;
   const p = getPrefs() || {};
   const u = getUnits();

@@ -8,6 +8,9 @@
 //! that is not stale gives it; when every input's value is stale, the first one's is kept, marked stale. A value is
 //! stale once it is older than its age limit ([`max_age_ms`]): the lock state an hour after the input stopped
 //! reading the car is no longer the lock state. Nothing is guessed: a value an input did not send is `None`.
+//!
+//! An update waits only until the car runs it: a reading that says one waits is left out once a newer reading of any
+//! input names its version as the car's own, and with no update waiting there is no waiting version or download %.
 
 use crate::{Input, SourceOrder};
 use serde::{Deserialize, Serialize};
@@ -163,6 +166,23 @@ pub fn update_words(status: &str) -> Option<(bool, bool)> {
     }
 }
 
+/// [`update_words`] of a reading's update status.
+fn words(o: &OffCan) -> Option<(bool, bool)> {
+    o.update_status.as_deref().and_then(update_words)
+}
+
+/// The version a reading says waits to be installed.
+fn waiting_version(o: &OffCan) -> Option<&str> {
+    o.update_version.as_deref().map(str::trim).filter(|v| !v.is_empty() && words(o).is_none_or(|w| w.0))
+}
+
+/// Whether the update the reading `r` says waits is installed: a newer one of `all` names its version as the car's.
+fn installed_since(r: &Reading<'_>, all: &[Reading<'_>]) -> bool {
+    waiting_version(r.values).is_some_and(|waits| {
+        all.iter().any(|n| n.at_ms > r.at_ms && n.values.version.as_deref().is_some_and(|v| v.trim() == waits))
+    })
+}
+
 /// The car's newest values across `readings` at `now_ms`, the inputs winning in `order` (see the module docs).
 pub fn fuse(now_ms: u64, readings: &[Reading<'_>], order: &SourceOrder) -> OffCanNow {
     let mut rs: Vec<Reading<'_>> = readings.to_vec();
@@ -188,17 +208,16 @@ pub fn fuse(now_ms: u64, readings: &[Reading<'_>], order: &SourceOrder) -> OffCa
         all.iter().find(|s| !s.stale).cloned().or_else(|| all.into_iter().next())
     }
     let st = &stale;
-    let words = |o: &OffCan| o.update_status.as_deref().and_then(update_words);
+    // (the update's values: from the readings whose update is not installed since)
+    let ups: Vec<Reading<'_>> = rs.iter().copied().filter(|r| !installed_since(r, &rs)).collect();
     let mut out = OffCanNow {
         version: pick(&rs, Kind::Version, st, &|o| o.version.clone().filter(|v| !v.trim().is_empty())),
-        update_available: pick(&rs, Kind::Update, st, &|o| words(o).map(|w| w.0)),
-        update_version: pick(&rs, Kind::Update, st, &|o| {
-            o.update_version.clone().filter(|v| !v.trim().is_empty() && words(o).is_none_or(|w| w.0))
-        }),
-        update_download_pct: pick(&rs, Kind::Update, st, &|o| {
+        update_available: pick(&ups, Kind::Update, st, &|o| words(o).map(|w| w.0)),
+        update_version: pick(&ups, Kind::Update, st, &|o| waiting_version(o).map(str::to_string)),
+        update_download_pct: pick(&ups, Kind::Update, st, &|o| {
             o.update_download_pct.filter(|p| (0.0..=100.0).contains(p) && words(o).is_none_or(|w| w.0))
         }),
-        update_installing: pick(&rs, Kind::Update, st, &|o| words(o).map(|w| w.1)),
+        update_installing: pick(&ups, Kind::Update, st, &|o| words(o).map(|w| w.1)),
         locked: pick(&rs, Kind::Body, st, &|o| o.locked),
         windows_open: pick(&rs, Kind::Body, st, &|o| match o.windows {
             w if w.contains(&Some(true)) => Some(true),
@@ -219,6 +238,10 @@ pub fn fuse(now_ms: u64, readings: &[Reading<'_>], order: &SourceOrder) -> OffCa
     };
     for i in 0..4 {
         out.windows[i] = pick(&rs, Kind::Body, st, &|o| o.windows[i]);
+    }
+    // (none waits: another input's older word of one is no version or % of it)
+    if out.update_available.as_ref().is_some_and(|w| !w.value) {
+        (out.update_version, out.update_download_pct) = (None, None);
     }
     out
 }
@@ -285,6 +308,76 @@ mod tests {
         );
         assert_eq!(n.locked.as_ref().map(|l| (l.value, l.input)), Some((false, Input::TeslafiApi)));
         assert_eq!(n.version.as_ref().map(|v| v.input), Some(Input::TeslaApi));
+    }
+
+    /// A reading of `input` `ago_ms` before `10 * H`.
+    fn read(input: Input, ago_ms: u64, values: &OffCan) -> Reading<'_> {
+        Reading { input, at_ms: 10 * H - ago_ms, values }
+    }
+
+    /// A reading's values: the car's version, the update status and the update's version and download %.
+    fn update(version: &str, status: &str, waits: Option<&str>, pct: Option<f64>) -> OffCan {
+        OffCan {
+            version: Some(version.into()),
+            update_status: Some(status.into()),
+            update_version: waits.map(str::to_string),
+            update_download_pct: pct,
+            ..OffCan::default()
+        }
+    }
+
+    /// Whether an update waits, its version, its download % and whether it installs.
+    type Update = (Option<bool>, Option<String>, Option<f64>, Option<bool>);
+    fn shown(readings: &[Reading<'_>]) -> Update {
+        let n = fuse(10 * H, readings, &SourceOrder::default());
+        (
+            n.update_available.map(|x| x.value),
+            n.update_version.map(|x| x.value),
+            n.update_download_pct.map(|x| x.value),
+            n.update_installing.map(|x| x.value),
+        )
+    }
+
+    #[test]
+    fn an_update_the_car_runs_by_a_newer_reading_no_longer_waits() {
+        // the Tesla API stopped with the update installing; TeslaFi has read the car since
+        let api = update("2026.32.5", "installing", Some("2026.38.1"), Some(100.0));
+        let fi = update(" 2026.38.1", "", None, None);
+        let both = [read(Input::TeslaApi, 2 * H, &api), read(Input::TeslafiApi, 60_000, &fi)];
+        assert_eq!(shown(&both), (Some(false), None, None, Some(false)));
+        // the other input's reading of that version older than the word of the update: it still waits
+        let both = [read(Input::TeslaApi, 60_000, &api), read(Input::TeslafiApi, 2 * H, &fi)];
+        assert_eq!(shown(&both), (Some(true), Some("2026.38.1".into()), Some(100.0), Some(true)));
+    }
+
+    #[test]
+    fn no_update_waiting_has_no_version_or_percent_of_another_input() {
+        let api = update("2026.38.1", "", None, None);
+        // (its own word of the version it runs left out: only the Tesla API's none tells)
+        let api = OffCan { version: None, ..api };
+        let fi = update("2026.32.5", "downloading", Some("2026.38.1"), Some(35.0));
+        let both = [read(Input::TeslaApi, 60_000, &api), read(Input::TeslafiApi, 2 * H, &fi)];
+        assert_eq!(shown(&both), (Some(false), None, None, Some(false)));
+        let api = OffCan { version: Some("2026.38.1".into()), ..api };
+        let both = [read(Input::TeslaApi, 60_000, &api), read(Input::TeslafiApi, 2 * H, &fi)];
+        assert_eq!(shown(&both), (Some(false), None, None, Some(false)));
+    }
+
+    #[test]
+    fn another_input_names_the_version_of_an_update_the_first_says_waits() {
+        let api = update("2026.32.5", "available", None, None);
+        let fi = update("2026.32.5", "available", Some("2026.38.1"), None);
+        let both = [read(Input::TeslaApi, 60_000, &api), read(Input::TeslafiApi, 120_000, &fi)];
+        assert_eq!(shown(&both), (Some(true), Some("2026.38.1".into()), None, Some(false)));
+    }
+
+    /// A newer "none" of an input lower in the car's order does not go over the first's, the update not installed.
+    #[test]
+    fn the_order_holds_while_the_car_does_not_run_the_update() {
+        let api = update("2026.32.5", "available", Some("2026.38.1"), None);
+        let fi = update("2026.32.5", "", None, None);
+        let both = [read(Input::TeslaApi, 2 * H, &api), read(Input::TeslafiApi, 60_000, &fi)];
+        assert_eq!(shown(&both), (Some(true), Some("2026.38.1".into()), None, Some(false)));
     }
 
     #[test]

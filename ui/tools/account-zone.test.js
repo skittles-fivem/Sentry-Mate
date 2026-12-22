@@ -10,6 +10,12 @@
 //     not yet in Los Angeles;
 //   - America/Los_Angeles: 9:30 AM PST, 10 hours since 0:00 PST, the build "Nov 30";
 //   - Automatic again: the setting is null and the cars' own zone is back.
+// And what goes with it:
+//   - Statistics: the mileage charts name the same months and days as the table in Auckland, and, on Automatic with
+//     cars of two zones, a month only the car further east has by its own name;
+//   - the period picker says whose midnight the days start at: "your own time zone", else "the car’s time zone";
+//   - a pack replacement typed as a date is shown as typed, in a zone west of the car's too;
+//   - a charge's cost note names the zone its price is applied in: the place's, else the car's, never the account's.
 // Run: node --test ui/tools/account-zone.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -105,6 +111,152 @@ async function check(page, origin, { clock, hours, abbr, built, zone, newest }) 
   await page.waitForFunction((d) => document.querySelector('main')?.innerText.includes(d), newest.shown, { timeout: 30000 });
   if (newest.absent) assert.doesNotMatch(await page.locator('main').innerText(), new RegExp(newest.absent));
 }
+
+const ready = (page, id) => page.waitForFunction((x) => document.documentElement.dataset.ready === x, id, { timeout: 30000 });
+const HEADERS = { 'X-Sentry-Mate': '1' };
+/** The account's zone (null: Automatic), set without the Settings page. */
+async function setZone(page, origin, zone) {
+  const r = await page.request.patch(`${origin}/api/v1/me/preferences`, { headers: HEADERS, data: { time_zone: zone } });
+  assert.equal(r.status(), 200, await r.text());
+  assert.equal((await r.json()).time_zone, zone);
+}
+
+/** A page of its own on a dev server of its own; `run` gets them, and an error on the page fails the test. */
+async function onPage(run) {
+  const server = await devServer();
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'UTC', serviceWorkers: 'block' });
+    // the words the charts' canvases draw
+    await context.addInitScript(() => {
+      window.__drawn = [];
+      const fill = CanvasRenderingContext2D.prototype.fillText;
+      CanvasRenderingContext2D.prototype.fillText = function (text, ...rest) { window.__drawn.push(String(text)); return fill.call(this, text, ...rest); };
+    });
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await run(page, server.origin);
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+}
+
+/** An answer of the dev server with `edit` done to it, whole each time. */
+const edited = (page, pathname, edit) => page.route((u) => u.pathname === pathname, async (route) => {
+  const headers = { ...route.request().headers() };
+  delete headers['if-none-match']; delete headers['if-modified-since'];
+  const res = await route.fetch({ headers });
+  const body = await res.json();
+  edit(body);
+  await route.fulfill({ response: res, json: body });
+});
+
+/** The names the distance chart's readout gives its bars, oldest first: the pointer goes across the chart. */
+async function barNames(page) {
+  await page.locator('.st-chart--dist').evaluate((e) => e.scrollIntoView({ block: 'center' }));
+  const over = page.locator('.st-chart--dist .u-over');
+  await over.waitFor({ timeout: 20000 });
+  const box = await over.boundingBox();
+  const names = [];
+  for (let x = 2; x < box.width - 1; x += 4) {
+    await page.mouse.move(box.x + x, box.y + box.height / 2);
+    const name = await page.evaluate(() => new Promise((r) => { requestAnimationFrame(() => r(document.querySelector('.st-chart--dist + .st-readout b')?.textContent || '')); }));
+    if (name && name !== names[names.length - 1]) names.push(name);
+  }
+  return names;
+}
+
+async function periodWords(page) {
+  await page.locator('.period-btn').click();
+  const text = await page.locator('.period-tz').innerText();
+  await page.keyboard.press('Escape');
+  return text;
+}
+
+const skip = !playwright && 'Playwright is not installed';
+
+test('Statistics: the mileage charts name the months and days the table does', { skip, timeout: 180000 }, () => onPage(async (page, origin) => {
+  // Auckland is ahead of the car's zone: its November began on Oct 31 in Los Angeles
+  await setZone(page, origin, 'Pacific/Auckland');
+  for (const [group, preset, newest, label] of [['month', '30d', /^November 2026$/, 'Nov 26'], ['day', '7d', /Nov 17, 2026$/, 'Nov 17']]) {
+    await page.goto(`${origin}/cars/c1/statistics?preset=${preset}&group=${group}`);
+    await ready(page, 'statistics');
+    const row = (await page.locator('.st-table a.main').first().innerText()).trim();
+    assert.match(row, newest, `the newest row by ${group}`);
+    const names = await barNames(page);
+    assert.equal(names[names.length - 1], row, `the last bar by ${group}: ${names.join(' | ')}`);
+    const drawn = await page.evaluate(() => window.__drawn);
+    assert.ok(drawn.includes(label), `the axis says ${label}: ${[...new Set(drawn)].join(' | ')}`);
+  }
+  assert.match(await periodWords(page), /in your own time zone, Pacific\/Auckland/);
+  assert.match(await page.locator('.period-btn').getAttribute('title'), /in your own time zone/);
+  assert.equal(await page.locator('.clock').getAttribute('aria-label'), 'The time in your own time zone');
+
+  // Automatic, a car in Los Angeles first and one in Chicago: the older months are the second car's alone
+  await setZone(page, origin, null);
+  await edited(page, '/api/v1/cars/c1/mileage', (d) => { d.items = [...d.items].sort((a, b) => a.period_start_ms - b.period_start_ms).slice(-3); });
+  const { items } = await (await page.request.get(`${origin}/api/v1/cars/c2/mileage?group=month&limit=500`)).json();
+  const month = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Chicago', month: 'long', year: 'numeric' });
+  // (by its last moment: the first month starts where the data does)
+  const months = [...items].sort((a, b) => a.period_start_ms - b.period_start_ms).map((x) => month.format(x.period_end_ms - 1));
+  assert.ok(months.length > 6, months.join(' | '));
+  await page.goto(`${origin}/statistics?cars=c1,c2&preset=all&group=month`);
+  await ready(page, 'statistics');
+  assert.deepEqual(await barNames(page), months);
+  await page.goto(`${origin}/cars/c1/statistics?preset=7d&group=day`);
+  await ready(page, 'statistics');
+  assert.match(await periodWords(page), /in the car’s time zone, America\/Los Angeles/);
+}));
+
+test('a pack replacement typed as a date is shown as typed', { skip, timeout: 120000 }, () => onPage(async (page, origin) => {
+  // midnight of May 10 in Los Angeles is still May 9 in Honolulu
+  await setZone(page, origin, 'Pacific/Honolulu');
+  const settings = await (await page.request.get(`${origin}/api/v1/cars/c1/settings`)).json();
+  const r = await page.request.patch(`${origin}/api/v1/cars/c1/settings`, { headers: HEADERS, data: { version: settings.version, pack_replaced_date: '2026-05-10' } });
+  assert.equal(r.status(), 200, await r.text());
+  await page.goto(`${origin}/cars/c1/battery`);
+  await ready(page, 'battery');
+  assert.match(await page.locator('.bat-note', { hasText: 'Pack replaced on' }).innerText(), /Pack replaced on May 10, 2026 \(typed by the owner\)/);
+}));
+
+test('a charge\'s cost note names the zone its price is applied in', { skip, timeout: 180000 }, () => onPage(async (page, origin) => {
+  // a charge of the car in Chicago at its home, whose tiered price has a billing cycle from the 1st
+  const list = (await (await page.request.get(`${origin}/api/v1/cars/c2/charges?places=p30&limit=100`)).json()).items;
+  let id = null;
+  for (const c of list) {
+    if (!c.end_ms || c.cost?.source !== 'tariff') continue;
+    const d = await (await page.request.get(`${origin}/api/v1/cars/c2/charges/${c.id}`)).json();
+    if (d.cost_breakdown?.cycle) { id = c.id; break; }
+  }
+  assert.ok(id, 'a charge with a tiered price');
+  const note = async () => {
+    await page.goto(`${origin}/cars/c2/charges/${id}`);
+    await ready(page, 'charge');
+    return (await page.locator('.tbl-note', { hasText: 'Each rate of the place price' }).innerText()).replace(/\s+/g, ' ');
+  };
+  const place = '/api/v1/places/p30';
+  // the place has a zone of its own, not the car's; the account none
+  await edited(page, place, (d) => { d.time_zone = 'America/Denver'; });
+  assert.match(await note(), /, in the place's time zone \((MST|MDT)\)/);
+  // no zone of its own: the car's, and the cycle's day in it, whatever the account's (midnight of the 1st in Chicago is
+  // the day before in Los Angeles)
+  await page.unrouteAll();
+  await edited(page, place, (d) => { d.time_zone = null; });
+  await setZone(page, origin, 'America/Los_Angeles');
+  const own = await note();
+  assert.match(own, /, in the car's time zone \((CST|CDT)\)/);
+  assert.match(own, /This billing cycle \(from [A-Z][a-z]{2} 1, \d{4}\) had/);
+  // the place could not be read: its zone is not known, so none is named
+  await page.unrouteAll();
+  await page.route((u) => u.pathname === place, (route) => route.fulfill({ status: 404, json: { error: { code: 'not_found', message: 'There is no such place.' } } }));
+  const none = await note();
+  assert.doesNotMatch(none, /time zone|\(from /);
+  assert.match(none, /This billing cycle had/);
+}));
 
 test('the account\'s own time zone: the clock, Connections\' Today and build dates follow it', { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
   const server = await devServer();

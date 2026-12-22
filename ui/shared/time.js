@@ -43,7 +43,8 @@ function zone(tz) {
 
 // The account's own time zone (`/me/preferences` `time_zone`), set by the pack when the preferences load; null:
 // Automatic, each car's own zone. Pages show every time in shownZone(theirZone): the account's zone when it chose
-// one. (Car data stays grouped by day in the car's zone on the server; this changes what times say, not the groups.)
+// one. The server groups days, weeks and months in that same zone (read from the account, docs/ui-api.md), so what is
+// grouped and what the times say agree; only money keeps the car's or the charging place's own days.
 let accountZone = null;
 /** Sets the account's own zone (an IANA name), or null for Automatic. A zone the browser does not know is ignored. */
 export function setAccountZone(tz) { accountZone = isValidZone(tz) ? tz : null; }
@@ -51,6 +52,12 @@ export function setAccountZone(tz) { accountZone = isValidZone(tz) ? tz : null; 
 export const getAccountZone = () => accountZone;
 /** The zone to show a time in: the account's own when it chose one, else the zone given (a car's, a place's). */
 export const shownZone = (tz) => accountZone || tz;
+/**
+ * Whose zone the days and times shown are in, in words: "your own time zone" when the account chose one, else "the
+ * car’s time zone" (`each`: "each car’s own time zone", for several cars). Ask when the words are drawn: the
+ * account's zone can change while the app is open.
+ */
+export const zoneOwner = ({ each = false } = {}) => (accountZone ? 'your own time zone' : each ? 'each car’s own time zone' : 'the car’s time zone');
 
 const partsFormats = new Map();
 function partsFormat(tz) {

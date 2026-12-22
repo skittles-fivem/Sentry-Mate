@@ -265,6 +265,28 @@ impl Audit {
         Ok(code && !account)
     }
 
+    /// The newest entry of `action`, and whether every part read to find it (every part there is, when there is none)
+    /// reads whole. A damaged part, or one the disk does not give, is passed over; it is not noted here
+    /// ([`Audit::damaged`] finds it).
+    pub(crate) fn newest(&self, action: &str) -> Result<(Option<Entry>, bool)> {
+        let mut whole = true;
+        for stem in self.parts()?.iter().rev() {
+            let mut found = None;
+            let read = journal::read_lines(&self.vault, &self.path(stem), &label(stem), |line| {
+                if let Ok(e) = serde_json::from_slice::<Entry>(line)
+                    && e.action == action
+                {
+                    found = Some(e);
+                }
+            });
+            whole &= matches!(read, Ok(true)) && matches!(self.look(stem), Ok(None));
+            if found.is_some() {
+                return Ok((found, whole));
+            }
+        }
+        Ok((None, whole))
+    }
+
     /// The part of `month` to add to: its newest while that has room, else the next one. A newest part that is damaged
     /// is left as it is and noted, and the next one is started. A disk that can't be read or written is an error.
     fn part_to_add_to(&self, month: &str) -> Result<Current> {

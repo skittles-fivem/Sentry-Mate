@@ -657,6 +657,8 @@ def notices(req):
                         "since_ms": since, "fix_link": "/settings/integrations#teslafi",
                         "detail": {"account": a["id"], "until_ms": until}})
         word, d = data_health(req, a)
+        if word != "fine" and _matched(a["cars"][-1]) and req.store.car_meta(a["cars"][-1]["match"])["sold"]:
+            continue  # nothing of a sold car is taken any more: how old its data is, is not judged
         if word == "no_data":
             out.append({"code": "teslafi_no_data", "level": "warning",
                         "message": f"TeslaFi has had no new data from the car for {_span(d['age_ms'])} (the TeslaFi "

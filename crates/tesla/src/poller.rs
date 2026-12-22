@@ -61,6 +61,10 @@ const BAD_STREAM_REST_MS: u64 = 10 * 60_000;
 /// A record's time further than this (ms) from the server's or the car's last one is no time of it.
 const RECORD_OFF_MS: u64 = 3_600_000;
 
+/// The same values beside the samples are told again once a reading is this much newer than the one last told (ms):
+/// a value read a minute ago is a minute old, not as old as its last change.
+const META_AGAIN_MS: u64 = 60_000;
+
 /// The error code of an account whose new tokens could not be stored.
 const STORE_FAILED: &str = "store_failed";
 
@@ -84,7 +88,8 @@ pub trait Sink: Send + Sync + 'static {
     fn new_car_done(&self, _ask: &str) {}
     /// Samples (by time) and what the API said about the car's state over spans.
     fn points(&self, car: CarId, samples: &[Sample], facts: &[ApiFact]) -> Result<(), SinkError>;
-    /// Values beside the samples (version, settings, charger), each time they change.
+    /// Values beside the samples (version, settings, charger): each time they change, and while they stay the same
+    /// about once a minute as the car is read, so their time says how old they are.
     fn meta(&self, car: CarId, meta: &ApiMeta) -> Result<(), SinkError>;
     /// The account's state changed (for an audit entry or an event).
     fn account_changed(&self, _account: &Account) {}
@@ -1626,9 +1631,11 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         let fact = self.fact(i, now_ms, ApiState::Online);
         self.send(i, std::slice::from_ref(&r.sample), Some(fact));
         if let Some(car) = self.cars[i].car {
-            let same =
-                self.cars[i].last_meta.as_ref().is_some_and(|m| ApiMeta { at_ms: m.at_ms, ..r.meta.clone() } == *m);
-            if !same {
+            let told = self.cars[i].last_meta.as_ref().is_some_and(|m| {
+                r.meta.at_ms < m.at_ms.saturating_add(META_AGAIN_MS)
+                    && ApiMeta { at_ms: m.at_ms, ..r.meta.clone() } == *m
+            });
+            if !told {
                 if let Err(e) = self.sink.meta(car, &r.meta) {
                     tracing::warn!(account = %self.id, error = %e, "Tesla values could not be stored");
                 }

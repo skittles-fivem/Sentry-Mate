@@ -405,8 +405,9 @@ function run(lists) {
 
 // a row whose cells are an odd height inside centres their one-line content on a half pixel: it grows by one;
 // a row of a fraction of a pixel high (rows of text at scale 3) grows to the next whole one
+// (a row laid out another way, a card on a phone, is no line of cells to centre: it gets its whole height alone)
 function rowPass(rows) {
-  const odd = [];
+  const odd = [], lines = [];
   for (const row of rows) {
     const c = row.cells[0];
     if (!c) continue;
@@ -414,13 +415,14 @@ function rowPass(rows) {
     const s = getComputedStyle(c);
     const inner = c.getBoundingClientRect().height - ['paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth'].reduce((a, k) => a + (parseFloat(s[k]) || 0), 0);
     if (!h) continue;
+    if (getComputedStyle(row).display === 'table-row') lines.push(row);
     // a whole px height, one more when the inside is odd
     const want = Math.ceil(h - 0.02) + (Math.round(inner + Math.ceil(h - 0.02) - h) % 2);
     if (Math.abs(want - h) > 0.01) odd.push([row, want]);
   }
   for (const [row, h] of odd) put(row, 'height', `${h}px`);
   // then cells centred up and down whose content misses the row's common centre by a pixel or so move by that much
-  const shifts = rows.flatMap((row) => [...centrePlan(row), ...baselinePlan(row)]);
+  const shifts = lines.flatMap((row) => [...centrePlan(row), ...baselinePlan(row)]);
   for (const run of shifts) run();
 }
 // the lines inside some cells (as run() finds them in a table)

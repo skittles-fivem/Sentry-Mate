@@ -1400,6 +1400,7 @@ impl Engine {
                 from.remove(*f);
             }
         }
+        stands_in_park(&mut merged, &mut at, &mut from);
         // what the Now does, as every reader sees it: driving, else charging by the stored charge (after all clears);
         // its stored gear and charge are what a second that says none has
         let (now_gear, now_charging) = (merged.gear, merged.charging);
@@ -1635,6 +1636,7 @@ impl Engine {
         for s in &good {
             overlay(&mut n.sample, s, &mut at, &mut from, Input::TeslaApi, &order);
         }
+        stands_in_park(&mut n.sample, &mut at, &mut from);
         n.driving = crate::live::drives(n.sample.gear, n.sample.speed_kmh, n.sample.charging);
         let places = self.places();
         n.place = n.sample.lat.zip(n.sample.lon).and_then(|(a, o)| places.place_at(a, o)).map(|p| p.id);
@@ -4248,6 +4250,24 @@ fn overruled(
         Some(i) => from.insert(field.to_string(), i),
         None => from.remove(field),
     };
+}
+
+/// A car in P stands still: a speed kept from before its P (an API input sends none while the car is parked, so the
+/// last drive's stayed) is 0, by the P's input and at its time. Only where both have a time and the P is the newer: a P
+/// put in for a gear that ran out, or one a speed overruled, is always timed before that speed. Also where the Now is
+/// read ([`crate::query::now`]), for one stored before this rule.
+pub(crate) fn stands_in_park(
+    s: &mut Sample,
+    at: &mut std::collections::BTreeMap<String, u64>,
+    from: &mut std::collections::BTreeMap<String, Input>,
+) {
+    if s.gear != Some(model::Gear::P) || s.speed_kmh.is_none_or(|v| v == 0.0) {
+        return;
+    }
+    if at.get("gear").zip(at.get("speed_kmh")).is_some_and(|(gear, speed)| gear > speed) {
+        s.speed_kmh = Some(0.0);
+        overruled("speed_kmh", "gear", 0, at, from);
+    }
 }
 
 /// The tyre sensors' batteries of `s` laid over the Now's (`to`): SMO's alone, by wheel, each at its own time. The

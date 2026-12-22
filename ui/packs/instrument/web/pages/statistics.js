@@ -6,22 +6,24 @@
 // - odometer and mileage (GET /cars/{car}/mileage per car): the odometer per period, distance per
 //   period split into logged and not logged, and a yearly projection per car;
 // - milestones: odometer marks passed and records, from the same rows plus each car's longest drive.
-// Periods follow each car's own time zone (the API groups them); rows of several cars sit in one table
-// with a car column instead of the page repeated per car. Live: a drive or charge that starts or ends
-// ("rows" events) loads everything again.
+// Periods follow each car's own time zone, or the account's when it chose one (the API groups them);
+// rows of several cars sit in one table with a car column instead of the page repeated per car.
+// Live: a drive or charge that starts or ends ("rows" events) loads everything again.
 
 import * as state from '../shared/state.js';
 import { h, replace, setVars, cssVar, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column } from '../shared/csv.js';
 import { format, formatMoney, convert, unitLabel, getUnits } from '../shared/units.js';
-import { formatDate, formatDateRange, formatDuration, dateFormat, startOf, addPeriod, DAY } from '../shared/time.js';
+import { formatDate, formatDateRange, formatDuration, dateFormat, startOf, addPeriod, DAY, shownZone, getAccountZone, zoneOwner } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
+import { periodInWords } from '../core/fmt.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
 import { pageHead, panel, metric, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState, errorState, skel } from '../core/states.js';
 import { loadUPlot, mountPlot, valueAxis, colors, hexA, chartFont } from '../core/chart.js';
+import { firstReads, groupOf, statsFleetRead, statsList, mileageList, longestRead, CARS_AT_ONCE } from '../core/first-reads.js';
 import { placePopover } from '../core/popover.js';
 import { rpx } from '../core/display.js';
 
@@ -31,12 +33,13 @@ export const css = true;
 export const readsAhead = true;
 
 const enc = encodeURIComponent;
+// (GROUP_IDS of core/first-reads.js, with their words; the help is worded when it is drawn: the account's zone can change)
 const GROUPS = [
-  ['day', 'Day', 'One row per day, midnight to midnight in your own time zone (Settings: Display and units), else the car’s'],
-  ['week', 'Week', 'One row per ISO week, Monday to Sunday in the car’s time zone'],
-  ['month', 'Month', 'One row per calendar month in the car’s time zone'],
-  ['year', 'Year', 'One row per calendar year in the car’s time zone'],
-  ['all', 'Whole period', 'The whole period as one row per car'],
+  ['day', 'Day', () => 'One row per day, midnight to midnight in your own time zone (Settings: Display and units), else the car’s'],
+  ['week', 'Week', () => `One row per ISO week, Monday to Sunday in ${zoneOwner()}`],
+  ['month', 'Month', () => `One row per calendar month in ${zoneOwner()}`],
+  ['year', 'Year', () => `One row per calendar year in ${zoneOwner()}`],
+  ['all', 'Whole period', () => 'The whole period as one row per car'],
 ];
 const GROUP_NAME = { day: 'day', week: 'week', month: 'month', year: 'year', all: 'whole period' };
 // line colours for cars, in order (the legend names each car)
@@ -84,16 +87,6 @@ const totalPer100 = (r) => r.cost_total_per_100km || ((r.distance_logged_km ?? 0
 const totalPerDay = (r) => r.cost_total_per_day || scaled(totalOf(r), 1 / daysOf(r));
 const moneyCsv2 = (list) => (list || []).filter((x) => x.amount != null).map((x) => `${Math.round(x.amount * 100) / 100} ${x.currency}`).join('; ');
 
-// the grouping to use when the address names none: about 30 to 60 rows
-function defaultGroup(period) {
-  if (period?.from_ms == null) return 'month';
-  const days = (period.to_ms - period.from_ms) / DAY;
-  if (days <= 45) return 'day';
-  if (days <= 190) return 'week';
-  if (days <= 365 * 4) return 'month';
-  return 'year';
-}
-
 // does a row cover only part of its day, week, month or year (cut by the period's edges or by now)?
 function partOf(row, group, tz) {
   if (group === 'all') return null;
@@ -104,30 +97,10 @@ function partOf(row, group, tz) {
   return cutStart && cutEnd ? 'part' : cutStart ? 'from' : 'to';
 }
 
-// The page's reads; prefetch() warms the first ones with the same calls when a link here is under the pointer.
-const groupOf = (q, period) => (GROUPS.some(([g]) => g === q.group) ? q.group : defaultGroup(period));
-// (names, zones and which are sold: not the cars' `now`, which moves all the time)
-const fleetRead = (ctx) => ctx.api.page('cars', { sort: 'name' }, { limit: 200, except: ['now'] });
-const statsList = (ctx, path, group, carsParam) => ctx.api.list(path, { ...ctx.params, period: group, cars: carsParam }, { limit: 500 });
-const mileageList = (ctx, cid, group) => ctx.api.list(`cars/${enc(cid)}/mileage`, { ...ctx.params, group: group === 'all' ? 'month' : group }, { limit: 500 });
-const longestRead = (ctx, cid) => ctx.api.page(`cars/${enc(cid)}/drives`, { ...ctx.params, sort: 'distance', dir: 'desc' }, { limit: 1 });
-// how many cars are asked for their mileage and longest drive at once (eachCar)
-const CARS_AT_ONCE = 6;
-// one car's statistics, or, once the fleet is in, those of the address's cars (none there: nothing is asked)
+// (the page's reads are in core/first-reads.js)
 export async function prefetch(ctx) {
-  const group = groupOf(ctx.query, ctx.period);
-  const perCar = (cid) => [mileageList(ctx, cid, group).all(), longestRead(ctx, cid)];
-  const fleetP = fleetRead(ctx);
-  if (ctx.car) {
-    const cid = ctx.car.id;
-    await Promise.all([fleetP, statsList(ctx, `cars/${enc(cid)}/statistics`, group, null).all(), ...perCar(cid)]);
-    return;
-  }
-  const fleet = ((await fleetP)?.items || []).map((c) => c.id);
-  const all = !ctx.query.cars || ctx.query.cars === 'all';
-  const ids = all ? fleet : ctx.query.cars.split(',').filter((c) => fleet.includes(c));
-  if (!ids.length) return;
-  await Promise.all([statsList(ctx, 'statistics', group, all ? 'all' : ids.join(',')).all(), ...ids.slice(0, CARS_AT_ONCE).flatMap(perCar)]);
+  // (the chart library too: the odometer's chart is drawn before the page is ready, and would only ask for it then)
+  await Promise.all([Promise.resolve().then(loadUPlot).catch(() => null), firstReads('statistics', ctx)]);
 }
 
 export async function mount(ctx) {
@@ -138,7 +111,7 @@ export async function mount(ctx) {
 
   /* ---------- which cars */
   let fleet = [];
-  try { fleet = (await fleetRead(ctx)).items || []; } catch (e) { if (!fixedCar) { ctx.fail(e); return; } fleet = [fixedCar]; }
+  try { fleet = (await statsFleetRead(ctx)).items || []; } catch (e) { if (!fixedCar) { ctx.fail(e); return; } fleet = [fixedCar]; }
   if (!ctx.alive()) return;
   const carById = new Map(fleet.map((c) => [c.id, c]));
   if (fixedCar) carById.set(fixedCar.id, fixedCar);
@@ -147,7 +120,8 @@ export async function mount(ctx) {
   const multi = viewCars.length > 1 || !fixedCar;
   const carsParam = fixedCar ? null : (chosen === 'all' ? 'all' : viewCars.join(','));
   const carName = (cid) => carById.get(cid)?.name || cid;
-  const carTz = (cid) => carById.get(cid)?.time_zone || tz;
+  // the zone a car's periods and times are in: the account's own when it chose one, as the server groups them
+  const carTz = (cid) => shownZone(carById.get(cid)?.time_zone || tz);
   const colorOf = new Map(viewCars.map((cid, i) => [cid, CAR_COLORS[i % CAR_COLORS.length]]));
   const scopeName = fixedCar ? fixedCar.name : chosen === 'all' ? (fleet.length === 1 ? fleet[0].name : fleet.length ? `All ${formatNumber(fleet.length)} cars` : 'No car yet')
     : viewCars.length === 1 ? carName(viewCars[0]) : `${formatNumber(viewCars.length)} cars`;
@@ -221,14 +195,14 @@ export async function mount(ctx) {
   const subGroup = h('span');
   const head = pageHead({
     eyebrow: scopeName, title: 'Statistics',
-    sub: [period.label, subGroup, multi ? 'each car in its own time zone' : `days in ${tz.replace(/_/g, ' ')}`],
+    sub: [period.label, subGroup, multi && !getAccountZone() ? 'each car in its own time zone' : `days in ${tz.replace(/_/g, ' ')}`],
     actions: [carPicker()],
   });
   // the period is the top bar's picker (the frame's); the page head says which one it is
   cover(head, ['statistics.filter.period', 'mi.filter.time_range']);
   const groupSeg = h('span', { class: 'seg', role: 'group', 'aria-label': 'One row per', cover: 'statistics.control.time_range' },
     GROUPS.map(([g, label, help]) => h('button', {
-      class: 'seg-btn', type: 'button', 'aria-pressed': String(group === g), title: help, dataset: { group: g },
+      class: 'seg-btn', type: 'button', 'aria-pressed': String(group === g), title: help(), dataset: { group: g },
       onclick: async () => {
         if (group === g) return;
         group = g; for (const b of groupSeg.children) b.setAttribute('aria-pressed', String(b.dataset.group === g)); ctx.setQuery({ group: g });
@@ -496,17 +470,18 @@ export async function mount(ctx) {
       csv: { filename: csvFilename(scopeName, 'statistics', group), columns: csvColumns },
       note: `One row per ${GROUP_NAME[group]}${multi ? ' and car' : ''}, newest first; drives and charges count by their start, so a ${GROUP_NAME[group]} adds up to Drives and Charges for the same dates. Open a period as a trip, or its drives, charges and charging habits. Efficiency is the rated consumption over the measured one (above 100 % beats the rating). The CSV adds the parts this table folds into second lines. There is no precision switch: net and gross consumption come from the pack’s own energy counters, so they are exact for a day as much as for a year. Rows at the edges of the period can be part periods; they say so.`,
       noteCover: 'statistics.filter.high_precision',
-      empty: () => emptyState({ icon: 'stats', title: 'Nothing in this period', text: !viewCars.length ? 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.' : `${scopeName} has no recorded data in ${period.label.toLowerCase()}. Pick a longer period, or another car.` }),
+      empty: () => emptyState({ icon: 'stats', title: 'Nothing in this period', text: !viewCars.length ? 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.' : `${scopeName} has no recorded data in ${periodInWords(period)}. Pick a longer period, or another car.` }),
     });
     replace(tableSlot, table.el);
   }
 
   /* ---------- odometer and mileage */
-  // labels across every car, oldest first (each car groups in its own time zone, the labels match)
+  // labels across every car, oldest first (each car groups in its own time zone, the labels match); a label's start is
+  // that of the first car that has it, so it is written in that car's zone
   function axisOf(mileage) {
     const labels = new Map();
-    for (const [, m] of mileage) for (const it of m?.items || []) if (!labels.has(it.label)) labels.set(it.label, it.period_start_ms);
-    return [...labels].sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0])).map(([l, ms]) => ({ label: l, ms }));
+    for (const [cid, m] of mileage) for (const it of m?.items || []) if (!labels.has(it.label)) labels.set(it.label, { label: it.label, ms: it.period_start_ms, tz: carTz(cid) });
+    return [...labels.values()].sort((a, b) => a.ms - b.ms || a.label.localeCompare(b.label));
   }
   const axisText = (lab, ms, t) => {
     const g = mileGroup();
@@ -593,7 +568,7 @@ export async function mount(ctx) {
     ] : failedCars.length ? [h('div', { role: 'alert' }, emptyState({ icon: 'warn', warn: true, title: 'The odometer could not be loaded',
       text: `The mileage of ${failedCars.map(carName).join(', ')} could not be loaded from the server, so there is nothing to show yet. The readings are not missing: try again.`,
       action: h('button', { class: 'btn', type: 'button', onclick: retryMileage }, icon('reset'), 'Try again') }))]
-      : [emptyState({ icon: 'odo', title: 'No odometer readings', text: !viewCars.length ? 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.' : `${scopeName} has no odometer reading in ${period.label.toLowerCase()}. Pick a longer period.` })];
+      : [emptyState({ icon: 'odo', title: 'No odometer readings', text: !viewCars.length ? 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.' : `${scopeName} has no odometer reading in ${periodInWords(period)}. Pick a longer period.` })];
     replace(mileSlot, h('section', { class: 'panel panel-pad st-mileage', 'aria-label': 'Odometer and mileage', cover: 'mi.chart.odometer' },
       h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('odo'), 'Odometer and mileage'),
         h('span', { class: 'faint st-side' }, multi ? 'one line per car' : carName(viewCars[0]))),
@@ -603,13 +578,12 @@ export async function mount(ctx) {
     await loadUPlot();
     if (!ctx.alive()) return;
     const xs = axis.map((_, i) => i);
-    const t0 = carTz(cars[0]);
-    const labels = axis.map((a) => axisText(a.label, a.ms, t0));
+    const labels = axis.map((a) => axisText(a.label, a.ms, a.tz));
     const fullLabel = (i) => {
       const a = axis[i];
       const g = mileGroup();
-      if (g === 'day') return formatDate(a.ms, t0, { year: true });
-      if (g === 'month') return dateFormat(t0, { month: 'long', year: 'numeric' }).format(a.ms);
+      if (g === 'day') return formatDate(a.ms, a.tz, { year: true });
+      if (g === 'month') return dateFormat(a.tz, { month: 'long', year: 'numeric' }).format(a.ms);
       if (g === 'week') { const m = /^(\d{4})-W(\d{2})$/.exec(a.label); return m ? `Week ${Number(m[2])}, ${m[1]}` : a.label; }
       return a.label;
     };
@@ -735,7 +709,7 @@ export async function mount(ctx) {
       h('a', { class: 'link', href: linkFor('drives', busy) }, 'Open the drives'), 'record'));
 
     replace(milestonesSlot, panel({ title: 'Milestones', icon: 'flag', cover: 'projects.achievements', side: h('span', { class: 'faint st-side' }, 'firsts and records in this period') },
-      items.length ? h('ul', { class: 'st-stones' }, items) : emptyState({ icon: 'flag', title: 'No milestones yet', text: `Nothing in ${period.label.toLowerCase()} stands out yet: milestones need drives and charges. Pick a longer period.` }),
+      items.length ? h('ul', { class: 'st-stones' }, items) : emptyState({ icon: 'flag', title: 'No milestones yet', text: `Nothing in ${periodInWords(period)} stands out yet: milestones need drives and charges. Pick a longer period.` }),
       h('p', { class: 'note' }, `Worked out from the rows above and each car’s longest drive. Odometer marks are in ${u}, the unit you picked; a mark shows the ${GROUP_NAME[mileGroup()]} the car passed it in.`)));
   }
   function stone(ic, title, text, link, kind, hint = null) {

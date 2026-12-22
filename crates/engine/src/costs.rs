@@ -55,8 +55,10 @@ pub(crate) fn settle_among(
     let mut grown = false;
     if let Some(kept) = kept {
         if typed {
-            // a rate typed per kWh or per minute follows the charge as it is now
-            let now = typed_now(kept.clone(), ch);
+            // a rate typed per kWh or per minute follows the charge as it is now (over the row's own energy: the
+            // window may be half built here, and what is shown is worked out again whenever it is read)
+            let own = |grid: bool| ch.energy_used_kwh.filter(|_| grid).or(ch.energy_added_kwh);
+            let now = typed_now(kept.clone(), ch, own);
             if now.amount != kept.amount {
                 records::put_cost(db, car, ch.id, ch.start_ms, Some(now.clone()))?;
             }
@@ -917,23 +919,33 @@ pub(crate) fn part_of(k: &CostEntry, ch: &Charge, curve: &[ChargePoint]) -> Opti
     })
 }
 
-/// The energy a cost typed per kWh is over: the grid's with that basis (the pack's where the charge did not
-/// measure the grid's), else the pack's.
-fn typed_kwh(ch: &Charge, grid_basis: bool) -> Option<f64> {
-    let grid = ch.energy_used_kwh.filter(|_| grid_basis);
-    grid.or(ch.energy_added_kwh).filter(|k| k.is_finite() && *k > 0.0)
+/// The energy a cost typed per kWh is over, as the charge's page shows it: the grid's with that basis (the pack's
+/// where the charge did not measure the grid's), else the pack's, put right where the row's own is not the charge's
+/// ([`crate::query::charges::energy_into_pack`]). `live`: the charge is still going, and shown as it comes in.
+pub(crate) fn typed_kwh(e: &Engine, ch: &Charge, grid_basis: bool, live: bool) -> Option<f64> {
+    match ch.energy_used_kwh.filter(|_| grid_basis) {
+        Some(grid) => Some(grid),
+        None if live => crate::query::charges::energy_added_of(ch).0,
+        None => crate::query::charges::energy_into_pack(e, ch),
+    }
+}
+
+/// Whether there is an energy to multiply a rate by.
+fn some_energy(kwh: &f64) -> bool {
+    kwh.is_finite() && *kwh > 0.0
 }
 
 /// A typed cost as it is for the charge now: a rate per kWh or per minute is over the charge's energy or minutes as
 /// they are (typed while the charge was going on, or before a late log made it longer, it follows the charge); a
 /// total stays as typed. A rate per kWh on a charge that has lost its energy keeps the amount it had, and one typed
-/// with the kWh billed is over those, whatever the charge becomes.
-pub(crate) fn typed_now(mut k: CostEntry, ch: &Charge) -> CostEntry {
+/// with the kWh billed is over those, whatever the charge becomes. `kwh`: the charge's energy, with the grid basis or
+/// not ([`typed_kwh`]), asked only for a rate that is over it.
+pub(crate) fn typed_now(mut k: CostEntry, ch: &Charge, kwh: impl FnOnce(bool) -> Option<f64>) -> CostEntry {
     let (Some(rate), true) = (k.entered, k.source == "manual") else { return k };
     let billed = k.billed.map(|b| b.kwh);
     let amount = match k.mode.as_deref() {
         Some("per_kwh") if billed.is_some() => billed.map(|kwh| rate * kwh),
-        Some("per_kwh") => typed_kwh(ch, k.energy_basis.as_deref() == Some("grid")).map(|kwh| rate * kwh),
+        Some("per_kwh") => kwh(k.energy_basis.as_deref() == Some("grid")).filter(some_energy).map(|kwh| rate * kwh),
         Some("per_minute") => Some(rate * ch.end_ms.saturating_sub(ch.start_ms) as f64 / 60_000.0),
         _ => None,
     };
@@ -1020,10 +1032,18 @@ pub fn set_manual_billed(
         Mode::Total => amount,
         // (with no energy there is nothing to multiply: a cost of 0.00 would be kept as if it were typed)
         Mode::PerKwh => {
-            amount
-                * kwh_billed.or_else(|| typed_kwh(&ch, grid_basis)).ok_or_else(|| {
-                    QueryError::invalid("mode", "This charge has no energy to price per kWh. Enter the total.")
-                })?
+            let kwh = match kwh_billed {
+                Some(kwh) => Some(kwh),
+                None => {
+                    let c = crate::query::car_of(e, car)?;
+                    let live = crate::query::charges::ctx(e, &c)?.live == Some(ch.id);
+                    typed_kwh(e, &ch, grid_basis, live).filter(some_energy)
+                }
+            };
+            let kwh = kwh.ok_or_else(|| {
+                QueryError::invalid("mode", "This charge has no energy to price per kWh. Enter the total.")
+            })?;
+            amount * kwh
         }
         Mode::PerMinute => amount * minutes,
     };

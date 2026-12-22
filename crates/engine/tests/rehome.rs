@@ -266,6 +266,49 @@ async fn rows_an_earlier_import_put_on_the_wrong_car_move_with_what_the_owner_en
     assert!(again.is_empty(), "{again:?}");
 }
 
+/// A cost the import brought goes with its charge, but nobody typed it: only typed costs and purposes are counted as
+/// the owner's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cost_the_import_brought_moves_and_is_not_counted_as_the_owners() {
+    for typed in [false, true] {
+        let k = kit();
+        let here = car(&k, "Newer Car", Some(&VIN1[..11]));
+        let (jan, feb) = old_and_new();
+        let f = || files(&[("TeslaFi12026.csv", &jan), ("TeslaFi22026.csv", &feb)]);
+        let s = TeslafiSettings::default();
+        let checked = im::teslafi_check_files(&k.engine, f(), &s).unwrap();
+        let mut wrong = Matches::default();
+        for c in &checked.cars {
+            wrong.to.insert(c.tm_car, Some(here));
+        }
+        im::teslafi_run_files(&k.engine, f(), &wrong, &s).unwrap();
+        k.engine.idle().await;
+        let january = |t: u64| t < 1_769_904_000_000;
+        let mut jan_charges: Vec<Charge> = charges(&k, here).into_iter().filter(|c| january(c.start_ms)).collect();
+        jan_charges.sort_by_key(|c| c.start_ms);
+        // the import's own cost of the first January charge
+        let own = &jan_charges[0];
+        let tm_id = (own.id & 0xFF_FFFF_FFFF) as i64;
+        let mut sink = engine::importer::DbSink::teslafi(&k.engine);
+        sink.currency = Some("EUR".into());
+        sink.charge_costs(vec![import::SeenCost { car: here, tm_id, start_ms: own.start_ms, cost: 4.5 }]).unwrap();
+        if typed {
+            let id = jan_charges[1].id;
+            engine::costs::set_manual(&k.engine, here, id, engine::costs::Mode::Total, 7.5, "EUR", false).unwrap();
+            let drive = drives(&k, here).into_iter().find(|d| january(d.start_ms)).unwrap();
+            engine::query::logbook::set_purpose(&k.engine, here, drive.id, "business", None, None, 1).unwrap();
+        }
+        let old = car(&k, "Old Car", None);
+        let (_, moves) = im::teslafi_rehome(&k.engine, f(), &s, &[here], "i1").unwrap();
+        assert_eq!(moves.len(), 1, "{moves:?}");
+        assert_eq!(moves[0].moved.charges, 6);
+        assert_eq!(moves[0].moved.owner_entries, if typed { 2 } else { 0 });
+        let moved = engine::importer::imported_id_of(Source::Teslafi, old, tm_id);
+        let v = serde_json::to_value(engine::query::charges::charge(&k.engine, old, moved).unwrap()).unwrap();
+        assert_eq!(v["cost"]["amount"].as_f64(), Some(4.5), "{}", v["cost"]);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_car_of_their_name_rehomed_rows_wait_and_without_the_files_the_odometer_tells() {
     let k = kit();

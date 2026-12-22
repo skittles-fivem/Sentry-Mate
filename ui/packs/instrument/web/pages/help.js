@@ -26,7 +26,7 @@ const BUNDLED = [
 ];
 
 // Short answers in our own words. [question, answer, page, link text, words that also find it]. A page the account
-// does not have (an admin's, or Controls without a Sentry USB) is not linked.
+// does not have (an admin's, or Controls without a Sentry USB for an account that is no admin's) is not linked.
 const QA = [
   ['Why is a car missing?', 'A car appears when its CAN Bridge uploads its first log. If it does not, check the upload token in the CAN Bridge app, and look for a CAN Bridge key waiting to be assigned to a car. A watch account only sees the cars an admin gave it.', 'settings-cars', 'Settings: Cars', 'vehicle list token key'],
   ['Why is the data a minute or more late?', 'The CAN Bridge sends finished logs, about a minute after the car records them. With no network in the car, logs wait on the device and arrive later; the pages fill in by themselves when they do.', 'health', 'Data health', 'delay slow upload offline'],
@@ -42,7 +42,7 @@ const QA = [
   ['What is Schedules for?', 'It shows when the car charges, warms up its cabin and heats its battery by the clock, and changes these through the Sentry USB. The car or the Sentry USB runs them, so they work while this server is off. An admin chooses who sees or changes them.', 'schedules', 'Schedules', 'charge precondition departure warm-up timer plan'],
   ['Where do I change units, or which range is shown?', 'Each person picks distance, temperature and pressure units and the range once; every page then uses them. The range is the rated range, the one a Model 3 or Y screen shows (and a Model S or X screen too, unless it is set to Typical: Sentry Mate cannot read that setting, so choose the ideal range then). The server keeps metric values, so changing units never changes your data.', 'settings-display', 'Settings: Display and units', 'miles km fahrenheit psi bar range rated ideal'],
   ['Where do maps and addresses come from?', 'From this server by default: an offline map file and bundled place names, so nothing is looked up on another site. An admin can choose an online map (satellite pictures, for example), which maps people may switch to, and an online address service, for everyone.', 'settings-maps', 'Settings: Maps and addresses', 'map tiles satellite offline geocoding address lookup'],
-  ['How do I pick the dates a page shows?', 'Use the one period picker in the top bar. It works in the car’s own time zone and the period carries over when you change page or car.', 'statistics', 'Statistics', 'period range date month year time zone'],
+  ['How do I pick the dates a page shows?', 'Use the one period picker in the top bar. It works in your own time zone if you chose one (Settings: Display and units), else in the car’s, and the period carries over when you change page or car.', 'statistics', 'Statistics', 'period range date month year time zone'],
   ['Can I take my data out?', 'Yes. Every table and chart has a Download CSV button that uses your units, and drives can also be saved as GPX tracks.', 'drives', 'Drives', 'export csv gpx download'],
   ['Can I bring my TeslaMate history?', 'Yes. An admin can import a TeslaMate backup. Imported rows are marked as imported, and where they overlap with CAN data you choose which one is shown.', 'import', 'Import', 'teslamate backup import overlap'],
   ['Why does an address show as coordinates?', 'Addresses are looked up offline from the place-name data on the server. Where that data has nothing close, the spot is shown as coordinates; you can name it as a place.', 'places', 'Places', 'address geocode location place'],
@@ -235,7 +235,7 @@ export async function mount(ctx) {
     h('p', { class: 'note' }, 'Car signals are decoded with the signal lists named under Licences. ', ...lookupSentence(settings)));
 
   // ---- Questions and answers, with a filter
-  const allowed = (id) => { const p = pageInfo(id); return !(p?.admin && !ctx.admin) && inMenu(p, ctx.state.car ?? (cars?.length ? state.preferredCar(cars) : null) ?? null); };
+  const allowed = (id) => { const p = pageInfo(id); return !(p?.admin && !ctx.admin) && inMenu(p, ctx.state.car ?? (cars?.length ? state.preferredCar(cars) : null) ?? null, { admin: ctx.admin }); };
   const items = QA.map(([q, a, page, label, words]) => {
     const el = h('div', { class: 'qa-item' }, h('dt', null, q), h('dd', null, a, ' ', allowed(page) ? carLink(page, label, cars) : null));
     return { el, hay: `${q} ${a} ${label} ${words}`.toLowerCase() };

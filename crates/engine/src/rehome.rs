@@ -418,7 +418,8 @@ pub struct Moved {
     pub rows: u64,
     pub drives: u64,
     pub charges: u64,
-    /// Purposes and costs the owner had entered that went with them.
+    /// Purposes and costs the owner had entered that went with them (a cost the import brought, or a place's price,
+    /// goes with its charge too but is not counted: nobody typed it).
     pub owner_entries: u64,
     pub first_ms: Option<u64>,
     pub last_ms: Option<u64>,
@@ -427,11 +428,12 @@ pub struct Moved {
 impl Moved {
     fn of(b: &Bundle) -> Moved {
         let span = b.span();
+        let typed = b.costs.iter().filter(|(_, _, c)| c.source == "manual").count();
         Moved {
             rows: b.rows(),
             drives: b.drives.len() as u64,
             charges: b.charges.len() as u64,
-            owner_entries: (b.costs.len() + b.purposes.len()) as u64,
+            owner_entries: (typed + b.purposes.len()) as u64,
             first_ms: span.map(|s| s.0),
             last_ms: span.map(|s| s.1),
         }

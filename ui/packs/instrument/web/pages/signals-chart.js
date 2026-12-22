@@ -7,7 +7,7 @@
 // cars/{car}/series (stored, fast; also the car's first data, for how far back the timeline goes).
 
 import { h, replace } from '../shared/dom.js';
-import { HOUR } from '../shared/time.js';
+import { HOUR, zoneOwner } from '../shared/time.js';
 import { pageHead, panel } from '../core/page.js';
 import { icon } from '../core/icons.js';
 import { emptyState, errorWords } from '../core/states.js';
@@ -127,7 +127,7 @@ export async function mount(ctx) {
   ctx.on(search, 'input', () => { clearTimeout(timer); timer = setTimeout(() => ctx.alive() && paintList(), 150); });
   ctx.onCleanup(() => clearTimeout(timer));
 
-  const head = pageHead({ eyebrow: car.name, title: 'Signals over time', sub: ['Times in the car’s zone'], purpose: ctx.info.purpose });
+  const head = pageHead({ eyebrow: car.name, title: 'Signals over time', sub: [`Times in ${zoneOwner()}`], purpose: ctx.info.purpose });
   replace(ctx.view, h('div', { class: 'sc-page' }, head, timelinePanel, pickerPanel));
   paintChips(); paintList();
 

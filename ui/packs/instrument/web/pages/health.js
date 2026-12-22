@@ -25,7 +25,7 @@ import { teslaCarStatus, lastErrorText, teslaAccountHref } from './tesla-account
 import { h, replace, cover } from '../shared/dom.js';
 import { format, convert } from '../shared/units.js';
 import { column, downloadCsv, csvFilename } from '../shared/csv.js';
-import { formatDateTime, formatDuration, formatDayKey, dayRange, HOUR, shownZone } from '../shared/time.js';
+import { formatDateTime, formatDuration, formatDayKey, dayRange, HOUR, shownZone, zoneOwner } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, pageTabs, panel, metric, figures, pill, tag, kv, csvButton, panelLink } from '../core/page.js';
@@ -637,7 +637,7 @@ async function mountCar(ctx) {
     const labels = Object.fromEntries((st.kinds || []).map((k) => [k.kind, k.label]));
     const days = dataTable(ctx, {
       title: 'By day', icon: 'calendar', path: `${base}/storage`, params: {}, limit: 40, cls: 'hl-days', box: 'Storage by day', autoMore: true, csvName: 'storage by day', csv: { all: true },
-      note: 'Newest first, only days with data. The days are the car’s own days.',
+      note: `Newest first, only days with data. The days are those of ${zoneOwner()}.`,
       columns: [
         { key: 'date', label: 'Day', render: (r) => h('a', { class: 'main', href: state.buildUrl('timeline', { car: cid, period: dayRange(r.date, r.date, tz) }), title: 'Open this day on the timeline' }, formatDayKey(r.date)), csv: { label: 'Day', value: (r) => r.date } },
         { key: 'series', label: 'What', render: (r) => labels[r.series] || r.series, csv: { label: 'What', value: (r) => labels[r.series] || r.series } },
@@ -1099,7 +1099,7 @@ async function mountSystem(ctx) {
   }
   function clockNote() {
     return h('p', { class: 'note hl-clock', cover: 'faq.docker-timestamps' }, icon('clock', 'ico--sm'), ' ',
-      `Server clock: ${new Date(ctx.api.now()).toISOString().replace('T', ' ').slice(0, 19)} UTC. Times are stored in UTC; every page shows them in the car’s own time zone (this page: ${tz.replace(/_/g, ' ')}). The container’s log lines are in UTC unless its TZ variable says otherwise.`);
+      `Server clock: ${new Date(ctx.api.now()).toISOString().replace('T', ' ').slice(0, 19)} UTC. Times are stored in UTC; every page shows them in ${zoneOwner()} (this page: ${tz.replace(/_/g, ' ')}). The container’s log lines are in UTC unless its TZ variable says otherwise.`);
   }
   function healthAddr() {
     return h('div', { class: 'hl-addr', cover: 'web.health-api.health-check' },

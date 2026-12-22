@@ -14,7 +14,7 @@ import { pageHead, panel, panelLink } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
 import { statePill, STATES, ago, agoEl, carMeta, when, dur, batteryNow } from '../core/fmt.js';
-import { getPrefs, savePrefs, isAdmin } from '../core/prefs.js';
+import { getPrefs, savePrefs, onPrefs, isAdmin } from '../core/prefs.js';
 import { flash } from '../core/flash.js';
 import { srcMark } from '../core/source.js';
 
@@ -126,20 +126,31 @@ export async function mount(ctx) {
     const on = i >= 0;
     const move = (d) => async () => {
       const next = [...pinned];
-      const j = i + d;
-      if (j < 0 || j >= next.length) return;
-      [next[i], next[j]] = [next[j], next[i]];
+      const at = next.indexOf(c.id), j = at + d; // (its place now: another tab may have changed the pins since)
+      if (at < 0 || j < 0 || j >= next.length) return;
+      [next[at], next[j]] = [next[j], next[at]];
       await setPinned(next, null);
     };
     return h('span', { class: 'pin-cell' },
       h('button', { class: ['btn btn--ghost btn--icon btn--sm pin-btn', on && 'is-on'], type: 'button', 'aria-pressed': String(on), title: on ? 'Unpin: list it by last activity' : 'Pin: list it first in Your order',
-        'aria-label': `${on ? 'Unpin' : 'Pin'} ${c.name || 'this car'}`, onclick: () => setPinned(on ? pinned.filter((x) => x !== c.id) : [...pinned, c.id], on ? `${c.name} unpinned.` : `${c.name} pinned: it comes first in Your order.`) }, icon('flag', 'ico--sm')),
+        'aria-label': `${on ? 'Unpin' : 'Pin'} ${c.name || 'this car'}`, onclick: () => setPinned([...pinned.filter((x) => x !== c.id), ...(on ? [] : [c.id])], on ? `${c.name} unpinned.` : `${c.name} pinned: it comes first in Your order.`) }, icon('flag', 'ico--sm')),
       on && sort === 'custom' ? h('button', { class: 'btn btn--ghost btn--icon btn--sm', type: 'button', disabled: i === 0, 'aria-label': `Move ${c.name} up`, title: 'Move up', onclick: move(-1) }, icon('chev-l', 'ico--sm rot-90')) : null,
       on && sort === 'custom' ? h('button', { class: 'btn btn--ghost btn--icon btn--sm', type: 'button', disabled: i === pinned.length - 1, 'aria-label': `Move ${c.name} down`, title: 'Move down', onclick: move(1) }, icon('chev-r', 'ico--sm rot-90')) : null);
   };
+  let saving = 0;
+  // the pins of another tab or device: a pin made here is added to them, not put in their place (while a change of
+  // this page is being saved its own list stands; what the server has then is looked at once it is in)
+  function takePins() {
+    const now = getPrefs()?.pinned_cars || [];
+    if (saving || !ctx.alive() || now.join() === pinned.join()) return;
+    pinned = [...now];
+    invalidate('cars?'); // (an answer checked a moment ago has the order before)
+    table.reload(params());
+  }
   async function setPinned(next, note) {
     const before = pinned;
     pinned = next;
+    saving++;
     try {
       await savePrefs({ pinned_cars: next });
       if (note) flash(note);
@@ -147,7 +158,8 @@ export async function mount(ctx) {
     } catch (e) {
       pinned = before;
       flash(`Could not change the order: ${e.message}`, { kind: 'error' });
-    }
+    } finally { saving--; }
+    takePins();
   }
 
   const columns = [
@@ -197,6 +209,7 @@ export async function mount(ctx) {
       : emptyState({ icon: 'car', title: 'No cars yet', text: 'The reason and the fix are shown above.' })),
   });
   table.el.classList.add('fleet-table');
+  ctx.onCleanup(onPrefs(takePins));
   paintSold();
 
   let timer = 0;
@@ -206,7 +219,7 @@ export async function mount(ctx) {
     setOrderNote();
     ctx.setQuery({ search: searchIn.value.trim() || null, state: stateFilter || null, sort, dir: dir === FIRST_DIR[sort] ? null : dir });
     paintSold();
-    table.reload(params());
+    table.reload(params(), { asked: true });
     paintBoard(lastSummary);
   };
   searchIn.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(apply, 250); });

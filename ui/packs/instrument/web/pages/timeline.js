@@ -118,8 +118,8 @@ export function timelineRow(r, { car, tz, compact = false }) {
     title = [h('span', null, 'Software update'), r.version ? h('span', { class: 'tl-place' }, ` · ${r.version}`) : null];
   }
   if (r.soc_end_pct != null && r.kind !== 'gap' && r.kind !== 'update' && r.kind !== 'health_test') {
-    // (a parked row cut by a gap may have no battery % at its start: its end alone, never the end shown as both)
-    bits.push(r.kind === 'parked' && r.soc_delta_pct == null ? `${format(r.soc_end_pct, 'percent')} at the end`
+    // (a row cut by a gap, or imported, may have no battery % at its start: its end alone, never the end shown as both)
+    bits.push(r.soc_delta_pct == null ? `${format(r.soc_end_pct, 'percent')} at the end`
       : `${format(r.soc_end_pct - (r.soc_delta_pct || 0), 'percent')} → ${format(r.soc_end_pct, 'percent')}`);
   }
   if (!compact) {

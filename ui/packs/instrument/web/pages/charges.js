@@ -14,10 +14,10 @@ import * as state from '../shared/state.js';
 import { h, replace, setVars, cssVar, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column } from '../shared/csv.js';
 import { format, formatMoney, formatMoneyList, unitLabel } from '../shared/units.js';
-import { formatTime, formatDate, formatDuration, buckets, bucketKey, shownZone } from '../shared/time.js';
+import { formatTime, formatDate, formatDuration, buckets, bucketKey, shownZone, getAccountZone, zoneOwner } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
-import { spotText, costText, chargerLocation, CHARGER_TYPES } from '../core/fmt.js';
+import { spotText, costText, chargerLocation, CHARGER_TYPES, periodInWords } from '../core/fmt.js';
 import { pageHead, panel, metric, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
@@ -31,7 +31,8 @@ import { setPrice, priceInForce } from '../shared/prices.js';
 
 const PRICE_CLS = { btn: 'btn', primary: 'btn--primary', ghost: 'btn--ghost', input: 'input', select: 'select' };
 import { rpx } from '../core/display.js';
-import { srcTitle, sourceOptions, filterWord } from '../core/source.js';
+import { srcTitle, sourceOptions } from '../core/source.js';
+import { firstReads, chargeFilters, chargesBase, chargesQuery, chargeStatsQuery, chargePlacesRead, chargeFleetRead, placesQuery, curveSpanOf, curveRead } from '../core/first-reads.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
 import { costSourceLabel, taxNoteWords } from '../shared/invoices.js';
 import { seed, turned } from './provisional.js';
@@ -105,59 +106,12 @@ function tempColor(c, pal) {
   return pal.warm;
 }
 
-// The filters of the address, and the API queries they make: base (the period and the cars), the list's and
-// the statistics'. prefetch() warms the first reads with the same ones when a link here is under the pointer.
-const filtersOf = (q) => ({
-  places: q.places || '', place_kind: q.place_kind || '', kind: q.kind || '', q: q.q || '', min_cost: q.min_cost || '',
-  unpriced: q.unpriced === '1', min_dur: q.min_dur || '', source: filterWord(q.source), flags: q.flags || '',
-});
-const baseQuery = (ctx, carsParam) => ({ ...ctx.params, cars: carsParam });
-const listQuery = (ctx, f, carsParam) => ({
-  ...baseQuery(ctx, carsParam), places: f.places || null, place_kind: f.place_kind || null, kind: f.kind || null, q: f.q || null,
-  min_cost: f.min_cost !== '' ? f.min_cost : null, include_unpriced: f.min_cost !== '' && f.unpriced ? 'true' : null,
-  min_duration_min: f.min_dur || null, source: f.source || null, flags: f.flags || null,
-});
-const statsQuery = (ctx, f, carsParam) => ({ ...baseQuery(ctx, carsParam), places: f.places || null, min_duration_min: f.min_dur || null });
-const placesRead = (ctx) => ctx.api.page('places', { sort: 'visits' }, { limit: 200 });
-const fleetRead = (ctx) => ctx.api.page('cars', { sort: 'name' }, { limit: 200 });
-// the charging places' query, and the fast-charging curve of one car
-const placesQuery = (sp, cars) => ({ cars, from_ms: sp.from_ms, to_ms: sp.to_ms, places: sp.places, min_duration_min: sp.min_duration_min });
-// the curve shows all of the car's DC sessions (as TeslaMate does) unless the address says the period's alone
-// (?curve_span=period): no edges is all of the car's history, the period then a mark (its sessions are sent too,
-// past the newest 200, and counted)
-const curveSpanOf = (q) => (q.curve_span === 'period' ? 'period' : 'all');
-const curveRead = (ctx, cid, f, span) => ctx.api.get(`cars/${enc(cid)}/charging-stats/dc-curve`, span === 'period'
-  ? { from_ms: ctx.params.from_ms, to_ms: ctx.params.to_ms, places: f.places || null }
-  : { places: f.places || null, mark_from_ms: ctx.params.from_ms, mark_to_ms: ctx.params.to_ms });
 // the car picker's all-time DC counts: asked at most this many cars at once
 const DC_COUNTS_AT_ONCE = 4;
-// one car's charges, or, once the fleet is in, those of the address's cars (none there: nothing is asked)
+// (the filters of the address, the queries they make and the first reads are in core/first-reads.js)
 export async function prefetch(ctx) {
   // (the chart library too: the places tables and the fast-charging curve wait for the chart drawn before them)
-  const reads = [placesRead(ctx), fleetRead(ctx), Promise.resolve().then(loadUPlot).catch(() => null)];
-  const cid = ctx.car ? ctx.car.id : null;
-  let carsParam = null;
-  if (!cid) {
-    const fleet = ((await reads[1])?.items || []).map((c) => c.id), all = !ctx.query.cars || ctx.query.cars === 'all';
-    const ids = all ? fleet : ctx.query.cars.split(',').filter((c) => fleet.includes(c));
-    if (!ids.length) return;
-    carsParam = all ? 'all' : ids.join(',');
-  }
-  const f = filtersOf(ctx.query), sp = statsQuery(ctx, f, carsParam);
-  const listPath = cid ? `cars/${enc(cid)}/charges` : 'charges';
-  reads.push(
-    ctx.api.pager(listPath, { ...listQuery(ctx, f, carsParam), sort: 'start', dir: 'desc' }, { limit: 25 }).more(), // the table, newest first
-    ctx.api.pager(listPath, { ...baseQuery(ctx, carsParam), flags: 'gap,in_progress' }, { limit: 20 }).more(),
-    ctx.api.get(cid ? `cars/${enc(cid)}/charging-stats` : 'charging-stats', sp), ctx.api.list(listPath, sp, { limit: 500 }).all());
-  // the places tables (no sort of their own), the places map, and one car's settings and curve (with several cars the
-  // charges decide whose curve it is)
-  const pp = placesQuery(sp, cid || carsParam);
-  reads.push(
-    ctx.api.pager('charging-stats/places', { ...pp, sort: 'energy' }, { limit: 10 }).more(),
-    ctx.api.pager('charging-stats/places', { ...pp, sort: 'cost' }, { limit: 10 }).more(),
-    ctx.api.page('charging-stats/places', { ...pp, sort: 'energy' }, { limit: 200 }));
-  if (cid) reads.push(ctx.api.get(`cars/${enc(cid)}/settings`), curveRead(ctx, cid, f, curveSpanOf(ctx.query)));
-  await Promise.all(reads);
+  await Promise.all([firstReads('charges', ctx), Promise.resolve().then(loadUPlot).catch(() => null)]);
 }
 
 export async function mount(ctx) {
@@ -167,13 +121,13 @@ export async function mount(ctx) {
   const now = () => ctx.api.now();
 
   // the places (for the place filter) are asked for together with the cars, not after them
-  const placesP = placesRead(ctx).then((x) => x.items || [], () => []);
+  const placesP = chargePlacesRead(ctx).then((x) => x.items || [], () => []);
 
   /* ---------- which cars */
   // (for one car the page needs no list of cars; for several, a list that cannot be read is the page's error:
   // "no car yet" and bare ids would both be untrue)
   let fleet = [];
-  try { fleet = (await fleetRead(ctx)).items || []; } catch (e) { if (!fixedCar) { ctx.fail(e); return; } fleet = [fixedCar]; }
+  try { fleet = (await chargeFleetRead(ctx)).items || []; } catch (e) { if (!fixedCar) { ctx.fail(e); return; } fleet = [fixedCar]; }
   if (!ctx.alive()) return;
   const carById = new Map(fleet.map((c) => [c.id, c]));
   if (fixedCar) carById.set(fixedCar.id, fixedCar);
@@ -191,10 +145,10 @@ export async function mount(ctx) {
   const fileBase = fixedCar ? fixedCar.name : scopeName;
 
   /* ---------- filters (in the address) */
-  const f = filtersOf(q);
-  const base = () => baseQuery(ctx, carsParam);
-  const listParams = () => listQuery(ctx, f, carsParam);
-  const statsParams = () => statsQuery(ctx, f, carsParam);
+  const f = chargeFilters(q);
+  const base = () => chargesBase(ctx, carsParam);
+  const listParams = () => chargesQuery(ctx, f, carsParam);
+  const statsParams = () => chargeStatsQuery(ctx, f, carsParam);
   const queryOf = () => ({
     places: f.places || null, place_kind: f.place_kind || null, kind: f.kind || null, q: f.q || null, min_cost: f.min_cost || null,
     unpriced: f.min_cost && f.unpriced ? '1' : null, min_dur: f.min_dur || null, source: f.source || null, flags: f.flags || null,
@@ -305,7 +259,7 @@ export async function mount(ctx) {
     timer = setTimeout(() => {
       Object.assign(f, { place_kind: kindSel.value, q: textIn.value.trim(), min_cost: costIn.value, unpriced: unpricedIn.checked, min_dur: durIn.value, source: sourceSel.value, flags: flagSel.value });
       ctx.setQuery(queryOf());
-      table.reload(listParams());
+      table.reload(listParams(), { asked: true });
       loadStats();
     }, nowNow ? 0 : 350);
   }
@@ -325,7 +279,13 @@ export async function mount(ctx) {
 
   /* ---------- summary tiles (the list's totals) */
   const summary = h('section', { class: 'panel charges-summary', 'aria-label': 'Totals of the listed charges' });
-  const paintSummary = (t) => {
+  const paintSummary = (t, failed = false) => {
+    if (failed) { // the list could not be loaded: its totals are not known, which is not 0 sessions
+      const gone = (label, cv = null) => metric(label, null, null, { cover: cv, why: 'Could not be loaded', explain: 'the list could not be loaded' });
+      replace(summary, h('div', { class: 'charges-metrics' }, gone('Sessions'), gone('Energy added', 'charges.stat.energy_added'), gone('From the grid', 'charges.stat.energy_used'),
+        gone('Cost', 'charges.stat.cost'), gone('Average charging time', 'charges.stat.avg_duration')));
+      return;
+    }
     t = t || {};
     const n = t.count ?? 0;
     const none = !n;
@@ -444,9 +404,10 @@ export async function mount(ctx) {
     rowTitle: srcTitle,
     rowHref: (c) => (c.flags?.provisional ? null : state.buildUrl('charge', { car: c.car, charge: c.id })),
     onPage: (pg) => { if (pg.totals) paintSummary(pg.totals); },
+    onError: () => paintSummary(null, true),
     empty: () => {
       const why = f.q ? `the text "${f.q}"` : f.places ? 'the place filter' : f.place_kind ? 'the kind of place' : f.kind ? `the ${KIND[f.kind]} filter` : f.min_cost ? 'the lowest cost' : f.min_dur ? 'the shortest charging time' : f.flags ? 'the missing-data filter' : f.source ? 'the source filter' : null;
-      return emptyState({ icon: 'bolt', title: 'No charges', text: why ? `No charge in ${period.label.toLowerCase()} passes ${why}. Clear it to see every charge.` : !viewCars.length ? 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.' : `${scopeName} did not charge in this period. Pick a longer period.` });
+      return emptyState({ icon: 'bolt', title: 'No charges', text: why ? `No charge in ${periodInWords(period)} passes ${why}. Clear it to see every charge.` : !viewCars.length ? 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.' : `${scopeName} did not charge in this period. Pick a longer period.` });
     },
   });
 
@@ -508,7 +469,7 @@ export async function mount(ctx) {
     const my = ++statsGen;
     const sp = statsParams();
     const left = [f.places ? 'the place filter' : null, f.min_dur ? `charges of at least ${f.min_dur} min` : null].filter(Boolean);
-    scopeLine.textContent = !viewCars.length ? 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.' : `Statistics for ${scopeName}, ${period.label.toLowerCase()}${left.length ? `, with ${left.join(' and ')}` : ''}. Of the list filters, only the period, cars, places and shortest charging time apply here.`;
+    scopeLine.textContent = !viewCars.length ? 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.' : `Statistics for ${scopeName}, ${periodInWords(period)}${left.length ? `, with ${left.join(' and ')}` : ''}. Of the list filters, only the period, cars, places and shortest charging time apply here.`;
     let s, rows;
     try {
       [s, rows] = await Promise.all([
@@ -674,7 +635,7 @@ export async function mount(ctx) {
 
     // when in the week sessions start or end (the car's local time)
     const week = h('div', { class: 'weekmap', role: 'img' });
-    const weekIdle = 'Sessions by the hour they start (or end), in each car’s own time.';
+    const weekIdle = `Sessions by the hour they start (or end), in ${getAccountZone() ? zoneOwner() : 'each car’s own time'}.`;
     const weekRead = h('p', { class: 'note week-read', 'aria-live': 'polite' }, weekIdle);
     // a cell's figures show below the grid when pointed at or tapped
     week.addEventListener('mousemove', (e) => { const c = e.target.closest('.weekmap-cell'); if (c) replace(weekRead, h('b', null, c.dataset.read)); });
@@ -844,7 +805,7 @@ export async function mount(ctx) {
         try {
           const saved = await setPrice({ client: ctx.api, placeId: p.place, spot: p.place ? null : { name: p.label, lat: p.lat, lon: p.lon }, cls: PRICE_CLS });
           if (saved && ctx.alive()) { flash(`Prices at ${saved.name} saved.`); paintPlaces(sp); }
-        } catch (e) { flash(`Could not set the price: ${e.message}`, { kind: 'error' }); }
+        } catch (e) { if (ctx.alive()) flash(`Could not set the price: ${e.message}`, { kind: 'error' }); }
       },
     }, icon('settings', 'ico--sm'), p.place ? 'Set price' : 'Save place and set price') : null) };
     const byEnergy = dataTable(ctx, {
@@ -951,14 +912,14 @@ export async function mount(ctx) {
     // the places filter leaves out the car's DC sessions elsewhere: the card says so
     const at = f.places ? ' at the chosen places' : '';
     const spanSeg = h('span', { class: 'seg curve-span', role: 'group', 'aria-label': 'Sessions on the curve' },
-      [['all', 'All sessions', 'Every DC session of the car, whatever the period'], ['period', 'This period', `Only the DC sessions of the period (${period.label.toLowerCase()})`]].map(([v, l, t]) => h('button', {
+      [['all', 'All sessions', 'Every DC session of the car, whatever the period'], ['period', 'This period', `Only the DC sessions of the period (${periodInWords(period)})`]].map(([v, l, t]) => h('button', {
         class: 'seg-btn', type: 'button', 'aria-pressed': String(curveSpan === v), title: t,
         onclick: () => { if (curveSpan === v) return; curveSpan = v; ctx.setQuery({ curve_span: v === 'period' ? 'period' : null }); paintCurve(rows, statsGen); } }, l)));
     // on the all-time curve the sessions of a bounded period stand out (the others fainter)
     const marked = allTime && periodBound;
     const plotEl = h('div', { class: 'curve-chart' });
     const read = h('span', { class: 'chart-read' });
-    const title = h('span', { class: 'chart-title' }, `Power against battery level, every DC session${at}${allTime ? ', all time' : `, ${period.label.toLowerCase()}`}${multi ? ` of ${carName(curveCar)}` : ''}`);
+    const title = h('span', { class: 'chart-title' }, `Power against battery level, every DC session${at}${allTime ? ', all time' : `, ${periodInWords(period)}`}${multi ? ` of ${carName(curveCar)}` : ''}`);
     let data = { median: [], sessions: [] };
     const pal = () => ({ cold: cssVar('--c-power'), mild: cssVar('--live'), warm: cssVar('--warm'), unknown: cssVar('--st-unknown') });
     const legend = h('div', { class: 'curve-legend' },
@@ -1087,7 +1048,7 @@ export async function mount(ctx) {
   ctx.onCleanup(() => clearTimeout(rowsTimer));
 
   replace(root,
-    cover(pageHead({ eyebrow: scopeName, title: 'Charges', sub: [period.label, multi ? `days in ${tz.replace(/_/g, ' ')} time; each charge in its car’s time` : `times in ${tz.replace(/_/g, ' ')}`] }), ['charges.filter.time_range', 'cs.filter.time_range']), // the period is the top bar's picker
+    cover(pageHead({ eyebrow: scopeName, title: 'Charges', sub: [period.label, multi && !getAccountZone() ? `days in ${tz.replace(/_/g, ' ')} time; each charge in its car’s time` : `times in ${tz.replace(/_/g, ' ')}`] }), ['charges.filter.time_range', 'cs.filter.time_range']), // the period is the top bar's picker
     filters, summary, table.el, incomplete.el,
     h('div', { class: 'stats-head' }, h('h2', { class: 'section-title' }, 'Charging statistics'), scopeLine),
     h('div', { class: 'stats-grid' }, totalsPanel, splitPanel), habitsPanel, placesPanel, curvePanel, ...pops);

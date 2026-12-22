@@ -703,11 +703,14 @@ def bridge_fields(req, secret):
 
 def post_certificate(req):
     """A new self-signed certificate for localhost and the saved host names, the ones of the home network only with
-    `cert_private_names` (as the real server makes it): the password again (and the two-step code), refused while a
-    move or restore runs, or with the owner's own certificate (`cert_own` on the store). A made-up SHA-256, new each
-    time."""
+    `cert_private_names` (as the real server makes it): the password again (and the two-step code), refused to an admin
+    of some cars before anything else, while a move or restore runs, or with the owner's own certificate (`cert_own` on
+    the store). A made-up SHA-256, new each time."""
     from . import car_control
     from .moving import _only, _reauth, _old_phase
+    if not tesla.every_car(req):
+        raise not_allowed("A new certificate cuts off every device that pins the old one: only an admin who sees every "
+                          "car can make one.")
     st = req.store
     body = req.json(required=False) or {}
     _only(body, ("password", "two_step", "paired_pis"))

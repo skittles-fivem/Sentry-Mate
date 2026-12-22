@@ -2,9 +2,10 @@
 //!
 //! Spec: SMO `docs/sentry-manager-format.md`, "Columns format". Decoding gives back exactly the candump text a
 //! `/1` log of the same frames holds, in the same order. Anything malformed is refused. Decoding holds the body and
-//! 9 bytes per frame besides the frames' data (the times and keys are read again as the lines go out), and a body
-//! holds at most [`MAX_FRAMES`] frames (the caller can set fewer), so a crafted file can't exhaust memory: the body's
-//! own size is bounded by the caller (`crate::Limits`, also by how much it may unpack per packed byte).
+//! 9 bytes per frame besides the frames' data (the notes, times and keys are checked first and read again as the lines
+//! go out, so none of them is kept as a list), and a body holds at most [`MAX_FRAMES`] frames (the caller can set
+//! fewer), so a crafted file can't exhaust memory: the body's own size is bounded by the caller (`crate::Limits`, also
+//! by how much it may unpack per packed byte).
 
 use crate::Error;
 
@@ -120,6 +121,18 @@ fn next_key(r: &mut Reader<'_>, key_count: usize) -> Result<usize, Error> {
     Ok(k as usize)
 }
 
+/// One note of the notes column: the frame it stands before and its text. `last` is the place of the note before it
+/// (0 for the first one): a place never goes back.
+fn next_note<'a>(r: &mut Reader<'a>, last: &mut u64) -> Result<(u64, &'a [u8]), Error> {
+    let at = r.small()?;
+    if at < *last {
+        return Err(Error::Malformed("notes out of order"));
+    }
+    *last = at;
+    let n = r.count(MAX_NOTE)?;
+    Ok((at, r.bytes(n)?))
+}
+
 /// [`decode`] with at most `max_frames` frames (more is refused before anything is allocated for them), stopping
 /// early when `on_line` returns false. `Ok(false)`: stopped early.
 pub fn decode_until(body: &[u8], max_frames: u64, mut on_line: impl FnMut(&[u8]) -> bool) -> Result<bool, Error> {
@@ -183,14 +196,11 @@ pub(crate) fn parts_until(body: &[u8], max_frames: u64, mut on: impl FnMut(Part<
     }
 
     let note_count = r.count(body.len() as u64)?;
-    let mut notes: Vec<(u64, &[u8])> = Vec::with_capacity(note_count.min(r.left()));
-    for j in 0..note_count {
-        let at = r.small()?;
-        if j > 0 && at < notes[j - 1].0 {
-            return Err(Error::Malformed("notes out of order"));
-        }
-        let n = r.count(MAX_NOTE)?;
-        notes.push((at, r.bytes(n)?));
+    // the notes are checked now and read again as the lines go out
+    let notes_at = r.pos;
+    let mut last_note = 0u64;
+    for _ in 0..note_count {
+        next_note(&mut r, &mut last_note)?;
     }
 
     // each frame takes at least 3 bytes (a time, a key, a length)
@@ -199,9 +209,7 @@ pub(crate) fn parts_until(body: &[u8], max_frames: u64, mut on: impl FnMut(Part<
         return Err(Error::Malformed("too many frames"));
     }
     let frames = r.count_of(frames, (r.left() / 3) as u64)?;
-    if let Some(&(last, _)) = notes.last()
-        && last > frames as u64
-    {
+    if last_note > frames as u64 {
         return Err(Error::Malformed("note after the last frame"));
     }
 
@@ -267,15 +275,17 @@ pub(crate) fn parts_until(body: &[u8], max_frames: u64, mut on: impl FnMut(Part<
     }
     drop(order);
 
-    let mut note = 0usize;
+    let (mut nr, mut last_note) = (Reader { body, pos: notes_at }, 0u64);
+    let mut notes = (0..note_count).map(|_| next_note(&mut nr, &mut last_note));
+    let mut note = notes.next().transpose()?;
     let (mut tr, mut kr) = (Reader { body, pos: times_at }, Reader { body, pos: keys_at });
     let mut t: i128 = 0;
     for f in 0..=frames {
-        while note < notes.len() && notes[note].0 == f as u64 {
-            if !on(Part::Note(notes[note].1)) {
+        while let Some((_, text)) = note.filter(|n| n.0 == f as u64) {
+            if !on(Part::Note(text)) {
                 return Ok(false);
             }
-            note += 1;
+            note = notes.next().transpose()?;
         }
         if f == frames {
             break;
@@ -333,7 +343,9 @@ fn frame_parts(l: &[u8]) -> Option<(u64, &[u8], &[u8])> {
 pub fn encode<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut keys: Vec<&[u8]> = Vec::new();
     let mut key_index: std::collections::HashMap<&[u8], u32> = std::collections::HashMap::new();
-    let mut notes: Vec<(u64, &[u8])> = Vec::new();
+    // the notes column as it is written, and how many notes it holds
+    let mut notes: Vec<u8> = Vec::new();
+    let mut note_count = 0u64;
     let mut times: Vec<u64> = Vec::new();
     let mut key_of: Vec<u32> = Vec::new();
     // every frame's data one after the other; `at[f]` is where frame `f`'s starts, and the last one the end
@@ -353,7 +365,12 @@ pub fn encode<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
                 data.extend(hexd.as_chunks::<2>().0.iter().map(|p| (digit(p[0]) << 4) | digit(p[1])));
                 at.push(data.len());
             }
-            None => notes.push((times.len() as u64, l)),
+            None => {
+                varint(&mut notes, times.len() as u64);
+                varint(&mut notes, l.len() as u64);
+                notes.extend_from_slice(l);
+                note_count += 1;
+            }
         }
     }
     let mut out = Vec::with_capacity(16 + times.len() * 12);
@@ -363,12 +380,9 @@ pub fn encode<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
         varint(&mut out, k.len() as u64);
         out.extend_from_slice(k);
     }
-    varint(&mut out, notes.len() as u64);
-    for (at, n) in &notes {
-        varint(&mut out, *at);
-        varint(&mut out, n.len() as u64);
-        out.extend_from_slice(n);
-    }
+    varint(&mut out, note_count);
+    out.extend_from_slice(&notes);
+    drop(notes);
     varint(&mut out, times.len() as u64);
     let mut prev: i64 = 0;
     for &t in &times {
@@ -420,5 +434,30 @@ mod tests {
         decode(&body, |l| back.push(l.to_vec())).unwrap();
         let back: Vec<&[u8]> = back.iter().map(|l| l.as_slice()).collect();
         assert_eq!(back, lines);
+    }
+
+    #[test]
+    fn encodes_to_exactly_these_bytes() {
+        let long = [b'n'; 200];
+        let lines: [&[u8]; 7] = [
+            b"# a",
+            b"(0.000002) can0 123#0A0B",
+            b"# b",
+            b"",
+            b"(0.000001) can1 7FF#",
+            b"(0.000003) can0 123#0C",
+            &long,
+        ];
+        let mut want = MAGIC.to_vec();
+        // the keys
+        want.push(2);
+        want.extend_from_slice(b"\x08can0 123\x08can1 7FF");
+        // the notes: how many, then the place, length and text of each
+        want.push(4);
+        want.extend_from_slice(b"\x00\x03# a\x01\x03# b\x01\x00\x03\xC8\x01");
+        want.extend_from_slice(&long);
+        // the frames: how many, the time steps (+2, -1, +2), the keys, the lengths by key, the data by key
+        want.extend_from_slice(&[3, 4, 1, 4, 0, 1, 0, 2, 1, 0, 0x0A, 0x0C, 0x0B]);
+        assert_eq!(encode(lines), want);
     }
 }

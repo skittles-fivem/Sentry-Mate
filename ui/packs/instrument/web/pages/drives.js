@@ -12,7 +12,7 @@ import * as state from '../shared/state.js';
 import { h, replace, holdScroll, setVars, quantity, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column } from '../shared/csv.js';
 import { format, toMetric, unitLabel, convert } from '../shared/units.js';
-import { formatTime, formatDate, formatDuration, formatDayKey, isoWeek } from '../shared/time.js';
+import { formatTime, formatDate, formatDuration, formatDayKey, isoWeek, getAccountZone } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { spotText } from '../core/fmt.js';
@@ -25,7 +25,8 @@ import { openCarSwitcher } from '../core/carswitch.js';
 import { placePopover } from '../core/popover.js';
 import { isAdmin } from '../core/prefs.js';
 import { flash } from '../core/flash.js';
-import { srcTitle, sourceOptions, filterWord, FILTER_WORDS } from '../core/source.js';
+import { srcTitle, sourceOptions, FILTER_WORDS } from '../core/source.js';
+import { firstReads, driveFilters, drivesQuery, drivePlacesRead, patternsRead } from '../core/first-reads.js';
 
 export const id = 'drives';
 export const css = true;
@@ -40,41 +41,16 @@ const placeCell = (p, cover) => {
   return href ? h('a', { class: 'tl-place-link', href, title: p.place ? `Edit the place ${p.place.name}` : 'Make this spot a place' }, placeLabel(p)) : h('span', null, placeLabel(p));
 };
 
-// The list filters of the address, and the API query they make.
-// a number from the address, or nothing: a word or a number past what a computer holds is not a filter
-const numberOf = (v) => { const n = v === '' || v == null ? NaN : Number(v); return Number.isFinite(n) && n >= 0 ? String(v) : ''; };
-const filtersOf = (q) => ({
-  places: q.places || '', place_side: q.place_side || 'any', q: q.q || '', min_distance: numberOf(q.min_distance), min_speed: numberOf(q.min_speed),
-  source: filterWord(q.source), flags: q.flags || '', efficiency: q.efficiency || 'plain', exclude: q.exclude || '',
-});
-const listParams = (ctx, f) => ({
-  ...ctx.params,
-  places: f.places || null, place_side: f.places ? f.place_side : null, q: f.q || null,
-  // (the server refuses more than 1,000 km/h (and a distance of 100,000 km is no drive): a larger number asks for the most it takes, an empty list)
-  min_distance_km: f.min_distance ? Math.min(1e5, +toMetric(+f.min_distance, 'distance').toFixed(3)) : null,
-  min_avg_kph: f.min_speed ? Math.min(1e3, +toMetric(+f.min_speed, 'speed').toFixed(2)) : null,
-  source: f.source || null, flags: f.flags || null, efficiency: f.efficiency,
-});
-const placesRead = (ctx) => ctx.api.list('places', { car: ctx.car.id, sort: 'drives' }, { limit: 200 }).all();
-const patternsRead = (ctx, f) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/drive-stats`, { ...ctx.params, exclude_places: f.exclude || null });
-// the first reads, warmed ahead when a link here is under the pointer: the places, and the list's first page
-// as the table asks for it (newest first: the start column's sort)
-export function prefetch(ctx) {
-  const path = `cars/${encodeURIComponent(ctx.car.id)}/drives`;
-  const f = filtersOf(ctx.query);
-  return Promise.all([
-    placesRead(ctx), ctx.api.pager(path, { ...listParams(ctx, f), sort: 'start', dir: 'desc' }, { limit: 25 }).more(),
-    ctx.api.pager(path, { ...ctx.params, flags: 'gap,in_progress' }, { limit: 20 }).more(), patternsRead(ctx, f), // drives with missing data, the patterns
-  ]);
-}
+// the filters, their API query and the first reads are in core/first-reads.js
+export const prefetch = (ctx) => firstReads('drives', ctx);
 
 export async function mount(ctx) {
   const { car, tz, period } = ctx;
   const cid = car.id;
   const path = `cars/${encodeURIComponent(cid)}/drives`;
   const q = ctx.query;
-  const f = filtersOf(q);
-  const apiParams = () => listParams(ctx, f);
+  const f = driveFilters(q);
+  const apiParams = () => drivesQuery(ctx, f);
 
   const root = h('div', { class: 'drives-page', cover: ['shots.drives', 'shots.drive-stats'] });
   replace(ctx.view, root);
@@ -83,7 +59,7 @@ export async function mount(ctx) {
   // most first. Places it never drove to are left out (a filter on them finds nothing), unless one is chosen.
   let allPlaces = [];
   let placesErr = null;   // said under the filters: the pick lists are empty because the read failed, not because there is no place
-  try { allPlaces = await placesRead(ctx); } catch (e) { placesErr = e; allPlaces = []; }
+  try { allPlaces = await drivePlacesRead(ctx); } catch (e) { placesErr = e; allPlaces = []; }
   if (!ctx.alive()) return;
   const chosen = new Set([...(f.places ? f.places.split(',') : []), ...(f.exclude ? f.exclude.split(',') : [])]);
   const places = allPlaces.filter((p) => (p.counts?.drives || 0) > 0 || chosen.has(p.id));
@@ -180,7 +156,7 @@ export async function mount(ctx) {
   function reloadList() {
     clearPicks();
     paintSummary(null, 'loading');
-    return table.reload(apiParams());
+    return table.reload(apiParams(), { asked: true });
   }
   function clearFilters() {
     placeSel.value = ''; sideSel.value = 'any'; textIn.value = ''; distIn.value = ''; speedIn.value = ''; sourceSel.value = ''; flagSel.value = '';
@@ -432,7 +408,7 @@ export async function mount(ctx) {
         metric('Last 7 days', top(s.max_speed?.last_7d), null, { cover: 'ds.stat.max_speed_7d', explain: `top speed in the 7 days to ${endDay}, whatever the period; every drive counts`, why: 'No drive in those days' }),
         metric('Per month', s.projection?.per_month_km, 'distance', { cover: 'ds.stat.monthly_mileage', explain: s.projection?.basis_days ? `projected from the same ${formatNumber(Math.round(s.projection.basis_days))} days` : 'projected', why: 'Not enough driving to project' }),
         metric('Per year', s.projection?.per_year_km, 'distance', { cover: 'ds.stat.annual_mileage', explain: 'projected at the same rate', why: 'Not enough driving to project' })),
-      h('div', { class: 'daily-chart' }, h('div', { class: 'daily-chart-head' }, h('span', null, "Distance per day, in the car's days"), h('span', { class: 'daily-chart-side' }, keep(dailyRead, 'daily-read'), keep(dailyCsv, 'daily-csv'))), keep(dailyEl, 'daily-plot')),
+      h('div', { class: 'daily-chart' }, h('div', { class: 'daily-chart-head' }, h('span', null, getAccountZone() ? 'Distance per day, in your own days' : "Distance per day, in the car's days"), h('span', { class: 'daily-chart-side' }, keep(dailyRead, 'daily-read'), keep(dailyCsv, 'daily-csv'))), keep(dailyEl, 'daily-plot')),
       h('div', { class: 'pattern-lists' },
         h('div', { cover: 'ds.chart.speed_histogram' }, h('div', { class: 'list-head' }, h('h3', { class: 'list-title' }, 'Time at each speed'),
           csvSmall('drive-speed-bands', () => now.bands, [column('From', 'from_kph', 'speed'), column('To', 'to_kph', 'speed'), column('Time (s)', 'seconds'), column('Share', 'share_pct', 'percent')])),

@@ -11,7 +11,7 @@ import * as api from '../shared/api.js';
 import * as state from '../shared/state.js';
 import { buildLabel, buildTitle } from '../shared/release.js';
 import { h, replace, cover, safeUrl } from '../shared/dom.js';
-import { formatTime, zoneName, shownZone } from '../shared/time.js';
+import { formatTime, zoneName, shownZone, getAccountZone } from '../shared/time.js';
 import { liveWords } from '../shared/live.js';
 import { format } from '../shared/units.js';
 import { icon, brandMark } from './icons.js';
@@ -249,6 +249,7 @@ function tickClock() {
   const tz = shownZone(shown.tz); // the account's own zone when it chose one, else the car's
   els.clock.hidden = !tz;
   if (tz) els.clock.textContent = `${formatTime(api.now(), tz)} ${zoneName(api.now(), tz)}`;
+  els.clock.setAttribute('aria-label', getAccountZone() ? 'The time in your own time zone' : "The car's local time");
 }
 
 /** The breadcrumb: [{ label, href }]; the last one is the page itself. */

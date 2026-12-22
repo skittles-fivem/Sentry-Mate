@@ -190,6 +190,8 @@ pub fn rule(path: &str) -> Rule {
     match parts.as_slice() {
         ["migrated.json"] => Rule::Keep,
         ["accounts", "index.journal" | "policy.sealed"] => Rule::Keep,
+        // (left of an account that is not in the list, moved aside: of no use elsewhere)
+        ["accounts", f] if f.contains(".sealed.unlisted-") => Rule::Leave(Out::AccountSecrets),
         ["accounts", f] if f.starts_with("cars-") => Rule::Keep,
         ["accounts", f] if f.starts_with("account-") => Rule::Leave(Out::AccountSecrets),
         ["accounts", "sessions.journal"] => Rule::Leave(Out::Sessions),
@@ -1218,6 +1220,8 @@ mod tests {
         assert_eq!(label_of("can/k1/quarantine/x.log.xz"), "can/k1/x.log.xz");
         assert_eq!(label_of("db/cars/1/drives.snap"), "db/cars/1/drives.snap");
         assert_eq!(rule("accounts/account-1.sealed"), Rule::Leave(Out::AccountSecrets));
+        assert_eq!(rule("accounts/cars-1.sealed"), Rule::Keep);
+        assert_eq!(rule("accounts/cars-1.sealed.unlisted-1794830400000"), Rule::Leave(Out::AccountSecrets));
         assert_eq!(rule("tls/key.sealed"), Rule::Leave(Out::Tls));
         assert_eq!(rule("tokens/ab.json"), Rule::Leave(Out::UploadTokens));
         assert_eq!(rule("db/kv/names.key"), Rule::Leave(Out::KvFiles));

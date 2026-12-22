@@ -72,6 +72,9 @@ export function dataTable(ctx, opts) {
   let sort = firstSort(opts, columns);
   let pager = null, loaded = [], done = false, total = null, busy = false, gen = 0;
   let fresh = false, freshQuiet = false, prevPager = null, answered = false;
+  // the rows on screen are not the ones the reader asked for (another filter) until an answer is drawn: a load that
+  // fails meanwhile says so, also a live refresh that overtook the asked one
+  let asked = false;
   let shownLocal = LOCAL_STEP; // rows the page already has: how many are drawn
   // the row elements drawn last, by their data: a row that comes again unchanged keeps its element
   let drawn = new Map();
@@ -322,11 +325,13 @@ export function dataTable(ctx, opts) {
 
   // quiet (live refreshes, the default once the table has had an answer): the rows (or the empty state) on
   // screen stay until the new first page arrives, with no skeleton
-  async function load(quiet = false) {
+  // anew: asked of the server now, no kept answer taken
+  async function load(quiet = false, anew = false) {
     const my = ++gen;
     busy = false; // an earlier load still under way must not block this one
     fresh = true; freshQuiet = quiet && answered;
     if (!freshQuiet) {
+      asked = true; // (a skeleton never stays)
       loaded = []; done = false; total = null;
       replace(tbody, skeleton());
       box?.top();   // a new list starts at its top
@@ -337,7 +342,7 @@ export function dataTable(ctx, opts) {
     // a live refresh asks for as many rows as are on screen (at most a server page): the list keeps its length, so
     // nothing below it moves and a page scrolled down the list is not cut back to the first page
     const n = freshQuiet ? Math.min(500, Math.max(limit, loaded.length)) : limit;
-    pager = ctx.api.pager(opts.path, { ...params, ...sortParams() }, { limit: n });
+    pager = ctx.api.pager(opts.path, { ...params, ...sortParams() }, { limit: n, ...(anew ? { fresh: true } : {}) });
     if (!freshQuiet || csv === true) setCsv(); // (its link names the filters, which a period that moved on changes)
     await more(my);
   }
@@ -353,7 +358,7 @@ export function dataTable(ctx, opts) {
       const pg = pager.last || { items, next: null };
       if (my !== gen || !ctx.alive()) return;
       let reload = false;
-      if (fresh) { fresh = false; reload = true; loaded = []; total = null; if (freshQuiet) setCsv(); }
+      if (fresh) { fresh = false; asked = false; reload = true; loaded = []; total = null; if (freshQuiet) setCsv(); }
       loaded.push(...items);
       // the first page of a reload replaces the rows on screen, keeping the elements of rows that did not change
       if (reload) setBody(rowEls(items)); else tbody.append(...rowEls(items, true));
@@ -370,7 +375,9 @@ export function dataTable(ctx, opts) {
     } catch (e) {
       if (my !== gen || !ctx.alive() || e.name === 'AbortError') return;
       // a failed live refresh keeps the rows on screen; the next refresh tries again
-      if (fresh && freshQuiet) { fresh = false; pager = prevPager; return; }
+      if (fresh && freshQuiet && !asked) { fresh = false; pager = prevPager; return; }
+      // (the rows of the filters before are not shown under the new ones, nor their count or "Show more")
+      if (fresh) { loaded = []; done = false; total = null; drawn = new Map(); foot.hidden = true; count.textContent = ''; }
       fresh = false;
       const w = errorWords(e);
       replace(tbody, emptyRow(h('div', { class: 'empty empty--compact', role: 'alert' }, h('h3', null, w.title), h('p', null, w.text),
@@ -386,14 +393,27 @@ export function dataTable(ctx, opts) {
 
   head();
   const ready = opts.rows ? (renderLocal(), Promise.resolve()) : load();
+  // a live refresh that comes before the first answer waits for it (several are one): it must not take that load's
+  // place, or the page would say it is ready with nothing drawn, and jump as the rows came in after
+  let afterFirst = null;
+  const refresh = () => {
+    if (answered || !busy) return load(true);
+    return (afterFirst ??= ready.then(() => { afterFirst = null; return ctx.alive() ? load(true, true) : undefined; }));
+  };
 
   return {
     el,
     /** Resolves when the first page has been drawn. */
     ready,
     /** Load again from the first page, with new filters if given. The rows on screen stay until the new ones
-     * arrive (no skeleton, nothing jumps); { quiet: false } shows the skeleton instead. */
-    reload(p, o = {}) { if (p) params = { ...p }; if (opts.rows) renderLocal(); else return load(o.quiet !== false); return Promise.resolve(); },
+     * arrive (no skeleton, nothing jumps); { quiet: false } shows the skeleton instead. { asked: true }: the reader
+     * changed a filter, so a load that fails shows the error row (a live refresh that fails keeps the rows). */
+    reload(p, o = {}) {
+      if (p) params = { ...p };
+      if (o.asked) asked = true;
+      if (opts.rows) { renderLocal(); return Promise.resolve(); }
+      return o.asked || o.quiet === false ? load(o.quiet !== false) : refresh();
+    },
     /** Set the order shown in the header ({ key, dir } or null) without loading; reload() follows. */
     setSortKey(next) { sort = next ? { ...next } : null; head(); },
     /** Change some filters (null removes one) and load again. */

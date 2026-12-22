@@ -3,6 +3,7 @@
 //! wall counted as the pack's, the counter of the charge before, TeslaFi's 0 kW, and nothing to go by at all. Rows
 //! seeded straight into the database; made-up values, the open sea.
 
+use engine::costs::{self, Mode};
 use engine::importer::imported_id_of;
 use engine::query::charges::{ChargeView, charge};
 use engine::query::places::{Asker, Draft, Price};
@@ -193,6 +194,49 @@ async fn a_top_up_holding_the_charge_befores_counter_has_its_own_energy_and_cost
     let v = seen(&e, &whole);
     assert_eq!((v.energy_added_kwh, v.energy_grid_kwh), (Some(9.1), Some(9.6)));
     assert_eq!(eff(&v), (Some(94.8), Some("estimated")));
+}
+
+/// The charge's cost and the energy its breakdown says it is over.
+fn cost_over(e: &Engine, ch: &Charge) -> (Option<f64>, Option<f64>) {
+    let d = charge(e, ch.car, ch.id).unwrap();
+    (d.charge.cost.map(|c| c.amount), d.cost_breakdown.parts[0].kwh)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_typed_per_kwh_is_over_the_energy_the_page_shows() {
+    let k = kit();
+    k.measured();
+    // top-ups of 6 km (0.9 kWh): one holds the charge before's 40 kWh, one no energy at all
+    let stale = k.charge(Source::Teslafi, 10, 6, 6.0, Some(40.0), None);
+    let none = k.charge(Source::Teslafi, 11, 6, 6.0, None, None);
+    // the Tesla API alone: the power at the wall as the energy added, 9 kWh by the range gained
+    let mut api = k.charge(Source::Live, 12, 60, 60.0, Some(10.1), Some(10.0));
+    api.inputs = [Input::TeslaApi].into_iter().collect();
+    for ch in [&stale, &none, &api] {
+        k.put(ch);
+    }
+    let e = k.open();
+    let typed = |ch: &Charge, grid: bool| {
+        let c = costs::set_manual(&e, k.car, ch.id, Mode::PerKwh, 0.30, "EUR", grid).unwrap();
+        c.amount
+    };
+    for ch in [&stale, &none] {
+        assert_eq!(typed(ch, false), 0.27);
+        assert_eq!(cost_over(&e, ch), (Some(0.27), Some(0.9)));
+    }
+    assert_eq!(typed(&api, true), 3.0);
+    assert_eq!(cost_over(&e, &api), (Some(3.0), Some(10.0)));
+    assert_eq!(typed(&api, false), 2.7);
+    assert_eq!(cost_over(&e, &api), (Some(2.7), Some(9.0)));
+    // an amount kept over the row's own energy, as servers before kept it, reads right
+    for (ch, kept, right) in [(&stale, 12.0, 0.27), (&api, 3.03, 2.7)] {
+        let was = costs::settle(&e, k.car, ch, &[], "UTC", true).unwrap().unwrap();
+        assert_eq!((was.amount, was.entered), (kept, Some(0.30)));
+        assert_eq!(cost_over(&e, ch).0, Some(right));
+    }
+    // a total stays as typed, beside the energy the page shows
+    costs::set_manual(&e, k.car, stale.id, Mode::Total, 5.0, "EUR", false).unwrap();
+    assert_eq!(cost_over(&e, &stale), (Some(5.0), Some(0.9)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

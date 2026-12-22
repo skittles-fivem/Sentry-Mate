@@ -257,10 +257,51 @@ async fn a_parked_car_is_left_to_fall_asleep() {
     r.run(3 * 3_600_000).await;
     assert_eq!(r.tesla.calls("data").len(), calls_before);
     assert_eq!(r.p.status().cars[0].mode, Mode::WatchingList);
-    // Values went to the sink once (they did not change).
+    // Values went to the sink at each look, the same each time, with the time they were read.
+    let looks = [first, r.tesla.calls("data")].concat();
     let metas = r.sink.metas.lock().unwrap();
-    assert_eq!(metas.len(), 1);
+    assert_eq!(metas.iter().map(|(_, m)| m.at_ms).collect::<Vec<_>>(), looks);
     assert_eq!(metas[0].1.car_version.as_deref(), Some("2026.32.5"));
+    for (_, m) in metas.iter() {
+        assert_eq!(tesla::ApiMeta { at_ms: metas[0].1.at_ms, ..m.clone() }, metas[0].1);
+    }
+}
+
+/// Values that stay the same are told again as the car is read, about once a minute however often that is, so they
+/// never look older than the last look.
+#[tokio::test]
+async fn values_that_stay_the_same_keep_the_time_they_were_read() {
+    // Sentry on, nothing changing for two hours
+    let mut r = rig(Some(Match::Car { car: 7 }), tesla::Cadence::default());
+    let mut d = parked_data();
+    d["vehicle_state"]["sentry_mode"] = json!(true);
+    r.tesla.set(|w| {
+        w.state = Some(CarState::Online);
+        w.data = Some(d);
+    });
+    r.run(120 * MIN).await;
+    let last_look = *r.tesla.calls("data").last().unwrap();
+    assert!(last_look >= T0 + 118 * MIN, "{last_look}");
+    {
+        let metas = r.sink.metas.lock().unwrap();
+        let (_, last) = metas.last().unwrap();
+        assert_eq!(last.sentry_mode, Some(true));
+        assert!(last.at_ms + 2 * MIN >= last_look, "{} against the last look's {last_look}", last.at_ms);
+    }
+
+    // driving, read every 2.5 seconds: no more than about one a minute
+    let mut r = rig(Some(Match::Car { car: 7 }), tesla::Cadence::default());
+    let mut d = parked_data();
+    d["drive_state"]["shift_state"] = json!("D");
+    d["drive_state"]["speed"] = json!(30);
+    r.tesla.set(|w| {
+        w.state = Some(CarState::Online);
+        w.data = Some(d);
+    });
+    r.run(10 * MIN).await;
+    assert!(r.tesla.calls("data+location").len() > 200);
+    let n = r.sink.metas.lock().unwrap().len();
+    assert!((9..=11).contains(&n), "{n} in ten minutes");
 }
 
 #[tokio::test]

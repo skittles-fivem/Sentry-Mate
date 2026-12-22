@@ -54,7 +54,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use store::{Cache, Files, Index, Loaded, Secrets, Slot, SlotState, Summary, TotpSetup, TotpState};
+use store::{Cache, Cars, Files, Index, Loaded, Secrets, Slot, SlotState, Summary, TotpSetup, TotpState};
 use subtle::ConstantTimeEq;
 use vault::Vault;
 use zeroize::Zeroizing;
@@ -560,7 +560,7 @@ pub fn restore_without_secrets(
         if s.key == key {
             files.save_secrets(s.id, &blank(admin_phc)?)?;
             // every car, whatever it was limited to: nobody else can sign in to give it them
-            files.save_cars(s.id, &CarAccess::All)?;
+            files.save_cars(s.id, &CarAccess::All, s.cars)?;
             s.role = Role::Admin;
             s.cars = None;
             s.password_needed = false;
@@ -607,7 +607,7 @@ fn keep_a_full_admin(index: &mut Index, files: &Files, vault: &Vault, audit: &Au
     admins.sort_by_key(|s| s.id);
     for s in &mut admins {
         // (one whose file can't be read is not known to be limited: nothing is given then)
-        let cars = files.load_cars(s.id)?.count().map(|n| n as u64);
+        let cars = files.load_cars(s.id, s.cars)?.count(s.cars);
         if cars != s.cars {
             s.cars = cars;
             index.put(vault, s.clone())?;
@@ -630,7 +630,7 @@ fn keep_a_full_admin(index: &mut Index, files: &Files, vault: &Vault, audit: &Au
     let Some(mut s) = admins.iter().find(|s| Some(s.id) == had).or(admins.first()).cloned() else { return Ok(()) };
     let said = format!("[{}] No admin saw every car any more: {} now sees every car.", account_target(s.id), s.name);
     audit.record(None, None, "cars-changed", &said)?;
-    files.save_cars(s.id, &CarAccess::All)?;
+    files.save_cars(s.id, &CarAccess::All, s.cars)?;
     s.cars = None;
     index.put(vault, s)
 }
@@ -656,6 +656,105 @@ fn last_with_every_car(audit: &Audit, admins: &[Summary]) -> Result<Option<Accou
     }
 }
 
+/// The policy file, in the accounts folder.
+const POLICY: &str = "policy.sealed";
+
+/// What the audit log says once the rule is `p` (read back by [`rule_said`]).
+fn policy_words(p: TwoStepPolicy) -> &'static str {
+    match (p.everyone, p.outside) {
+        (true, _) => "Two-step sign-in is now required for everyone.",
+        (false, true) => "Two-step sign-in is now required from outside the home network.",
+        (false, false) => "Two-step sign-in is now required of no one.",
+    }
+}
+
+/// The rule an audit entry of a change says ([`policy_words`], or the words of earlier versions, which name both
+/// parts). One for everyone does not say whether the rule for outside was on beside it: it held as well, so it is on
+/// too.
+fn rule_said(details: &str) -> Option<TwoStepPolicy> {
+    let on = |everyone, outside| TwoStepPolicy { everyone, outside };
+    let word = |on: bool| if on { "on" } else { "off" };
+    let earlier = |p: TwoStepPolicy| format!("for everyone: {}, from outside: {}", word(p.everyone), word(p.outside));
+    [on(true, true), on(false, true), on(false, false), on(true, false)]
+        .into_iter()
+        .find(|p| details.ends_with(policy_words(*p)) || details == earlier(*p))
+}
+
+fn write_policy(dir: &Path, vault: &Vault, p: TwoStepPolicy) -> Result<()> {
+    let plain = serde_json::to_vec(&p).map_err(error::corrupt)?;
+    Ok(vault.write_file(&dir.join(POLICY), "accounts/policy", &plain)?)
+}
+
+/// When two-step sign-in is required, as saved. Where the file is missing and there are accounts, the rule is the one
+/// the audit log says was set last: one that was on is put back, said in the audit log and in `mended`; one that was
+/// off, or never set, is written as it is, so the log is searched once. Where the log does not read whole and shows no
+/// rule that was on, or its words are not known, nothing is required, nothing is written, and `mended` says so.
+/// `nobody`: there is no account yet, and nothing is looked at or written.
+fn saved_policy(
+    dir: &Path,
+    vault: &Vault,
+    audit: &Audit,
+    nobody: bool,
+    mended: &mut Vec<String>,
+) -> Result<TwoStepPolicy> {
+    if let Some(raw) = vault.read_file(&dir.join(POLICY), "accounts/policy")? {
+        return serde_json::from_slice(&raw).map_err(error::corrupt);
+    }
+    let off = TwoStepPolicy::default();
+    if nobody {
+        return Ok(off);
+    }
+    let (last, whole) = audit.newest("two-step-policy").unwrap_or((None, false));
+    let said = match &last {
+        Some(e) => rule_said(&e.details),
+        None => Some(off),
+    };
+    match said {
+        Some(rule) if rule != off => {
+            let words = policy_words(rule);
+            mended.push(format!(
+                "The file of the two-step rule ({}) was missing. The rule is put back as the audit log had it last: \
+                 {words}",
+                dir.join(POLICY).display()
+            ));
+            let details =
+                format!("[settings:server] The saved rule was missing and is back as this log had it last. {words}");
+            // (the rule holds from now on all the same; the next start tries again if these can't be written)
+            let _ = audit.record(None, None, "two-step-policy", &details).and_then(|()| write_policy(dir, vault, rule));
+            Ok(rule)
+        }
+        Some(_) if whole => {
+            // (the next start looks again if this can't be written)
+            let _ = write_policy(dir, vault, off);
+            Ok(off)
+        }
+        _ => {
+            mended.push(format!(
+                "The file of the two-step rule ({}) is missing, and the audit log does not say for sure whether \
+                 two-step sign-in was required. It is required of no one now: look at the rule in Settings, Server and \
+                 access, and set it there again",
+                dir.join(POLICY).display()
+            ));
+            Ok(off)
+        }
+    }
+}
+
+/// The accounts that are limited to some cars, as the index says.
+fn limited(index: &Index) -> Vec<AccountView> {
+    index.by_id.values().filter(|s| s.cars.is_some()).map(Summary::view).collect()
+}
+
+/// Those of `limited` whose cars file is missing, by id.
+fn without_cars_file(files: &Files, mut limited: Vec<AccountView>) -> Result<Vec<AccountView>> {
+    if !limited.is_empty() {
+        let there = files.with_cars_file()?;
+        limited.retain(|a| !there.contains(&a.id));
+        limited.sort_by_key(|a| a.id);
+    }
+    Ok(limited)
+}
+
 impl Accounts {
     /// Opens the accounts kept in `dir` (made when needed). `audit` is the server's audit log, shared with its other
     /// parts. One `Accounts` per folder at a time (share it with an `Arc`).
@@ -670,36 +769,57 @@ impl Accounts {
         let first_setup_cut = || {
             sessions::never_any(&vault, &sessions_file).unwrap_or(false) && audit.only_a_setup_code().unwrap_or(false)
         };
-        let cut = store::mend_index(&vault, &files, &index_file, now, first_setup_cut)?;
+        let found = store::mend_index(&vault, &files, &index_file, now, first_setup_cut)?;
         let mut index = Index::open(&vault, &index_file)?;
         let mut mended = Vec::new();
-        if let Some(store::Mended { account, kept }) = cut {
-            let kept = kept.display();
-            match account {
-                Some(s) => {
-                    mended.push(format!(
-                        "The end of the list of accounts did not read. The files of {} prove what was lost, and it is \
-                         written again. A copy of the damaged file is kept: {kept}",
-                        account_target(s.id)
-                    ));
-                    index.put(&vault, s)?;
-                }
-                None => mended.push(format!(
-                    "The last change in the list of accounts is cut short and was left out, as one that was never \
-                     finished. If an account was changed just before, look at its role and its cars. A copy of the \
-                     file is kept: {kept}"
-                )),
+        match found {
+            store::Found::Kept { unlisted } if unlisted.is_empty() => {}
+            store::Found::Kept { unlisted } => mended.push(format!(
+                "Files of accounts that are not in the list of accounts (left when adding or removing one was cut \
+                 off) were moved aside in {}: {}",
+                dir.display(),
+                unlisted.join(", ")
+            )),
+            store::Found::Cut(store::Mended { account: Some(s), still_limited: true, kept }) => {
+                mended.push(format!(
+                    "The end of the list of accounts did not read. It may have given {} every car, but its list of \
+                     cars is missing, so the account stays limited. If an account was changed just before, look at its \
+                     role and its cars. A copy of the damaged file is kept: {}",
+                    account_target(s.id),
+                    kept.display()
+                ));
+                index.put(&vault, s)?;
             }
+            store::Found::Cut(store::Mended { account: Some(s), kept, .. }) => {
+                mended.push(format!(
+                    "The end of the list of accounts did not read. The files of {} prove what was lost, and it is \
+                     written again. A copy of the damaged file is kept: {}",
+                    account_target(s.id),
+                    kept.display()
+                ));
+                index.put(&vault, s)?;
+            }
+            store::Found::Cut(store::Mended { account: None, kept, .. }) => mended.push(format!(
+                "The last change in the list of accounts is cut short and was left out, as one that was never \
+                 finished. If an account was changed just before, look at its role and its cars. A copy of the file \
+                 is kept: {}",
+                kept.display()
+            )),
         }
         // (the next start tries again if these can't be read or written)
         let _ = store::follow_the_files(&mut index, &files, &vault);
         let _ = keep_a_full_admin(&mut index, &files, &vault, &audit);
         let sessions = Sessions::open(vault.clone(), &sessions_file, now)?;
         mended.extend(sessions.mended.clone());
-        let policy = match vault.read_file(&dir.join("policy.sealed"), "accounts/policy")? {
-            Some(raw) => serde_json::from_slice(&raw).map_err(error::corrupt)?,
-            None => TwoStepPolicy::default(),
-        };
+        for a in without_cars_file(&files, limited(&index)).unwrap_or_default() {
+            mended.push(format!(
+                "The list of cars of {} is missing ({}). The account stays limited and sees no car until an admin sets \
+                 its cars again",
+                account_target(a.id),
+                dir.join(format!("cars-{}.sealed", a.id)).display()
+            ));
+        }
+        let policy = saved_policy(&dir, &vault, &audit, index.by_id.is_empty(), &mut mended)?;
         Ok(Accounts {
             hasher: Hasher::new(options.hashing, options.max_parallel_hashes)?,
             files,
@@ -773,7 +893,8 @@ impl Accounts {
         let mut st = lock(&slot.state);
         if matches!(*st, SlotState::Unloaded) {
             // (an id with no files is not kept as gone: it may be the next account's)
-            let Some(l) = self.files.load(id)? else { return Err(Error::NoSuchAccount) };
+            let listed = self.summary(id).and_then(|s| s.cars);
+            let Some(l) = self.files.load(id, listed)? else { return Err(Error::NoSuchAccount) };
             self.repair_two_step_flag(id, &l);
             *st = SlotState::Loaded(l);
         }
@@ -834,7 +955,8 @@ impl Accounts {
         self.record(who, client, action, &format!("[{}] {summary}", target.replace(']', ")")))
     }
 
-    /// What was done about damaged files of the accounts folder when it was opened, in words (for the server's log).
+    /// What was done about damaged files of the accounts folder, and those of no account, when it was opened, in words
+    /// (for the server's log).
     pub fn mended(&self) -> &[String] {
         &self.mended
     }
@@ -852,6 +974,17 @@ impl Accounts {
             }
         }
         out.sort_by(|a, b| (a.at_ms, &a.file).cmp(&(b.at_ms, &b.file)));
+        Ok(out)
+    }
+
+    /// The accounts limited to some cars whose list of cars is missing, now: they stay limited and see no car until an
+    /// admin sets their cars again.
+    pub fn cars_missing(&self) -> Result<Vec<AccountView>> {
+        // (the list first: a cars file is written before the index says that the account is limited)
+        let limited = limited(&self.index());
+        let mut out = without_cars_file(&self.files, limited)?;
+        // (one removed or given every car meanwhile)
+        out.retain(|a| self.summary(a.id).is_some_and(|s| s.cars.is_some()));
         Ok(out)
     }
 
@@ -983,7 +1116,7 @@ impl Accounts {
         };
         let cars = CarAccess::from_list(cars);
         self.files.save_secrets(id, &secrets)?;
-        self.files.save_cars(id, &cars)?;
+        self.files.save_cars(id, &cars, None)?;
         // what a request for this id read before both files were there (its cars, as "all of them") is read again
         lock(&self.cache).forget(id);
         let s = Summary {
@@ -1332,7 +1465,7 @@ impl Accounts {
             self.record_on(Some(&s.name), Some(client), "signed-out", &session_target(&session.id), &summary)?;
             return Err(Error::TwoStepRequired);
         }
-        let cars = self.with_account(s.id, |l| Ok(l.cars.clone()))?;
+        let cars = self.with_account(s.id, |l| Ok(l.cars.access()))?;
         Ok(SignedIn {
             account: s.view(),
             session,
@@ -1687,15 +1820,16 @@ impl Accounts {
         f: impl FnOnce(&CarAccess) -> Result<CarAccess>,
     ) -> Result<()> {
         let details = self.with_account(target, |l| {
-            let next = f(&l.cars)?;
-            let (was, now) = (cars_list_words(&l.cars), cars_list_words(&next));
+            let before = l.cars.access();
+            let next = f(&before)?;
+            let (was, now) = (cars_list_words(&before), cars_list_words(&next));
             let count = next.count().map(|n| n as u64);
             // held from the check to the index line: two such changes at once can't each count on the other's account
             let mut idx = self.index_mut();
             let Some(mut s) = idx.by_id.get(&target).cloned() else { return Err(Error::NoSuchAccount) };
             idx.admins_stay(&s, s.role == Role::Admin, count.is_none())?;
-            self.files.save_cars(target, &next)?;
-            l.cars = next;
+            self.files.save_cars(target, &next, s.cars)?;
+            l.cars = Cars::Known(next);
             s.cars = count;
             // which cars, not only how many: the log answers who was given which car
             let details = format!("Changed which cars {} sees: {now} (was {was}).", s.name);
@@ -1707,7 +1841,7 @@ impl Accounts {
 
     /// Which cars an account sees.
     pub fn car_access(&self, id: AccountId) -> Result<CarAccess> {
-        self.with_account(id, |l| Ok(l.cars.clone()))
+        self.with_account(id, |l| Ok(l.cars.access()))
     }
 
     /// Chooses the interface (UI pack) for one's own account (`None`: the one chosen for everyone).
@@ -1889,15 +2023,10 @@ impl Accounts {
         if !actor.two_step && (policy.everyone || (policy.outside && !by.client.local)) {
             return Err(Error::TwoStepFirst);
         }
-        let plain = serde_json::to_vec(&policy).map_err(error::corrupt)?;
-        self.vault.write_file(&self.dir.join("policy.sealed"), "accounts/policy", &plain)?;
+        write_policy(&self.dir, &self.vault, policy)?;
         *p = policy;
         drop(p);
-        let details = match (policy.everyone, policy.outside) {
-            (true, _) => "Two-step sign-in is now required for everyone.",
-            (false, true) => "Two-step sign-in is now required from outside the home network.",
-            (false, false) => "Two-step sign-in is now required of no one.",
-        };
+        let details = policy_words(policy);
         self.record_on(Some(&actor.name), Some(&by.client), "two-step-policy", "settings:server", details)?;
         Ok(policy)
     }

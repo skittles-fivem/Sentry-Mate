@@ -337,7 +337,65 @@ fn a_list_of_accounts_that_can_not_be_known_whole_is_refused_and_left_as_it_is()
         std::fs::remove_file(&path).unwrap();
         assert!(start(&env).is_err_and(|e| e.contains("index.journal")), "{way}");
         assert!(!path.exists(), "{way}");
+        assert!(unlisted(&env).is_empty(), "{way}: an account's file was moved");
     }
+}
+
+/// The files of the accounts folder moved aside because no account in the list is theirs.
+fn unlisted(env: &Env) -> Vec<String> {
+    let dir = std::fs::read_dir(env.data.join("accounts")).unwrap();
+    let mut names: Vec<String> = dir.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.retain(|n| n.contains(".unlisted-"));
+    names.sort();
+    names
+}
+
+/// Files left of an account that is not in the list (its index line was never written, or its removal was cut off) are
+/// moved aside by the next start, so a line lost later is still mended.
+#[test]
+fn files_left_of_no_account_do_not_stop_a_later_mending() {
+    let left = |env: &mut Env| {
+        for f in ["account-9.sealed", "cars-9.sealed"] {
+            std::fs::write(file(env, f), format!("made up {f}")).unwrap();
+        }
+        let at = env.now();
+        env.reopen();
+        let moved = [format!("account-9.sealed.unlisted-{at}"), format!("cars-9.sealed.unlisted-{at}")];
+        assert_eq!(unlisted(env), moved);
+        for (new, old) in moved.iter().zip(["account-9.sealed", "cars-9.sealed"]) {
+            assert_eq!(std::fs::read(file(env, new)).unwrap(), format!("made up {old}").into_bytes());
+            assert!(!file(env, old).exists());
+        }
+        assert!(env.acc.kept_aside().unwrap().is_empty(), "nothing is damaged");
+        assert_eq!((env.acc.count(), env.acc.mended().len()), (2, 1));
+        assert!(env.acc.mended()[0].contains(&moved[0]) && env.acc.mended()[0].contains(&moved[1]));
+    };
+
+    // the last line's contents lost: the kid's cars
+    let mut env = Env::new();
+    let (_, kid) = two(&env);
+    left(&mut env);
+    let (_, owner) = env.sign_in("owner", OWNER_PASSWORD, HOME);
+    env.acc.set_cars(&owner, OWNER_PASSWORD, kid, Some(vec![1, 2])).unwrap();
+    damage(&file(&env, "index.journal"), -1);
+    env.reopen();
+    assert_eq!(env.acc.account(kid).unwrap().cars, Some(2));
+    assert_eq!((env.acc.count(), env.acc.mended().len()), (2, 1));
+
+    // the last line cut short: a role
+    let mut env = Env::new();
+    let (_, kid) = two(&env);
+    left(&mut env);
+    let (_, owner) = env.sign_in("owner", OWNER_PASSWORD, HOME);
+    env.acc.set_role(&owner, OWNER_PASSWORD, kid, Role::Admin).unwrap();
+    lengthen(&file(&env, "index.journal"));
+    env.reopen();
+    assert_eq!(env.acc.account(kid).unwrap().role, Role::WatchOnly);
+    assert!(env.acc.mended()[0].contains("look at its role"));
+    // moved once: the next start has nothing to say
+    env.reopen();
+    assert!(env.acc.mended().is_empty());
+    assert_eq!(unlisted(&env).len(), 2);
 }
 
 /// The one record of a server with one account, cut or damaged: never a server that nobody has set up.
@@ -418,6 +476,7 @@ fn an_index_line_cut_short_is_left_out_and_told_while_the_accounts_are_all_there
         let Err(e) = start(&env) else { panic!("removed {remove}: the server started") };
         assert!(e.contains("index.journal") && e.contains("from a backup"), "removed {remove}: {e}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "removed {remove}");
+        assert!(unlisted(&env).is_empty(), "removed {remove}: an account's file was moved");
     }
 }
 
@@ -446,4 +505,95 @@ fn a_new_servers_empty_list_of_accounts_starts() {
     let env = Env::new();
     std::fs::write(file(&env, "index.journal"), b"").unwrap();
     assert!(start(&env).unwrap().needs_setup());
+}
+
+// ---- the lists of cars
+
+/// The accounts told of as having no list of cars, by id.
+fn no_list(env: &Env) -> Vec<accounts::AccountId> {
+    env.acc.cars_missing().unwrap().into_iter().map(|a| a.id).collect()
+}
+
+#[test]
+fn an_account_whose_list_of_cars_is_missing_stays_limited_and_is_told() {
+    let mut env = Env::new();
+    let (_, kid) = two(&env);
+    assert!(no_list(&env).is_empty());
+    let cars = file(&env, &format!("cars-{kid}.sealed"));
+    std::fs::remove_file(&cars).unwrap();
+    for _ in 0..2 {
+        env.reopen();
+        assert_eq!(env.acc.car_access(kid).unwrap().to_list(), Some(vec![]));
+        assert_eq!(env.acc.account(kid).unwrap().cars, Some(1), "the index still says that it is limited");
+        assert_eq!(no_list(&env), [kid]);
+        assert_eq!(env.acc.mended().len(), 1, "{:?}", env.acc.mended());
+        assert!(env.acc.mended()[0].contains(&format!("cars-{kid}.sealed")));
+    }
+    let (_, me) = env.sign_in("kid", "young ones passphrase", HOME);
+    assert!(!me.sees(1) && !me.sees(2));
+    let (_, owner) = env.sign_in("owner", OWNER_PASSWORD, HOME);
+    env.acc.set_cars(&owner, OWNER_PASSWORD, kid, Some(vec![1, 2])).unwrap();
+    assert!(no_list(&env).is_empty());
+    env.reopen();
+    assert!(no_list(&env).is_empty() && env.acc.mended().is_empty());
+    assert_eq!(env.acc.car_access(kid).unwrap().to_list(), Some(vec![1, 2]));
+}
+
+#[test]
+fn a_list_of_cars_that_goes_missing_while_the_server_runs_gives_no_car() {
+    // (one account in memory at a time)
+    let env = Env::with(Hashing::FAST_FOR_TESTS, 1);
+    let (owner, kid) = two(&env);
+    assert_eq!(env.acc.car_access(kid).unwrap().to_list(), Some(vec![1]));
+    env.acc.car_access(owner.account.id).unwrap();
+    std::fs::remove_file(file(&env, &format!("cars-{kid}.sealed"))).unwrap();
+    assert_eq!(env.acc.car_access(kid).unwrap().to_list(), Some(vec![]));
+    assert_eq!(no_list(&env), [kid]);
+}
+
+#[test]
+fn an_account_given_every_car_keeps_a_file_that_says_so() {
+    let mut env = Env::new();
+    let (owner, kid) = two(&env);
+    let n = NewAccount { name: "nan", password: "young ones passphrase", role: Role::WatchOnly, cars: None };
+    let nan = env.acc.create_account(&owner, OWNER_PASSWORD, n).unwrap().id;
+    env.acc.set_cars(&owner, OWNER_PASSWORD, kid, None).unwrap();
+    env.reopen();
+    for id in [kid, nan] {
+        assert_eq!(env.acc.car_access(id).unwrap().to_list(), None);
+        assert_eq!(env.acc.account(id).unwrap().cars, None);
+    }
+    assert!(file(&env, &format!("cars-{kid}.sealed")).exists());
+    assert!(!file(&env, &format!("cars-{nan}.sealed")).exists(), "it never was limited");
+    assert!(no_list(&env).is_empty() && env.acc.mended().is_empty());
+}
+
+/// The lost index line gave the account every car, and its cars file is missing: the server starts, and the account
+/// stays limited.
+#[test]
+fn a_lost_line_about_a_missing_list_of_cars_gives_no_car() {
+    let mut env = Env::new();
+    let (owner, kid) = two(&env);
+    env.acc.set_cars(&owner, OWNER_PASSWORD, kid, None).unwrap();
+    std::fs::remove_file(file(&env, &format!("cars-{kid}.sealed"))).unwrap();
+    let bytes = damage(&file(&env, "index.journal"), -1);
+    env.reopen();
+    assert_eq!(kept(&env)[0].1, bytes);
+    assert!(env.acc.mended()[0].contains("stays limited"), "{:?}", env.acc.mended());
+    for _ in 0..2 {
+        assert_eq!(env.acc.count(), 2);
+        assert_eq!(env.acc.account(kid).unwrap().cars, Some(1));
+        assert_eq!(env.acc.car_access(kid).unwrap().to_list(), Some(vec![]));
+        assert_eq!(no_list(&env), [kid]);
+        env.reopen();
+    }
+
+    // a missing list from before does not keep another account's lost line from being written again
+    let (_, owner) = env.sign_in("owner", OWNER_PASSWORD, HOME);
+    let secret = env.acc.start_two_step(&owner).unwrap().secret.to_string();
+    env.acc.confirm_two_step(&owner, OWNER_PASSWORD, &code_at(&secret, env.now())).unwrap();
+    damage(&file(&env, "index.journal"), -1);
+    env.reopen();
+    assert!(env.acc.account(owner.account.id).unwrap().two_step);
+    assert_eq!((env.acc.account(kid).unwrap().cars, no_list(&env)), (Some(1), vec![kid]));
 }

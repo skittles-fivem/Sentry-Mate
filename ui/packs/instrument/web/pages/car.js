@@ -13,8 +13,8 @@
 import * as state from '../shared/state.js';
 import { tyreView, tyresTitle } from '../shared/tyres.js';
 import { h, svg, replace, redraw, cover, cssVar, quantity, steady } from '../shared/dom.js';
-import { format, parts as unitParts, getUnits, onUnitsChange, unitLabel, convert, rangeSeries, rangeFromWord } from '../shared/units.js';
-import { formatTime, formatDate, formatDateTime, zoneName, buckets, periodStepMs, dayKey } from '../shared/time.js';
+import { format, parts as unitParts, getUnits, onUnitsChange, unitLabel, convert, shapeValues, rangeSeries, rangeFromWord } from '../shared/units.js';
+import { formatTime, formatDate, formatDateTime, zoneName, periodStepMs, dayKey, getAccountZone } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { inMenu } from '../core/control-access.js';
 import { icon } from '../core/icons.js';
@@ -31,6 +31,7 @@ import { openPeriodPicker } from '../core/period.js';
 import { rpx } from '../core/display.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { srcMark, srcText, inputsLine } from '../core/source.js';
+import { firstReads, nowRead, settingsRead, todayRead, windowReads } from '../core/first-reads.js';
 import { dataNote } from '../shared/teslafi-data.js';
 import { vehicleInfoPanel } from './vehicle-info.js';
 import { batteryRange, batteryHigh, coldSpell, snowVariant, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS, BATTERY_RANGE, SUPERCHARGE_BAND } from './battery-temp.js';
@@ -38,6 +39,7 @@ import { setpointOf, driveUnits, chargePins, whileDriving, chargeTarget } from '
 import { wallNowBlock, wallReadMs, wallOld } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
+import { usualMinute } from './usual-minute.js';
 import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panelsFor, changedKeys, behindWords, logLagS, LIVE_FAST_MS } from './live-now.js';
 import { follow } from '../shared/live.js';
 import { linkNote, lastWords } from './link-words.js';
@@ -207,28 +209,7 @@ function gauge(socPct, limit, tone) {
 
 /* ------------------------------------------------------------------ the page */
 
-// The first reads, made by mount() and warmed ahead by prefetch() (a link to this page under the pointer).
-const nowRead = (ctx, opts) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/now`, null, opts);
-// the range series read: the ideal one beside the range the car shows when the viewer chose ideal, so a car that gives
-// no ideal range (a Model 3/Y's CAN) shows the car's own range rather than nothing
-const rangeFields = () => (getUnits().range === 'ideal' ? 'ideal_range_km,range_km' : 'range_km');
-const settingsRead = (ctx) => ctx.api.get('settings', null, { maxAgeMs: 300000 });
-const todayRead = (ctx) => {
-  const dayStart = buckets(ctx.api.now() - 1, ctx.api.now(), 'day', ctx.tz)[0]?.start_ms;
-  return ctx.api.page(`cars/${encodeURIComponent(ctx.car.id)}/timeline`, { from_ms: dayStart }, { limit: 30 });
-};
-// the period's figures, charts and strip: [statistics, series, activity, charges]
-function windowReads(ctx, p = ctx.period) {
-  const cid = ctx.car.id;
-  const from = p.from_ms ?? (ctx.api.now() - 86400000), to = p.to_ms;
-  const qs = { from_ms: from, to_ms: to };
-  return Object.assign([
-    ctx.api.get(`cars/${encodeURIComponent(cid)}/statistics`, { period: 'all', ...qs }),
-    ctx.api.get(`cars/${encodeURIComponent(cid)}/series`, { fields: `soc_pct,${rangeFields()},pack_v,pack_a`, ...qs, max_points: 720 }),
-    ctx.api.get(`cars/${encodeURIComponent(cid)}/activity`, qs),
-    ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, { from_ms: from - 12 * 3600000, to_ms: to }, { limit: 12 }),
-  ], { from, to });
-}
+// (the first reads, made by mount() and warmed ahead by the router, are in core/first-reads.js)
 // the charging chart: the charges that reach into the period, and the curves of the last 10 of them
 // (a charge under way the history has no row of yet has no curve to read: left out)
 const chargesIn = (items, from, to) => historyRows(items).filter((c) => (c.end_ms ?? to) > from);
@@ -236,10 +217,10 @@ const curveReads = (ctx, charges) => [...charges].sort((a, b) => a.start_ms - b.
   .map((c) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/charges/${encodeURIComponent(c.id)}/curve`, { fields: 'power_kw,volts_v,amps_a,heater_kw,dc_volts_v,dc_amps_a', max_points: 400 }));
 const trailRead = (ctx, driveId) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/drives/${encodeURIComponent(driveId)}/track`, { simplify_m: 5 });
 export async function prefetch(ctx) {
-  const w = windowReads(ctx);
-  const [n, , , , , , charges] = await Promise.all([nowRead(ctx), settingsRead(ctx), todayRead(ctx), ...w, Promise.resolve().then(loadUPlot).catch(() => null)]);
+  const lib = Promise.resolve().then(loadUPlot).catch(() => null);
+  const { now: n, charges, from, to } = await firstReads('car', ctx);
   await Promise.all([
-    ...curveReads(ctx, chargesIn(charges?.items || [], w.from, w.to)),
+    lib, ...curveReads(ctx, chargesIn(charges?.items || [], from, to)),
     trailDriveId(n) ? trailRead(ctx, trailDriveId(n)) : null,
   ]);
 }
@@ -375,7 +356,8 @@ export async function mount(ctx) {
     const ins = now.inputs || [];
     // TeslaFi's data is stamped with TeslaFi's own time: old while the connection works means TeslaFi has had nothing
     // new from the car (its problem) or its times are read in the wrong zone (the account's setting)
-    const dn = dataNote(ins, now.state, ctx.api.now());
+    // (nothing of a sold car is taken any more: its data is old as it should be)
+    const dn = state.isSold(car) ? null : dataNote(ins, now.state, ctx.api.now());
     // whether what is shown is live, in every case: the car's live stream (live, or stopped and what is shown
     // instead), else near-live from quick logs, not live (the newest value's age and input), asleep or offline
     const lp = liveStatus(now, ctx.api.now(), { prev: statusShown });
@@ -985,7 +967,7 @@ export async function mount(ctx) {
       metric('Charge limit', val(chg.limit_pct) == null ? null : withVia(chg.limit_pct, quantity(val(chg.limit_pct), 'percent')), null, { size: 'sm', cover: 'summary.stat.charge_limit', explain: val(chg.limit_pct) != null ? 'set on the car' : null, why: plugged === false ? 'Not plugged in' : 'Not sent yet' }),
       metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.to_full_kwh) != null && chargeTarget(chg) != null ? `to ${pct(chargeTarget(chg))}${chg.target_pct === 100 && val(chg.limit_pct) !== 100 ? ' (battery health test)' : ''}${TO_ADD_BY[chg.to_full_kwh_basis] ? `, ${TO_ADD_BY[chg.to_full_kwh_basis]}` : ''}` : null, why: charging ? 'Not known yet' : 'No charge under way' }),
       metric('Time to full', val(chg.to_full_min) != null ? withVia(chg.to_full_min, quantity(val(chg.to_full_min) * 60000, 'duration')) : null, null, { size: 'sm', cover: ['summary.stat.remaining_time', 'nr.dash.time-to-full'], explain: val(chg.to_full_min) != null ? TO_FULL_BY[chg.to_full_basis] || null : null, why: charging ? 'Not known yet' : 'No charge under way' }),
-      metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (the car's time)` : null, why: charging ? 'Not known yet' : 'No charge under way' })]),
+      metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (${getAccountZone() ? 'your own time zone' : "the car's time"})` : null, why: charging ? 'Not known yet' : 'No charge under way' })]),
     // the Wall Connector's live part only while this car is plugged in or charging (the server says the same)
     plugged || charging ? wallNowBlock(n.wall_connector) : null);
 
@@ -993,7 +975,7 @@ export async function mount(ctx) {
     redraw(rowMore, chargePanel, flags, offPanel);
   }
 
-  // "usually starts at HH:MM here": the median start time of past charges at this place
+  // "usually starts at HH:MM here": the middle start time of past charges at this place, around the clock
   let scheduleHint = null, scheduleFor = null, learning = false;
   async function learnSchedule() {
     const pid = now.location?.place?.id;
@@ -1002,12 +984,11 @@ export async function mount(ctx) {
     learning = true;
     try {
       const pg = await ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, { places: pid }, { limit: 20 });
-      const mins = pg.items.map((c) => { const d = new Date(c.start_ms); const p = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d).split(':'); return +p[0] * 60 + +p[1]; }).sort((a, b) => a - b);
+      const mins = pg.items.map((c) => { const d = new Date(c.start_ms); const p = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d).split(':'); return +p[0] * 60 + +p[1]; });
       if (mins.length < 3 || !ctx.alive()) return;
-      const m = mins[Math.floor(mins.length / 2)];
-      const base = new Date(Date.UTC(2026, 0, 5, Math.floor(m / 60), m % 60));
       if (now.location?.place?.id !== pid) return;
-      scheduleHint = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', hour: 'numeric', minute: '2-digit' }).format(base);
+      // (written as every other time on the page: in the account's language)
+      scheduleHint = formatTime(Date.UTC(2026, 0, 5, 0, usualMinute(mins)), 'UTC');
       scheduleFor = pid;
       paintLive();
     } catch { /* a hint only */ } finally { learning = false; }
@@ -1104,16 +1085,16 @@ export async function mount(ctx) {
   }
 
   // a legend whose entries show and hide their series, with the value at the cursor: textsAt(i) gives the
-  // values at point i, and each value sits in a box as wide as the widest of them, so the chips keep their size
+  // values at point i, and each value sits in a box as wide as the widest of them, so the chips keep their size (sized
+  // from a few of an entry's `values`, written as its `kind`: shapeValues)
   // (a line hidden stays hidden when the charts are drawn again: lineOff, by the entry's key)
   const lineOff = new Set();
   const lineOn = (key) => !lineOff.has(key);
-  function legendChips(host, entries, plots, count, textsAt) {
-    const all = Array.from({ length: count }, (_, i) => textsAt(i));
-    const chips = entries.map((e, i) => {
+  function legendChips(host, entries, plots, textsAt) {
+    const chips = entries.map((e) => {
       const b = h('button', { class: 'legend-chip', type: 'button', 'aria-pressed': String(lineOn(e.key)), dataset: { series: e.key }, title: 'Show or hide this line' },
         h('i', { class: 'legend-swatch', vars: { '--c': `var(${e.color})` } }), h('span', null, e.label),
-        steady(h('b', { class: 'legend-val' }, e.idle || ''), [e.idle, '—', ...all.map((t) => t[i])]));
+        steady(h('b', { class: 'legend-val' }, e.idle || ''), [e.idle, '—', ...shapeValues(e.values, e.kind).map((v) => format(v, e.kind))]));
       b.addEventListener('click', () => {
         const on = b.getAttribute('aria-pressed') !== 'true';
         b.setAttribute('aria-pressed', String(on));
@@ -1187,14 +1168,14 @@ export async function mount(ctx) {
     const pack = hasPack(series);
     packEl.hidden = !pack;
     const entries = [
-      { key: 'soc', label: 'Battery', color: '--c-soc', plot: 'batt', index: 1, idle: s0 != null ? `${pct(s0)} – ${pct(s1)}` : 'no data' },
-      { key: 'range', label: rs.label, color: '--live', plot: 'batt', index: 2, idle: r0 != null ? `${formatNumber(r0, { maximumFractionDigits: 0 })} – ${formatNumber(r1, { maximumFractionDigits: 0 })} ${unitLabel('range')}` : 'no data' },
+      { key: 'soc', label: 'Battery', color: '--c-soc', plot: 'batt', index: 1, values: soc, kind: 'percent', idle: s0 != null ? `${pct(s0)} – ${pct(s1)}` : 'no data' },
+      { key: 'range', label: rs.label, color: '--live', plot: 'batt', index: 2, values: rangeKm, kind: 'range', idle: r0 != null ? `${formatNumber(r0, { maximumFractionDigits: 0 })} – ${formatNumber(r1, { maximumFractionDigits: 0 })} ${unitLabel('range')}` : 'no data' },
       ...(pack ? [
-        { key: 'pack_v', label: 'Battery voltage', color: '--c-power', plot: 'pack', index: 1, idle: spanLH(v0, v1, 'voltage') },
-        { key: 'pack_a', label: 'Battery current', color: '--c-charge', plot: 'pack', index: 2, idle: spanLH(a0, a1, 'current') },
+        { key: 'pack_v', label: 'Battery voltage', color: '--c-power', plot: 'pack', index: 1, values: volts, kind: 'voltage', idle: spanLH(v0, v1, 'voltage') },
+        { key: 'pack_a', label: 'Battery current', color: '--c-charge', plot: 'pack', index: 2, values: amps, kind: 'current', idle: spanLH(a0, a1, 'current') },
       ] : []),
     ];
-    const leg = legendChips(legendHost, entries, plots, xs.length, (i) => [pct(soc[i]), format(rangeKm[i], 'range'), ...(pack ? [format(volts[i], 'voltage'), format(amps[i], 'current')] : [])]);
+    const leg = legendChips(legendHost, entries, plots, (i) => [pct(soc[i]), format(rangeKm[i], 'range'), ...(pack ? [format(volts[i], 'voltage'), format(amps[i], 'current')] : [])]);
     legends.push(leg);
     const base = (width, height, showX) => {
       const c = colors();
@@ -1281,13 +1262,13 @@ export async function mount(ctx) {
     if (!T.length) return;
     const maxOf = (a) => Math.max(0, ...a.filter((v) => v != null));
     const entries = [
-      { key: 'power', label: 'Charging power', color: '--c-charge', plot: 'chg', index: 1, idle: T.length ? `peak ${format(maxOf(P), 'power')}` : '' },
-      { key: 'heater', label: 'Battery heating', color: '--danger', plot: 'chg', index: 2, idle: T.length ? `peak ${format(maxOf(HT), 'power')}` : '' },
-      { key: 'energy', label: 'Energy added', color: '--c-soc', plot: 'chg', index: 3, idle: `${format(addedInWin, 'energy')}${sorted.length > 1 ? ' in all' : ''}` },
-      { key: 'volts', label: 'Volts', color: '--c-power', plot: 'sup', index: 1, idle: span(V, 'voltage') },
-      { key: 'amps', label: 'Amps', color: '--live', plot: 'sup', index: 2, idle: span(A, 'current') },
+      { key: 'power', label: 'Charging power', color: '--c-charge', plot: 'chg', index: 1, values: P, kind: 'power', idle: T.length ? `peak ${format(maxOf(P), 'power')}` : '' },
+      { key: 'heater', label: 'Battery heating', color: '--danger', plot: 'chg', index: 2, values: HT, kind: 'power', idle: T.length ? `peak ${format(maxOf(HT), 'power')}` : '' },
+      { key: 'energy', label: 'Energy added', color: '--c-soc', plot: 'chg', index: 3, values: E, kind: 'energy', idle: `${format(addedInWin, 'energy')}${sorted.length > 1 ? ' in all' : ''}` },
+      { key: 'volts', label: 'Volts', color: '--c-power', plot: 'sup', index: 1, values: V, kind: 'voltage', idle: span(V, 'voltage') },
+      { key: 'amps', label: 'Amps', color: '--live', plot: 'sup', index: 2, values: A, kind: 'current', idle: span(A, 'current') },
     ];
-    const leg = legendChips(legendHost, entries, plots, T.length, (i) => [format(P[i], 'power'), format(HT[i], 'power'), format(E[i], 'energy'), format(V[i], 'voltage'), format(A[i], 'current')]);
+    const leg = legendChips(legendHost, entries, plots, (i) => [format(P[i], 'power'), format(HT[i], 'power'), format(E[i], 'energy'), format(V[i], 'voltage'), format(A[i], 'current')]);
     legends.push(leg);
     const css = cssVar;
     const xs = T.length ? T : [from / 1000, to / 1000];
