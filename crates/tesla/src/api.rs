@@ -3,7 +3,8 @@
 //! already online). The one request that is not a read is the wake-up (`POST /api/1/vehicles/{id}/wake_up`), sent
 //! only when an admin asks for it ("Wake and read", [`crate::pull`]), never by the poller on its own. There is no
 //! command and no other path anywhere in this crate. With invoices on ([`crate::invoices`]), also a vehicle's
-//! charging history and an invoice's PDF, from Tesla's ownership host.
+//! charging history and an invoice's PDF, from Tesla's ownership host, and the same history by the one read-only
+//! GraphQL query, from Tesla's charging host.
 
 use crate::auth::{self, AuthError, Tokens};
 use crate::http::{Body, CAP_DATA, CAP_HISTORY, CAP_LIST, CAP_PDF, Http, HttpError};
@@ -15,13 +16,14 @@ use std::future::Future;
 use std::sync::Arc;
 
 /// Every path this crate requests (tests check the fake server saw nothing else).
-pub const PATHS: [&str; 6] = [
+pub const PATHS: [&str; 7] = [
     "/oauth2/v3/token",
     "/api/1/products",
     "/api/1/vehicles/{id}/vehicle_data",
     "/api/1/vehicles/{id}/wake_up",
     "/mobile-app/charging/history",
     "/mobile-app/charging/invoice/{id}",
+    "/graphql",
 ];
 
 /// What a car is doing, as Tesla's list says.
@@ -160,11 +162,12 @@ pub trait Tesla: Send + Sync + 'static {
     fn wake_up(&self, _access: &Secret, _id: &str) -> impl Future<Output = Result<CarState, ApiError>> + Send {
         async { Err(ApiError::EndpointGone) }
     }
-    /// A page of a vehicle's charging history ([`invoices::history_path`]). Not there: [`ApiError::EndpointGone`].
+    /// A page of a vehicle's charging history, asked for one `way`. Not there: [`ApiError::EndpointGone`].
     fn charging_history(
         &self,
         _access: &Secret,
         _vin: &FullVin,
+        _way: invoices::Way,
         _page: u32,
     ) -> impl Future<Output = Result<invoices::Page, ApiError>> + Send {
         async { Err(ApiError::EndpointGone) }
@@ -260,12 +263,22 @@ impl Tesla for Client {
         Ok(state.map_or(CarState::Unknown, CarState::parse))
     }
 
-    async fn charging_history(&self, access: &Secret, vin: &FullVin, page: u32) -> Result<invoices::Page, ApiError> {
-        let Some(origin) = self.http.endpoints().ownership.clone() else { return Err(ApiError::EndpointGone) };
-        let path = invoices::history_path(vin, page).ok_or(ApiError::NotFound)?;
+    async fn charging_history(
+        &self,
+        access: &Secret,
+        vin: &FullVin,
+        way: invoices::Way,
+        page: u32,
+    ) -> Result<invoices::Page, ApiError> {
+        let e = self.http.endpoints().clone();
+        let query = (way == invoices::Way::Graphql).then(|| invoices::history_query(page));
+        let host = if query.is_some() { e.charging } else { e.ownership };
+        let origin = host.ok_or(ApiError::EndpointGone)?;
+        let path = invoices::history_path(vin, way, page).ok_or(ApiError::NotFound)?;
+        let body = query.as_deref().map_or(Body::None, Body::Json);
         let a = self
             .http
-            .request(&origin, false, &path, Some(access), Body::None, CAP_HISTORY)
+            .request(&origin, query.is_some(), &path, Some(access), body, CAP_HISTORY)
             .await
             .map_err(ApiError::Http)?;
         check(a.status, a.retry_after_s)?;

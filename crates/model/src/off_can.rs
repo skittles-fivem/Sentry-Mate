@@ -11,14 +11,19 @@
 //!
 //! An update waits only until the car runs it: a reading that says one waits is left out once a newer reading of any
 //! input names its version as the car's own, and with no update waiting there is no waiting version or download %.
+//!
+//! Whether an update installs is one rule for every page and MQTT, [`installing`]: any input that says so is enough,
+//! and its word stands through the silence of an install, until the car's own word on CAN goes from on to off.
 
 use crate::{Input, SourceOrder};
 use serde::{Deserialize, Serialize};
 
 /// Locked, windows, sunroof: stale an hour after they were read.
 pub const BODY_MAX_AGE_MS: u64 = 3_600_000;
-/// A waiting or installing update: 6 hours.
+/// A waiting update, and the word that none installs: 6 hours.
 pub const UPDATE_MAX_AGE_MS: u64 = 6 * 3_600_000;
+/// The word that an update installs: 2 hours (the car may be silent for up to about an hour of it).
+pub const INSTALLING_MAX_AGE_MS: u64 = 2 * 3_600_000;
 /// The charge schedule and the departure time: 12 hours.
 pub const SCHEDULE_MAX_AGE_MS: u64 = 12 * 3_600_000;
 /// The route: 10 minutes (it changes by the minute while driving).
@@ -91,6 +96,116 @@ pub struct Reading<'a> {
     pub values: &'a OffCan,
 }
 
+/// An input's word that an update installs, kept beside its newest reading ([`Installing::after`]): a reading that says
+/// nothing of updates does not end it, and an answer from a cache does not begin it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Installing {
+    /// When the input first said so, of this install.
+    pub since_ms: u64,
+    /// When it last said so.
+    pub at_ms: u64,
+    /// The version it installs, where the input named it.
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+impl Installing {
+    /// The word kept once an input's reading `now` follows `before` (each with its time), whose word was `kept`.
+    pub fn after(kept: Option<&Installing>, before: (u64, &OffCan), now: (u64, &OffCan)) -> Option<Installing> {
+        let named = |o: &OffCan| waiting_version(o).map(str::to_string);
+        // (a reading kept before this word was: its status tells)
+        let was = kept.cloned().or_else(|| {
+            let says = words(before.1).is_some_and(|w| w.1);
+            says.then(|| Installing { since_ms: before.0, at_ms: before.0, version: named(before.1) })
+        });
+        match words(now.1) {
+            None => was,
+            Some((_, false)) => None,
+            Some((_, true)) => {
+                let known = was.as_ref().and_then(|w| w.version.clone()).or_else(|| named(before.1));
+                let version = named(now.1).or(known);
+                // (another version is another install)
+                let same = was.filter(|w| w.version.is_none() || w.version == version);
+                Some(Installing { since_ms: same.map_or(now.0, |w| w.since_ms), at_ms: now.0, version })
+            }
+        }
+    }
+}
+
+/// An input's last word of whether an update installs ([`installing`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Word {
+    pub input: Input,
+    pub on: bool,
+    /// Since when it says so, and when it last did.
+    pub since_ms: u64,
+    pub at_ms: u64,
+    pub version: Option<String>,
+}
+
+impl Word {
+    /// What a reading says, `kept` beside it; `None` when it has no word of it.
+    pub fn read(r: &Reading<'_>, kept: Option<&Installing>) -> Option<Word> {
+        let named = || waiting_version(r.values).map(str::to_string);
+        let (on, since_ms, at_ms, version) = match (words(r.values), kept) {
+            (Some((_, false)), _) => (false, r.at_ms, r.at_ms, None),
+            (Some((_, true)), Some(k)) => (true, k.since_ms, r.at_ms, k.version.clone()),
+            (Some((_, true)), None) => (true, r.at_ms, r.at_ms, named()),
+            (None, Some(k)) => (true, k.since_ms, k.at_ms, k.version.clone()),
+            (None, None) => return None,
+        };
+        Some(Word { input: r.input, on, since_ms, at_ms, version })
+    }
+}
+
+/// What the car did, which ends an install said before it.
+#[derive(Debug, Clone, Default)]
+pub struct Did<'a> {
+    /// When it last drove.
+    pub drove_ms: Option<u64>,
+    /// The versions inputs said it ran, each with when one said so.
+    pub ran: Vec<(&'a str, u64)>,
+    /// When the car's own word on CAN last was that one installs, now that it says none does: the end of that install.
+    pub can_on_ms: Option<u64>,
+}
+
+impl Did<'_> {
+    /// Whether the install `w` tells of is over: the car drove since, or ran its version, or its own word on CAN was on
+    /// since and is off again (an off with no on since `w` began ends nothing: the car begins minutes after an API says
+    /// so). Of a word that names no version: another than before was first read since, or shortly before it (the car's
+    /// bit on CAN, or an answer from a cache, still said so once the new version was read).
+    fn over(&self, w: &Word) -> bool {
+        fn part(v: &str) -> &str {
+            v.split_whitespace().next().unwrap_or("")
+        }
+        let first = |v: &str| self.ran.iter().filter(|r| part(r.0) == part(v)).map(|r| r.1).min();
+        let ran = match &w.version {
+            Some(v) => first(v).is_some(),
+            None => self.ran.iter().any(|new| {
+                first(new.0).is_some_and(|t| {
+                    t.saturating_add(INSTALLING_MAX_AGE_MS) > w.since_ms
+                        && self.ran.iter().any(|old| old.1 < t && part(old.0) != part(new.0))
+                })
+            }),
+        };
+        ran || self.drove_ms.is_some_and(|t| t > w.since_ms) || self.can_on_ms.is_some_and(|t| t >= w.since_ms)
+    }
+}
+
+/// Whether an update installs at `now_ms`, by each input's last word of it (`words`), and the word that tells: the
+/// newest that says so, read in the last [`INSTALLING_MAX_AGE_MS`] and not over since ([`Did`]). One input that says
+/// none installs is no evidence against another that says so: it ends its own word alone. With none left that says so
+/// it is `false` by the newest word, stale when all are too old (the car's own on CAN stays its last word).
+pub fn installing<'a>(now_ms: u64, words: &'a [Word], did: &Did<'_>) -> Option<(Sourced<bool>, &'a Word)> {
+    let stale = |w: &Word| {
+        let kind = if w.on { Kind::Installing } else { Kind::Update };
+        (w.on || w.input != Input::Smo) && now_ms.saturating_sub(w.at_ms) > max_age_ms(kind)
+    };
+    let on = words.iter().filter(|w| w.on && !stale(w) && !did.over(w)).max_by_key(|w| w.at_ms);
+    let w = on.or_else(|| words.iter().max_by_key(|w| (!stale(w), w.at_ms)))?;
+    Some((Sourced { value: on.is_some(), at_ms: w.at_ms, input: w.input, stale: stale(w) }, w))
+}
+
 /// A value with when it was read, which input gave it, and whether it is stale (older than its age limit).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sourced<T> {
@@ -109,7 +224,7 @@ pub struct OffCanNow {
     pub update_available: Option<Sourced<bool>>,
     pub update_version: Option<Sourced<String>>,
     pub update_download_pct: Option<Sourced<f64>>,
-    /// An update is installing.
+    /// An update is installing ([`installing`]).
     pub update_installing: Option<Sourced<bool>>,
     pub locked: Option<Sourced<bool>>,
     /// Any window open: from one input's four windows (never mixed), `None` unless it gave all four or one open.
@@ -137,6 +252,8 @@ impl OffCanNow {
 pub enum Kind {
     Version,
     Update,
+    /// The word that an update installs (that none does: [`Kind::Update`]).
+    Installing,
     Body,
     Schedule,
     Route,
@@ -147,6 +264,7 @@ pub fn max_age_ms(kind: Kind) -> u64 {
     match kind {
         Kind::Version => VERSION_MAX_AGE_MS,
         Kind::Update => UPDATE_MAX_AGE_MS,
+        Kind::Installing => INSTALLING_MAX_AGE_MS,
         Kind::Body => BODY_MAX_AGE_MS,
         Kind::Schedule => SCHEDULE_MAX_AGE_MS,
         Kind::Route => ROUTE_MAX_AGE_MS,
@@ -184,6 +302,7 @@ fn installed_since(r: &Reading<'_>, all: &[Reading<'_>]) -> bool {
 }
 
 /// The car's newest values across `readings` at `now_ms`, the inputs winning in `order` (see the module docs).
+/// `update_installing` by the readings alone: what else ends an install is the caller's to give to [`installing`].
 pub fn fuse(now_ms: u64, readings: &[Reading<'_>], order: &SourceOrder) -> OffCanNow {
     let mut rs: Vec<Reading<'_>> = readings.to_vec();
     rs.sort_by_key(|r| (order.rank(r.input), std::cmp::Reverse(r.at_ms)));
@@ -208,6 +327,8 @@ pub fn fuse(now_ms: u64, readings: &[Reading<'_>], order: &SourceOrder) -> OffCa
         all.iter().find(|s| !s.stale).cloned().or_else(|| all.into_iter().next())
     }
     let st = &stale;
+    let said: Vec<Word> = rs.iter().filter_map(|r| Word::read(r, None)).collect();
+    let ran = rs.iter().filter_map(|r| Some((r.values.version.as_deref()?, r.at_ms))).collect();
     // (the update's values: from the readings whose update is not installed since)
     let ups: Vec<Reading<'_>> = rs.iter().copied().filter(|r| !installed_since(r, &rs)).collect();
     let mut out = OffCanNow {
@@ -217,7 +338,7 @@ pub fn fuse(now_ms: u64, readings: &[Reading<'_>], order: &SourceOrder) -> OffCa
         update_download_pct: pick(&ups, Kind::Update, st, &|o| {
             o.update_download_pct.filter(|p| (0.0..=100.0).contains(p) && words(o).is_none_or(|w| w.0))
         }),
-        update_installing: pick(&ups, Kind::Update, st, &|o| words(o).map(|w| w.1)),
+        update_installing: installing(now_ms, &said, &Did { ran, ..Did::default() }).map(|i| i.0),
         locked: pick(&rs, Kind::Body, st, &|o| o.locked),
         windows_open: pick(&rs, Kind::Body, st, &|o| match o.windows {
             w if w.contains(&Some(true)) => Some(true),
@@ -372,9 +493,140 @@ mod tests {
         let fi = update(" 2026.38.1", "", None, None);
         let both = [read(Input::TeslaApi, 2 * H, &api), read(Input::TeslafiApi, 60_000, &fi)];
         assert_eq!(shown(&both), (Some(false), None, None, Some(false)));
-        // the other input's reading of that version older than the word of the update: it still waits
+        // the other input's reading of that version older than the word of the update: it still waits, yet a version
+        // the car ran already is not installing (an answer from a cache)
         let both = [read(Input::TeslaApi, 60_000, &api), read(Input::TeslafiApi, 2 * H, &fi)];
-        assert_eq!(shown(&both), (Some(true), Some("2026.38.1".into()), Some(100.0), Some(true)));
+        assert_eq!(shown(&both), (Some(true), Some("2026.38.1".into()), Some(100.0), Some(false)));
+    }
+
+    const NEW: &str = "2026.38.1";
+
+    /// A word said once, at `at_ms`.
+    fn word(input: Input, on: bool, at_ms: u64) -> Word {
+        Word { input, on, since_ms: at_ms, at_ms, version: None }
+    }
+
+    /// Whether an update installs at `10 * H`: the value, its input, how old it is and whether it is stale.
+    fn told(words: &[Word], did: &Did<'_>) -> Option<(bool, Input, u64, bool)> {
+        installing(10 * H, words, did).map(|(s, _)| (s.value, s.input, 10 * H - s.at_ms, s.stale))
+    }
+
+    #[test]
+    fn any_input_that_says_an_update_installs_is_enough() {
+        let (now, did) = (10 * H, Did::default());
+        for input in [Input::Smo, Input::TeslaApi, Input::TeslafiApi, Input::TeslamateLocal] {
+            // every other input says none does, and later
+            let others = [Input::Smo, Input::TeslaApi, Input::TeslafiApi, Input::TeslamateLocal];
+            let mut all: Vec<Word> =
+                others.into_iter().filter(|i| *i != input).map(|i| word(i, false, now - 1_000)).collect();
+            all.push(word(input, true, now - 60_000));
+            assert_eq!(told(&all, &did), Some((true, input, 60_000, false)));
+        }
+        // its own newer word ends it: each input has one word, its last
+        assert_eq!(told(&[word(Input::Smo, false, now)], &did), Some((false, Input::Smo, 0, false)));
+        assert_eq!(told(&[], &did), None);
+        // two say so: the newest word tells
+        let two = [word(Input::TeslaApi, true, now - H), word(Input::Smo, true, now - 60_000)];
+        assert_eq!(told(&two, &did), Some((true, Input::Smo, 60_000, false)));
+    }
+
+    #[test]
+    fn only_the_word_installing_is_an_install() {
+        for status in ["", "available", "scheduled", "downloading", "downloading_wifi_wait"] {
+            let o = update("2026.32.5", status, Some(NEW), None);
+            let w = Word::read(&read(Input::TeslaApi, 0, &o), None);
+            assert_eq!(w.map(|w| w.on), Some(false), "{status:?}");
+        }
+        let o = update("2026.32.5", "something_new", Some(NEW), None);
+        assert_eq!(Word::read(&read(Input::TeslaApi, 0, &o), None), None, "a word not known says nothing");
+    }
+
+    #[test]
+    fn an_install_stands_two_hours_with_nothing_new() {
+        let did = Did::default();
+        for (ago, value, stale) in [(H, true, false), (2 * H, true, false), (2 * H + 1, false, true)] {
+            let w = [word(Input::TeslaApi, true, 10 * H - ago)];
+            assert_eq!(told(&w, &did), Some((value, Input::TeslaApi, ago, stale)), "{ago} ms");
+        }
+        // another input's word that none does is current for longer
+        let w = [word(Input::TeslaApi, true, 7 * H), word(Input::TeslafiApi, false, 6 * H)];
+        assert_eq!(told(&w, &did), Some((false, Input::TeslafiApi, 4 * H, false)));
+        // the car's own last word on CAN stays, however long it sleeps
+        assert_eq!(told(&[word(Input::Smo, false, H)], &did), Some((false, Input::Smo, 9 * H, false)));
+    }
+
+    #[test]
+    fn a_drive_ends_an_install_said_before_it_also_one_a_cache_repeats() {
+        // said since 1 h ago and again just now; the car drove half an hour ago
+        let cached = Word { since_ms: 9 * H, ..word(Input::TeslafiApi, true, 10 * H - 1_000) };
+        let drove = |t: u64| Did { drove_ms: Some(t), ..Did::default() };
+        assert_eq!(told(std::slice::from_ref(&cached), &drove(9 * H + H / 2)).map(|t| t.0), Some(false));
+        assert_eq!(told(&[cached], &drove(8 * H)).map(|t| t.0), Some(true), "parked since before it");
+    }
+
+    #[test]
+    fn the_cars_own_word_going_off_ends_an_install_that_began_before() {
+        // an API says so since 1 h ago, and still; the car's own word is off
+        let api = Word { since_ms: 9 * H, ..word(Input::TeslaApi, true, 10 * H - 1_000) };
+        let both = [api, word(Input::Smo, false, 10 * H - 60_000)];
+        let on = |can_on_ms: Option<u64>| told(&both, &Did { can_on_ms, ..Did::default() }).map(|t| t.0);
+        assert_eq!(on(None), Some(true), "it has not begun yet");
+        assert_eq!(on(Some(9 * H - 1)), Some(true), "on for an install before this one");
+        assert_eq!(on(Some(9 * H)), Some(false));
+        assert_eq!(on(Some(9 * H + H / 2)), Some(false));
+    }
+
+    #[test]
+    fn the_new_version_ends_an_install_also_one_a_cache_repeats() {
+        let w = |version: Option<&str>| {
+            [Word { version: version.map(str::to_string), since_ms: 9 * H, ..word(Input::TeslafiApi, true, 10 * H) }]
+        };
+        let on = |version: Option<&str>, ran: &[(&'static str, u64)]| {
+            told(&w(version), &Did { ran: ran.to_vec(), ..Did::default() }).map(|t| t.0)
+        };
+        let (old, new) = (("2026.32.5", H), ("2026.38.1 abc123", 9 * H + 60_000));
+        assert_eq!(on(Some(NEW), &[old]), Some(true));
+        assert_eq!(on(Some(NEW), &[old, new]), Some(false));
+        // the old answer came back once the car ran it: said since after the new version was read
+        assert_eq!(on(Some(NEW), &[old, (NEW, 8 * H)]), Some(false));
+        // a word that names no version ends with one the car runs for the first time since, or shortly before it was
+        // said again; one that runs for longer is no word against a later install
+        assert_eq!(on(None, &[old, new]), Some(false));
+        assert_eq!(on(None, &[old, (NEW, 8 * H)]), Some(false));
+        assert_eq!(on(None, &[old, (NEW, 6 * H)]), Some(true));
+        assert_eq!(on(None, &[old, ("2026.32.5", 9 * H + 60_000)]), Some(true), "another input's word of the old one");
+        assert_eq!(on(None, &[new]), Some(true), "the first version ever read is no change");
+    }
+
+    #[test]
+    fn the_word_kept_beside_an_inputs_readings() {
+        let says = |status: &str, waits: Option<&str>| update("2026.32.5", status, waits, None);
+        let nothing = OffCan { locked: Some(true), ..OffCan::default() };
+        let kept = |since_ms: u64, at_ms: u64, v: Option<&str>| {
+            Some(Installing { since_ms, at_ms, version: v.map(str::to_string) })
+        };
+        let (waits, on, bare) = (says("available", Some(NEW)), says("installing", Some(NEW)), says("installing", None));
+        // it begins, named by the reading before where its own does not say
+        let first = Installing::after(None, (1, &waits), (2, &bare));
+        assert_eq!(first, kept(2, 2, Some(NEW)));
+        // it goes on: since then, last said now
+        let again = Installing::after(first.as_ref(), (2, &bare), (3, &on));
+        assert_eq!(again, kept(2, 3, Some(NEW)));
+        // a reading with no status, or one not known, leaves it as it was
+        assert_eq!(Installing::after(again.as_ref(), (3, &on), (4, &nothing)), again);
+        assert_eq!(Installing::after(again.as_ref(), (3, &on), (4, &says("something_new", None))), again);
+        let silent = read(Input::TeslaApi, 0, &nothing);
+        assert_eq!(Word::read(&silent, again.as_ref()).map(|w| (w.on, w.since_ms, w.at_ms)), Some((true, 2, 3)));
+        // another status ends it, and a reading after that does not bring it back
+        let ended = Installing::after(again.as_ref(), (3, &on), (4, &says("", None)));
+        assert_eq!(ended, None);
+        assert_eq!(Installing::after(None, (4, &says("", None)), (5, &nothing)), None);
+        // another version is another install
+        let other = says("installing", Some("2026.44.1"));
+        assert_eq!(Installing::after(again.as_ref(), (3, &on), (9, &other)), kept(9, 9, Some("2026.44.1")));
+        // a reading kept before the word was
+        assert_eq!(Installing::after(None, (3, &on), (9, &on)), kept(3, 9, Some(NEW)));
+        assert_eq!(Installing::after(None, (3, &on), (9, &nothing)), kept(3, 3, Some(NEW)));
     }
 
     #[test]

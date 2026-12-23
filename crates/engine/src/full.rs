@@ -4481,7 +4481,6 @@ mod tests {
             "keys/waiting",
             "car/7/cost-before-typed/9",
             "car/7/charger-types",
-            "car/7/not-logged-costs",
             "car/7/rebuild_asked",
             "car/7/rebuild_asked_copied",
             "car/7/repair/drives",

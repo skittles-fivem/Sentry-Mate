@@ -147,6 +147,7 @@ async fn the_cars_list_pages_sorts_filters_and_hides_what_an_account_may_not_see
         "place",
         "plugged",
         "charge_power_kw",
+        "updating",
     ] {
         assert!(one["now"].get(k).is_some(), "now.{k} missing: {one}");
     }

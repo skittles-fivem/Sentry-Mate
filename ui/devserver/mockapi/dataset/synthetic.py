@@ -128,6 +128,7 @@ class SyntheticFleet:
                 "place": None if st == "driving" else {"id": None, "name": depot[0]},
                 "plugged": plugged,
                 "charge_power_kw": round(7 + 240 * u01(i, self.salt + 12) ** 3, 1) if st == "charging" else None,
+                "updating": None,
             },
             "attention": self.attention_codes(i, st, soc, now_ms - received > HOUR),
             "_depot": depot,

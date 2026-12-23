@@ -142,7 +142,9 @@ pub fn awake_reasons(e: &Engine, car: CarId, period: &Period, paging: &Paging) -
     for (x, y, buses, src) in page.items {
         let charging = charges.iter().any(|&(p, q)| p < y && q > x);
         let reasons = match &now {
-            Some((_, extra, m)) if going == Some(x) => super::now::wake_reasons(extra, m.as_ref(), charging),
+            Some((_, extra, m, installs)) if going == Some(x) => {
+                super::now::wake_reasons(extra, m.as_ref(), charging, *installs)
+            }
             _ if charging => vec!["charging"],
             _ => Vec::new(),
         };

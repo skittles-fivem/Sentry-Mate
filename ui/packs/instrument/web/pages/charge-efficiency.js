@@ -19,7 +19,6 @@ const AC_WORKED = { word: 'estimated', explain: 'worked out from the range added
 const TOO_SHORT = 'Too short, or too little energy, to work out an efficiency.';
 const PLAIN = 'Energy into the pack over energy from the grid';
 export const DC_UNKNOWN = 'From grid not known (a fast charger’s grid side is not measured, and no invoice or entered cost gives the kWh billed), so the efficiency is unknown.';
-const NOT_LOGGED = 'No input logged this charge, so its efficiency is unknown.';
 const ADDED_UNKNOWN = 'Energy added not known for this charge, so the efficiency is unknown.';
 const NOT_COMPARED = 'Energy added and from grid cannot be compared for this charge, so the efficiency is unknown.';
 
@@ -47,7 +46,6 @@ export function effWords(c) {
     const b = effBasis(c);
     return { pct: c.efficiency_pct, word: b ? b.word : null, title: b ? b.title : PLAIN };
   }
-  if (c.flags?.not_logged) return { pct: null, text: '—', title: NOT_LOGGED };
   if (c.efficiency_basis === 'too_short') return { pct: null, text: 'too short', title: c.efficiency_note || TOO_SHORT };
   const fast = isFast(c);
   const text = c.kind === 'dc' ? 'unknown (DC)' : fast ? 'unknown' : '—';
@@ -80,8 +78,7 @@ export function gridSummary(t, n, sess, num = String) {
     imported ? `${num(imported)} DC as imported (the car’s inlet reading)` : null,
     invoiced ? `${num(invoiced)} billed by Supercharger invoices` : null,
     typed ? `${num(typed)} billed, as entered` : null,
-    // (an estimated charge has no reading of the car's: with one in the list, only "estimated" is true of them all)
-    worked ? `${num(worked)} estimated${t.charges_not_logged ? '' : ' from the car’s charging readings'}` : null,
+    worked ? `${num(worked)} estimated from the car’s charging readings` : null,
   ].filter(Boolean);
   return `${sess(known)} of ${num(n)}${parts.length ? `: ${parts.join(', ')}` : ''}`;
 }

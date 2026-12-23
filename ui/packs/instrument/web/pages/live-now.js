@@ -244,7 +244,7 @@ export const LIVE_FAST_MS = 250;
 // which of the Overview's panels draws which of the Now's fields (top level, as a `now` event's change names them);
 // the live panels draw nearly all of them, so they are drawn for any field but these
 const PANEL_FIELDS = {
-  head: ['state', 'stale', 'since_ms'],
+  head: ['state', 'stale', 'since_ms', 'flags', 'off_can'],
   inputs: ['inputs', 'live'],
   banner: ['state', 'stale'],
   healthTest: ['flags'],

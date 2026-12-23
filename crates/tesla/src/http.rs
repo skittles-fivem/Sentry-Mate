@@ -115,6 +115,8 @@ pub(crate) enum Body<'a> {
     None,
     /// `application/x-www-form-urlencoded`.
     Form(&'a str),
+    /// `application/json`.
+    Json(&'a str),
 }
 
 /// A connection kept for the next requests.
@@ -356,6 +358,10 @@ impl Http {
             Body::Form(f) => {
                 req = req.header(CONTENT_TYPE, "application/x-www-form-urlencoded");
                 Full::new(Bytes::copy_from_slice(f.as_bytes()))
+            }
+            Body::Json(j) => {
+                req = req.header(CONTENT_TYPE, "application/json");
+                Full::new(Bytes::copy_from_slice(j.as_bytes()))
             }
         };
         let req = req.body(payload).map_err(|_| HttpError::Protocol)?;

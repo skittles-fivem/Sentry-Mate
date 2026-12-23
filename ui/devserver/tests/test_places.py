@@ -44,8 +44,7 @@ class PlacesRead(ServerCase):
                 self.assertEqual(c.get(f"/api/v1/cars/{car}")["id"], car)
                 rows = c.get(f"/api/v1/places?car={car}&sort=drives&limit=100")["items"]
                 self.assertTrue(rows)
-                none = {"drives": 0, "charges": 0, "charges_not_logged": 0, "visits": 0}
-                self.assertTrue(all(x["counts"] == none for x in rows))
+                self.assertTrue(all(x["counts"] == {"drives": 0, "charges": 0, "visits": 0} for x in rows))
         finally:
             big.close()
 

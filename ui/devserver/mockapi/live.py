@@ -733,7 +733,8 @@ def now_scene(obj, scene):
     are the last ones sent when the car fell asleep, older than the newest values (the battery's, from its last log).
     `never-seen`: as parked-sentry, from a car that never sent its display, accessory power, parking brake or battery
     coolant inlet (no such message in its logs: the server's values are null). `flags-only`: as parked-sentry, the
-    battery kept warm too, but no awake reason listed (the flags and the reasons disagree, as an older server's)."""
+    battery kept warm too, but no awake reason listed (the flags and the reasons disagree, as an older server's).
+    `updating`, `updating-old`: as parked-sentry while a software update installs (`offcan.INSTALLING_AGE`)."""
     ts = obj["at_ms"]
     gone = ts - 2 * HOUR
     obj.update(state="parked", since_ms=ts - 3 * HOUR, driving=False, drive=None,
@@ -752,7 +753,8 @@ def now_scene(obj, scene):
     # parked: the reasons as the server builds them from these flags (Sentry, and any other the car's flags show);
     # asleep has none, and flags-only lists none on purpose (below)
     if scene not in ("asleep", "flags-only"):
-        obj["awake_reasons"] = _wake_reasons(["sentry"], f)
+        installs = ["software_update"] if scene in offcan.INSTALLING_AGE else []
+        obj["awake_reasons"] = _wake_reasons(["sentry"] + installs, f)
     # the battery's coolant inlet (0x321) is a vehicle-bus message too: current while that bus is awake
     obj["battery_inlet_c"] = W(18.5, ts)
     # parked: the drive units still; the set speed and the limit the last drive's, three hours old (the chassis bus
@@ -981,6 +983,7 @@ def list_item(app, car_id, t):
     pl = n.get("location", {}).get("place") if n.get("location") else None
     ch = n.get("charge") or {}
     last = last_activity(h, t)
+    installs = n["off_can"]["update_installing"]
     return {
         "id": car_id, "name": meta["name"], "model": meta["model"], "year": meta["year"],
         "vin_prefix": meta["vin_prefix"], "trim": meta["config"].get("trim", {}).get("value") or meta["trim"],
@@ -993,6 +996,8 @@ def list_item(app, car_id, t):
             "ideal_range_km": _v(n.get("ideal_range_km")),
             "place": pl, "plugged": _v(ch.get("plugged")),
             "charge_power_kw": _v(ch.get("power_kw")) if _v(ch.get("status")) == "charging" else None,
+            "updating": {"version": _v(n["off_can"]["update_version"]), "at_ms": installs["at_ms"]}
+            if _v(installs) else None,
         },
         "attention": [a["code"] for a in attention(app, car_id, t, n)],
         **_car_sources(h, car_id),

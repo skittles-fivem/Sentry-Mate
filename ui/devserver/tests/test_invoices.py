@@ -163,8 +163,11 @@ class Invoices(ServerCase):
         self.assertEqual(t["sessions"], t["pdfs"] + t["pdfs_waiting"])
         self.assertEqual(t["pdfs_taxed"], t["pdfs"], "every kept made-up PDF gives its tax")
         self.assertEqual(t["backfill"], "done")
+        self.assertEqual(t["end"], "reached")
+        self.assertLess(t["oldest_ms"], t["last_check_ms"])
         self.assertGreater(t["next_check_ms"], t["last_check_ms"])
         f = self.c.get("/api/v1/integrations/teslafi")["invoices"]
+        self.assertEqual((f["end"], f["oldest_ms"]), (None, None))
         self.assertEqual((f["enabled"], f["gives_pdfs"], f["sessions"]), (False, False, 0))
         self.assertEqual(f["note"], "TeslaFi's API gives no invoices: only the costs TeslaFi lists for its charges are taken.")
         self.assertIsNone(f["next_check_ms"])

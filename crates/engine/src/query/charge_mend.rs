@@ -38,8 +38,8 @@ const TOO_LITTLE_KWH: f64 = 0.05;
 const TOO_SHORT_MS: u64 = 60_000;
 /// A charge is learnt from when it gained this much range (km), or took this much from the grid (kWh).
 const LEARN_KM: f64 = 50.0;
-pub(crate) const LEARN_KWH: f64 = 5.0;
-pub(crate) const LEARN_FROM: usize = 3;
+const LEARN_KWH: f64 = 5.0;
+const LEARN_FROM: usize = 3;
 /// Two readings further apart than this (ms) say nothing of the time between them.
 const GAP_MS: u64 = 3 * 60_000;
 /// Over this (V) it is the pack's voltage, on a fast charger.
@@ -68,7 +68,7 @@ const HEAT_KW: f64 = 3.5;
 const SHORT_OF: f64 = 1.05;
 const SHORT_SLACK_KWH: f64 = 0.3;
 /// The energy (kWh) a % of any car's battery takes, and the slack for a % in whole steps, where no range says it.
-pub(crate) const PER_PCT: std::ops::RangeInclusive<f64> = 0.45..=1.5;
+const PER_PCT: std::ops::RangeInclusive<f64> = 0.45..=1.5;
 const PCT_SLACK_KWH: f64 = 1.5;
 /// The most (kW) a reading in whole kW leaves out.
 const WHOLE_KW: f64 = 0.5;
@@ -95,7 +95,7 @@ pub(crate) fn has_can(ch: &Charge) -> bool {
 }
 
 /// Whether a charge's energies were measured, so that others may be judged by them.
-pub(crate) fn measured(ch: &Charge) -> bool {
+fn measured(ch: &Charge) -> bool {
     ch.source.is_imported() || has_can(ch)
 }
 
@@ -103,8 +103,7 @@ fn range_gain(ch: &Charge) -> Option<f64> {
     ch.end_range_km.zip(ch.start_range_km).map(|(b, a)| b - a).filter(|d| d.is_finite())
 }
 
-/// The middle of `v`, of [`LEARN_FROM`] or more.
-pub(crate) fn median(mut v: Vec<f64>) -> Option<f64> {
+fn median(mut v: Vec<f64>) -> Option<f64> {
     if v.len() < LEARN_FROM {
         return None;
     }
@@ -113,7 +112,7 @@ pub(crate) fn median(mut v: Vec<f64>) -> Option<f64> {
 }
 
 /// The energy (kWh) a km of rated range takes: the middle of the car's measured charges, else its own factor.
-pub(crate) fn per_km(e: &Engine, car: CarId) -> QResult<Option<f64>> {
+fn per_km(e: &Engine, car: CarId) -> QResult<Option<f64>> {
     // (a drive written may change which of two imports' charges are shown: [`super::lone`])
     let kept = e.memo(car, "charge-per-km", On::Rows, 0, || {
         let shown = super::system::Shown::new(e, car, None)?;
@@ -437,35 +436,26 @@ fn typical(e: &Engine, car: CarId) -> QResult<Arc<Typical>> {
         let shown = super::system::Shown::new(e, car, None)?;
         let (mut ac, mut dc) = (Vec::new(), Vec::new());
         super::drives::each::<Charge>(e, car, 0, u64::MAX, None, &shown, false, |ch| {
-            match measured_efficiency(e, car, &ch)? {
-                Some((ChargeKind::Ac, x)) => ac.push(x),
-                Some((ChargeKind::Dc, x)) => dc.push(x),
-                None => {}
+            if !measured(&ch) {
+                return Ok(true);
+            }
+            // (an import's grid energy far over what went in, by the row alone, is no usual one, right or not)
+            let own = charges::energy_added_of(&ch).0.zip(ch.energy_used_kwh);
+            if ch.source.is_imported() && own.is_some_and(|(a, g)| far_over(g, a)) {
+                return Ok(true);
+            }
+            if let Some((a, g)) = charges::compared_energies(&ch).filter(|x| x.1 >= LEARN_KWH) {
+                ac.push(a / g);
+            } else if ch.kind == Some(ChargeKind::Dc) {
+                let grid = e.invoice_grid_kwh(car, &ch)?.or(ch.energy_used_kwh).filter(|g| *g >= LEARN_KWH);
+                if let Some((a, g)) = charges::dc_compared(ch.kind, ch.energy_added_kwh, grid, true) {
+                    dc.push(a / g);
+                }
             }
             Ok(true)
         })?;
         Ok::<_, QueryError>(Typical { ac: median(ac), dc: median(dc) })
     })
-}
-
-/// The efficiency (0 to 1) of a charge both energies of which were measured, for others to be judged by; else `None`.
-pub(crate) fn measured_efficiency(e: &Engine, car: CarId, ch: &Charge) -> QResult<Option<(ChargeKind, f64)>> {
-    if !measured(ch) {
-        return Ok(None);
-    }
-    // (an import's grid energy far over what went in, by the row alone, is no usual one, right or not)
-    let own = charges::energy_added_of(ch).0.zip(ch.energy_used_kwh);
-    if ch.source.is_imported() && own.is_some_and(|(a, g)| far_over(g, a)) {
-        return Ok(None);
-    }
-    if let Some((a, g)) = charges::compared_energies(ch).filter(|x| x.1 >= LEARN_KWH) {
-        return Ok(Some((ChargeKind::Ac, a / g)));
-    }
-    if ch.kind != Some(ChargeKind::Dc) {
-        return Ok(None);
-    }
-    let grid = e.invoice_grid_kwh(car, ch)?.or(ch.energy_used_kwh).filter(|g| *g >= LEARN_KWH);
-    Ok(charges::dc_compared(ch.kind, ch.energy_added_kwh, grid, true).map(|(a, g)| (ChargeKind::Dc, a / g)))
 }
 
 /// Whether readings that cover `part` ms leave out no more than a fifth of a charge of `ms`.
@@ -666,7 +656,7 @@ pub(crate) fn finish(e: &Engine, car: CarId, ch: &Charge, v: &mut ChargeView) ->
         return Ok(());
     }
     let little = |k: Option<f64>| k.unwrap_or(0.0) < TOO_LITTLE_KWH;
-    if little(added) && little(grid) && (v.charging_ms.unwrap_or(0) < TOO_SHORT_MS || added.or(grid).is_some()) {
+    if little(added) && little(grid) && (v.charging_ms < TOO_SHORT_MS || added.or(grid).is_some()) {
         v.efficiency_basis = Some("too_short");
         v.efficiency_note = Some(TOO_SHORT_NOTE.into());
         return Ok(());

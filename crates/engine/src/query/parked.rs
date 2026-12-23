@@ -14,7 +14,9 @@
 //! not, as nothing was measured in it. The last spell of a car an import alone knows ends with the imported history, and
 //! a sold car's with the day it was sold ([`super::timeline::history_end`]). A spell over which the odometer moved
 //! ([`moved`]) holds driving with no log: what it lost is not known, so it has no energy, range lost or power, and the
-//! summary leaves it out as it does every spell whose energy is not known.
+//! summary leaves it out as it does every spell whose energy is not known. One over which the battery rose ([`rose`])
+//! took energy in that nothing logged: what the car had at its two ends tells nothing of what it lost, only the discharge
+//! counter does.
 
 use super::odometer::{self, Odometer};
 use super::system::Shown;
@@ -39,6 +41,10 @@ pub const COLD_C: f64 = 2.0;
 /// The odometer moved more than this over a spell: the car drove with no log of it. Less is rounding, or a move about
 /// the driveway.
 const MOVED_KM: f64 = 2.0;
+/// The battery % (points), or with no % known the rated range (km), rose this much over a stay: it took energy in with
+/// no log of it. Less is rounding or a battery that warmed up.
+const ROSE_PCT: f64 = 6.0;
+const ROSE_KM: f64 = 25.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Spell {
@@ -69,9 +75,6 @@ pub struct Spell {
     /// The car drove during it with no log of it (the odometer moved): how much it lost while parked is not known.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub moved_unlogged: bool,
-    /// The charge no input logged that lies in it ([`super::not_logged`]): how much it lost is not known either.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub charge_not_logged: Option<String>,
     pub avg_power_w: Option<f64>,
     pub awake_avg_power_w: Option<f64>,
     pub battery_min_c: Option<f64>,
@@ -134,7 +137,7 @@ pub(crate) struct Busy {
     pub live: bool,
 }
 
-pub(crate) fn of_drive(d: &Drive, live: Option<u64>) -> Busy {
+fn of_drive(d: &Drive, live: Option<u64>) -> Busy {
     Busy {
         start: d.start_ms,
         end: d.end_ms,
@@ -152,7 +155,7 @@ pub(crate) fn of_drive(d: &Drive, live: Option<u64>) -> Busy {
     }
 }
 
-pub(crate) fn of_charge(ch: &Charge, live: Option<u64>) -> Busy {
+fn of_charge(ch: &Charge, live: Option<u64>) -> Busy {
     Busy {
         start: ch.start_ms,
         end: ch.end_ms,
@@ -171,23 +174,12 @@ pub(crate) fn of_charge(ch: &Charge, live: Option<u64>) -> Busy {
 }
 
 /// For each of `busy`, whether the car drove with no log of it between that drive or charge and the one after it (`next`
-/// after the last): the odometer moved more than [`MOVED_KM`] ([`moved_km`]). Where a drive says nothing of its
-/// odometer, nothing is known to have moved.
+/// after the last): the odometer moved more than [`MOVED_KM`] between two readings of it. A charge with no odometer
+/// that can be true lies somewhere in between, so all the stays between the two readings count as moved. After the
+/// last one of all, `now` is the odometer of the car's newest values and when it was read. Where a drive says nothing of
+/// its odometer, nothing is known to have moved.
 fn moved(odo: &Odometer, busy: &[Busy], next: Option<&Busy>, now: Option<(u64, f64)>) -> Vec<bool> {
-    moved_km(odo, busy, next, now).into_iter().map(|km| km.is_some_and(|km| km > MOVED_KM)).collect()
-}
-
-/// For each of `busy`, what the odometer moved (km) between that drive or charge and the one after it (`next` after the
-/// last), where two readings tell. A charge with no odometer that can be true lies somewhere in between, so all the
-/// stays between the two readings have the whole of it. After the last one of all, `now` is the odometer of the car's
-/// newest values and when it was read.
-pub(crate) fn moved_km(
-    odo: &Odometer,
-    busy: &[Busy],
-    next: Option<&Busy>,
-    now: Option<(u64, f64)>,
-) -> Vec<Option<f64>> {
-    let mut out = vec![None; busy.len()];
+    let mut out = vec![false; busy.len()];
     let all: Vec<&Busy> = busy.iter().chain(next).collect();
     let (Some(first), Some(end)) = (all.first(), all.last()) else { return out };
     // the last reading: after which of `all` the car stood at it, and its km (a charge first: the drive before it)
@@ -202,8 +194,10 @@ pub(crate) fn moved_km(
                 (km, km)
             }
         };
-        if let (Some((i, km)), Some(to)) = (last, came) {
-            out[i..j].fill(Some(to - km));
+        if let (Some((i, km)), Some(to)) = (last, came)
+            && to - km > MOVED_KM
+        {
+            out[i..j].fill(true);
         }
         last = match left {
             Some(km) => Some((j, km)),
@@ -214,10 +208,24 @@ pub(crate) fn moved_km(
     // (a charge last: the drive after it)
     let after = odo.drives_beside(end.start.saturating_add(1)).1;
     let after = after.or_else(|| now.filter(|_| next.is_none()).and_then(|(t, km)| odo.fitting(t, km)));
-    if let (Some((i, km)), Some(to)) = (last, after) {
-        out[i..].fill(Some(to - km));
+    if let (Some((i, km)), Some(to)) = (last, after)
+        && to - km > MOVED_KM
+    {
+        out[i..].fill(true);
     }
     out
+}
+
+/// Whether the battery rose over a stretch parked off a charger, by its battery % and rated range (km) at both ends (as
+/// [`ROSE_PCT`] and [`ROSE_KM`] say): what it lost is then not known from those, nor from its energy remaining. A % that
+/// rose while the range did not is one of another kind.
+pub(crate) fn rose(soc: (Option<f64>, Option<f64>), range: (Option<f64>, Option<f64>)) -> bool {
+    let up = |(a, b): (Option<f64>, Option<f64>)| b.zip(a).map(|(b, a)| b - a);
+    match (up(soc), up(range)) {
+        (Some(points), km) => points >= ROSE_PCT && km.is_none_or(|km| km > 0.0),
+        (None, Some(km)) => km >= ROSE_KM,
+        (None, None) => false,
+    }
 }
 
 /// The stays (from, to) in `[a, b)` the car drove in with no log of it, as [`spells`] marks them `moved_unlogged`; one
@@ -646,13 +654,12 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
     let now = crate::now_ms();
     let b = b.min(now);
     let (busy, next) = busy_around(e, c, a, b)?;
-    let shown = Shown::new(e, car, None)?;
-    let states = super::timeline::states_once(e, car, a, b, &shown)?;
-    let charged = super::not_logged::Estimates::new(e, c, None, &shown)?;
+    let states = super::timeline::states_once(e, car, a, b, &Shown::new(e, car, None)?)?;
     // where the last spell ends: now, or where the history of a car that an import alone knows, or a sold one's, ends
     let history_end = super::timeline::history_end(e, car)?;
     let last_end = history_end.map_or(now, |t| t.min(now));
     let now_soc = e.db().entry(car)?.and_then(super::possible::now_of).map(|n| n.sample);
+    let now_ends = (now_soc.as_ref().and_then(Sample::car_soc), now_soc.as_ref().and_then(|s| s.range_km));
     let now_reasons = super::now::parked_reasons_now(e, car)?;
     let places = e.places();
     let towns = super::towns::Towns::new(e);
@@ -724,17 +731,21 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
         let (soc0, range0) = if x == s0 { (p.soc1, p.range1) } else { (edge(&first, 2), edge(&first, 3)) };
         let (soc1, range1) = match n {
             Some(n) if y == s1 => (n.soc0, n.range0),
-            None if going => (now_soc.as_ref().and_then(Sample::car_soc), now_soc.as_ref().and_then(|s| s.range_km)),
+            None if going => now_ends,
             _ => (edge(&last, 2), edge(&last, 3)),
         };
         let (energy, method) = rated.energy(first.as_ref(), last.as_ref(), range0, range1)?;
         // (driving with no log of it is no energy lost while parked)
         let moved_unlogged = moved[i];
-        // (nor is what a charge no input logged hides)
-        let charge_not_logged = charged.meeting(x, y).map(|id| id.to_string());
-        let known_loss = !moved_unlogged && charge_not_logged.is_none();
-        let energy = energy.filter(|_| known_loss);
-        let lost = range0.zip(range1).map(|(r0, r1)| r0 - r1).filter(|_| known_loss);
+        // (nor does a battery that rose tell what it lost, in whichever part of the stay; the counter still does)
+        let whole = match n {
+            Some(n) => (n.soc0, n.range0),
+            None if history_end.is_none() => now_ends,
+            None => (None, None),
+        };
+        let rose = rose((p.soc1, whole.0), (p.range1, whole.1)) || rose((soc0, soc1), (range0, range1));
+        let energy = energy.filter(|_| !moved_unlogged && (!rose || method == "counter"));
+        let lost = range0.zip(range1).map(|(r0, r1)| r0 - r1).filter(|_| !moved_unlogged && !rose);
         // the time its figures were measured over: up to the drive or charge after it, else to the car's newest data
         let measured = match (n, heard) {
             (None, Some(t)) => y.min(t).saturating_sub(x),
@@ -785,7 +796,6 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
             energy_kwh: r(energy, 3),
             energy_method: method,
             moved_unlogged,
-            charge_not_logged,
             avg_power_w: r(energy.filter(|_| measured > 60_000).map(|k| k * 1000.0 / hours), 0),
             awake_avg_power_w: None,
             battery_min_c: None,
@@ -1065,6 +1075,19 @@ mod tests {
         let hour = 3_600_000;
         let (from, to) = (2 * DAY + hour, 3 * DAY - hour);
         assert_eq!(stamp(&days(1, 1), from, to), stamp(&days(2, 2), from, to));
+    }
+
+    #[test]
+    fn a_battery_that_rose_is_told_by_its_percent_else_its_range() {
+        let none = (None, None);
+        assert!(rose((Some(60.0), Some(80.0)), (Some(240.0), Some(320.0))));
+        assert!(rose((Some(60.0), Some(66.0)), none));
+        assert!(!rose((Some(60.0), Some(65.0)), (Some(240.0), Some(260.0))), "a battery that warmed up");
+        assert!(!rose((Some(60.0), Some(80.0)), (Some(240.0), Some(238.0))), "a % of another kind");
+        assert!(rose(none, (Some(240.0), Some(320.0))));
+        assert!(rose((Some(60.0), None), (Some(240.0), Some(320.0))));
+        assert!(!rose(none, (Some(240.0), Some(250.0))) && !rose(none, (Some(240.0), Some(230.0))));
+        assert!(!rose(none, none));
     }
 
     #[test]

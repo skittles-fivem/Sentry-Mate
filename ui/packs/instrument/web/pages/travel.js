@@ -32,7 +32,6 @@ import { placePopover } from '../core/popover.js';
 import { rpx } from '../core/display.js';
 import { carsInView, carsWords } from '../core/first-reads.js';
 import { srcMark, srcText } from '../core/source.js';
-import { costPart } from './not-logged.js';
 
 export const id = 'travel';
 export const css = true;
@@ -301,15 +300,13 @@ async function build(ctx) {
   const s = summary;
   const money = (s.cost_by_currency || []).filter((x) => x.amount != null);
   const moneyEl = money.length ? h('span', { class: 'tv-money' }, money.map((x) => h('span', null, formatMoney(x.amount, x.currency), money.length > 1 ? h('small', null, ` ${x.currency}`) : null))) : null;
-  const costEst = costPart(s.cost_not_logged_by_currency);
   const group = (title, items) => h('div', { class: 'tv-group' }, h('h3', { class: 'tv-group-title' }, title), h('div', { class: 'tv-fig-grid' }, items));
   const sumTz = multi ? ctx.tz : carTz(viewCars[0]);
   const summaryPanel = panel({ title: 'Summary', icon: 'stats', cls: 'tv-summary',
     side: csvOf('travel-summary', [s], [column('Stops', 'visits'), column('Places and spots', 'places'), column('Saved places', 'named_places'), column('Unnamed spots', 'unnamed_spots'), column('Cities', 'cities'), column('Regions', 'regions'), column('Countries', 'countries'),
       column('Days out', 'days'), timeColumn('First visit', 'first_ms', sumTz), timeColumn('Last visit', 'last_ms', sumTz), column('Stops at no saved place', 'unnamed_stops'),
       column('Distance', 'distance_km', 'distance'), column('Energy added', 'energy_added_kwh', 'energy'), column('Energy drawn', 'energy_grid_kwh', 'energy'),
-      column('Charging efficiency (%)', (r) => r.efficiency?.value), column('Cost', (r) => (r.cost_by_currency || []).map((x) => `${x.amount} ${x.currency}`).join('; ')),
-      column('Charges, estimated', (r) => r.charges_not_logged ?? 0), column('Cost of the estimated charges', (r) => (r.cost_not_logged_by_currency || []).map((x) => `${x.amount} ${x.currency}`).join('; '))]) },
+      column('Charging efficiency (%)', (r) => r.efficiency?.value), column('Cost', (r) => (r.cost_by_currency || []).map((x) => `${x.amount} ${x.currency}`).join('; '))]) },
   group('Where', [
     metric('Places and spots', s.places, 'count', { explain: s.named_places != null ? `${plural(s.named_places, 'saved place')} and ${plural(s.unnamed_spots, 'unnamed spot')} (stops about 150 m apart count as one spot)` : 'Saved places, plus spots about 150 m apart: one spot never counts twice', cover: 'locations.stat.addresses' }),
     metric('Cities', s.cities, 'count', { explain: 'Towns by name, region and country, so two towns of one name stay apart', cover: ['locations.stat.cities', 'visited.stat.cities'] }),
@@ -324,11 +321,11 @@ async function build(ctx) {
   ]),
   group('Driving and charging', [
     metric('Distance', s.distance_km, 'distance', { explain: 'Drives that started in the period', cover: 'visited.stat.distance' }),
-    metric('Energy added', s.energy_added_kwh, 'energy', { explain: `Into the battery, measured at the pack${s.charges_not_logged ? `; ${plural(s.charges_not_logged, 'charge')} estimated` : ''}`, cover: 'visited.stat.energy_added' }),
+    metric('Energy added', s.energy_added_kwh, 'energy', { explain: 'Into the battery, measured at the pack', cover: 'visited.stat.energy_added' }),
     metric('Energy drawn', s.energy_grid_kwh, 'energy', { explain: s.energy_grid_kwh ? 'Of the charges whose charger side is known: measured on AC; billed, imported or estimated on fast charging' : 'No charge has its charger side known', cover: 'visited.stat.energy_drawn' }),
     metric('Charging efficiency', s.efficiency?.value ?? null, 'percent', { digits: 1, explain: `Energy added ÷ energy drawn, over ${s.efficiency?.charges_counted != null ? plural(s.efficiency.charges_counted, 'AC charge') : 'the AC charges'} that ${s.efficiency?.charges_counted === 1 ? 'knows' : 'know'} both`, why: 'no AC charge knows both sides', cover: 'visited.stat.charging_efficiency' }),
-    metric('Charging cost', moneyEl, null, { explain: money.length > 1 || s.charges_without_cost || costEst ? [money.length > 1 ? 'Per currency, never added across currencies' : null, money.length > 1 && s.charges_without_cost ? '; ' : null,
-      s.charges_without_cost ? h('a', { class: 'link', title: 'List the charges without a price', href: state.buildUrl('charges', { period: state.current().period, query: { cars: chosen === 'current' ? null : carsParam, priced: 'no' } }) }, `${plural(s.charges_without_cost, 'charge')} without a price`) : null, costEst ? `${money.length > 1 || s.charges_without_cost ? '; ' : ''}${costEst}` : null] : null, why: 'no charge with a price', cover: 'visited.stat.charging_cost' }),
+    metric('Charging cost', moneyEl, null, { explain: money.length > 1 || s.charges_without_cost ? [money.length > 1 ? 'Per currency, never added across currencies' : null, money.length > 1 && s.charges_without_cost ? '; ' : null,
+      s.charges_without_cost ? h('a', { class: 'link', title: 'List the charges without a price', href: state.buildUrl('charges', { period: state.current().period, query: { cars: chosen === 'current' ? null : carsParam, priced: 'no' } }) }, `${plural(s.charges_without_cost, 'charge')} without a price`) : null] : null, why: 'no charge with a price', cover: 'visited.stat.charging_cost' }),
   ]),
   h('p', { class: 'note tv-shared', cover: 'visited.text.shared_visits_help' }, icon('info', 'ico--sm'),
     'Every figure here, the markers on the map and the country, city and place lists count the same stops: a stop is the time from arriving to leaving, grouped by saved place, else by position. Distance, energy and cost are the drives and charges of the same cars in the same period.'));

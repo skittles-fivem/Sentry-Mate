@@ -1949,19 +1949,19 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             }
         }
         for (tid, car) in &vehicles {
-            self.inv.backfill.entry(tid.clone()).or_insert_with(|| crate::invoices::Backfill {
-                car: *car,
-                read_as: crate::invoices::READ_AS,
-                ..Default::default()
-            });
+            self.inv.start(tid, *car);
         }
-        // the daily check (or the look after a DC charge) of each vehicle whose history was read; one still under way
-        // goes on where it is
-        let read: Vec<&String> =
-            vehicles.iter().map(|(t, _)| t).filter(|t| self.inv.backfill.get(*t).is_some_and(|b| b.done)).collect();
+        // the daily check (or the look after a DC charge) of each vehicle whose newest sessions were read; one still
+        // under way goes on where it is
+        let read: Vec<&String> = vehicles
+            .iter()
+            .map(|(t, _)| t)
+            .filter(|t| self.inv.backfill.get(*t).is_some_and(|b| b.checkable()))
+            .collect();
         if !read.is_empty() && now_ms >= self.inv.next_check_ms {
             for tid in &read {
-                self.inv.checks.entry((*tid).clone()).or_default();
+                let way = self.inv.check_way(tid);
+                self.inv.checks.entry((*tid).clone()).or_insert_with(|| crate::invoices::Walk::new(way));
             }
             self.inv.next_check_ms = now_ms.saturating_add(self.cadence.invoice_check_ms);
         }
@@ -1985,22 +1985,41 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         (self.account.region == crate::Region::Global).then_some(())
     }
 
-    /// The sessions of a page as the sink takes them.
-    fn found(&self, page: &crate::invoices::Page, asked: &str) -> Vec<crate::invoices::Found> {
+    /// The vehicle of a whole VIN: as Tesla lists it, or, for one that left the account, by the tag kept of its VIN.
+    fn car_of_vin(&self, vin: &crate::FullVin) -> Option<&AccountCar> {
+        let cars = &self.account.cars;
+        let listed = self.vins.iter().find(|(_, v)| *v == vin);
+        listed.and_then(|(tid, _)| cars.iter().find(|c| c.tesla_id == *tid)).or_else(|| {
+            let tag = self.store.vin_tag(vin);
+            cars.iter().find(|c| c.vin_tag.as_ref() == Some(&tag))
+        })
+    }
+
+    /// The sessions of a page as the sink takes them, each of the vehicle its own VIN says: one of a car never on the
+    /// account goes to none, one of a car left out is not kept. One that names no VIN is of the vehicle `asked` for,
+    /// but over GraphQL, which may list every car's: there it is of none, and says nothing of a session known already.
+    fn found(
+        &self,
+        page: &crate::invoices::Page,
+        way: crate::invoices::Way,
+        asked: &str,
+    ) -> Vec<crate::invoices::Found> {
+        let every_car = way == crate::invoices::Way::Graphql;
         page.sessions
             .iter()
             .filter_map(|s| {
                 let key = crate::invoices::key_of(&s.id)?;
-                let tid = s
-                    .vin
-                    .as_ref()
-                    .and_then(|v| self.vins.iter().find(|(_, x)| *x == v).map(|(t, _)| t.clone()))
-                    .unwrap_or_else(|| asked.to_string());
-                let c = self.account.cars.iter().find(|c| c.tesla_id == tid);
-                let car = c.and_then(|c| match c.matched {
+                let c = match &s.vin {
+                    Some(v) => self.car_of_vin(v),
+                    None if every_car && self.sink.invoice_known(&key) => return None,
+                    None if every_car => None,
+                    None => self.account.cars.iter().find(|c| c.tesla_id == asked),
+                };
+                let car = match c.and_then(|c| c.matched) {
+                    Some(Match::LeaveOut) => return None,
                     Some(Match::Car { car }) => Some(car),
                     _ => None,
-                });
+                };
                 Some(crate::invoices::Found {
                     key,
                     account: self.id.clone(),
@@ -2057,83 +2076,92 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         self.inv.last_error = Some(e);
     }
 
-    /// A vehicle's check or backfill came to its end, a sure one or not ([`crate::invoices::END_TRIES`]).
-    fn invoice_walk_over(&mut self, tid: &str, check: bool, sure: bool, now_ms: u64) {
-        let every = self.cadence.invoice_check_ms;
+    /// A vehicle's check or backfill came to an end, the backfill's one way of asking: it may go on with the next.
+    fn invoice_walk_over(&mut self, tid: &str, check: bool, end: crate::invoices::End, now_ms: u64) {
+        if let Some((way, page)) = self.inv.walk(tid, check).map(|w| (w.way, w.next_page)) {
+            tracing::info!(account = %self.id, vehicle = %tid, check, ?way, page, end = end.word(), "tesla invoices: a read of the history ended");
+        }
         if check {
-            self.inv.checked(tid, sure, now_ms, every);
+            self.inv.checked(tid, end, now_ms);
         } else {
-            self.inv.backfilled(tid, sure, now_ms, every);
+            self.inv.backfilled(tid, end, now_ms, self.cadence.invoice_check_ms);
         }
         self.inv.note_ok();
     }
 
     /// Reads the next page of a vehicle's history and keeps its sessions. The backfill reads every page, once, up to an
-    /// empty one (Tesla may give fewer records than asked for on every page); a check the first ones, up to a session
-    /// that led the history when it was last read.
+    /// empty one (Tesla may give fewer records than asked for on every page), one way of asking after another until
+    /// one reached the oldest session; a check the first ones, up to a session that led the history when it was last
+    /// read.
     async fn invoice_page(&mut self, access: &crate::Secret, tid: &str, check: bool, now_ms: u64) -> Result<(), u64> {
-        use crate::invoices::Refused;
+        use crate::invoices::{Failure, Refused, Way};
         let Some(vin) = self.vins.get(tid).cloned() else { return Ok(()) };
-        let Some(page) = self.inv.walk(tid, check).map(|w| w.next_page) else { return Ok(()) };
-        let answer = self.tesla.charging_history(access, &vin, page).await;
+        let Some((way, page)) = self.inv.walk(tid, check).map(|w| (w.way, w.next_page)) else { return Ok(()) };
+        let answer = self.tesla.charging_history(access, &vin, way, page).await;
         self.drain_streams();
         let p = match answer {
             Ok(p) => p,
             Err(e) => {
-                // of the whole account: the connection, a limit, a token to renew
+                // of the whole account: the connection, a limit, a token to renew. Not from GraphQL's own host, where
+                // it says nothing of the others: the cars, the PDFs and the checks do not wait for it
                 let too_large = matches!(e, ApiError::Http(HttpError::TooLarge));
                 let account = matches!(e, ApiError::Http(_) | ApiError::RateLimited { .. }) && !too_large;
-                if account || (e == ApiError::Unauthorized && !self.unauthorized_once) {
+                let renew = e == ApiError::Unauthorized && !self.unauthorized_once;
+                if way != Way::Graphql && (account || renew) {
                     return self.invoice_error(&e, now_ms);
                 }
-                // the page a finished history ended at still fails: asked for again a day later
-                if let Some(b) = self.inv.backfill.get_mut(tid).filter(|b| !check && b.done) {
-                    b.walk.retry_ms = now_ms.saturating_add(self.cadence.invoice_check_ms);
-                    return Ok(());
-                }
-                let gone = matches!(e, ApiError::NotFound | ApiError::Tesla { status: 400..=499 });
-                match self.inv.walk(tid, check).map(|w| w.refused(gone)) {
+                let why = match e {
+                    ApiError::NotFound | ApiError::Tesla { status: 400..=499 } => Failure::Gone,
+                    ApiError::Unavailable | ApiError::Tesla { status: 500.. } => Failure::Passing,
+                    _ if account => Failure::Passing,
+                    _ => Failure::Refused,
+                };
+                match self.inv.walk(tid, check).map(|w| w.refused(why)) {
                     Some(Refused::Later) => {
-                        let e = self.invoice_trouble(&e, now_ms);
-                        self.invoice_page_waits(tid, check, e);
-                    }
-                    Some(Refused::End { sure }) => {
-                        if !sure {
-                            tracing::info!(account = %self.id, vehicle = %tid, page, code = e.code(), "tesla invoices: a page of the history fails each time, taken for its end and asked for again once a day");
+                        let trouble = self.invoice_trouble(&e, now_ms);
+                        self.invoice_page_waits(tid, check, trouble);
+                        // (GraphQL's limit: at least as long as it asks)
+                        if let ApiError::RateLimited { retry_after_s: Some(s) } = e
+                            && let Some(w) = self.inv.walk(tid, check)
+                        {
+                            let asked = now_ms.saturating_add(s.saturating_mul(1000).min(MAX_WAIT_MS));
+                            w.retry_ms = w.retry_ms.max(asked);
                         }
-                        self.invoice_walk_over(tid, check, sure, now_ms);
                     }
+                    Some(Refused::Over(end)) => self.invoice_walk_over(tid, check, end, now_ms),
                     Some(Refused::Next) | None => {}
                 }
                 return Ok(());
             }
         };
         self.unauthorized_once = false;
-        let found = self.found(&p, tid);
-        let keys: Vec<String> = found.iter().map(|f| f.key.clone()).collect();
+        let found = self.found(&p, way, tid);
         let fresh = found.iter().filter(|f| !self.sink.invoice_known(&f.key)).count() as u64;
         if let Err(e) = self.sink.invoices(&found) {
             tracing::warn!(account = %self.id, error = %e, "Tesla invoices could not be stored");
             self.invoice_page_waits(tid, check, err("store_failed", "the sessions could not be stored", now_ms));
             return Ok(());
         }
-        let over = if check {
+        let readable = p.keys().len();
+        if readable < p.records {
+            tracing::warn!(account = %self.id, vehicle = %tid, ?way, page, records = p.records, readable, "tesla invoices: records of the history could not be read");
+        }
+        if readable > 0 && way != Way::OldestFirst && self.inv.newest_by.is_none() {
+            self.inv.newest_by = Some(way);
+        }
+        let end = if check {
             let known = self.inv.backfill.get(tid).map(|b| b.walk.top.clone()).unwrap_or_default();
-            self.inv.walk(tid, check).is_some_and(|w| w.read(p.records, keys, &known))
+            self.inv.walk(tid, check).and_then(|w| w.read(&p, &known))
         } else if let Some(b) = self.inv.backfill.get_mut(tid) {
             b.found += fresh;
-            (b.done, b.ended_by_error) = (false, false);
-            b.walk.read(p.records, keys, &[])
+            (b.done, b.ended_by_error, b.end) = (false, false, None);
+            b.walk.read(&p, &[])
         } else {
-            false
+            None
         };
-        if over {
-            if page >= crate::invoices::MAX_PAGES - 1 {
-                tracing::warn!(account = %self.id, vehicle = %tid, page, "tesla invoices: the history goes on past the most pages read");
-            }
-            self.invoice_walk_over(tid, check, true, now_ms);
-        } else {
-            self.inv.note_ok();
+        match end {
+            Some(end) => self.invoice_walk_over(tid, check, end, now_ms),
+            None => self.inv.note_ok(),
         }
         Ok(())
     }

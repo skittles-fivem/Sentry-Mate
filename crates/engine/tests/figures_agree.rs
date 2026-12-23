@@ -2066,6 +2066,33 @@ fn a_stay_the_car_drove_in_without_a_log_has_no_parked_energy() {
     assert_eq!(on_timeline(), Some(-1.2));
 }
 
+/// The battery rose between two drives and nothing logged a charge: the range at the two ends says nothing of what the
+/// car lost, and no figure goes below zero for it.
+#[test]
+fn a_stay_the_battery_rose_over_has_no_parked_loss_but_a_counted_one() {
+    let k = kit();
+    let [before, mut after] = a_stay_that_lost_range(&k);
+    after.start_range_km = Some(390.0);
+    put_drives(&k, &[before, after]);
+    let p = parked_in(&k, D + H, D + 20 * H);
+    let s = &p.items[0];
+    assert_eq!((s.energy_kwh, s.range_lost_km, s.range_lost_per_hour_km, s.avg_power_w), (None, None, None, None));
+    assert_eq!((s.range_start_km, s.range_end_km), (Some(320.0), Some(390.0)), "what the car read stays");
+    assert_eq!((p.summary.energy_kwh, p.summary.cost_missing), (None, Some("energy_unknown")));
+    let s = query::reports::statistics(&k.engine, &[k.car], "day", &day(), &Paging::first(10)).unwrap();
+    assert_eq!((s.items[0].energy_standing_kwh, s.items[0].gross_wh_per_km), (None, None));
+    let q = query::timeline::TimelineQuery { period: day(), kinds: Some("parked".into()), place: None, q: None };
+    let t = query::timeline::timeline(&k.engine, k.car, &q, &Paging::first(20)).unwrap().body;
+    assert!(t.items.iter().any(|r| r.start_ms == D + H), "{:?}", t.items);
+    assert!(t.items.iter().all(|r| r.energy_delta_kwh.is_none()), "{:?}", t.items);
+    // the pack's own counter measured what went out of it, whatever came in
+    let at = |t_ms: u64, kwh: f64| Sample { t_ms, total_discharge_kwh: Some(kwh), ..Sample::default() };
+    let samples = [at(D + H, 100.0), at(D + 20 * H, 101.0)];
+    k.db.write_points(k.car, model::Stream::Smo, D, D + 21 * H, &samples).unwrap();
+    let s = &parked_in(&k, D + H, D + 20 * H).items[0];
+    assert_eq!((s.energy_kwh, s.energy_method, s.range_lost_km), (Some(1.0), "counter", None));
+}
+
 #[test]
 fn a_charge_in_a_hole_of_the_log_says_on_which_side_of_it_the_car_drove_or_both_count() {
     let k = kit();

@@ -43,6 +43,10 @@ pub const CHINA_HOSTS: [&str; 2] = ["auth.tesla.cn", "owner-api.vn.cloud.tesla.c
 /// only once an admin turned invoices on: [`crate::invoices`]).
 pub const OWNERSHIP_HOST: &str = "ownership.tesla.com";
 
+/// The host of the GraphQL query Tesla's app reads the same charging history with (as [`OWNERSHIP_HOST`], global
+/// accounts and invoices on only): asked where the ownership host does not give the older sessions.
+pub const CHARGING_HOST: &str = "akamai-apigateway-charging-ownership.tesla.com";
+
 /// One HTTPS (or WSS) server: host and port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
@@ -87,6 +91,8 @@ pub struct Endpoints {
     pub stream: Option<Origin>,
     /// The charging history and its invoices, where there is a host for them.
     pub ownership: Option<Origin>,
+    /// The charging history over GraphQL, where there is a host for it.
+    pub charging: Option<Origin>,
     pub(crate) roots: Roots,
 }
 
@@ -98,6 +104,7 @@ impl std::fmt::Debug for Endpoints {
             .field("api", &self.api.authority())
             .field("stream", &self.stream.as_ref().map(Origin::authority))
             .field("ownership", &self.ownership.as_ref().map(Origin::authority))
+            .field("charging", &self.charging.as_ref().map(Origin::authority))
             .finish()
     }
 }
@@ -112,6 +119,7 @@ impl Endpoints {
                 api: Origin::tesla(GLOBAL_HOSTS[1]),
                 stream: Some(Origin::tesla(GLOBAL_HOSTS[2])),
                 ownership: Some(Origin::tesla(OWNERSHIP_HOST)),
+                charging: Some(Origin::tesla(CHARGING_HOST)),
                 roots: Roots::Public,
             },
             Region::China => Endpoints {
@@ -120,6 +128,7 @@ impl Endpoints {
                 api: Origin::tesla(CHINA_HOSTS[1]),
                 stream: None,
                 ownership: None,
+                charging: None,
                 roots: Roots::Public,
             },
         }
@@ -135,19 +144,20 @@ impl Endpoints {
             region: Region::Global,
             auth: api.clone(),
             ownership: Some(api.clone()),
+            charging: Some(api.clone()),
             api,
             stream: stream_port.map(|port| Origin { host: host.to_string(), port }),
             roots: Roots::Only(Arc::new(certs)),
         }
     }
 
-    /// The host of the charging history and its invoices, where there is one (asked only with invoices on).
-    pub fn invoice_host(&self) -> Option<String> {
-        self.ownership.as_ref().map(|o| o.host.clone())
+    /// The hosts of the charging history and its invoices, where there are any (asked only with invoices on).
+    pub fn invoice_hosts(&self) -> Vec<String> {
+        self.ownership.iter().chain(&self.charging).map(|o| o.host.clone()).collect()
     }
 
-    /// Every host this account may connect to, for the settings page ("connects only to ..."), the invoices' host
-    /// not included ([`Endpoints::invoice_host`]).
+    /// Every host this account may connect to, for the settings page ("connects only to ..."), the invoices' hosts
+    /// not included ([`Endpoints::invoice_hosts`]).
     pub fn hosts(&self) -> Vec<String> {
         let mut h = vec![self.auth.host.clone(), self.api.host.clone()];
         h.extend(self.stream.as_ref().map(|s| s.host.clone()));
@@ -161,6 +171,7 @@ impl Endpoints {
             || *origin == self.api
             || self.stream.as_ref() == Some(origin)
             || self.ownership.as_ref() == Some(origin)
+            || self.charging.as_ref() == Some(origin)
     }
 
     /// The `issuer` Tesla names in the sign-in callback.
@@ -207,8 +218,12 @@ mod tests {
         assert!(!g.allows(&Origin { host: "example.com".into(), port: 443 }));
         assert!(!g.allows(&Origin { host: "auth.tesla.com".into(), port: 8443 }));
         assert!(g.allows(&Origin { host: "owner-api.teslamotors.com".into(), port: 443 }));
-        assert_eq!(g.invoice_host().as_deref(), Some("ownership.tesla.com"));
-        assert!(g.allows(&Origin { host: "ownership.tesla.com".into(), port: 443 }));
-        assert!(c.invoice_host().is_none());
+        assert_eq!(g.invoice_hosts(), [OWNERSHIP_HOST, CHARGING_HOST]);
+        for host in g.invoice_hosts() {
+            assert!(host.ends_with(".tesla.com"));
+            assert!(g.allows(&Origin { host: host.clone(), port: 443 }));
+            assert!(!c.allows(&Origin { host, port: 443 }));
+        }
+        assert!(c.invoice_hosts().is_empty());
     }
 }

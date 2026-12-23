@@ -23,6 +23,9 @@ DESTINATIONS = ["Harbour Market", "Northgate Library", "Willow Park", "Station R
 WINDOWS = ("driver_front", "passenger_front", "driver_rear", "passenger_rear")
 # the update a car waits on: (version, status word, download %)
 UPDATES = {"c1": ("2026.38.4", "downloading", 64)}
+# --now-scene: c1 installs that update, last heard this long ago (an install nothing told of for 2 h is over)
+INSTALLING_AGE = {"updating": 0, "updating-old": 22 * MIN}
+INSTALLING_MAX_AGE = 2 * HOUR
 
 
 def api_input(app, car_id):
@@ -105,8 +108,13 @@ def off_can(app, car_id, t, n):
         out["version"] = _v(ver, at, kind, t, AGE["version"])
     out["update_gone"] = offers.recent_gone(car_id, t)
     upd = UPDATES.get(car_id)
+    age = INSTALLING_AGE.get(getattr(app.cfg, "now_scene", "data")) if car_id == "c1" else None
     out["update_available"] = _v(upd is not None, at, kind, t, AGE["update"])
-    out["update_installing"] = _v(bool(upd and upd[1] == "installing"), at, kind, t, AGE["update"])
+    if age is None:
+        out["update_installing"] = _v(False, at, kind, t, AGE["update"])
+    else:
+        upd = (upd[0], "installing", 100)
+        out["update_installing"] = _v(True, t - age, kind, t, INSTALLING_MAX_AGE)
     if upd:
         out["update_version"] = _v(upd[0], at, kind, t, AGE["update"])
         out["update_download_pct"] = _v(upd[2], at, kind, t, AGE["update"])

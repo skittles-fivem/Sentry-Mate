@@ -102,8 +102,7 @@ def get_timeline(req):
         if not kinds or "health_test" in kinds:
             segs += [_Test(t) for t in HT.tests(req.app, req.car, req.now) if a <= t.start < b]
         segs += [s for s in offers.pieces(req.car, req.now) if a <= s.start < b and (not kinds or s.kind in kinds)]
-        # (an estimated charge is a row of its own beside the stay it was in)
-        extra = [s for s in h.shadow + h.not_logged if a <= s.start < min(b, req.now + 1) and h.shown(s)
+        extra = [s for s in h.shadow if a <= s.start < min(b, req.now + 1) and h.shown(s)
                  and (not kinds or s.kind in kinds)]
         # cheap filters before building rows
         if place:

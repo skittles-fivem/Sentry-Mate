@@ -14,7 +14,7 @@ from ..conventions import page
 from ..errors import bad_input
 from ..placing import place_obj, ref
 from ..util import r
-from .charges import cached_charge_row, not_logged_part
+from .charges import cached_charge_row
 from .drives import cached_drive_row
 from .. import sources as S
 
@@ -124,8 +124,7 @@ def summary(req):
             days.add((v["car"], d))
     # driving and charging in the same period, for the same cars (as the lists give them)
     dist = 0.0
-    added = grid_all = grid_e = added_g = 0.0
-    estimates = []  # the charges no input logged: in the totals, not in the efficiency
+    added = grid_e = added_g = 0.0
     counted = 0
     cost, unpriced = {}, 0
     for cid in car_ids:
@@ -134,14 +133,10 @@ def summary(req):
             continue
         for d in derive.shown_drives(h, f["a"], f["b"], req.now):
             dist += cached_drive_row(req, h, d)["distance_km"] or 0
-        for c in derive.shown_charges(h, f["a"], f["b"], req.now, estimates=True):
+        for c in derive.shown_charges(h, f["a"], f["b"], req.now):
             x = cached_charge_row(req, h, c)
-            if x["flags"]["not_logged"]:
-                estimates.append(x)
             added += x["energy_added_kwh"] or 0
             if x["energy_grid_kwh"] is not None:
-                grid_all += x["energy_grid_kwh"]
-            if x["energy_grid_kwh"] is not None and not x["flags"]["not_logged"]:
                 grid_e += x["energy_grid_kwh"]
                 added_g += x["energy_added_kwh"] or 0
                 counted += 1
@@ -159,10 +154,10 @@ def summary(req):
         "last_ms": (last["left_ms"] or req.now) if last else None,
         "first_car": first["car"] if first else None, "last_car": last["car"] if last else None,
         "unnamed_stops": unnamed, "distance_km": r(dist, 3), "energy_added_kwh": r(added, 3),
-        "energy_grid_kwh": r(grid_all, 3),
+        "energy_grid_kwh": r(grid_e, 3),
         "efficiency": {"value": r(100 * added_g / grid_e, 1) if grid_e else None, "charges_counted": counted},
         "cost_by_currency": [{"currency": k, "amount": round(v, 2)} for k, v in sorted(cost.items())],
-        "charges_without_cost": unpriced, **not_logged_part(estimates),
+        "charges_without_cost": unpriced,
     }
 
 

@@ -15,7 +15,6 @@
 
 use super::dayparts::DriveStamps;
 use super::drives::{Best, each, page_of};
-use super::not_logged::Estimates;
 use super::reports::{LONGEST_DRIVE_MS, drive_from, still_unknown, unknown_spans};
 use super::system::Shown;
 use super::towns::Town;
@@ -198,8 +197,6 @@ struct Stops<'a> {
     towns: super::towns::Towns,
     /// The drives whose positions are a far island ([`far_island_drives`]): no stop is made of them.
     islands: std::collections::HashSet<u64>,
-    /// The charges no input logged whose place is known ([`super::not_logged`]): when each window starts, and its id.
-    not_logged: Vec<(u64, u64)>,
 }
 
 /// The car's drives whose positions are a far island ([`timeline::far_islands`]): a run of drives from the
@@ -238,11 +235,9 @@ impl<'a> Stops<'a> {
         let history_end = super::timeline::history_end(e, car)?;
         let shown = Shown::new(e, car, None)?;
         let islands = far_island_drives(e, car, &shown)?;
-        let not_logged = Estimates::new(e, &c, None, &shown)?.placed().collect();
         Ok(Stops {
             e,
             islands,
-            not_logged,
             shown,
             places: e.places(),
             live,
@@ -312,19 +307,18 @@ impl<'a> Stops<'a> {
         })
     }
 
-    /// A stop's charges (those that started in it, and one no input logged) and its time with no data: the unknown
-    /// states inside it, and, when the car's data stopped during it, the time from then on ([`still_unknown`]).
+    /// A stop's charges (those that started in it) and its time with no data: the unknown states inside it, and,
+    /// when the car's data stopped during it, the time from then on ([`still_unknown`]).
     fn fill(&self, v: &mut Visit) -> QResult<()> {
         let (x, y) = (v.arrived_ms, v.end_or(crate::now_ms()).max(v.arrived_ms));
-        let mut charges: Vec<(u64, u64)> = Vec::new();
+        let (mut charges, mut starts) = (Vec::new(), Vec::new());
         each::<Charge>(self.e, self.c.id, x, y.max(x + 1), None, &self.shown, false, |ch| {
-            charges.push((ch.start_ms, ch.id));
+            charges.push(ch.id.to_string());
+            starts.push(ch.start_ms);
             Ok(charges.len() < 1000)
         })?;
-        charges.extend(self.not_logged.iter().filter(|n| (x..y.max(x + 1)).contains(&n.0)));
-        charges.sort_unstable();
-        v.charges = charges.iter().map(|ch| ch.1.to_string()).collect();
-        v.charge_starts = charges.iter().map(|ch| ch.0).collect();
+        v.charges = charges;
+        v.charge_starts = starts;
         let mut unknown = 0;
         unknown_spans(self.e, self.c.id, (x, y), &self.shown, self.still, |from, to| unknown += to - from)?;
         v.unknown_ms = unknown;
@@ -741,10 +735,6 @@ pub struct VisitsSummary {
     pub efficiency: Efficiency,
     pub cost_by_currency: Vec<Money>,
     pub charges_without_cost: u64,
-    /// The period's charges no input logged ([`super::not_logged`]): in the energies above, not in the efficiency; and
-    /// what of `cost_by_currency` is theirs.
-    pub charges_not_logged: u64,
-    pub cost_not_logged_by_currency: Vec<Money>,
 }
 
 /// `/visits/summary`: the stops' counts with the same filters, and the period's driving and charging (as the
@@ -761,7 +751,6 @@ pub fn visits_summary(e: &Engine, cars: &[CarId], q: &VisitsQuery) -> QResult<Vi
     let (mut km, mut added, mut grid, mut unpriced) = (0.0, 0.0, 0.0, 0u64);
     let (mut added_g, mut grid_g, mut counted) = (0.0, 0.0, 0u64);
     let mut cost: BTreeMap<String, f64> = BTreeMap::new();
-    let (mut not_logged, mut cost_not_logged) = (0u64, BTreeMap::<String, f64>::new());
     for &car in cars {
         let st = Stops::new(e, car)?;
         st.walk(f.a, f.b, false, |v| {
@@ -821,18 +810,6 @@ pub fn visits_summary(e: &Engine, cars: &[CarId], q: &VisitsQuery) -> QResult<Vi
             }
             Ok(true)
         })?;
-        for n in Estimates::new(e, &st.c, None, &st.shown)?.between(f.a, f.b)? {
-            not_logged += 1;
-            added += n.charge.energy_added_kwh.unwrap_or(0.0);
-            grid += n.grid().unwrap_or(0.0);
-            match n.cost {
-                Some(x) => {
-                    *cost_not_logged.entry(x.currency.clone()).or_default() += x.amount;
-                    *cost.entry(x.currency).or_default() += x.amount;
-                }
-                None => unpriced += 1,
-            }
-        }
     }
     let known = |n: usize| if n == 0 && visits > 0 { None } else { Some(n as u64) };
     Ok(VisitsSummary {
@@ -859,8 +836,6 @@ pub fn visits_summary(e: &Engine, cars: &[CarId], q: &VisitsQuery) -> QResult<Vi
         },
         cost_by_currency: money(cost),
         charges_without_cost: unpriced,
-        charges_not_logged: not_logged,
-        cost_not_logged_by_currency: money(cost_not_logged),
     })
 }
 

@@ -1080,7 +1080,7 @@ fn tire_low(bar: &[Option<f64>; 4], recommended: [Option<f64>; 2], mapped: bool)
 /// The values the live view reads: every value of the car's Overview and of the Stream Deck's keys that is read on the
 /// CAN bus, never a position (no latitude, longitude, accuracy or elevation: [`live_message_ids`] leaves out every
 /// message that carries one), and not the car's configuration (paint, wheels, ...), its bricks' voltages (0x401: the
-/// battery's own page, not the Overview's) or its software.
+/// battery's own page, not the Overview's) or its software (but whether an update installs).
 const LIVE_FIELDS: &[Field] = &[
     // driving, the pack, the temperatures and the 12 V system
     Field::Speed,
@@ -1188,6 +1188,7 @@ const LIVE_FIELDS: &[Field] = &[
     Field::TailLights,
     Field::TurnLeft,
     Field::TurnRight,
+    Field::Ota,
 ];
 /// The bridge is asked for at most this many messages ([`live_message_ids`]): it sends each one at least once a
 /// second (and as its bytes change, at most every 100 ms), so the stream's load grows with their number.

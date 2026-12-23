@@ -1437,15 +1437,6 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
         }
         Ok(true)
     })?;
-    // (and what the charges no input logged added)
-    for n in super::not_logged::Estimates::new(e, &c, None, &shown)?.between(0, u64::MAX)? {
-        let k = n.charge.energy_added_kwh.unwrap_or(0.0);
-        match n.charge.kind {
-            Some(ChargeKind::Ac) => ac += k,
-            Some(ChargeKind::Dc) => dc += k,
-            None => unknown_kind += k,
-        }
-    }
     let (mut drive_kwh, mut drives_n) = (0.0, 0u64);
     let drive_rated = rated_of_drives(e, &c)?.0;
     each_row::<Drive>(e, car, 0, u64::MAX, None, &shown, true, |d| {

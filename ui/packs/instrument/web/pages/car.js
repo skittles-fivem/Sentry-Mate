@@ -39,7 +39,6 @@ import { setpointOf, driveUnits, chargePins, whileDriving, chargeTarget } from '
 import { wallNowBlock, wallReadMs, wallOld } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
-import { countText } from './not-logged.js';
 import { usualMinute } from './usual-minute.js';
 import { stepDigits } from './axis-digits.js';
 import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panelsFor, changedKeys, lagSentence, logLagS, LIVE_FAST_MS } from './live-now.js';
@@ -48,8 +47,10 @@ import { linkNote, linkHelp, queueWords, lastWords, tooOld, CHECKING } from './l
 import { goneWords } from './update-offer-words.js';
 import { PACK_DIGITS, lvVolts, lvCell, lvState as lvStateOf } from './pack-now.js';
 
-// a service mode read longer ago than this (ms) says its age
+// a service mode, or an update installing, read longer ago than this (ms) says its age
 const SERVICE_OLD_MS = 5 * 60_000;
+// an install nothing told of for this long (ms) is over: the server's own limit, for a page that lost its stream
+const UPDATING_MAX_MS = 2 * 3_600_000;
 // Service Mode Plus takes service mode's place everywhere on the page (the tag, the row, why the car is awake), never
 // beside it; it never stands while service mode itself is read as off
 const plusOn = (f) => val(f?.service_mode) !== false && val(f?.service_mode_plus) === true;
@@ -78,7 +79,7 @@ const AWAKE = {
   door_open: ['A door is open', 'An open door, trunk or frunk keeps the car awake.'],
   accessory_power: ['Keep accessory power', 'The setting keeps power to the outlets on.'],
   service_mode: ['Service mode', 'The car is in service mode.'], service_mode_plus: ['Service Mode Plus', PLUS_HELP],
-  software_update: ['Software update', 'The car is downloading or installing an update.'],
+  software_update: ['Software update', 'The car is downloading an update.'],
 };
 const CHARGE_STATUS = { disconnected: 'Unplugged', no_power: 'Plugged in, no power', about_to_charge: 'Plugged in, waiting', charging: 'Charging', complete: 'Charge complete', stopped: 'Stopped' };
 // where the energy still to add and the time to full come from (the Now's charge.to_full_kwh_basis, to_full_basis)
@@ -376,6 +377,22 @@ export async function mount(ctx) {
       h('span', { class: 'dot', 'aria-hidden': 'true' }), serviceWord(n.flags), old ? h('span', { class: 'pill-age' }, `· ${ago(at)}`) : null)];
   }
 
+  // the word that the car installs an update, by the server's one rule (`off_can.update_installing`), else null
+  function installing(n) {
+    const p = n.off_can?.update_installing;
+    return val(p) === true && !p.stale && ctx.api.now() - p.at_ms <= UPDATING_MAX_MS ? p : null;
+  }
+  // a car installing an update: one steady blue tag, as service mode's. The car's computers restart meanwhile, so its
+  // last word can be old
+  function updatingTag(n) {
+    const p = installing(n);
+    if (!p) return null;
+    const old = ctx.api.now() - p.at_ms > SERVICE_OLD_MS, version = val(n.off_can.update_version);
+    const title = `The car is installing ${version ? `the update ${version}` : 'a software update'}${old ? ': the last word of it. The car restarts while it installs and may send nothing for up to an hour' : ''}.`;
+    return [' ', h('span', { class: 'pill pill--lg pill--updating', title },
+      h('span', { class: 'dot', 'aria-hidden': 'true' }), 'Updating', old ? h('span', { class: 'pill-age' }, `· ${ago(p.at_ms)}`) : null)];
+  }
+
   function paintHead() {
     const n = now;
     const vin = car.vin_prefix;
@@ -387,7 +404,7 @@ export async function mount(ctx) {
       title: h('span', { cover: 'summary.header.name' }, car.name || `Unnamed ${car.model || 'car'}`),
       titleExtra: sold
         ? h('span', { cover: 'summary.stat.status' }, h('span', { class: 'tag tag--plain' }, car.sold_date ? `Sold on ${formatDayKey(car.sold_date)}` : 'Sold'))
-        : [h('span', { cover: 'summary.stat.status' }, statePill(n.state, { lg: true, stale: lastKnown(n, ctx.api.now()) })), serviceTag(n)],
+        : [h('span', { cover: 'summary.stat.status' }, statePill(n.state, { lg: true, stale: lastKnown(n, ctx.api.now()) })), updatingTag(n), serviceTag(n)],
       sub: [
         h('span', { cover: 'summary.header.model', title: 'Model and year come from the VIN prefix.' }, [car.model, car.year].filter(Boolean).join(' · ') || 'Model not known yet'),
         trim?.value ? h('span', { cover: 'summary.header.trim', title: `Trim: ${trim.value}, from ${trim.source === 'can' ? "the car's own configuration message" : trim.source === 'owner' ? 'the owner' : trim.source === 'vin' ? 'the VIN prefix' : trim.source === 'tesla_api' ? 'the Tesla API' : 'the TeslaMate import'}` }, trim.value, h('span', { class: 'trim-src' }, { can: 'from SMO', vin: 'from the VIN', owner: 'typed by the owner', teslamate: 'imported from TeslaMate', tesla_api: 'from the Tesla API' }[trim.source] || 'source not known')) : h('span', { cover: 'summary.header.trim' }, 'Trim not known yet'),
@@ -1035,6 +1052,7 @@ export async function mount(ctx) {
     // (a wake flag the Doors and modes card shows On is a reason too, whatever the server listed: the card never says
     // nothing keeps the car awake beside a flag that does)
     const keep = val(f.keep_climate);
+    const install = installing(n);
     const flagged = n.state === 'parked' || n.state === 'charging' ? [
       val(f.sentry) === true && 'sentry',
       typeof keep === 'string' && keep !== 'off' && `keep_climate_${keep}`,
@@ -1042,9 +1060,12 @@ export async function mount(ctx) {
       val(f.accessory_power) === true && 'accessory_power',
       val(f.keep_warm) === true && 'keep_warm',
       val(servicePair(f)) === true && (plusOn(f) ? 'service_mode_plus' : 'service_mode'),
+      install && 'software_update',
     ] : [];
     // (Service Mode Plus in place of service mode, never both)
-    const reasons = [...new Set([...(n.awake_reasons || []), ...flagged])].filter((r, i, all) => r && AWAKE[r] && !(r === 'service_mode' && all.includes('service_mode_plus')));
+    // (nor an install the clock ended since the server listed it)
+    const ended = !install && val(n.off_can?.update_installing) === true;
+    const reasons = [...new Set([...(n.awake_reasons || []), ...flagged])].filter((r, i, all) => r && AWAKE[r] && !(r === 'service_mode' && all.includes('service_mode_plus')) && !(r === 'software_update' && ended));
     // a sold car, or one that sent nothing for a while, is described as it was when it last sent (never "now")
     const old = state.isSold(car) || n.stale;
     const awakeText = n.state === 'asleep' ? 'Asleep: the car has gone quiet.' : n.state === 'driving' ? 'Driving.' : n.state === 'unknown' ? 'Not known: no log for now.'
@@ -1054,7 +1075,7 @@ export async function mount(ctx) {
     // (with no log for now it is not known to be awake: the title does not say so)
     const why = panel({ title: `${n.state === 'unknown' ? 'Whether' : 'Why'} the car ${old ? 'was' : 'is'} ${n.state === 'asleep' ? 'asleep' : 'awake'}`, icon: 'info', cover: 'web.settings.car.sleep-blockers' },
       h('p', { class: 'why-state', title: busTitle }, old && n.state !== 'unknown' ? `At its last log: ${awakeText[0].toLowerCase()}${awakeText.slice(1)}` : awakeText),
-      reasons.length ? h('ul', { class: 'why-list' }, reasons.map((r) => h('li', null, h('b', null, AWAKE[r][0]), h('span', null, AWAKE[r][1]))))
+      reasons.length ? h('ul', { class: 'why-list' }, reasons.map((r) => h('li', null, h('b', null, AWAKE[r][0]), h('span', null, r === 'software_update' && install ? 'The car is installing an update.' : AWAKE[r][1]))))
         : n.state === 'parked' ? h('p', { class: 'note' }, old ? 'Nothing the car reported then kept it awake.' : 'Nothing the car reports keeps it awake; it should fall asleep soon.') : null,
       h('p', { class: 'note' }, 'Read from the car’s own messages. Reading the car’s messages never keeps it awake.'));
 
@@ -1120,14 +1141,13 @@ export async function mount(ctx) {
     const o = n.off_can || {};
     const w = o.windows || {}, rt = o.route || {};
     const openWord = (v) => (v ? h('span', { class: 'warn' }, 'Open') : 'Closed');
-    const update = o.update_available == null ? null : {
+    const update = install ? { ...install, value: `Installing${val(o.update_version) ? ` ${val(o.update_version)}` : ''}` } : o.update_available == null ? null : {
       ...o.update_available,
-      value: o.update_installing?.value ? `Installing${val(o.update_version) ? ` ${val(o.update_version)}` : ''}`
-        : o.update_available.value ? [val(o.update_version) || 'An update', ' waiting', val(o.update_download_pct) != null ? h('span', { class: 'faint' }, ` · ${pct(val(o.update_download_pct))} downloaded`) : null]
+      value: o.update_available.value ? [val(o.update_version) || 'An update', ' waiting', val(o.update_download_pct) != null ? h('span', { class: 'faint' }, ` · ${pct(val(o.update_download_pct))} downloaded`) : null]
           : 'None waiting',
     };
     // one that waited and went without installing in the last 7 days, while none waits now
-    const gone = !o.update_available?.value && !o.update_installing?.value ? o.update_gone : null;
+    const gone = !o.update_available?.value && !install ? o.update_gone : null;
     const goneText = gone ? goneWords(gone, tz, ctx.api.now()) : null;
     const routeText = rt.destination ? [h('b', null, val(rt.destination)),
       h('span', { class: 'faint' }, [val(rt.km) != null ? ` · ${format(val(rt.km), 'distance')}` : '', val(rt.minutes) != null ? ` · ${dur(val(rt.minutes) * 60000)} left` : '', val(rt.traffic_min) ? ` · ${dur(val(rt.traffic_min) * 60000)} lost to traffic` : ''].join(''))] : null;
@@ -1199,7 +1219,7 @@ export async function mount(ctx) {
   async function loadLastCharge() {
     const turn = ++lastTurn;
     try {
-      const pg = await ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, { not_logged: 'no' }, { limit: 1 });
+      const pg = await ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, {}, { limit: 1 });
       if (!ctx.alive() || turn !== lastTurn) return;
       lastWaits = false;
       lastCharge = historyRows(pg.items).find((c) => c.end_ms != null) || null;
@@ -1218,7 +1238,7 @@ export async function mount(ctx) {
     if (scheduleHint && scheduleFor === pid) return;
     learning = true;
     try {
-      const pg = await ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, { places: pid, not_logged: 'no' }, { limit: 20 });
+      const pg = await ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, { places: pid }, { limit: 20 });
       const mins = pg.items.map((c) => { const d = new Date(c.start_ms); const p = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d).split(':'); return +p[0] * 60 + +p[1]; });
       if (mins.length < 3 || !ctx.alive()) return;
       if (now.location?.place?.id !== pid) return;
@@ -1289,14 +1309,14 @@ export async function mount(ctx) {
     const fig = (v) => (blank ? null : v);
     // (only a charge the car's own logs saw, with its energy not worked out, was measured by the counters)
     const counted = inPeriod.filter((c) => hasKind(c, 'smo') && !c.energy_note).length;
-    const addedFrom = !inPeriod.length ? '' : counted === inPeriod.length && !row.charges_not_logged ? ', from the pack’s counters' : counted ? ', only some of them measured by the pack’s counters' : ', not measured by the pack’s counters';
+    const addedFrom = !inPeriod.length ? '' : counted === inPeriod.length ? ', from the pack’s counters' : counted ? ', only some of them measured by the pack’s counters' : ', not measured by the pack’s counters';
 
     const periodBtn = h('button', { class: 'btn btn--sm', type: 'button', onclick: (e) => openPeriodPicker(e.currentTarget), cover: 'overview.control.time_range', title: 'Choose the period (shared by every page)' }, icon('calendar', 'ico--sm'), p.preset === 'custom' ? 'Custom period' : p.label, icon('chev-d', 'ico--sm'));
     const summary = h('div', { class: 'window-figures' },
       metric('Distance driven', fig(row.distance_logged_km), 'distance', { cover: 'overview.stat.distance_logged', why: blank, explain: blank ? (noStats ? 'The period figures did not load; the charts below may still show data.' : 'Nothing was logged in this period, so it is not known whether the car moved.') : `${row.drives ?? 0} ${row.drives === 1 ? 'drive' : 'drives'} logged in the period${partNote}` }),
       metric('Net consumption', fig(row.net_wh_per_km), 'efficiency', { cover: 'overview.stat.consumption_net', explain: blank ? null : `Energy the pack gave while driving, regen taken off, per distance.${partNote}`, why: blank || 'No drive in the period' }),
       metric('Gross consumption', fig(row.gross_wh_per_km), 'efficiency', { cover: 'overview.stat.consumption_gross', explain: blank ? null : `Everything used, parked time included, from the pack’s own counters, per distance.${partNote}`, why: blank || 'No drive in the period' }),
-      metric('Energy added', fig(row.energy_added_kwh), 'energy', { why: blank, explain: blank ? null : `${row.charges ?? 0} ${row.charges === 1 ? 'charge' : 'charges'}${row.charges_not_logged ? ` (${countText(row.charges_not_logged)})` : ''}${addedFrom}${partNote}` }));
+      metric('Energy added', fig(row.energy_added_kwh), 'energy', { why: blank, explain: blank ? null : `${row.charges ?? 0} ${row.charges === 1 ? 'charge' : 'charges'}${addedFrom}${partNote}` }));
 
     const battEl = h('div', { class: 'chart chart--batt' });
     const packEl = h('div', { class: 'chart chart--pack' });
@@ -1745,6 +1765,16 @@ export async function mount(ctx) {
     drawWindow(true);
   };
   ctx.every(5000, moveOn);
+  // the tags' ages go on by the clock: a car that installs an update may send nothing for an hour. The cards that say
+  // it installs are drawn again as that ends by the clock
+  let installed = !!installing(now);
+  ctx.every(15_000, () => {
+    if (document.hidden || !now) return;
+    if (val(now.off_can?.update_installing) || val(servicePair(now.flags))) paint('head');
+    const on = !!installing(now);
+    if (installed && !on) paint('live');
+    installed = on;
+  });
   ctx.on(document, 'visibilitychange', moveOn);
   // The car's rows changed. Every log says so, about once a minute while the car is awake, and most start or end
   // nothing: today's rows are read each time, and the period (five reads and every chart) is drawn at once only when

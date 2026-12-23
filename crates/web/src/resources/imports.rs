@@ -3315,12 +3315,10 @@ fn times_busy(e: &Engine, to: Option<model::CarId>) -> ApiResult<()> {
 }
 
 /// `409 import_running` for what the owner enters on an imported TeslaFi drive or charge (a purpose, a note, a cost)
-/// while the car's TeslaFi rows are being dated again: the row is taken off and written again under a new id. So too
-/// for a charge no input logged: its window is between two of the car's rows, which may be TeslaFi's.
+/// while the car's TeslaFi rows are being dated again: the row is taken off and written again under a new id.
 pub(crate) fn row_times_busy(app: &AppState, car: model::CarId, id: u64) -> ApiResult<()> {
     let e = app.service::<Engine>()?;
-    let theirs = engine::importer::is_teslafi_id(id) || engine::query::not_logged::is_id(id);
-    if theirs && e.teslafi_utc_busy(car) {
+    if engine::importer::is_teslafi_id(id) && e.teslafi_utc_busy(car) {
         return Err(ApiError::conflict("import_running", engine::import_rezone::TESLAFI_UTC_BUSY));
     }
     Ok(())

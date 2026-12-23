@@ -748,23 +748,20 @@ pub(super) fn cost_within(
     Some((round(sum, 2), currency))
 }
 
-/// A session's cost: what its charges cost in it ([`cost_within`], `all` the sessions they may have gone with), the
-/// share of those without a price of their own at the connector's place's flat price (its session fee once), as is a
-/// session with no charge. Empty without a price.
+/// A session's cost: what its charges cost in it ([`cost_within`], `all` the sessions they may have gone with; one
+/// without a price has none here either, as on its page), or with no charge its kWh at the connector's place's flat
+/// price and its session fee. Empty without a price.
 fn cost(e: &Engine, a: &Attributed, all: &[Attributed], kwh: f64) -> Costs {
-    let flat = |kwh: f64| {
+    let flat = || {
         let p = e.db().place(a.connector.place?).ok().flatten()?.price?;
         Some((kwh * p.per_kwh + p.session_fee.unwrap_or(0.0), p.currency))
     };
     let here = |x: &Attributed| x.session.id == a.session.id && x.connector.id == a.connector.id;
-    let (mut costs, mut without) = (Vec::new(), a.charges.is_empty().then_some(kwh));
-    for ch in &a.charges {
-        match cost_within(e, ch, all, here) {
-            Some(c) => costs.push(c),
-            None => *without.get_or_insert(0.0) += kwh * share_of(e, &a.session, &a.charges, ch.id),
-        }
-    }
-    costs.extend(without.and_then(flat));
+    let costs: Vec<(f64, String)> = if a.charges.is_empty() {
+        flat().into_iter().collect()
+    } else {
+        a.charges.iter().filter_map(|ch| cost_within(e, ch, all, here)).collect()
+    };
     let mut by = Costs::new();
     for (amount, currency) in costs {
         *by.entry(currency).or_default() += amount;

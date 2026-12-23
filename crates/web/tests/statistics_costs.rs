@@ -2,8 +2,8 @@
 //! Statistics over a made-up imported history whose first month carries another car's odometer (a sold car's rows,
 //! 90,470 mi on the clock) before the car's own (53,100 km): the distance by odometer is the car's own, the
 //! odometer chart, the totals and the compare series never go down, and the readings left out are counted. Then
-//! the total cost: one charge typed, one at the car's default price per kWh (an estimate, shown apart), one with
-//! neither; totals per currency, never added across, per 100 km and per day.
+//! the cost: one charge typed and two with none, which stay without one whatever default price the car has; the cost
+//! per 100 km and per day is of the real cost alone.
 
 use engine::Engine;
 use model::{Car, CarId, Source};
@@ -156,7 +156,7 @@ fn f(v: &Value) -> f64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn another_cars_odometer_is_left_out_and_the_total_cost_shows_its_estimate_apart() {
+async fn another_cars_odometer_is_left_out_and_a_charge_without_a_cost_is_only_counted() {
     let k = kit().await;
     let car = k.car.clone();
     let mut admin = k.s.admin().await;
@@ -199,13 +199,15 @@ async fn another_cars_odometer_is_left_out_and_the_total_cost_shows_its_estimate
     let vals: Vec<f64> = cmp["series"][0]["values"].as_array().unwrap().iter().map(f).collect();
     assert!(!vals.is_empty() && vals.iter().all(|v| *v < 60_000.0), "{cmp}");
 
-    // nothing priced: no cost, and nothing to estimate at yet
+    // nothing priced: no cost
     let st = ok(&mut admin, &format!("/api/v1/cars/{car}/statistics?period=all&{period}")).await;
     let row = &st["items"][0];
     assert_eq!((row["charges"].as_u64(), row["charges_priced"].as_u64()), (Some(3), Some(0)), "{row}");
-    assert_eq!((row["charges_estimated"].as_u64(), &row["cost_total_by_currency"]), (Some(0), &json!([])), "{row}");
+    for k in ["cost_by_currency", "cost_per_100km", "cost_total_per_100km", "cost_total_per_day"] {
+        assert_eq!(row[k], json!([]), "{k}: {row}");
+    }
 
-    // one charge typed (in euros), a default price for the rest (in dollars)
+    // one charge typed (in euros), and a default price (in dollars) that gives the rest no cost
     let list = ok(&mut admin, &format!("/api/v1/cars/{car}/charges?limit=10")).await;
     let first = list["items"].as_array().unwrap().iter().min_by_key(|c| c["start_ms"].as_u64()).unwrap().clone();
     let r = admin
@@ -241,25 +243,23 @@ async fn another_cars_odometer_is_left_out_and_the_total_cost_shows_its_estimate
 
     let st = ok(&mut admin, &format!("/api/v1/cars/{car}/statistics?period=all&{period}")).await;
     let row = &st["items"][0];
-    assert_eq!((row["charges_priced"].as_u64(), row["charges_estimated"].as_u64()), (Some(1), Some(2)), "{row}");
+    assert_eq!((row["charges"].as_u64(), row["charges_priced"].as_u64()), (Some(3), Some(1)), "{row}");
     assert_eq!(row["cost_by_currency"], json!([{ "currency": "EUR", "amount": 9.0 }]), "the real cost alone");
-    // the grid energy where known, else the energy added: 20 kWh + 11 kWh at 0.20
-    assert_eq!(row["cost_estimated_by_currency"], json!([{ "currency": "USD", "amount": 6.2 }]), "{row}");
-    assert_eq!(
-        row["cost_total_by_currency"],
-        json!([{ "currency": "EUR", "amount": 9.0 }, { "currency": "USD", "amount": 6.2 }]),
-        "never added across currencies"
-    );
+    for k in ["charges_estimated", "cost_estimated_by_currency", "cost_total_by_currency"] {
+        assert!(row.get(k).is_none(), "{k}: nothing is estimated: {row}");
+    }
     let km = f(&row["distance_logged_km"]);
     // (up to the last drive, the import's newest data: 15 hours before the period ends)
     let days = f(&row["days"]);
     let whole = (f(&row["period_end_ms"]) - f(&row["period_start_ms"])) / DAY as f64;
     assert!((whole - days - 15.0 / 24.0).abs() < 0.001, "{row}");
-    let usd = |k: &str| row[k].as_array().unwrap().iter().find(|m| m["currency"] == "USD").map(|m| f(&m["amount"]));
-    assert_eq!(usd("cost_total_per_100km"), Some((6.2 / km * 100.0 * 100.0).round() / 100.0), "{row}");
-    assert_eq!(usd("cost_total_per_day"), Some((6.2 / days.max(1.0) * 100.0).round() / 100.0), "{row}");
+    let eur = |v: f64| json!([{ "currency": "EUR", "amount": (v * 100.0).round() / 100.0 }]);
+    assert_eq!(row["cost_per_100km"], eur(9.0 / km * 100.0), "{row}");
+    assert_eq!(row["cost_total_per_100km"], eur(9.0 / km * 100.0), "{row}");
+    assert_eq!(row["cost_total_per_day"], eur(9.0 / days.max(1.0)), "{row}");
+    let with_default = row.clone();
 
-    // forgetting the default price leaves the estimates out again
+    // forgetting the default price changes no figure
     let s = ok(&mut admin, &format!("/api/v1/cars/{car}/settings")).await;
     let r = admin
         .patch(
@@ -269,5 +269,5 @@ async fn another_cars_odometer_is_left_out_and_the_total_cost_shows_its_estimate
         .await;
     assert_eq!(r.status, 200, "{}", r.text());
     let st = ok(&mut admin, &format!("/api/v1/cars/{car}/statistics?period=all&{period}")).await;
-    assert_eq!(st["items"][0]["charges_estimated"], 0, "{st}");
+    assert_eq!(st["items"][0], with_default);
 }

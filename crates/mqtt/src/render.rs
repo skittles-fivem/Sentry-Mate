@@ -642,9 +642,7 @@ pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&st
             }
         }
         Field::Navigating => x.navigating.map(bool_text),
-        Field::Installing => {
-            x.update_installing.map(bool_text).or_else(|| api(&o.update_installing, |b| Some(bool_text(*b))))
-        }
+        Field::Installing => api(&o.update_installing, |b| Some(bool_text(*b))),
         // the version the Now page shows: the API input's, or the newest update row's (`Now::software`)
         Field::Version => {
             now.software.as_ref().map(|v| if v.stale { String::new() } else { clip(&v.version, MAX_NAME).to_string() })
@@ -709,15 +707,15 @@ fn api<T>(v: &Option<Sourced<T>>, f: impl Fn(&T) -> Option<String>) -> Option<St
 }
 
 /// Which input gave `field`'s value, when it was read and whether it is stale: for the values no CAN message carries
-/// (`None` for the others, and for `installing` while CAN says it). The version's is the API input's or the import's
-/// its update row came from (`None` for a live row no API input gave).
+/// (`None` for the others), and `installing`, which may be the car's own on CAN. The version's is the API input's or
+/// the import's its update row came from (`None` for a live row no API input gave).
 pub fn field_source(field: Field, now: &Now) -> Option<(model::Origin, u64, bool)> {
     let o = &now.off_can;
     fn of<T>(v: &Option<Sourced<T>>) -> Option<(model::Origin, u64, bool)> {
         v.as_ref().map(|s| (model::Origin::from(s.input), s.at_ms, s.stale))
     }
     match field {
-        Field::Installing if now.sample.extra.update_installing.is_none() => of(&o.update_installing),
+        Field::Installing => of(&o.update_installing),
         Field::Version => now.software.as_ref().and_then(|s| Some((s.origin?, s.at_ms, s.stale))),
         Field::UpdateAvailable => of(&o.update_available),
         Field::UpdateVersion => of(&o.update_version),
@@ -768,8 +766,11 @@ pub fn next_stale_ms(now: &Now, at_ms: u64) -> Option<u64> {
     let passes = schedule.into_iter().flatten().filter(|s| !s.stale).map(|s| s.value).filter(|t| *t > at_ms);
     let turns = |f: Field| {
         let (_, read_ms, stale) = field_source(f, now)?;
+        // (that an update installs stands shorter than that none does)
+        let installs = f == Field::Installing && o.update_installing.as_ref().is_some_and(|i| i.value);
+        let kind = if installs { Kind::Installing } else { age_kind(f)? };
         // (stale once older than the limit, not at it)
-        let t = read_ms.saturating_add(max_age_ms(age_kind(f)?)).saturating_add(1);
+        let t = read_ms.saturating_add(max_age_ms(kind)).saturating_add(1);
         (!stale && t > at_ms).then_some(t)
     };
     Field::ALL.into_iter().filter_map(turns).chain(passes).min()
@@ -1392,9 +1393,10 @@ pub(crate) mod tests {
             time_to_full_min: Some(0.0),
             energy_at_destination_kwh: Some(31.5),
             navigating: Some(false),
-            update_installing: Some(false),
             ..SampleExtra::default()
         };
+        n.off_can.update_installing =
+            Some(Sourced { value: false, at_ms: n.at_ms, input: model::Input::Smo, stale: false });
         let msgs = now_messages(&layout(false, Units::default()), &n, None);
         let p = |k| payload(&msgs, k);
         assert_eq!(p("paint").as_deref(), Some("synthetic_blue"));
@@ -1894,12 +1896,23 @@ pub(crate) mod tests {
         assert_eq!(field_source(Field::Locked, &n), Some((Origin::TeslaApi, 1_800_000_000_000, false)));
         assert_eq!(field_source(Field::Version, &n), Some((Origin::TeslaApi, 1_800_000_000_000, false)));
         assert_eq!(field_source(Field::Soc, &n), None);
-        // installing: CAN's word first
+        // installing: as the engine judged it, whatever the sample's own CAN bit says
         assert_eq!(at("installing"), Some("false"));
         assert_eq!(field_source(Field::Installing, &n).map(|s| s.0), Some(Origin::TeslaApi));
         n.sample.extra.update_installing = Some(true);
-        assert_eq!(field_payload(&layout, Field::Installing, &n, None).as_deref(), Some("true"));
-        assert_eq!(field_source(Field::Installing, &n), None);
+        let installing = |n: &Now| field_payload(&layout, Field::Installing, n, None);
+        assert_eq!(installing(&n).as_deref(), Some("false"));
+        n.sample.extra.update_installing = Some(false);
+        n.off_can.update_installing = sv(true, src(Input::Smo, false));
+        assert_eq!(installing(&n).as_deref(), Some("true"));
+        assert_eq!(field_source(Field::Installing, &n).map(|s| s.0), Some(Origin::Smo));
+        // it is published again once the word is two hours old, and cleared then
+        let alone = model::OffCanNow { update_installing: n.off_can.update_installing.clone(), ..Default::default() };
+        (n.off_can, n.software) = (Box::new(alone), None);
+        let read = 1_800_000_000_000;
+        assert_eq!(next_stale_ms(&n, read), Some(read + model::off_can::INSTALLING_MAX_AGE_MS + 1));
+        n.off_can.update_installing = sv(false, src(Input::TeslaApi, true));
+        assert_eq!(installing(&n).as_deref(), Some(""));
     }
 
     /// Each API value turns stale at the moment [`next_stale_ms`] gave beforehand, the soonest first; once another

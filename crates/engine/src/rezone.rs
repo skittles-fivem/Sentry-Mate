@@ -24,7 +24,6 @@
 //! car runs or a rebuild by day holds its records ([`records::holds_car`]), whose records would not take it.
 
 use crate::pipeline::{all_rows, join_spans};
-use crate::query::not_logged;
 use crate::{Engine, Error, Result, lock, records};
 use chrono::{LocalResult, Offset, TimeZone};
 use chrono_tz::Tz;
@@ -153,9 +152,6 @@ struct SmallKept {
     /// The kinds of charger set on those charges.
     #[serde(default)]
     charger_types: Vec<crate::charger_types::Set>,
-    /// The costs typed on estimated charges between those rows.
-    #[serde(default)]
-    not_logged_costs: Vec<not_logged::Typed>,
     /// The updates the input alone told of.
     #[serde(default)]
     offers: Vec<crate::offers::Offer>,
@@ -858,10 +854,6 @@ impl Engine {
             rows.extend(db.get::<Charge>(car, *id)?);
         }
         let charger_types = crate::charger_types::on(db, car, Source::Live, &rows)?;
-        // (an estimate lies between two rows of the same inputs: from the end of one to the start of the next)
-        let of_input = |t: &not_logged::Typed| drives.iter().chain(&charges).any(|r| r.2 == t.from_ms);
-        let mut not_logged_costs = not_logged::typed_in(db, car, Source::Live, &[(0, cut)])?;
-        not_logged_costs.retain(of_input);
         let offers = crate::offers::of_input_before(db, car, input, cut)?;
         Ok(Job {
             from: from.to_string(),
@@ -880,7 +872,6 @@ impl Engine {
                 drives,
                 charges,
                 charger_types,
-                not_logged_costs,
                 offers,
             },
             small_done: false,
@@ -996,6 +987,9 @@ impl Engine {
                 let moved = o.at_ms == small.off_can_at_ms;
                 if moved {
                     o.at_ms = map(o.at_ms);
+                    if let Some(i) = &mut o.installing {
+                        (i.since_ms, i.at_ms) = (map(i.since_ms), map(i.at_ms));
+                    }
                     self.now_written(car);
                     records::put_off_can_of(db, car, input, &o)?;
                 }
@@ -1117,10 +1111,6 @@ impl Engine {
         }
         if !small.charger_types.is_empty() {
             crate::charger_types::redate(db, car, &small.charger_types, map)?;
-            self.rezone_wrote()?;
-        }
-        if !small.not_logged_costs.is_empty() {
-            not_logged::redate_typed(db, car, &small.not_logged_costs, map)?;
             self.rezone_wrote()?;
         }
         for (id, s, e) in &small.charges {

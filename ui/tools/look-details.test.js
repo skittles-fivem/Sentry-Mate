@@ -302,7 +302,14 @@ test('Timeline on a phone: the CSV button is on the line of the title', OPTS, ()
 
 test('Timeline on a phone: the facts of an entry use the whole width, and press areas keep apart', OPTS, () => withPage(PHONE, async ({ page, open }) => {
   await open('/cars/c1/timeline', 'timeline');
-  assert.equal(await page.locator('.tl-filters .seg.seg--grid > .seg-btn').count(), 9);
+  const choices = await page.locator('.tl-filters .seg.seg--grid > .seg-btn').evaluateAll((l) => l.map((b) => {
+    const r = b.getBoundingClientRect(), d = b.querySelector('.dot')?.getBoundingClientRect();
+    return { top: Math.round(r.top), right: r.right, cut: b.scrollWidth - b.clientWidth, dot: d ? d.width - d.height : 0 };
+  }));
+  assert.equal(choices.length, 7);
+  assert.deepEqual([...new Set(choices.map((c) => c.top))].map((t) => choices.filter((c) => c.top === t).length), [4, 3], 'two full lines');
+  assert.ok(near(choices[3].right, choices[6].right, 1.1), JSON.stringify(choices));
+  assert.ok(choices.every((c) => c.cut <= 0 && Math.abs(c.dot) < 0.6), `whole words, round dots: ${JSON.stringify(choices)}`);
   await page.locator('.tl-item[data-kind="drive"]').first().waitFor({ timeout: 15000 });
   const got = await page.locator('.tl-item[data-kind="drive"]').evaluateAll((rows) => rows.map((r) => {
     const box = (s) => r.querySelector(s).getBoundingClientRect();

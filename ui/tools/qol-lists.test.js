@@ -140,8 +140,16 @@ test('Timeline: one tap on a kind shows it alone, All and Clear filters bring ev
   await button('charge').click();
   await only('charge');
   assert.equal(await all.getAttribute('aria-pressed'), 'false');
-  await button('drive').click();
-  await only('charge,drive');
+  await button('drive').click(); // (another one takes its place: they never pile up)
+  await only('drive');
+  assert.equal(await button('charge').getAttribute('aria-pressed'), 'false');
+  await button('drive').click(); // (a second press on it: everything again)
+  await urlHas(page, 'kinds', null);
+  await only(null);
+  assert.equal(await all.getAttribute('aria-pressed'), 'true');
+  await button('update').click(); // (installed, offered and gone are one choice)
+  await urlHas(page, 'kinds', 'update,update_offered,update_gone');
+  assert.equal(await page.locator('.tl-filters .seg-btn[aria-pressed="true"]').count(), 1);
   await all.click();
   await urlHas(page, 'kinds', null);
   await only(null);
@@ -215,7 +223,9 @@ test('Charges with and without a price: the filter, the links to it, and an old 
 
   // Statistics leads to the same list
   await open(page, `/cars/${id}/statistics?preset=all`, 'statistics');
-  const from = page.locator('main a', { hasText: /^priced [\d,]+ of [\d,]+ charges$/ });
+  const from = page.locator('main a', { hasText: /^[\d,]+ of [\d,]+ charges without a cost$/ });
+  assert.equal(plain(await from.innerText()).replace(/,/g, '').split(' ')[0], String(unpriced), 'the page says how many have no cost');
+  assert.doesNotMatch(await page.locator('main').innerText(), /\best\. |\$[\d.,]+ (USD )?estimated/, 'and works none out');
   await from.click();
   await ready(page, 'charges');
   assert.equal(param(page, 'priced'), 'no');

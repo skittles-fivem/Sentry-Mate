@@ -7,7 +7,6 @@
 //! not fit, or that cannot be judged (no odometer, no level, nothing shown before or after it), stays hidden.
 
 use super::charges::energy_added_of;
-use super::not_logged::{STOOD_KM, took_some};
 use super::system::{joined_within, starts_in};
 use model::{Charge, Drive, ImportSite};
 
@@ -22,6 +21,10 @@ const LEAST_MS: u64 = 60_000;
 const LEAST_KM: f64 = 1.0;
 /// What two readings of one odometer may differ by (two imports round it their own way).
 const SLACK_KM: f64 = 0.5;
+/// The most the odometer moved while the car stood still (km): a rounded reading.
+const STOOD_KM: f64 = 1.0;
+/// A charge that gained no more than this (kWh, points of % and km alike) took nothing: a rounded reading.
+const NOTHING: f64 = 0.1;
 /// The least a charge raised the battery (points).
 const LEAST_RISE: f64 = 3.0;
 /// What two readings of one level may differ by (points), and what a car standing still loses in a day.
@@ -103,14 +106,34 @@ impl Row {
     }
 }
 
+/// Whether a charge took anything: one with no energy and no gain in % or range is a charger's flicker, or an import's
+/// empty row.
+fn took_some(ch: &Charge) -> bool {
+    let gained = |a: Option<f64>, b: Option<f64>| b.zip(a).map(|(b, a)| b - a);
+    let took = [
+        energy_added_of(ch).0,
+        ch.energy_used_kwh,
+        gained(ch.start_soc, ch.end_soc),
+        gained(ch.start_range_km, ch.end_range_km),
+    ];
+    took.into_iter().flatten().any(|x| x > NOTHING)
+}
+
 /// The rows either side of `t` that `of` keeps: none where one side has none (a hole has two ends).
 fn beside(shown: &[Row], t: u64, of: impl Fn(&Row) -> bool) -> Option<(&Row, &Row)> {
     let (before, after) = shown.split_at(shown.partition_point(|r| r.start < t));
     Some((before.iter().rev().find(|r| of(r))?, after.iter().find(|r| of(r))?))
 }
 
+/// Whether the odometer may have said `km` at `t`, by the shown drives beside it.
+fn stood_at(shown: &[Row], t: u64, km: f64) -> bool {
+    beside(shown, t, |r| !r.charge).is_none_or(|(p, n)| {
+        p.odometer.1.is_none_or(|x| km >= x - SLACK_KM) && n.odometer.0.is_none_or(|x| km <= x + SLACK_KM)
+    })
+}
+
 /// Whether `h` may be a copy of a shown row: a drive over km a shown drive went over (at any time: no km is driven
-/// twice), a charge as one shown within [`TWIN_MS`].
+/// twice), a charge as one shown within [`TWIN_MS`] and at the same odometer.
 fn copied(shown: &[Row], h: &Row) -> bool {
     let off = |a: Option<f64>, b: Option<f64>, by: f64| a.zip(b).map(|(a, b)| (a - b).abs() > by);
     if !h.charge {
@@ -127,12 +150,14 @@ fn copied(shown: &[Row], h: &Row) -> bool {
             [Some(a), Some(b)] => a || b,
             [a, b] => a == Some(true) || b == Some(true) || energy() == Some(true),
         };
-        near && !elsewhere() && !differs()
+        // (the car drove between the two)
+        let drove = || h.odometer.0.is_some_and(|km| !stood_at(shown, r.start, km));
+        near && !elsewhere() && !drove() && !differs()
     })
 }
 
-/// Whether a drive's km are what the shown drives beside it leave open: more than a car that stood still may show, as
-/// a charge no input logged is estimated between two rows of one source, and the drive would part them.
+/// Whether a drive's km are what the shown drives beside it leave open: more than the odometer of a car that stood still
+/// may show.
 fn drive_fits(shown: &[Row], h: &Row) -> bool {
     let Some((p, n)) = beside(shown, h.start, |r| !r.charge) else { return false };
     let (Some(from), Some(to), Some((a, b))) = (p.odometer.1, n.odometer.0, h.went()) else { return false };
@@ -151,12 +176,7 @@ fn charge_fits(shown: &[Row], h: &Row) -> bool {
     let within = a >= from - drain(p.end, h.start) && b <= to + drain(h.end, n.start);
     // (the battery did rise in between, by a good part of it: a copy may fit the slack where it stood level)
     let rose = b - a >= LEAST_RISE && to - from >= LEAST_RISE.max((b - a) / 2.0);
-    let stood = match (h.odometer.0, beside(shown, h.start, |r| !r.charge)) {
-        (Some(km), Some((p, n))) => {
-            p.odometer.1.is_none_or(|x| km >= x - SLACK_KM) && n.odometer.0.is_none_or(|x| km <= x + SLACK_KM)
-        }
-        _ => true,
-    };
+    let stood = h.odometer.0.is_none_or(|km| stood_at(shown, h.start, km));
     within && rose && stood
 }
 
@@ -344,5 +364,16 @@ mod tests {
         assert!(shown_at(&shown, std::slice::from_ref(&ch)).is_empty());
         ch.at = Some((-31.0, -140.0));
         assert_eq!(shown_at(&shown, &[ch]), [12], "at another spot it is another charge");
+        // one that says no level, after the car drove on: the odometer tells them apart
+        let mut shown = a_hole();
+        shown.push(Row { soc: (None, None), amount: None, ..charge(Tm, (22.0, 22.1), (0.0, 0.0)) });
+        shown.push(drive(Tm, (30.0, 31.0), (130.0, 150.0), (90.0, 80.0)));
+        let mut ch = charge(Tf, (12.0, 14.0), (60.0, 90.0));
+        assert!(shown_at(&shown, std::slice::from_ref(&ch)).is_empty());
+        ch.odometer = (Some(75.0), Some(75.0));
+        assert_eq!(shown_at(&shown, std::slice::from_ref(&ch)), [12]);
+        // where it stood at the later one, that one may be its copy
+        ch.odometer = (Some(130.0), Some(130.0));
+        assert!(shown_at(&shown, &[ch]).is_empty());
     }
 }

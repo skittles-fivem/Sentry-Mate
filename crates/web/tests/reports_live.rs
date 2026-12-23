@@ -115,7 +115,7 @@ fn charge(car: CarId, start_ms: u64, end_ms: u64, k: f64) -> Charge {
         energy_used_kwh: Some(22.0),
         energy_spans: None,
         start_soc: Some(40.0),
-        end_soc: Some(80.0),
+        end_soc: Some(70.0),
         start_range_km: None,
         end_range_km: None,
         power_max_kw: Some(11.0),

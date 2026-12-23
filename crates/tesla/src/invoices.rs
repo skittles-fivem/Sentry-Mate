@@ -1,33 +1,40 @@
 //! Supercharger invoices, read from Tesla with the account's own Owner API tokens: only when an admin turned them on
 //! (`/integrations/tesla` `invoices`), read only, in the poller's pacing (one request at a time, after the cars).
 //!
-//! Two reads, both `GET` on Tesla's ownership host ([`crate::hosts::OWNERSHIP_HOST`], global accounts only: no public
-//! source names one for China, where Tesla's charging history is not open yet):
+//! Two kinds of read, for global accounts only (no public source names a host for China, where Tesla's charging
+//! history is not open yet):
 //!
-//! - **The charging history** of a vehicle, a page at a time: `/mobile-app/charging/history?vin=...&
-//!   deviceLanguage=en&deviceCountry=US&operationName=getChargingHistoryV2&pageNo=N&pageSize=25` (the route Tesla's
-//!   app uses with an Owner API token). Its records are the shape Tesla documents for the Fleet API's
-//!   `/api/1/dx/charging/history`: `sessionId`, `vin`, `siteLocationName`, `chargeStartDateTime`,
-//!   `chargeStopDateTime`, `unlatchDateTime`, `countryCode`, `fees[]` (`feeType` `CHARGING` / `PARKING`, `currencyCode`,
-//!   `rateBase`, `usageBase`/`usageTier*`, `totalDue`, `netDue`, `uom`), `invoices[]` (`fileName`, `contentId`).
-//! - **An invoice's PDF**: `/mobile-app/charging/invoice/{contentId}?deviceLanguage=en&deviceCountry=US&vin=...`.
+//! - **The charging history** of a vehicle, a page at a time. Tesla documents none of the ways to ask for it, and one
+//!   that gives the newest sessions may ignore the page number, so there are four ([`Way`]), tried in turn until one
+//!   is known to have reached the oldest session. Three are a `GET` on Tesla's ownership host
+//!   ([`crate::hosts::OWNERSHIP_HOST`]), `/mobile-app/charging/history?vin=...&deviceLanguage=en&deviceCountry=US&
+//!   operationName=getChargingHistoryV2` with the page asked for as `pageNo=N&pageSize=25`, or as
+//!   `pageNumber=N&pageSize=25&sortBy=start_datetime&sortOrder=DESC`, or the same with `ASC` (the oldest first). The
+//!   last is the read-only GraphQL query of the same name Tesla's app sends, a `POST` to
+//!   [`crate::hosts::CHARGING_HOST`] ([`history_query`]).
+//!   The records are the shape Tesla documents for the Fleet API's `/api/1/dx/charging/history`: `sessionId`, `vin`,
+//!   `siteLocationName`, `chargeStartDateTime`, `chargeStopDateTime`, `unlatchDateTime`, `countryCode`, `fees[]`
+//!   (`feeType` `CHARGING` / `PARKING`, `currencyCode`, `rateBase`, `usageBase`/`usageTier*`, `totalDue`, `netDue`,
+//!   `uom`), `invoices[]` (`fileName`, `contentId`).
+//! - **An invoice's PDF**: `GET /mobile-app/charging/invoice/{contentId}?deviceLanguage=en&deviceCountry=US&vin=...`
+//!   on the ownership host.
 //!
-//! The backfill reads every page of each vehicle's history once (resumable: the next page is saved with the account),
-//! then the first pages are read again once a day and soon after a DC charge ends, up to a session that led the
-//! history when it was last read ([`Walk`]); then each invoice not kept yet is downloaded, one request at a time. A
-//! full VIN goes to Tesla in the query (Tesla asks for it) and is never stored or logged here.
+//! The backfill reads every page of each vehicle's history once (resumable: the way and the next page are saved with
+//! the account), then the first pages are read again once a day and soon after a DC charge ends, up to a session that
+//! led the history when it was last read ([`Walk`]); then each invoice not kept yet is downloaded, one request at a
+//! time. A full VIN goes to Tesla in the query (Tesla asks for it) and is never stored or logged here.
 
 use crate::store::ErrorInfo;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Records asked per page. Tesla may give fewer than asked: a short page is not the last one, an empty page is.
 pub const PAGE_SIZE: u32 = 25;
 /// The most pages of one vehicle's history read in one go (a lifetime of Supercharging is well under this).
 pub const MAX_PAGES: u32 = 400;
-/// A page past the first that Tesla fails this many times in a row, waits between them, is taken for one past the
-/// end: not a sure end, so it is asked for again once a day ([`Backfill::ended_by_error`]).
+/// A page that Tesla fails this many times in a row, waits between them, ends that way of asking
+/// ([`End::Refused`]): the next one goes on.
 pub const END_TRIES: u32 = 4;
 /// A PDF that failed is tried again this much later; after [`PDF_TRIES`] times only every [`PDF_RETRY_LATE_MS`].
 pub const PDF_RETRY_MS: u64 = 24 * 3_600_000;
@@ -81,12 +88,66 @@ pub struct Found {
     pub session: Session,
 }
 
+/// A way to ask for a page of a vehicle's history, in the order they are tried.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Way {
+    #[default]
+    PageNo,
+    PageNumber,
+    /// As [`Way::PageNumber`], the oldest session first.
+    OldestFirst,
+    /// The GraphQL query of Tesla's app. It may list the sessions of every car of the account.
+    Graphql,
+}
+
+pub const WAYS: [Way; 4] = [Way::PageNo, Way::PageNumber, Way::OldestFirst, Way::Graphql];
+
+impl Way {
+    /// The first page asked for.
+    fn start(self) -> u32 {
+        u32::from(self != Way::PageNo)
+    }
+}
+
+/// How a read of the history ended, from the best to the worst for who wants every session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum End {
+    /// At the oldest session (a check: at a session known before).
+    Reached,
+    /// No more came, but that may not be all: only one full page (or nothing) ever came, Tesla told of more than it
+    /// gave, or a record could not be read.
+    Unsure,
+    /// The same page came again: Tesla ignores the page number asked for this way.
+    SamePage,
+    /// A page failed [`END_TRIES`] times.
+    Refused,
+}
+
+impl End {
+    pub fn word(self) -> &'static str {
+        match self {
+            End::Reached => "reached",
+            End::Unsure => "unsure",
+            End::SamePage => "same_page",
+            End::Refused => "refused",
+        }
+    }
+}
+
 /// How far the invoices of an account are read, saved with the account (a restart goes on where it was).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Progress {
     /// Each vehicle's backfill (by Tesla's id of it).
     #[serde(default)]
     pub backfill: BTreeMap<String, Backfill>,
+    /// The way that last reached the oldest session: the account's next backfill starts with it.
+    #[serde(default)]
+    pub way: Option<Way>,
+    /// The first way that gave the newest sessions: the checks ask that way.
+    #[serde(default)]
+    pub newest_by: Option<Way>,
     #[serde(default)]
     pub last_check_ms: Option<u64>,
     /// The next daily check (or a check soon after a DC charge ended).
@@ -113,24 +174,48 @@ pub struct Progress {
     pub pdf_failed: BTreeMap<String, (u64, u32)>,
 }
 
-/// One read of a vehicle's history, page after page from the newest: its backfill, or a check for new sessions.
+/// One read of a vehicle's history one way, page after page: its backfill, or a check for new sessions.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Walk {
+    pub way: Way,
     pub next_page: u32,
-    /// The first page that answered (none yet). Tesla does not say whether pages count from 0 or from 1: page 0 is
-    /// asked for first each time, and page 1 when 0 is refused or empty.
+    /// The first page that answered (none yet). Tesla does not say whether `pageNo` counts from 0 or from 1: page 0
+    /// is asked for first each time, and page 1 when 0 is refused or empty.
     pub first: Option<u32>,
     /// The keys of the last page read, to tell a server that ignores the page number (the same page again).
     pub last_page: Vec<String>,
-    /// The keys of the first page with sessions: a later check that meets one has read all that came since.
+    /// The keys of every session this walk read, and how many different pages they came on (a page of mostly the same
+    /// sessions counts once).
+    pub seen: BTreeSet<String>,
+    pub pages: u32,
+    /// Records that could not be read (no id or no start time).
+    pub unread: u64,
+    /// The keys of the newest page with sessions: a later check that meets one has read all that came since. A
+    /// backfill's next way of asking takes it over.
     pub top: Vec<String>,
+    /// The way that gave `top`: a check asks the same way, so it meets those keys (GraphQL's newest page may hold
+    /// other cars' sessions only, and the others' this car's only).
+    pub top_by: Way,
     /// The page to read next failed: not asked for before this, how many errors in a row, and how many of those were
     /// Tesla's answer for it. One vehicle's failing history holds up no other vehicle, nor the PDFs.
     pub retry_ms: u64,
     pub errors: u32,
     pub refusals: u32,
+    /// One of those was a plain no, not a [`Failure::Passing`].
+    pub told_no: bool,
     pub error: Option<ErrorInfo>,
+}
+
+/// How a page asked for failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// Tesla says there is no such page.
+    Gone,
+    /// Tesla refuses it, or its answer is no history.
+    Refused,
+    /// Its host is down, out of reach or limits requests: it may answer later.
+    Passing,
 }
 
 /// What Tesla's refusal of a page means.
@@ -140,52 +225,107 @@ pub enum Refused {
     Next,
     /// The same is asked for again later.
     Later,
-    /// The end of the history: sure, or as far as can be told.
-    End { sure: bool },
+    /// The walk is over.
+    Over(End),
 }
 
 impl Walk {
-    /// Takes in the page asked for: how many records it held, and the keys of its sessions. Whether the walk is over:
-    /// at an empty page, at a session of `known` (the [`Walk::top`] of the read before), or at a page given again.
-    /// The first page may come twice (as page 0 and as page 1), and page 0 may be empty where pages count from 1.
-    /// A page with no readable session is never taken for one given again: there is nothing to compare.
-    pub fn read(&mut self, records: usize, keys: Vec<String>, known: &[String]) -> bool {
-        let page = self.next_page;
-        let first = *self.first.get_or_insert(page);
-        let over = (records == 0 && page > 0)
-            || (page > first + 1 && !keys.is_empty() && keys == self.last_page)
-            || keys.iter().any(|k| known.contains(k))
-            || page.saturating_sub(first) + 1 >= MAX_PAGES;
-        if self.top.is_empty() {
-            self.top.clone_from(&keys);
-        }
-        self.last_page = keys;
-        self.next_page = page + 1;
-        self.clear();
-        over
+    pub fn new(way: Way) -> Walk {
+        Walk { way, next_page: way.start(), ..Walk::default() }
     }
 
-    /// Tesla would not give the page asked for (`gone`: it says there is no such page).
-    pub fn refused(&mut self, gone: bool) -> Refused {
-        match self.first {
+    /// Takes in the page asked for. How the walk ended, when it is over: at an empty page, at a session of `known`
+    /// (the [`Walk::top`] of the read before), where Tesla says it is the last, at a page given again, or, the oldest
+    /// first, where it meets the newest page. The first `pageNo` page may come twice (as page 0 and as page 1), and
+    /// page 0 may be empty where pages count from 1. A page with no readable session is never taken for one given
+    /// again: there is nothing to compare.
+    pub fn read(&mut self, page: &Page, known: &[String]) -> Option<End> {
+        let n = self.next_page;
+        let first = *self.first.get_or_insert(n);
+        let keys = page.keys();
+        let new = keys.iter().filter(|k| !self.seen.contains(*k)).count();
+        // (most of them new: a session that came meanwhile moves the others by one, and makes no other page of it)
+        self.pages += u32::from(new * 2 > keys.len());
+        self.unread += page.records.saturating_sub(keys.len()) as u64;
+        self.seen.extend(keys.iter().cloned());
+        let twice = u32::from(self.way == Way::PageNo);
+        let end = if keys.iter().any(|k| known.contains(k)) || self.met_newest(page, &keys) {
+            Some(End::Reached)
+        } else if page.records == 0 && n > 0 {
+            Some(if self.all_came(page) { End::Reached } else { End::Unsure })
+        } else if self.told_last(page) && self.all_came(page) {
+            Some(End::Reached)
+        } else if n > first + twice && !keys.is_empty() && keys == self.last_page {
+            Some(End::SamePage)
+        } else if n - first + 1 >= MAX_PAGES {
+            Some(End::Unsure)
+        } else {
+            None
+        };
+        if self.top.is_empty() && self.way != Way::OldestFirst {
+            self.top.clone_from(&keys);
+            self.top_by = self.way;
+        }
+        self.last_page = keys;
+        self.next_page = n + 1;
+        self.clear();
+        end
+    }
+
+    /// Whether Tesla says there is nothing after this page. The count is believed only where Tesla does not say
+    /// whether more come: it may be the page's own.
+    fn told_last(&self, page: &Page) -> bool {
+        page.more.map_or(page.total == Some(self.seen.len() as u64), |more| !more)
+    }
+
+    /// Whether the sessions read are all there are, at a page that looks like the last. One full page and then no
+    /// more is also what a way of asking that ignores the page number gives, and so is nothing at all from one that
+    /// is not served: only GraphQL is believed there.
+    fn all_came(&self, page: &Page) -> bool {
+        let have = self.seen.len();
+        let more = page.total.is_some_and(|t| t > have as u64) || (page.records == 0 && page.more == Some(true));
+        if more || self.unread > 0 || have < self.top.len() {
+            return false;
+        }
+        let graphql = self.way == Way::Graphql;
+        if have == 0 {
+            return graphql;
+        }
+        self.pages > 1 || have < PAGE_SIZE as usize || (graphql && self.told_last(page))
+    }
+
+    /// Whether a read from the oldest session on came to the newest page: nothing is missing between them. The page
+    /// must run from old to new, and not be the newest page itself with its order turned round.
+    fn met_newest(&self, page: &Page, keys: &[String]) -> bool {
+        let (Some(a), Some(b), Some(oldest)) = (page.sessions.first(), page.sessions.last(), keys.first()) else {
+            return false;
+        };
+        self.way == Way::OldestFirst
+            && self.unread == 0
+            && a.start_ms < b.start_ms
+            && keys.iter().any(|k| self.top.contains(k))
+            && (self.pages > 1 || !self.top.contains(oldest))
+    }
+
+    /// Tesla would not give the page asked for.
+    pub fn refused(&mut self, why: Failure) -> Refused {
+        if why == Failure::Gone && self.way == Way::PageNo {
             // pages may count from 1: a refused page 0 says so
-            None if gone && self.next_page == 0 => {
+            if self.first.is_none() && self.next_page == 0 {
                 self.next_page = 1;
-                Refused::Next
+                return Refused::Next;
             }
-            // no page came at all: the vehicle's history is refused, and may be open later
-            None => {
-                self.next_page = 0;
-                Refused::Later
-            }
-            // page 0 was empty, and there is no page 1: a vehicle with no sessions
-            Some(_) if gone && self.next_page == 1 && self.top.is_empty() => Refused::End { sure: true },
-            // past the last page, or a passing error
-            Some(_) => {
-                self.refusals += 1;
-                if self.refusals >= END_TRIES { Refused::End { sure: false } } else { Refused::Later }
+            // page 0 was empty, and there is no page 1
+            if self.first == Some(0) && self.next_page == 1 && self.seen.is_empty() && self.unread == 0 {
+                return Refused::Over(End::Unsure);
             }
         }
+        if self.first.is_none() {
+            self.next_page = self.way.start();
+        }
+        self.refusals += 1;
+        self.told_no |= why != Failure::Passing;
+        if self.refusals >= END_TRIES { Refused::Over(End::Refused) } else { Refused::Later }
     }
 
     /// The page to read next failed with `e`: asked for again later, each time later than the last.
@@ -199,7 +339,7 @@ impl Walk {
 
     /// Nothing wrong with the page to read next.
     fn clear(&mut self) {
-        (self.retry_ms, self.errors, self.refusals, self.error) = (0, 0, 0, None);
+        (self.retry_ms, self.errors, self.refusals, self.told_no, self.error) = (0, 0, 0, false, None);
     }
 }
 
@@ -215,10 +355,21 @@ pub struct Backfill {
     #[serde(flatten)]
     pub walk: Walk,
     pub done: bool,
-    /// Done only because the next page failed [`END_TRIES`] times: that page is asked for again once a day, and the
-    /// history read on from it when it comes.
+    /// Done only because no way got past a page that failed [`END_TRIES`] times: that page is asked for again once a
+    /// day (and so are those of `resume`), and the history read on from it when it comes.
     #[serde(default)]
     pub ended_by_error: bool,
+    /// How each way tried so far ended.
+    #[serde(default)]
+    pub ends: BTreeMap<Way, End>,
+    /// How the whole read ended (none: still reading). [`End::Refused`] while not `done`: every way was refused and
+    /// nothing came, asked again once a day.
+    #[serde(default)]
+    pub end: Option<End>,
+    /// The walks a refused page ended that may go on later: some pages came, or the failures were all passing ones.
+    /// Each is asked for its page again once a day when no way reached the oldest session.
+    #[serde(default)]
+    pub resume: BTreeMap<Way, Walk>,
     #[serde(default)]
     pub found: u64,
     /// The car the vehicle was matched to when its history was read (`None`: not matched). The sessions carry the
@@ -233,10 +384,20 @@ pub struct Backfill {
     pub read_as: u32,
 }
 
+impl Backfill {
+    /// Whether the newest sessions were read, so that a check has something to read up to: when it is done, and while
+    /// further ways are tried for the older ones.
+    pub fn checkable(&self) -> bool {
+        self.done || (!self.ends.is_empty() && !self.walk.top.is_empty())
+    }
+}
+
 /// How sessions are read now: a backfill read an older way ([`Backfill::read_as`]) is done again once. 2: up to an
 /// empty page (before, a page shorter than asked ended it, and the older sessions were never read). 3: a page that
-/// fails is no sure end (before, one passing error could end it, and a check could leave new sessions unread).
-pub const READ_AS: u32 = 3;
+/// fails is no sure end (before, one passing error could end it, and a check could leave new sessions unread). 4: a
+/// page given again is no sure end (before, the sessions after the newest 25 were never read), and a session of a
+/// car not known here is not given to the car asked for.
+pub const READ_AS: u32 = 4;
 
 impl Progress {
     /// Starts the backfill again for each vehicle (Tesla id, the car it is matched to now) whose history was read
@@ -252,6 +413,30 @@ impl Progress {
             }
         }
         again
+    }
+
+    /// The way to ask next, of those not in `ends`: the one that reached the oldest session before, then the others
+    /// in turn. The oldest first needs the newest page to meet, so the way that gives it goes before.
+    fn next_way(&self, ends: &BTreeMap<Way, End>) -> Option<Way> {
+        let straight = self.way.filter(|w| *w != Way::OldestFirst);
+        let first = [straight, self.newest_by, self.way];
+        first.into_iter().flatten().chain(WAYS).find(|w| !ends.contains_key(w))
+    }
+
+    /// Starts the backfill of a vehicle that has none, matched to `car` now.
+    pub fn start(&mut self, tid: &str, car: Option<model::CarId>) {
+        if self.backfill.contains_key(tid) {
+            return;
+        }
+        let walk = Walk::new(self.next_way(&BTreeMap::new()).unwrap_or_default());
+        let b = Backfill { walk, car, read_as: READ_AS, ..Backfill::default() };
+        self.backfill.insert(tid.to_string(), b);
+    }
+
+    /// The way a check of a vehicle for new sessions asks: the one that gave the page it reads up to.
+    pub fn check_way(&self, tid: &str) -> Way {
+        let top_by = self.backfill.get(tid).filter(|b| !b.walk.top.is_empty()).map(|b| b.walk.top_by);
+        top_by.or(self.newest_by).unwrap_or_default()
     }
 
     /// Whether a backfill is not done for some vehicle of `vehicles` (Tesla ids).
@@ -270,46 +455,91 @@ impl Progress {
         }
     }
 
+    /// How the reads of the histories of `vehicles` ended, the worst of them (none: one is still being read). One an
+    /// older server read, of a car that has left the account since, says nothing: it is not read again.
+    pub fn end(&self, vehicles: &[String]) -> Option<End> {
+        let ends = vehicles.iter().map(|v| self.backfill.get(v));
+        let ends = ends.filter(|b| !b.is_some_and(|b| b.done && b.end.is_none())).map(|b| b?.end);
+        ends.collect::<Option<Vec<End>>>()?.into_iter().max()
+    }
+
     /// The walk under way of a vehicle: its check's, or its backfill's.
     pub fn walk(&mut self, tid: &str, check: bool) -> Option<&mut Walk> {
         if check { self.checks.get_mut(tid) } else { self.backfill.get_mut(tid).map(|b| &mut b.walk) }
     }
 
-    /// The backfill of a vehicle came to its end at `now_ms`, a `sure` one or not.
-    pub fn backfilled(&mut self, tid: &str, sure: bool, now_ms: u64, check_ms: u64) {
-        let Some(b) = self.backfill.get_mut(tid) else { return };
-        b.walk.clear();
-        b.walk.last_page.clear();
-        (b.done, b.ended_by_error) = (true, !sure);
-        if !sure {
-            b.walk.retry_ms = now_ms.saturating_add(check_ms);
+    /// The backfill of a vehicle came to an `end` one way at `now_ms`: it is done when that is the oldest session, or
+    /// when no other way is left; else the next way goes on.
+    pub fn backfilled(&mut self, tid: &str, end: End, now_ms: u64, check_ms: u64) {
+        let Some(mut b) = self.backfill.remove(tid) else { return };
+        let mut last = std::mem::take(&mut b.walk);
+        let (error, told_no) = (last.error.take(), last.told_no);
+        last.clear();
+        last.last_page.clear();
+        b.ends.insert(last.way, end);
+        let (top, top_by) = (last.top.clone(), last.top_by);
+        let led = |w: Walk| Walk { top: top.clone(), top_by, ..w };
+        let later = now_ms.saturating_add(check_ms);
+        let over = |b: &mut Backfill, end: End| {
+            (b.done, b.ended_by_error, b.end) = (true, end == End::Refused, Some(end));
+        };
+        if end == End::Reached {
+            self.way = Some(last.way);
+            b.resume.clear();
+            b.walk = led(Walk { next_page: last.next_page, ..Walk::new(last.way) });
+            over(&mut b, End::Reached);
+        } else {
+            if end == End::Refused && (last.first.is_some() || !told_no) {
+                // (one try a day from now on, until a page of it comes)
+                (last.retry_ms, last.refusals) = (later, END_TRIES - 1);
+                b.resume.insert(last.way, last);
+            }
+            let came = b.ends.values().any(|e| *e != End::Refused) || b.resume.values().any(|w| w.first.is_some());
+            let soonest = b.resume.iter().min_by_key(|(_, w)| w.retry_ms).map(|(way, _)| *way).filter(|_| came);
+            if let Some(way) = self.next_way(&b.ends) {
+                b.walk = led(Walk::new(way));
+                if top.is_empty() {
+                    // (nothing came yet: what is wrong stays told, and once every way was refused each is tried once)
+                    b.walk.error = error;
+                    b.walk.refusals = if b.end == Some(End::Refused) { END_TRIES - 1 } else { 0 };
+                }
+            } else if let Some(r) = soonest.and_then(|way| b.resume.remove(&way)) {
+                b.walk = led(r);
+                over(&mut b, End::Refused);
+            } else if let Some(end) = b.ends.values().copied().filter(|e| *e != End::Refused).max() {
+                b.walk = led(Walk::default());
+                over(&mut b, end);
+            } else {
+                b.ends.clear();
+                b.resume.clear();
+                b.end = Some(End::Refused);
+                let way = self.next_way(&b.ends).unwrap_or_default();
+                b.walk = Walk { retry_ms: later, refusals: END_TRIES - 1, error, ..Walk::new(way) };
+            }
         }
-        if self.last_check_ms.is_none() {
+        if self.last_check_ms.is_none() && b.checkable() {
             self.last_check_ms = Some(now_ms);
-            self.next_check_ms = now_ms.saturating_add(check_ms);
+            self.next_check_ms = later;
         }
+        self.backfill.insert(tid.to_string(), b);
     }
 
-    /// The check of a vehicle came to its end at `now_ms`. At one that is not `sure`, sessions may be left unread from
-    /// its next page on: the backfill has that page asked for again once a day, and reads on from it.
-    pub fn checked(&mut self, tid: &str, sure: bool, now_ms: u64, check_ms: u64) {
+    /// The check of a vehicle came to an `end` at `now_ms`. Where that is not a session known before, nor the end of
+    /// the history, new sessions may be left unread: the backfill starts again, so none stays out.
+    pub fn checked(&mut self, tid: &str, end: End, now_ms: u64) {
         self.last_check_ms = Some(now_ms);
-        let (Some(c), Some(b)) = (self.checks.remove(tid), self.backfill.get_mut(tid)) else { return };
-        if !c.top.is_empty() {
-            b.walk.top = c.top;
-        }
-        if sure {
+        let Some(c) = self.checks.remove(tid) else { return };
+        if end == End::Reached || (end != End::Refused && c.seen.is_empty() && c.unread == 0) {
+            if let Some(b) = self.backfill.get_mut(tid).filter(|_| !c.top.is_empty()) {
+                (b.walk.top, b.walk.top_by) = (c.top, c.way);
+            }
             return;
         }
-        let pending = !b.done || b.ended_by_error;
-        if !pending || c.next_page < b.walk.next_page {
-            b.walk.next_page = c.next_page;
-            b.walk.last_page.clear();
+        if c.first.is_none() && self.newest_by == Some(c.way) {
+            // this way of asking is not served any more
+            self.newest_by = None;
         }
-        if b.done {
-            b.ended_by_error = true;
-            b.walk.retry_ms = now_ms.saturating_add(check_ms);
-        }
+        self.backfill.remove(tid);
     }
 
     pub fn note_error(&mut self, e: ErrorInfo, first_ms: u64, max_ms: u64) {
@@ -332,7 +562,8 @@ impl Progress {
 
     /// When each walk may go on.
     fn retries(&mut self) -> impl Iterator<Item = &mut u64> {
-        self.backfill.values_mut().map(|b| &mut b.walk).chain(self.checks.values_mut()).map(|w| &mut w.retry_ms)
+        let backfills = self.backfill.values_mut().flat_map(|b| b.resume.values_mut().chain([&mut b.walk]));
+        backfills.chain(self.checks.values_mut()).map(|w| &mut w.retry_ms)
     }
 
     /// The clock went back by `back_ms`: what is due moves back as far.
@@ -368,10 +599,20 @@ impl Progress {
 }
 
 /// A page of the history: its sessions, and how many records it held (none: past the last page).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Page {
     pub sessions: Vec<Session>,
     pub records: usize,
+    /// How many sessions Tesla says there are in all, and whether more come after this page (none: not said).
+    pub total: Option<u64>,
+    pub more: Option<bool>,
+}
+
+impl Page {
+    /// The keys its sessions are kept under.
+    pub fn keys(&self) -> Vec<String> {
+        self.sessions.iter().filter_map(|s| key_of(&s.id)).collect()
+    }
 }
 
 fn text(v: &Value, k: &str) -> Option<String> {
@@ -397,9 +638,19 @@ fn round(v: f64, places: i32) -> f64 {
     (v * m).round() / m
 }
 
+/// Whether an answer tells of an error (`errors` or `error`).
+fn tells_error(o: &Value) -> bool {
+    ["errors", "error"].iter().filter_map(|k| o.get(k)).any(|e| match e {
+        Value::Null | Value::Bool(false) => false,
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    })
+}
+
 /// The records of a history answer: `{ data: [...] }`, `{ response: { data: [...] } }` or `{ response: [...] }`; a
-/// `data` of `null` holds none. No records and an error told beside them (`errors` or `error`) is no answer: not an
-/// empty page.
+/// `data` of `null` holds none. No records and an error told beside them is no answer: not an empty page.
 fn records(v: &Value) -> Option<&[Value]> {
     let inner = v.get("response");
     let data = v.get("data").or_else(|| inner.and_then(|r| r.get("data")));
@@ -407,25 +658,30 @@ fn records(v: &Value) -> Option<&[Value]> {
         Some(Value::Null) => &[],
         d => d.or(inner).unwrap_or(v).as_array()?,
     };
-    let told = |o: &Value| {
-        ["errors", "error"].iter().filter_map(|k| o.get(k)).any(|e| match e {
-            Value::Null | Value::Bool(false) => false,
-            Value::Array(a) => !a.is_empty(),
-            Value::Object(o) => !o.is_empty(),
-            Value::String(s) => !s.is_empty(),
-            _ => true,
-        })
-    };
-    if recs.is_empty() && (told(v) || inner.is_some_and(told)) {
+    if recs.is_empty() && (tells_error(v) || inner.is_some_and(tells_error)) {
         return None;
     }
     Some(recs)
 }
 
-/// Reads a history page. `None`: not a history answer.
+/// Reads a history page, of a `GET` or of GraphQL (`{ data: { me: { charging: { historyV2: { data: [...] } } } } }`).
+/// `None`: not a history answer.
 pub fn page(v: &Value) -> Option<Page> {
-    let recs = records(v)?;
-    Some(Page { records: recs.len(), sessions: recs.iter().filter_map(session).collect() })
+    let at = match v.pointer("/data/me") {
+        Some(me) => me.pointer("/charging/historyV2")?,
+        None => v,
+    };
+    let recs = records(at)?;
+    if recs.is_empty() && tells_error(v) {
+        return None;
+    }
+    let told = |k: &str| at.get(k).or_else(|| at.get("response")?.get(k));
+    Some(Page {
+        records: recs.len(),
+        sessions: recs.iter().filter_map(session).collect(),
+        total: told("totalResults").and_then(Value::as_u64),
+        more: told("hasMoreData").and_then(Value::as_bool),
+    })
 }
 
 /// One record of the history (none without an id or a start time).
@@ -633,15 +889,47 @@ pub fn key_of(id: &str) -> Option<String> {
     (!id.is_empty()).then(|| format!("tesla-{id}"))
 }
 
-/// The history path of a page. The VIN goes in the query because Tesla asks for it; it is checked to be one.
-pub fn history_path(vin: &crate::FullVin, page: u32) -> Option<String> {
+/// The path of a history page asked for one way. The VIN goes in the query because Tesla asks for it; it is checked
+/// to be one.
+pub fn history_path(vin: &crate::FullVin, way: Way, page: u32) -> Option<String> {
     let v = vin.expose();
-    (v.len() == 17 && v.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| {
-        format!(
-            "/mobile-app/charging/history?vin={v}&deviceLanguage=en&deviceCountry=US&operationName=getChargingHistoryV2\
-             &pageNo={page}&pageSize={PAGE_SIZE}"
-        )
+    if v.len() != 17 || !v.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let (route, asked) = match way {
+        Way::PageNo => (HISTORY, format!("&pageNo={page}&pageSize={PAGE_SIZE}")),
+        Way::PageNumber => (HISTORY, sorted(page, "DESC")),
+        Way::OldestFirst => (HISTORY, sorted(page, "ASC")),
+        // (the page is asked for in the body: [`history_query`])
+        Way::Graphql => ("/graphql", String::new()),
+    };
+    Some(format!("{route}?vin={v}&deviceLanguage=en&deviceCountry=US&operationName=getChargingHistoryV2{asked}"))
+}
+
+const HISTORY: &str = "/mobile-app/charging/history";
+
+fn sorted(page: u32, order: &str) -> String {
+    format!("&pageNumber={page}&pageSize={PAGE_SIZE}&sortBy=start_datetime&sortOrder={order}")
+}
+
+/// The GraphQL query of Tesla's app for a page of the history, with the fields [`session`] reads: a read, and the
+/// only query this server sends. No VIN goes in it.
+const HISTORY_QUERY: &str = "query getChargingHistoryV2($pageNumber: Int!, $sortBy: String, $sortOrder: SortByEnum) { \
+    me { charging { historyV2(pageNumber: $pageNumber, sortBy: $sortBy, sortOrder: $sortOrder) { \
+    data { sessionId vin siteLocationName countryCode chargeStartDateTime chargeStopDateTime unlatchDateTime \
+    fees { feeType currencyCode rateBase rateTier1 rateTier2 rateTier3 rateTier4 \
+    usageBase usageTier1 usageTier2 usageTier3 usageTier4 totalDue netDue uom } \
+    invoices { fileName contentId } } \
+    totalResults hasMoreData pageNumber } } } }";
+
+/// The body that asks for a page over GraphQL.
+pub fn history_query(page: u32) -> String {
+    json!({
+        "operationName": "getChargingHistoryV2",
+        "query": HISTORY_QUERY,
+        "variables": { "sortBy": "start_datetime", "sortOrder": "DESC", "pageNumber": page },
     })
+    .to_string()
 }
 
 /// The path of an invoice's PDF (`id` as [`session`] checked it).
@@ -661,7 +949,6 @@ pub fn invoice_path(id: &str, vin: Option<&crate::FullVin>) -> Option<String> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn times() {
@@ -761,8 +1048,22 @@ mod tests {
     #[test]
     fn paths_carry_only_checked_values() {
         let vin = crate::FullVin::new("5YJ3E1EA0PF000001");
-        assert!(history_path(&vin, 3).unwrap().contains("&pageNo=3&pageSize=25"));
-        assert!(history_path(&crate::FullVin::new("5YJ3E1EA0PF00000&"), 0).is_none());
+        let path = |way| history_path(&vin, way, 3).unwrap();
+        assert!(path(Way::PageNo).ends_with("&pageNo=3&pageSize=25"));
+        let sorted = "&pageNumber=3&pageSize=25&sortBy=start_datetime&sortOrder=";
+        assert!(path(Way::PageNumber).ends_with(&format!("{sorted}DESC")));
+        assert!(path(Way::OldestFirst).ends_with(&format!("{sorted}ASC")));
+        assert!(path(Way::Graphql).starts_with("/graphql?vin=5YJ3E1EA0PF000001&"));
+        for way in WAYS {
+            assert!(path(way).contains("operationName=getChargingHistoryV2"));
+            assert!(history_path(&crate::FullVin::new("5YJ3E1EA0PF00000&"), way, 1).is_none());
+        }
+        // the GraphQL query: a read, its braces closed
+        let q: Value = serde_json::from_str(&history_query(3)).unwrap();
+        let text = q["query"].as_str().unwrap();
+        assert_eq!(q["variables"], json!({"sortBy": "start_datetime", "sortOrder": "DESC", "pageNumber": 3}));
+        assert!(text.starts_with("query ") && !text.contains("mutation"));
+        assert_eq!(text.matches('{').count(), text.matches('}').count());
         assert!(invoice_path("../x", None).is_none());
         assert_eq!(
             invoice_path("made-up-1", None).as_deref(),
@@ -863,77 +1164,270 @@ mod tests {
         assert_eq!(records(Value::Null), None);
         // records that came are taken, whatever is told beside them
         assert_eq!(records(json!({"data": [{"nothing": 1}], "errors": [{"message": "Made-up error"}]})), Some(1));
+        // GraphQL's: under what was asked for, with how many there are
+        let v2 = |h: Value| json!({"data": {"me": {"charging": {"historyV2": h}}}});
+        let p = page(&v2(json!({"data": [{"nothing": 1}], "totalResults": 60, "hasMoreData": true}))).unwrap();
+        assert_eq!((p.records, p.total, p.more), (1, Some(60), Some(true)));
+        assert_eq!(records(v2(json!({"data": [], "totalResults": 0, "hasMoreData": false}))), Some(0));
+        assert_eq!(records(v2(Value::Null)), None);
+        assert_eq!(records(json!({"data": {"me": null}})), None);
+        let mut refused = v2(json!({"data": null}));
+        refused["errors"] = json!([{"message": "Made-up error"}]);
+        assert_eq!(records(refused), None);
+    }
+
+    /// A page of made-up sessions, by their numbers: a higher one is newer.
+    fn made(ids: impl IntoIterator<Item = u32>) -> Page {
+        let day = |n: u32| json!({"sessionId": n, "chargeStartDateTime": format!("{}-01-01T10:00:00Z", 1980 + n)});
+        page(&json!({"data": ids.into_iter().map(day).collect::<Vec<_>>()})).unwrap()
+    }
+
+    fn key(n: u32) -> String {
+        format!("tesla-{n}")
+    }
+
+    /// A page of records with nothing that can be read.
+    fn unreadable() -> Page {
+        page(&json!({"data": [{"nothing": 1}]})).unwrap()
     }
 
     #[test]
     fn a_walk_ends_where_the_history_does() {
-        let keys = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let e = || ErrorInfo { code: "x".into(), message: "x".into(), at_ms: 0 };
-        // page 0 refused, then page 1 too: nothing came, never the end, and page 0 is asked for again
+        // page 0 refused, then page 1 too: page 0 is asked for again, a few times
         let mut w = Walk::default();
-        assert_eq!((w.refused(true), w.next_page), (Refused::Next, 1));
-        for _ in 0..2 * END_TRIES {
-            assert_eq!((w.refused(true), w.next_page), (Refused::Later, 0));
-            assert_eq!((w.refused(true), w.next_page), (Refused::Next, 1));
+        for _ in 1..END_TRIES {
+            assert_eq!((w.refused(Failure::Gone), w.next_page), (Refused::Next, 1));
+            assert_eq!((w.refused(Failure::Gone), w.next_page), (Refused::Later, 0));
         }
-        // page 0 empty: page 1 is asked for, once
-        for refused in [false, true] {
-            let mut w = Walk::default();
-            assert!(!w.read(0, Vec::new(), &[]));
-            assert_eq!(w.next_page, 1);
-            if refused {
-                assert_eq!(w.refused(true), Refused::End { sure: true });
-            } else {
-                assert!(w.read(0, Vec::new(), &[]));
-            }
-        }
-        // a page that fails each time: the end, not a sure one; an answer between them starts the count again
+        assert_eq!(w.refused(Failure::Gone), Refused::Next);
+        assert_eq!(w.refused(Failure::Gone), Refused::Over(End::Refused));
+        // page 0 empty: page 1 is asked for, once; nothing at all is not sure to be all
         let mut w = Walk::default();
-        assert!(!w.read(1, keys(&["a"]), &[]));
-        assert_eq!(w.refused(true), Refused::Later);
+        assert_eq!((w.read(&made([]), &[]), w.next_page), (None, 1));
+        assert_eq!(w.clone().refused(Failure::Gone), Refused::Over(End::Unsure));
+        assert_eq!(w.read(&made([]), &[]), Some(End::Unsure));
+        // a page that fails each time: refused; an answer between them starts the count again
+        let mut w = Walk::default();
+        assert_eq!(w.read(&made([9]), &[]), None);
+        assert_eq!(w.refused(Failure::Gone), Refused::Later);
         w.wait(e(), 1000, 10_000);
         assert_eq!((w.retry_ms, w.errors), (1000, 1));
-        assert!(!w.read(1, keys(&["b"]), &[]));
+        assert_eq!(w.read(&made([8]), &[]), None);
         assert_eq!((w.retry_ms, w.errors, w.refusals, w.error.is_none()), (0, 0, 0, true));
         for _ in 1..END_TRIES {
-            assert_eq!(w.refused(false), Refused::Later);
+            assert_eq!(w.refused(Failure::Refused), Refused::Later);
         }
-        assert_eq!(w.refused(false), Refused::End { sure: false });
-        assert_eq!((w.next_page, w.top), (2, keys(&["a"])));
-        // a page with no readable session, right after an error: read past, not taken for the same page again; a page
-        // given again is the end
+        assert_eq!(w.refused(Failure::Refused), Refused::Over(End::Refused));
+        assert_eq!((w.next_page, w.top.clone()), (2, vec![key(9)]));
+        // a page with no readable session, right after an error: read past, not taken for the same page again
         let mut w = Walk::default();
-        assert!(!w.read(1, keys(&["a"]), &[]));
-        assert!(!w.read(1, keys(&["b"]), &[]));
+        assert_eq!(w.read(&made([9]), &[]), None);
+        assert_eq!(w.read(&made([8]), &[]), None);
         w.wait(e(), 1000, 10_000);
-        assert!(!w.read(1, Vec::new(), &[]));
-        assert!(!w.read(1, Vec::new(), &[]));
-        assert!(!w.read(1, keys(&["c"]), &[]));
-        assert!(w.read(1, keys(&["c"]), &[]));
+        for p in [unreadable(), unreadable(), made([7])] {
+            assert_eq!(w.read(&p, &[]), None);
+        }
+        assert_eq!(w.clone().read(&made([7]), &[]), Some(End::SamePage));
+        assert_eq!(w.read(&made([]), &[]), Some(End::Unsure), "two records could not be read");
         // a check: up to a session that led the history before
         let mut w = Walk::default();
-        assert!(!w.read(1, keys(&["c"]), &keys(&["a"])));
-        assert!(w.read(2, keys(&["b", "a"]), &keys(&["a"])));
+        assert_eq!(w.read(&made([9]), &[key(7)]), None);
+        assert_eq!(w.read(&made([8, 7]), &[key(7)]), Some(End::Reached));
     }
 
     #[test]
-    fn a_check_cut_off_by_errors_leaves_the_rest_to_the_backfill() {
-        let walk = |next_page, top: &str| Walk { next_page, first: Some(0), top: vec![top.into()], ..Walk::default() };
+    fn one_full_page_and_no_more_is_not_sure_to_be_all() {
+        let ends = |way: Way, pages: &[Page]| {
+            let mut w = Walk::new(way);
+            pages.iter().find_map(|p| w.read(p, &[]))
+        };
+        let told = |p: Page, total, more| Page { total, more, ..p };
+        assert_eq!(ends(Way::PageNo, &[made(6..30), made([])]), Some(End::Reached), "24 are not a full page");
+        assert_eq!(ends(Way::PageNo, &[made(6..31), made([])]), Some(End::Unsure));
+        // a session that came between two answers makes no second page of it
+        assert_eq!(ends(Way::PageNo, &[made(6..31), made(7..32), made([])]), Some(End::Unsure));
+        assert_eq!(ends(Way::PageNo, &[made(6..31), made(1..6), made([])]), Some(End::Reached));
+        // what Tesla says of it: taken from GraphQL, and elsewhere once a second page came
+        let last = |p| told(p, Some(25), Some(false));
+        assert_eq!(ends(Way::PageNo, &[last(made(6..31))]), None);
+        assert_eq!(ends(Way::Graphql, &[last(made(6..31))]), Some(End::Reached));
+        assert_eq!(ends(Way::Graphql, &[told(made(6..31), Some(60), Some(false))]), None);
+        assert_eq!(ends(Way::PageNo, &[made(6..31), told(made(1..6), Some(30), None)]), Some(End::Reached));
+        assert_eq!(ends(Way::PageNo, &[made(6..30), told(made([]), Some(60), None)]), Some(End::Unsure));
+        // (a count that is only the page's, and more after it)
+        assert_eq!(ends(Way::Graphql, &[told(made(6..31), Some(25), Some(true))]), None);
+        assert_eq!(ends(Way::PageNo, &[told(made(6..26), Some(20), Some(true))]), None);
+        // the page number ignored: a way that counts from 1 says so at its second page
+        assert_eq!(ends(Way::PageNo, &[made(6..31), made(6..31)]), None);
+        assert_eq!(ends(Way::PageNo, &[made(6..31), made(6..31), made(6..31)]), Some(End::SamePage));
+        assert_eq!(ends(Way::PageNumber, &[made(6..31), made(6..31)]), Some(End::SamePage));
+    }
+
+    #[test]
+    fn the_oldest_first_is_read_up_to_the_newest_page() {
+        let newest = |n: std::ops::Range<u32>| n.map(key).collect::<Vec<_>>();
+        let walk = |top: std::ops::Range<u32>| Walk { top: newest(top), ..Walk::new(Way::OldestFirst) };
+        assert_eq!(walk(16..41).read(&made(1..26), &[]), Some(End::Reached), "they overlap");
+        // sessions between them are not read yet
+        let mut w = walk(36..61);
+        assert_eq!(w.read(&made(1..26), &[]), None);
+        assert_eq!(w.clone().read(&made(1..26), &[]), Some(End::SamePage));
+        assert_eq!(w.read(&made(26..51), &[]), Some(End::Reached));
+        assert_eq!(w.top, newest(36..61), "a check still meets the newest page");
+        // the order ignored, or only the newest page turned round (a new session on it)
+        assert_eq!(walk(16..41).read(&made((16..41).rev()), &[]), None);
+        assert_eq!(walk(16..41).read(&made(17..42), &[]), None);
+    }
+
+    #[test]
+    fn the_ways_are_tried_in_turn_and_the_one_that_worked_is_kept() {
         let mut p = Progress::default();
-        p.backfill.insert("1".into(), Backfill { walk: walk(9, "old"), done: true, ..Default::default() });
-        p.checks.insert("1".into(), walk(2, "new"));
-        p.checked("1", false, 1000, 50);
+        let ways = |p: &mut Progress, ends: &[End]| {
+            p.backfill.clear();
+            p.start("1", None);
+            let mut asked = Vec::new();
+            for (i, end) in ends.iter().enumerate() {
+                let b = p.backfill.get_mut("1").unwrap();
+                assert!(!b.done);
+                asked.push(b.walk.way);
+                (b.walk.first, b.walk.next_page) = (Some(1), 2);
+                b.walk.top = vec!["top".into()];
+                b.walk.seen.insert(format!("{i}"));
+                p.backfilled("1", *end, 1000, 50);
+                // (saved and read again each time, as at a restart)
+                *p = serde_json::from_str(&serde_json::to_string(p).unwrap()).unwrap();
+            }
+            asked
+        };
+        let end = |p: &Progress| (p.backfill["1"].done, p.end(&["1".into()]));
+        assert_eq!(ways(&mut p, &[End::SamePage]), WAYS[..1]);
+        assert_eq!(end(&p), (false, None));
+        assert!(p.backfill["1"].checkable(), "new sessions are looked for meanwhile");
+        assert_eq!(p.end(&["1".into(), "2".into()]), None);
+        // a car read by an older server and sold since
+        let sold = Progress {
+            backfill: [("1", Some(End::Reached)), ("2", None)]
+                .map(|(v, end)| (v.to_string(), Backfill { done: true, end, ..Backfill::default() }))
+                .into(),
+            ..Progress::default()
+        };
+        assert_eq!(sold.end(&["1".into(), "2".into()]), Some(End::Reached));
+        assert_eq!(ways(&mut p, &[End::SamePage, End::Unsure, End::SamePage, End::Unsure]), WAYS);
+        assert_eq!((end(&p), p.way), ((true, Some(End::SamePage)), None));
+        // a way that failed on its way: its page is asked for again once a day when no other did better
+        assert_eq!(ways(&mut p, &[End::SamePage, End::Refused, End::SamePage, End::SamePage]), WAYS);
+        assert_eq!(end(&p), (true, Some(End::Refused)));
         let b = &p.backfill["1"];
-        assert_eq!((b.walk.next_page, b.walk.retry_ms, b.done, b.ended_by_error), (2, 1050, true, true));
-        assert_eq!((b.walk.top[0].as_str(), p.checks.len(), p.last_check_ms), ("new", 0, Some(1000)));
-        // a later one that is cut off further on: the first page left out stays the one asked for
-        p.checks.insert("1".into(), walk(5, "newer"));
-        p.checked("1", false, 2000, 50);
-        assert_eq!((p.backfill["1"].walk.next_page, p.backfill["1"].walk.retry_ms), (2, 2050));
-        // one that came to its end: the page is still asked for
-        p.checks.insert("1".into(), walk(1, "newest"));
-        p.checked("1", true, 3000, 50);
-        assert!(p.backfill["1"].ended_by_error);
-        assert_eq!((p.backfill["1"].walk.next_page, p.backfill["1"].walk.top[0].as_str()), (2, "newest"));
+        assert_eq!((b.ended_by_error, b.walk.way, b.walk.next_page), (true, Way::PageNumber, 2));
+        assert_eq!((b.walk.retry_ms, b.walk.top.len()), (1050, 1));
+        // one that reached the oldest session: first the next time
+        assert_eq!(ways(&mut p, &[End::SamePage, End::Reached]), WAYS[..2]);
+        assert_eq!((end(&p), p.way), ((true, Some(End::Reached)), Some(Way::PageNumber)));
+        assert!(p.backfill["1"].walk.seen.is_empty() && p.backfill["1"].resume.is_empty());
+        assert_eq!(ways(&mut p, &[End::SamePage, End::SamePage]), [Way::PageNumber, Way::PageNo]);
+        // the oldest first comes after the way that gives the newest page
+        (p.way, p.newest_by) = (Some(Way::OldestFirst), Some(Way::PageNo));
+        assert_eq!(ways(&mut p, &[End::SamePage, End::Reached]), [Way::PageNo, Way::OldestFirst]);
+    }
+
+    #[test]
+    fn a_history_refused_every_way_is_asked_for_again_later() {
+        let mut p = Progress::default();
+        p.start("1", None);
+        for _ in WAYS {
+            let w = &mut p.backfill.get_mut("1").unwrap().walk;
+            assert_eq!(w.retry_ms, 0);
+            w.wait(ErrorInfo { code: "forbidden".into(), message: "x".into(), at_ms: 0 }, 1, 100);
+            p.backfilled("1", End::Refused, 1000, 50);
+        }
+        let b = &p.backfill["1"];
+        assert_eq!((b.done, b.end, b.walk.way, b.walk.retry_ms), (false, Some(End::Refused), Way::PageNo, 1050));
+        assert!(b.walk.error.is_some() && b.ends.is_empty() && b.resume.is_empty() && !b.checkable());
+        // then every way once a day, until one answers
+        assert_eq!(p.walk("1", false).unwrap().refused(Failure::Refused), Refused::Over(End::Refused));
+        p.backfilled("1", End::Refused, 2000, 50);
+        let w = &p.backfill["1"].walk;
+        assert_eq!((w.way, w.retry_ms, w.refusals), (Way::PageNumber, 0, END_TRIES - 1));
+    }
+
+    #[test]
+    fn ways_that_only_failed_in_passing_are_each_asked_again() {
+        let mut p = Progress::default();
+        p.start("1", None);
+        let fail = |p: &mut Progress, why: Failure, now: u64| {
+            let w = p.walk("1", false).unwrap();
+            while w.refused(why) != Refused::Over(End::Refused) {}
+            p.backfilled("1", End::Refused, now, 50);
+        };
+        p.backfilled("1", End::SamePage, 1000, 50);
+        fail(&mut p, Failure::Passing, 1010);
+        fail(&mut p, Failure::Refused, 1020);
+        fail(&mut p, Failure::Passing, 1030);
+        let at = |p: &Progress| {
+            let b = &p.backfill["1"];
+            (b.ended_by_error, b.end, b.walk.way, b.walk.retry_ms)
+        };
+        assert_eq!(at(&p), (true, Some(End::Refused), Way::PageNumber, 1060));
+        // each in its turn, once a day
+        fail(&mut p, Failure::Passing, 1060);
+        assert_eq!(at(&p), (true, Some(End::Refused), Way::Graphql, 1080));
+        // the clock went back: all of them with it
+        p.clock_back(10);
+        assert_eq!((at(&p).3, p.backfill["1"].resume[&Way::PageNumber].retry_ms), (1070, 1100));
+        // a plain no is not asked again
+        fail(&mut p, Failure::Refused, 1070);
+        assert_eq!(at(&p), (true, Some(End::Refused), Way::PageNumber, 1100));
+        fail(&mut p, Failure::Refused, 1100);
+        assert_eq!((at(&p).0, at(&p).1), (false, Some(End::SamePage)));
+    }
+
+    #[test]
+    fn a_check_asks_the_way_that_gave_the_page_it_reads_up_to() {
+        let mut p = Progress { newest_by: Some(Way::PageNo), way: Some(Way::Graphql), ..Progress::default() };
+        p.start("1", None);
+        assert_eq!(p.check_way("1"), Way::PageNo, "no page came yet");
+        p.walk("1", false).unwrap().read(&made([9, 8]), &[]);
+        p.backfilled("1", End::Reached, 1000, 50);
+        assert_eq!(p.check_way("1"), Way::Graphql);
+        // another way goes on after it: the page is still the first one's
+        p.backfill.clear();
+        p.start("1", None);
+        p.walk("1", false).unwrap().read(&made([9, 8]), &[]);
+        p.backfilled("1", End::SamePage, 1000, 50);
+        assert_eq!((p.walk("1", false).unwrap().way, p.check_way("1")), (Way::PageNo, Way::Graphql));
+    }
+
+    #[test]
+    fn a_check_that_met_no_known_session_has_the_history_read_again() {
+        let walk = |top: &str| Walk {
+            next_page: 2,
+            first: Some(0),
+            top: vec![top.into()],
+            seen: [top.to_string()].into(),
+            ..Walk::default()
+        };
+        let known = Backfill { walk: walk("old"), done: true, ..Default::default() };
+        let mut p = Progress { newest_by: Some(Way::PageNumber), ..Default::default() };
+        p.backfill.insert("1".into(), known.clone());
+        p.checks.insert("1".into(), walk("new"));
+        p.checked("1", End::Reached, 1000);
+        assert_eq!((p.backfill["1"].walk.top[0].as_str(), p.checks.len(), p.last_check_ms), ("new", 0, Some(1000)));
+        // a car with no session yet: nothing came, nothing to read again
+        p.checks.insert("1".into(), Walk { first: Some(0), ..Walk::default() });
+        p.checked("1", End::Unsure, 2000);
+        assert_eq!(p.backfill["1"].walk.top[0].as_str(), "new");
+        // cut off by errors, or the same page of new ones again: sessions may be left out between
+        for end in [End::Refused, End::SamePage, End::Unsure] {
+            p.backfill.insert("1".into(), known.clone());
+            p.checks.insert("1".into(), walk("newer"));
+            p.checked("1", end, 3000);
+            assert!(p.backfill.is_empty() && p.newest_by.is_some(), "{end:?}");
+        }
+        // no page came at all: another way is looked for
+        p.backfill.insert("1".into(), known);
+        p.checks.insert("1".into(), Walk::new(Way::PageNumber));
+        p.checked("1", End::Refused, 4000);
+        assert!(p.backfill.is_empty() && p.newest_by.is_none());
     }
 }

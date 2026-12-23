@@ -64,6 +64,8 @@ struct Counts {
     waiting: u64,
     /// PDFs not kept that no check asks for now.
     unavailable: u64,
+    /// When the oldest session was.
+    oldest_ms: Option<u64>,
 }
 
 /// `given_up`: whether a session's PDF, not kept, is one no check asks for now.
@@ -81,6 +83,7 @@ fn counts(e: &Engine, source: &str, given_up: &dyn Fn(&Session) -> bool) -> Coun
         pdfs_taxed: n(&|l| l.session.pdf && l.session.taxed_ok().is_some()),
         waiting: n(&|l| missing(l) && !given_up(&l.session)),
         unavailable: n(&|l| missing(l) && given_up(&l.session)),
+        oldest_ms: mine.iter().map(|l| l.session.start_ms).min(),
     }
 }
 
@@ -96,12 +99,19 @@ pub fn tesla_block(e: &Engine, svc: &TeslaService, enabled: bool) -> Value {
     });
     let available = accounts.is_empty() || accounts.iter().any(|a| svc.invoices_available(a.region));
     let mut words = Vec::new();
+    let mut ends = Vec::new();
     let (mut last_check, mut next_check, mut requests, mut last_error): (Option<u64>, Option<u64>, u64, Option<Value>) =
         (None, None, 0, None);
     let mut newest_error = 0;
     for a in &accounts {
         let Some(Some(p)) = progress.get(a.id.as_str()) else { continue };
-        let vehicles: Vec<String> = a.cars.iter().map(|c| c.tesla_id.clone()).collect();
+        // (a car left out is not read: nothing waits for it)
+        let read = a.cars.iter().filter(|c| c.matched != Some(tesla::Match::LeaveOut));
+        let vehicles: Vec<String> = read.map(|c| c.tesla_id.clone()).collect();
+        if vehicles.is_empty() {
+            continue;
+        }
+        ends.push(p.end(&vehicles));
         words.push(p.backfill_word(&vehicles));
         last_check = last_check.max(p.last_check_ms);
         if p.next_check_ms > 0 {
@@ -124,6 +134,8 @@ pub fn tesla_block(e: &Engine, svc: &TeslaService, enabled: bool) -> Value {
     } else {
         "done"
     };
+    // (the worst of them: a car whose history may miss sessions is not hidden by another's)
+    let end = ends.into_iter().collect::<Option<Vec<_>>>().and_then(|v| v.into_iter().max()).filter(|_| enabled);
     json!({
         "enabled": enabled,
         "available": available,
@@ -139,6 +151,8 @@ pub fn tesla_block(e: &Engine, svc: &TeslaService, enabled: bool) -> Value {
         "pdfs_waiting": n.waiting,
         "pdfs_unavailable": n.unavailable,
         "backfill": backfill,
+        "oldest_ms": n.oldest_ms,
+        "end": end.map(tesla::invoices::End::word),
         "last_check_ms": last_check,
         "next_check_ms": if enabled { next_check } else { None },
         "requests_today": requests,
@@ -198,6 +212,8 @@ pub fn teslafi_block(e: &Engine, svc: &TeslafiService, enabled: bool) -> Value {
         "pdfs_waiting": 0,
         "pdfs_unavailable": 0,
         "backfill": backfill,
+        "oldest_ms": n.oldest_ms,
+        "end": Value::Null,
         "last_check_ms": last_check,
         "next_check_ms": if enabled { next_check } else { None },
         "requests_today": requests,

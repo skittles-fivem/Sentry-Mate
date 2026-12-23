@@ -1990,6 +1990,9 @@ pub struct ApiMetaRec {
     pub version: Option<String>,
     #[serde(default)]
     pub version_seen_ms: Option<u64>,
+    /// Its word that an update installs, while it stands.
+    #[serde(default)]
+    pub installing: Option<model::off_can::Installing>,
 }
 
 /// Where an input's newest values beside its samples are kept: `None` for SMO (it has none: its values are its
@@ -2029,6 +2032,8 @@ pub(crate) fn put_api_meta(db: &Db, car: CarId, input: model::Input, m: &ApiMeta
 pub struct TeslafiOffCan {
     pub at_ms: u64,
     pub values: model::OffCan,
+    /// Its word that an update installs, while it stands.
+    pub installing: Option<model::off_can::Installing>,
 }
 
 /// Where an input's newest values no CAN message carries are kept: `None` for SMO (CAN has none of them) and the

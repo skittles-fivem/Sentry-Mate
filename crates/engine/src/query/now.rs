@@ -2,6 +2,7 @@
 //! snapshot's own facts (`state`, `since_ms`, `at_ms`, ...) are plain.
 
 use super::{Address, CarRef, PlaceBrief, QResult, QueryError, car_of, charge_eta, kpa, place_ref, r};
+use crate::pipeline::{OTA, OTA_ON};
 use crate::{Engine, now_ms, records};
 use model::{CarId, ChargeKind, Drive, Gear, Now, Sample, Source, State};
 use serde::Serialize;
@@ -415,6 +416,8 @@ pub struct LiveBasis {
     /// The Tesla API's newest reading while it is current: what keeps the car awake where the car does not say
     /// ([`wake_reasons`]).
     api: Option<tesla::ApiMeta>,
+    /// Since when an input says that an update installs, while one does.
+    installs_since: Option<u64>,
     /// The car's consumption of the last 30 days, Wh/km: Sentry Mate's range estimate from the live energy left.
     wh_km: Option<f64>,
     /// The odometer where the drive under way started: the drive's distance from the live odometer.
@@ -549,6 +552,7 @@ pub struct OffCanView {
     pub update_available: Option<SV<bool>>,
     pub update_version: Option<SV<String>>,
     pub update_download_pct: Option<SV<f64>>,
+    /// An update installs, by any input ([`model::off_can::installing`]).
     pub update_installing: Option<SV<bool>>,
     /// An update that waited and went without installing in the last 7 days ([`super::offers`]).
     pub update_gone: Option<super::offers::UpdateGone>,
@@ -797,6 +801,7 @@ fn marks_change_at(
         x.as_ref().map(|s| s.at_ms.saturating_add(max_age_ms(kind)))
     }
     let own = u64::from(car) % 60 * 1000;
+    let installs = o.update_installing.as_ref().is_some_and(|i| i.value);
     [
         received_ms.map(|t| t.saturating_add(STALE_MS)),
         newest_ms.map(|t| t.saturating_add(24 * STALE_MS)),
@@ -804,7 +809,7 @@ fn marks_change_at(
         end(&o.update_available, Kind::Update),
         end(&o.update_version, Kind::Update),
         end(&o.update_download_pct, Kind::Update),
-        end(&o.update_installing, Kind::Update),
+        end(&o.update_installing, if installs { Kind::Installing } else { Kind::Update }),
         end(&o.locked, Kind::Body),
         end(&o.windows_open, Kind::Body),
         end(&o.sunroof_state, Kind::Body),
@@ -1138,6 +1143,14 @@ fn port_with_cable(port: Option<V<bool>>, plugged: Option<V<bool>>) -> Option<V<
     }
 }
 
+/// When the car's gear out of P, or else its speed, was recorded, and by which input: of a Now that drives.
+fn drives_at(s: &Sample, t: &dyn Fn(&str) -> At) -> At {
+    match s.gear {
+        Some(Gear::D | Gear::R | Gear::N) => t("gear"),
+        _ => t("speed_kmh"),
+    }
+}
+
 /// What the Now says where a newer word of another input goes over the car's own on CAN ([`agreed`]).
 struct Agreed {
     plugged: Option<V<bool>>,
@@ -1180,10 +1193,7 @@ fn agreed(s: &mut Sample, driving: bool, at: u64, t: &dyn Fn(&str) -> At, m: Opt
     });
     let api_charge = v(api_word, api);
     // (a car that drives is unplugged: the cable a log from before the drive said is in is out since)
-    let drives = match s.gear {
-        Some(Gear::D | Gear::R | Gear::N) => t("gear"),
-        _ => t("speed_kmh"),
-    };
+    let drives = drives_at(s, t);
     let held = v(x.plugged_in, t("extra.plugged_in")).map(|p| {
         if driving && p.value && drives.0 > p.at_ms.saturating_add(NEWER_MS) {
             V { value: false, at_ms: drives.0, origin: drives.1 }
@@ -1223,7 +1233,6 @@ fn put_agreed(
     n: &mut Now,
     mut times: std::collections::BTreeMap<String, u64>,
     mut from: std::collections::BTreeMap<String, model::Input>,
-    off_can: &model::OffCanNow,
 ) -> QResult<()> {
     crate::pipeline::stands_in_park(&mut n.sample, &mut times, &mut from);
     let api = records::api_meta(e.db(), car, model::Input::TeslaApi)?.meta;
@@ -1236,8 +1245,8 @@ fn put_agreed(
     let m = Some(&api).filter(|m| api_current(m, at));
     let a = agreed(&mut n.sample, driving, at, &t, m);
     let x = &mut n.sample.extra;
-    let installing = v(x.update_installing, t("extra.update_installing"));
-    x.update_installing = installing_by_can(installing, &off_can.update_installing, now_ms()).map(|u| u.value);
+    // (one of the inputs' words of it: `off_can` has what they say together)
+    x.update_installing = None;
     if let Some(m) = m {
         x.charge_limit_pct = x.charge_limit_pct.or(m.charge_limit_soc);
         if x.keep_climate.is_none() {
@@ -1313,8 +1322,8 @@ fn published_now_read(e: &Engine, car: CarId) -> QResult<(Option<Now>, bool)> {
     for c in [&mut x.battery_inlet_c, &mut x.powertrain_inlet_c] {
         *c = c.filter(|c| *c >= timeline::COOLANT_MIN_C);
     }
-    let off_can = off_can_now(e, car, now_ms())?;
-    put_agreed(e, car, &mut n, at, from, &off_can)?;
+    let (off_can, _) = off_can_with(e, car, now_ms(), Some(&n), &at, &from)?;
+    put_agreed(e, car, &mut n, at, from)?;
     // (a figure that can't be worked out now is left out, not the whole Now)
     n.range_estimated_km = estimated_range_km(e, car, &n.sample, n.at_ms).ok().flatten();
     n.healthy = super::system::healthy(e, car).ok();
@@ -1544,25 +1553,98 @@ pub struct HeldReads {
     pub version_unread: bool,
 }
 
+/// [`off_can_with`] of the car's stored Now.
+pub fn off_can_now(e: &Engine, car: CarId, now_ms: u64) -> QResult<model::OffCanNow> {
+    let crate::live::NowRead { now, at, from } = e.now_read_at_once(car)?;
+    Ok(off_can_with(e, car, now_ms, now.as_ref(), &at, &from)?.0)
+}
+
 /// The car's values no CAN message carries at `now_ms`: the Tesla API's newest reading's, TeslaFi's newest poll's and
 /// the local TeslaMate's, fused ([`model::off_can::fuse`]: in the car's `source_order`, by default the Tesla API's
-/// first, each value stale after its age limit).
-pub fn off_can_now(e: &Engine, car: CarId, now_ms: u64) -> QResult<model::OffCanNow> {
-    use model::off_can::{Reading, fuse};
+/// first, each value stale after its age limit). Whether an update installs by those and the car's own word on CAN,
+/// the newer of its stored Now `n`'s and its live stream's ([`model::off_can::installing`]: the one place it is judged,
+/// for the pages, the list of cars and MQTT); while one does, it is the update that waits. `times` and `from`: when
+/// each value of `n` was recorded and by which input. Also since when the input that tells of the install says so.
+fn off_can_with(
+    e: &Engine,
+    car: CarId,
+    now_ms: u64,
+    n: Option<&Now>,
+    times: &std::collections::BTreeMap<String, u64>,
+    from: &std::collections::BTreeMap<String, model::Input>,
+) -> QResult<(model::OffCanNow, Option<u64>)> {
+    use model::Input::{Smo, TeslaApi, TeslafiApi, TeslamateLocal};
+    use model::off_can::{Did, Reading, Word, fuse, installing};
     let db = e.db();
-    let api = records::api_meta(db, car, model::Input::TeslaApi)?.meta;
-    let fi = records::off_can_of(db, car, model::Input::TeslafiApi)?;
-    let tm = records::off_can_of(db, car, model::Input::TeslamateLocal)?;
-    let mut readings = Vec::with_capacity(3);
-    if api.at_ms > 0 && !api.off_can.is_empty() {
-        readings.push(Reading { input: model::Input::TeslaApi, at_ms: api.at_ms, values: &api.off_can });
+    let api = records::api_meta(db, car, TeslaApi)?;
+    let fi = records::off_can_of(db, car, TeslafiApi)?;
+    let tm = records::off_can_of(db, car, TeslamateLocal)?;
+    let all = [
+        (Reading { input: TeslaApi, at_ms: api.meta.at_ms, values: &api.meta.off_can }, &api.installing),
+        (Reading { input: TeslafiApi, at_ms: fi.at_ms, values: &fi.values }, &fi.installing),
+        (Reading { input: TeslamateLocal, at_ms: tm.at_ms, values: &tm.values }, &tm.installing),
+    ];
+    let all: Vec<_> = all.into_iter().filter(|(r, _)| r.at_ms > 0).collect();
+    let readings: Vec<Reading<'_>> = all.iter().map(|(r, _)| *r).filter(|r| !r.values.is_empty()).collect();
+    let mut out = fuse(now_ms, &readings, &e.source_order(car));
+    let mut words: Vec<Word> = all.iter().filter_map(|(r, kept)| Word::read(r, kept.as_ref())).collect();
+    // (the car's own, (when, on): a Now an older version stored may hold local TeslaMate's there)
+    let logged = n
+        .filter(|_| from.get(OTA).is_none_or(|i| *i == Smo))
+        .and_then(|n| Some((value_time(times, OTA, n.at_ms), n.sample.extra.update_installing?)));
+    let live = e.live_ota(car);
+    let own = logged.max(live.map(|l| (l.at_ms, l.on)));
+    if let Some((at_ms, on)) = own {
+        words.push(Word { input: Smo, on, since_ms: at_ms, at_ms, version: None });
     }
-    for (input, r) in [(model::Input::TeslafiApi, &fi), (model::Input::TeslamateLocal, &tm)] {
-        if r.at_ms > 0 && !r.values.is_empty() {
-            readings.push(Reading { input, at_ms: r.at_ms, values: &r.values });
+    // (what the car did is read only while an input says that one installs)
+    let on = words.iter().any(|w| w.on);
+    let versions = if on { records::input_versions(db, car)? } else { Vec::new() };
+    let mut did = Did::default();
+    if on {
+        // (also a drive the live stream alone saw so far)
+        did.drove_ms = n.and_then(|n| drove_ms(e, car, n, times)).max(e.live_drove_ms(car));
+        if own.is_some_and(|(_, on)| !on) {
+            // (on in the logs and off on the stream since: the logs' own time)
+            let logged_on = logged.filter(|(_, on)| *on).map(|(t, _)| t);
+            did.can_on_ms = times.get(OTA_ON).copied().max(logged_on).max(live.and_then(|l| l.on_ms));
+        }
+        did.ran.extend(versions.iter().map(|v| (v.version.as_str(), v.first_ms)));
+        did.ran.extend(readings.iter().filter_map(|r| Some((r.values.version.as_deref()?, r.at_ms))));
+    }
+    let Some((said, word)) = installing(now_ms, &words, &did) else {
+        out.update_installing = None;
+        return Ok((out, None));
+    };
+    let since = said.value.then_some(word.since_ms);
+    if said.value {
+        e.live_note_install(car, word.since_ms);
+        if !out.update_available.as_ref().is_some_and(|a| a.value && !a.stale) {
+            out.update_available = Some(said.clone());
+        }
+        if let Some(value) = word.version.clone() {
+            out.update_version =
+                Some(model::Sourced { value, at_ms: said.at_ms, input: said.input, stale: said.stale });
         }
     }
-    Ok(fuse(now_ms, &readings, &e.source_order(car)))
+    out.update_installing = Some(said);
+    Ok((out, since))
+}
+
+/// When the car whose stored Now is `n` last drove, as far as its history and its newest values tell: while it drives,
+/// a little after its last word of that (an API's answer read meanwhile lags).
+fn drove_ms(e: &Engine, car: CarId, n: &Now, times: &std::collections::BTreeMap<String, u64>) -> Option<u64> {
+    if drives_now(n) {
+        let t = |f: &str| At(value_time(times, f, n.at_ms), model::Origin::Smo);
+        return Some(drives_at(&n.sample, &t).0.saturating_add(NEWER_MS));
+    }
+    let newest = db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) };
+    let ended = e.live_read_or_blank(car, "newest drive's end", crate::live::ReadFor::default(), || {
+        Ok::<_, db::Error>(e.db().list::<Drive>(car, &newest)?.items.first().map(|d| d.end_ms))
+    });
+    // (a drive whose logs still wait for the car's work: when the newest values last showed it)
+    let seen = e.inner.live.doing_last(car, n.at_ms).filter(|a| a.doing == crate::live::Doing::Driving);
+    ended.ok().flatten().flatten().max(seen.map(|a| a.last_ms))
 }
 
 /// The car's state now and since when it is in it ([`now_view`]'s `state` and `since_ms`, MQTT's `since`).
@@ -2014,6 +2096,15 @@ pub(crate) struct ListedNow {
     pub ideal_range_km: Option<f64>,
     pub plugged: Option<bool>,
     pub charge_power_kw: Option<f64>,
+    pub updating: Option<Updating>,
+}
+
+/// An update the car installs, in the list of cars.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Updating {
+    pub version: Option<String>,
+    /// When an input last said so.
+    pub at_ms: u64,
 }
 
 /// What [`listed_now`] read of a car's store, and what it read it for: read again once the car's Now or its meta
@@ -2036,6 +2127,11 @@ struct ListedRead {
 /// [`ListedRead`]s by engine and car.
 type ListedReads = std::collections::HashMap<(usize, CarId), std::sync::Arc<ListedRead>>;
 static LISTED: std::sync::LazyLock<std::sync::Mutex<ListedReads>> = std::sync::LazyLock::new(Default::default);
+
+/// Has the next list of cars read the car again, though its Now did not change (what an input says of an update did).
+pub(crate) fn listed_forget(e: &Engine, car: CarId) {
+    crate::lock(&LISTED).remove(&(std::sync::Arc::as_ptr(&e.inner) as usize, car));
+}
 
 /// Cars kept in [`LISTED`] at most (all are forgotten at once past it).
 const LISTED_KEPT: usize = 8192;
@@ -2062,6 +2158,7 @@ fn listed_view(e: &Engine, car: CarId, n: &Now) -> QResult<(NowView, bool)> {
     let mut s = n.sample.clone();
     s.odometer_km = possible_odometer(s.odometer_km);
     crate::pipeline::stands_in_park(&mut s, &mut times, &mut from);
+    let (off_can, installs_since) = off_can_with(e, car, now_ms(), Some(n), &times, &from)?;
     let origin = |f: &str| from.get(f).map_or(model::Origin::Smo, |i| model::Origin::from(*i));
     let t = |f: &str| At(value_time(&times, f, n.at_ms), origin(f));
     let api = records::api_meta(e.db(), car, model::Input::TeslaApi)?.meta;
@@ -2086,7 +2183,8 @@ fn listed_view(e: &Engine, car: CarId, n: &Now) -> QResult<(NowView, bool)> {
             power_kw: vf(s.charge_power_kw.filter(|_| line), 1, t("charge_power_kw")),
             ..ChargeNow::default()
         },
-        live_basis: LiveBasis { s, ..LiveBasis::default() },
+        off_can: OffCanView::from(&off_can),
+        live_basis: LiveBasis { s, installs_since, ..LiveBasis::default() },
         ..NowView::default()
     };
     Ok((view, same))
@@ -2198,6 +2296,11 @@ pub(crate) fn listed_now(
     let v = shown.as_ref().unwrap_or(&view);
     let (state, since_ms, stale) = shown.as_ref().map_or((state, since_ms, stale), |v| (v.state, v.since_ms, v.stale));
     let of = |x: Option<V<f64>>| x.map(|x| x.value);
+    // (its age is judged at each list: what was read of the car stands longer)
+    let limit = model::off_can::max_age_ms(model::off_can::Kind::Installing);
+    let installs = v.off_can.update_installing.as_ref().filter(|i| i.value && now.saturating_sub(i.at_ms) <= limit);
+    let version = || v.off_can.update_version.as_ref().map(|x| x.value.clone());
+    let updating = installs.filter(|_| !sold).map(|i| Updating { version: version(), at_ms: i.at_ms });
     ListedNow {
         state,
         since_ms: since_ms.filter(|_| since),
@@ -2211,6 +2314,7 @@ pub(crate) fn listed_now(
         ideal_range_km: of(v.ideal_range_km),
         plugged: v.charge.plugged.map(|p| p.value),
         charge_power_kw: of(v.charge.power_kw).filter(|_| !charge_ran_out(n, state)),
+        updating,
     }
 }
 
@@ -2228,12 +2332,12 @@ fn value_time(times: &std::collections::BTreeMap<String, u64>, field: &str, at: 
     }
 }
 
-/// Leaves service mode, the charge limit, climate, keep climate and an update being installed each to the Tesla API's
-/// word (`m`, while its reading is current) once that is more than [`CAN_GIVES_WAY_MS`] newer than the car's own
-/// (`at`: when a value was recorded): with the bridge offline or unplugged (as at a service visit) the last CAN word
-/// would hide what was changed since, or outlast it. One the API does not give stays the car's. Service mode and
-/// Service Mode Plus go together, and climate and the cabin's preconditioning, so an old half stands beside no newer
-/// word. (Sentry's and someone in the car stay the car's however old: `docs/ui-api.md`.)
+/// Leaves service mode, the charge limit, climate and keep climate each to the Tesla API's word (`m`, while its
+/// reading is current) once that is more than [`CAN_GIVES_WAY_MS`] newer than the car's own (`at`: when a value was
+/// recorded): with the bridge offline or unplugged (as at a service visit) the last CAN word would hide what was
+/// changed since, or outlast it. One the API does not give stays the car's. Service mode and Service Mode Plus go
+/// together, and climate and the cabin's preconditioning, so an old half stands beside no newer word. (Sentry's and
+/// someone in the car stay the car's however old: `docs/ui-api.md`.)
 fn old_can_by_age(x: &mut model::SampleExtra, at: &dyn Fn(&str) -> u64, m: Option<&tesla::ApiMeta>) {
     let Some(m) = m else { return };
     let older = |f: &str| m.at_ms > at(f).saturating_add(CAN_GIVES_WAY_MS);
@@ -2249,32 +2353,20 @@ fn old_can_by_age(x: &mut model::SampleExtra, at: &dyn Fn(&str) -> u64, m: Optio
     if m.climate_on.is_some() && older("extra.climate_on") {
         (x.climate_on, x.preconditioning_cabin) = (None, None);
     }
-    if m.off_can.update_status.as_deref().and_then(model::off_can::update_words).is_some()
-        && older("extra.update_installing")
-    {
-        x.update_installing = None;
-    }
-}
-
-/// The car's own word (CAN) of a software update being installed, where the Now page and MQTT say it: once its age let
-/// it stand ([`old_can_by_age`]), unless it is out of date and an API input's (`api`) is not.
-fn installing_by_can(can: Option<V<bool>>, api: &Option<model::Sourced<bool>>, now: u64) -> Option<SV<bool>> {
-    let limit = model::off_can::max_age_ms(model::off_can::Kind::Update);
-    let c = can?;
-    let stale = now.saturating_sub(c.at_ms) > limit;
-    if stale && api.as_ref().is_some_and(|a| !a.stale) {
-        return None;
-    }
-    Some(SV { value: c.value, at_ms: c.at_ms, sources: [c.origin.into()], stale })
 }
 
 /// What keeps the car awake as far as its values tell, in the order the page lists them: the car's own word (CAN)
 /// first, the Tesla API's (`m`, while its reading is current) where the car sent none, as the Now's flags read them.
 /// Keep accessory power, the battery's preconditioning (the Tesla API's `is_preconditioning` is the cabin's), its
-/// keep-warm and doors are the car's alone; a software update the Tesla API's alone (downloading or installing). The
-/// cabin's preconditioning is one input's word with its climate. Service Mode Plus stands in for service mode, never
-/// beside it.
-pub(crate) fn wake_reasons(x: &model::SampleExtra, m: Option<&tesla::ApiMeta>, charging: bool) -> Vec<&'static str> {
+/// keep-warm and doors are the car's alone; a software update that downloads the Tesla API's alone, one that installs
+/// (`installs`) as the Now's `off_can.update_installing` has it. The cabin's preconditioning is one input's word with
+/// its climate. Service Mode Plus stands in for service mode, never beside it.
+pub(crate) fn wake_reasons(
+    x: &model::SampleExtra,
+    m: Option<&tesla::ApiMeta>,
+    charging: bool,
+    installs: bool,
+) -> Vec<&'static str> {
     let on =
         |can: Option<bool>, api: fn(&tesla::ApiMeta) -> Option<bool>| can.or_else(|| m.and_then(api)) == Some(true);
     let mut out = Vec::new();
@@ -2318,7 +2410,7 @@ pub(crate) fn wake_reasons(x: &model::SampleExtra, m: Option<&tesla::ApiMeta>, c
     } else if service == Some(true) {
         out.push("service_mode");
     }
-    if m.and_then(|m| m.software_update_status.as_deref()).is_some_and(|u| matches!(u, "downloading" | "installing")) {
+    if installs || m.and_then(|m| m.software_update_status.as_deref()) == Some("downloading") {
         out.push("software_update");
     }
     out
@@ -2337,14 +2429,15 @@ pub(crate) fn wakes_in(word: &str) -> bool {
     matches!(word, "parked" | "charging")
 }
 
-/// The car's newest values as [`wake_reasons`] reads them: the Now's time, its values, and the Tesla API's newest
-/// reading while it is current. None before the car's first Now, and while the car is not parked or charging
-/// ([`wakes_in`], as the Now's card). (The stored samples keep none of these values, so only the awake span going on
-/// at the Now's time can be given them.)
+/// The car's newest values as [`wake_reasons`] reads them: the Now's time, its values, the Tesla API's newest reading
+/// while it is current, and whether an update installs. None before the car's first Now, and while the car is not
+/// parked or charging ([`wakes_in`], as the Now's card). (The stored samples keep none of these values, so only the
+/// awake span going on at the Now's time can be given them.)
+#[allow(clippy::type_complexity)]
 pub(crate) fn wake_values_now(
     e: &Engine,
     car: CarId,
-) -> QResult<Option<(u64, model::SampleExtra, Option<tesla::ApiMeta>)>> {
+) -> QResult<Option<(u64, model::SampleExtra, Option<tesla::ApiMeta>, bool)>> {
     let db = e.db();
     let Some(mut n) = db.entry(car)?.and_then(super::possible::now_of) else {
         return Ok(None);
@@ -2356,7 +2449,8 @@ pub(crate) fn wake_values_now(
     let m = Some(api).filter(|m| api_current(m, n.at_ms));
     let times = records::now_at(db, car)?;
     old_can_by_age(&mut n.sample.extra, &|f: &str| value_time(&times, f, n.at_ms), m.as_ref());
-    Ok(Some((n.at_ms, n.sample.extra, m)))
+    let installs = off_can_now(e, car, now_ms())?.update_installing.is_some_and(|i| i.value);
+    Ok(Some((n.at_ms, n.sample.extra, m, installs)))
 }
 
 /// The reasons a parked spell still going is kept awake by ([`wake_reasons`], no charge: a spell holds none), while the
@@ -2365,7 +2459,9 @@ pub(crate) fn wake_values_now(
 pub(crate) fn parked_reasons_now(e: &Engine, car: CarId) -> QResult<Vec<&'static str>> {
     const FRESH_MS: u64 = 10 * 60_000;
     Ok(match wake_values_now(e, car)? {
-        Some((at, x, m)) if now_ms().saturating_sub(at) <= FRESH_MS => wake_reasons(&x, m.as_ref(), false),
+        Some((at, x, m, installs)) if now_ms().saturating_sub(at) <= FRESH_MS => {
+            wake_reasons(&x, m.as_ref(), false, installs)
+        }
         _ => Vec::new(),
     })
 }
@@ -2562,7 +2658,9 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     }
     // (only while the car is awake and not driving: the same values the flags show, never their spell's age, so the
     // card and the flags never disagree)
-    let reasons = if wakes_in(state) { wake_reasons(&s.extra, m, charging) } else { Vec::new() };
+    let (off_can, installs_since) = off_can_with(e, car, now, n.as_ref(), &times, &from)?;
+    let installs = installs_since.is_some();
+    let reasons = if wakes_in(state) { wake_reasons(&s.extra, m, charging, installs) } else { Vec::new() };
     // (the consumption also when the Now has no energy left: the live stream's may come)
     let wh_km = recent_wh_km(e, car, at)?;
     let est_range = s.energy_remaining_kwh.zip(wh_km).map(|(kwh, w)| range_left_km(kwh, s.extra.buffer_kwh, w));
@@ -2578,7 +2676,6 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         }
     };
     // the software the car runs: the newest update's version
-    let off_can = off_can_now(e, car, now)?;
     let update = newest_update(e, car, off_can.version.as_ref())?.flatten();
     let api_version = api_version(&off_can, update.as_ref());
     // (the count of changes told read before the integrations' word: a change told meanwhile makes this Now one to
@@ -2772,16 +2869,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
                 }
             }
         },
-        off_can: OffCanView {
-            update_installing: installing_by_can(
-                v(s.extra.update_installing, t("extra.update_installing")),
-                &off_can.update_installing,
-                now,
-            )
-            .or_else(|| sv(&off_can.update_installing)),
-            update_gone: super::offers::recent_gone(e, car, now),
-            ..OffCanView::from(&off_can)
-        },
+        off_can: OffCanView { update_gone: super::offers::recent_gone(e, car, now), ..OffCanView::from(&off_can) },
         live: None,
         live_basis: LiveBasis {
             s: s.clone(),
@@ -2795,6 +2883,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
             current: current_charge,
             flags: flag_vals,
             api: m.cloned(),
+            installs_since,
             wh_km,
             drive_odometer_km,
             lv_at_ms,
@@ -3273,6 +3362,13 @@ pub fn with_live_as(
         _ => n.here_since_ms,
     };
     n.driving = state == "driving";
+    // (a car that drives installs nothing; once it stands again the Now read since says so: [`off_can_with`])
+    if n.driving {
+        n.live_basis.installs_since = None;
+        if let Some(i) = &mut n.off_can.update_installing {
+            i.value = false;
+        }
+    }
     if !blank {
         begun_in_stream(n, view, doing, None);
     }
@@ -3284,8 +3380,12 @@ pub fn with_live_as(
         let km = super::possible::driven(start, odo.value, t.saturating_sub(d.start_ms));
         d.distance_km = r(km, 3).or(d.distance_km);
     }
-    n.awake_reasons =
-        if wakes_in(state) { wake_reasons(&wake, n.live_basis.api.as_ref(), state == "charging") } else { Vec::new() };
+    let installs = n.live_basis.installs_since.is_some();
+    n.awake_reasons = if wakes_in(state) {
+        wake_reasons(&wake, n.live_basis.api.as_ref(), state == "charging", installs)
+    } else {
+        Vec::new()
+    };
     n.flags = flags_json(&n.live_basis.flags);
     // the charge's figures
     let ch = &mut n.charge;
@@ -3416,7 +3516,8 @@ pub(crate) fn shown_view_tick(e: &Engine, car: CarId) -> QResult<NowView> {
 /// [`shown_view`] of a car whose Overview does not show its live stream (its **Show on the Overview** switch off):
 /// while the stream still sends (a frame arrived in the last [`crate::Options::live_now_fresh_ms`]) and the car is not
 /// sold, `live` says `hidden`, with when its newest frame came, so the page can say the stream runs but is not shown
-/// there. None of the stream's values go over the Now: they are the switch's to show.
+/// there. None of the stream's values go over the Now: they are the switch's to show (but its word on an update that
+/// installs, which [`off_can_with`] has for every car, as MQTT and the list of cars do).
 pub(crate) fn hidden_over(e: &Engine, car: CarId, n: &mut NowView) {
     let o = &e.inner.opts;
     let Some(view) = e.live_can_now(car).filter(|v| v.age_ms <= o.live_now_fresh_ms) else { return };
@@ -3508,7 +3609,8 @@ pub(crate) fn last_live_over(n: &mut NowView, view: &crate::live_can::LiveCanNow
         n.live_basis.flags.charge_port_open = port_with_cable(n.live_basis.flags.charge_port_open, n.charge.plugged);
         n.flags = flags_json(&n.live_basis.flags);
         if wakes_in(n.state) {
-            n.awake_reasons = wake_reasons(&wake, n.live_basis.api.as_ref(), n.state == "charging");
+            let installs = n.live_basis.installs_since.is_some();
+            n.awake_reasons = wake_reasons(&wake, n.live_basis.api.as_ref(), n.state == "charging", installs);
         }
     }
     let tyres = n.tyres_kpa.iter().flatten().map(|v| v.at_ms).max();
@@ -3565,8 +3667,8 @@ pub(crate) fn shown_over(
 /// `before` (the last such Now sent of the car) did keeps `before`'s time, so a page is sent only the values that
 /// changed (each live Now stamps every value the stream carries with its newest frame's time; a `{ value, at_ms }`
 /// pair goes whole when either moved). The times are made current again at the tick's next refresh
-/// ([`crate::live_tick::LIVE_REFRESH_MS`]). Only the live stream's values ([`model::Origin::SmoLive`]), and only a
-/// time no newer than `n`'s.
+/// ([`crate::live_tick::LIVE_REFRESH_MS`]). Only the live stream's values ([`model::Origin::SmoLive`]) and the word
+/// that an update installs, and only a time no newer than `n`'s.
 pub(crate) fn hold_live_times(n: &mut NowView, before: &NowView) {
     fn hold<T: PartialEq>(v: &mut Option<V<T>>, b: &Option<V<T>>) {
         let live = model::Origin::SmoLive;
@@ -3613,6 +3715,13 @@ pub(crate) fn hold_live_times(n: &mut NowView, before: &NowView) {
     {
         v.at_ms = b.at_ms;
     }
+    // (the car's word on an update that installs moves with each frame)
+    if let (Some(v), Some(b)) = (n.off_can.update_installing.as_mut(), before.off_can.update_installing.as_ref())
+        && b.at_ms <= v.at_ms
+        && (SV { at_ms: v.at_ms, ..b.clone() }) == *v
+    {
+        v.at_ms = b.at_ms;
+    }
     // (the flags are written from their values again, with the times held)
     n.flags = flags_json(&n.live_basis.flags);
 }
@@ -3630,20 +3739,28 @@ mod tests {
             accessory_power: Some(false),
             ..Default::default()
         };
-        assert_eq!(wake_reasons(&x, None, false), vec!["sentry", "keep_warm"]);
+        assert_eq!(wake_reasons(&x, None, false, false), vec!["sentry", "keep_warm"]);
         // the car's own word wins over the Tesla API's; the API's counts where the car sent none
         let api = tesla::ApiMeta {
             sentry_mode: Some(false),
             user_present: Some(true),
-            software_update_status: Some("installing".into()),
+            software_update_status: Some("downloading".into()),
             ..Default::default()
         };
         assert_eq!(
-            wake_reasons(&x, Some(&api), true),
+            wake_reasons(&x, Some(&api), true, false),
             vec!["sentry", "charging", "user_present", "keep_warm", "software_update"]
         );
         let only_api = model::SampleExtra { service_mode: Some(true), ..Default::default() };
-        assert_eq!(wake_reasons(&only_api, Some(&api), false), vec!["user_present", "service_mode", "software_update"]);
+        assert_eq!(
+            wake_reasons(&only_api, Some(&api), false, false),
+            vec!["user_present", "service_mode", "software_update"]
+        );
+        // an update installs as the Now says it, not by the API's word of it alone (an old answer)
+        let api = tesla::ApiMeta { software_update_status: Some("installing".into()), ..Default::default() };
+        let none = model::SampleExtra::default();
+        assert!(wake_reasons(&none, Some(&api), false, false).is_empty());
+        assert_eq!(wake_reasons(&none, None, false, true), ["software_update"]);
     }
 
     /// Service mode is one reason, Service Mode Plus in its place when it is on: the car's own word first, the Tesla
@@ -3653,7 +3770,7 @@ mod tests {
         let reasons = |can: (Option<bool>, Option<bool>), api: (Option<bool>, Option<bool>)| {
             let x = model::SampleExtra { service_mode: can.0, service_mode_plus: can.1, ..Default::default() };
             let m = tesla::ApiMeta { service_mode: api.0, service_mode_plus: api.1, ..Default::default() };
-            wake_reasons(&x, Some(&m), false)
+            wake_reasons(&x, Some(&m), false, false)
         };
         let (on, off, none) = (Some(true), Some(false), None);
         assert_eq!(reasons((on, off), (none, none)), ["service_mode"]);
@@ -3678,13 +3795,13 @@ mod tests {
         let on = Some(true);
         let api = tesla::ApiMeta { climate_on: on, preconditioning: on, ..Default::default() };
         let none = model::SampleExtra::default();
-        assert_eq!(wake_reasons(&none, Some(&api), false), ["preconditioning_cabin"]);
+        assert_eq!(wake_reasons(&none, Some(&api), false, false), ["preconditioning_cabin"]);
         let off = model::SampleExtra { climate_on: Some(false), ..Default::default() };
-        assert!(wake_reasons(&off, Some(&api), false).is_empty());
+        assert!(wake_reasons(&off, Some(&api), false, false).is_empty());
         let battery = model::SampleExtra { preconditioning_battery: on, ..Default::default() };
-        assert_eq!(wake_reasons(&battery, None, false), ["preconditioning_battery"]);
+        assert_eq!(wake_reasons(&battery, None, false, false), ["preconditioning_battery"]);
         let still = tesla::ApiMeta { climate_on: Some(false), preconditioning: on, ..Default::default() };
-        assert!(wake_reasons(&none, Some(&still), false).is_empty());
+        assert!(wake_reasons(&none, Some(&still), false, false).is_empty());
     }
 
     /// The flag never shows Service Mode Plus on beside a service mode that is off.
@@ -3748,9 +3865,9 @@ mod tests {
             door_fl: Some(false),
             ..Default::default()
         };
-        assert!(wake_reasons(&x, None, false).is_empty());
+        assert!(wake_reasons(&x, None, false, false).is_empty());
         let idle = tesla::ApiMeta { software_update_status: Some("available".into()), ..Default::default() };
-        assert!(wake_reasons(&model::SampleExtra::default(), Some(&idle), false).is_empty());
+        assert!(wake_reasons(&model::SampleExtra::default(), Some(&idle), false, false).is_empty());
     }
 
     #[test]
@@ -4079,6 +4196,27 @@ mod live_values_tests {
             doing_odometer_km: None,
             lv: Default::default(),
         }
+    }
+
+    /// The live stream shows the car driving: it installs none. A parked car's stream leaves the word as it stands.
+    #[test]
+    fn a_car_the_stream_shows_driving_installs_nothing() {
+        let (_d, mut base) = stored();
+        let said = T - 600_000;
+        (base.state, base.since_ms) = ("parked", Some(said));
+        base.live_basis.installs_since = Some(said);
+        let sources = [model::Origin::TeslaApi.into()];
+        base.off_can.update_installing = Some(SV { value: true, at_ms: said, sources, stale: false });
+        let shown = |gear: Gear| {
+            let v = live(Sample { t_ms: T, gear: Some(gear), ..Sample::default() });
+            let mut n = base.clone();
+            with_live_as(&mut n, &v, None, T + 1_000, LiveMode::Overview);
+            let installs = n.off_can.update_installing.is_some_and(|i| i.value);
+            assert_eq!(n.awake_reasons.contains(&"software_update"), installs, "{:?}", n.awake_reasons);
+            installs
+        };
+        assert!(shown(Gear::P));
+        assert!(!shown(Gear::D));
     }
 
     /// Since when the car stands where it is follows a drive the stream alone saw, by the odometer: none while it

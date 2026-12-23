@@ -22,7 +22,6 @@ import { setPrice } from '../shared/prices.js';
 import { wallChargePanel } from './wall-connector-live.js';
 import { effBasis, effWords } from './charge-efficiency.js';
 import { backToList } from './back-to-list.js';
-import { notLogged, estimatedTag, windowText, windowInFull, NOT_LOGGED } from './not-logged.js';
 
 const PRICE_CLS = { btn: 'btn', primary: 'btn--primary', ghost: 'btn--ghost', input: 'input', select: 'select' };
 import { emptyState } from '../core/states.js';
@@ -45,16 +44,13 @@ const CURRENCIES = ['USD', 'CAD', 'EUR', 'GBP', 'NOK', 'SEK', 'DKK', 'CHF', 'AUD
 const COST_SOURCE = {
   tariff: 'from the place price', manual: 'entered by hand', free_supercharging: 'free Supercharging on this car',
   teslamate: 'imported from TeslaMate', tesla_invoice: costFromWords('tesla_invoice'), teslafi: costFromWords('teslafi'),
-  estimated: 'as your other charges here cost',
 };
 const LIMIT_WORDS = {
   station: "the charging station's pilot signal", cable: 'the cable', car: "the car's own maximum", setting: 'the current set on the screen',
 };
 const KIND_WORDS = { ac: 'AC charge', dc: 'Fast charge (DC)' };
 
-// (an estimate with no position: the car was moved a little in its window, so where it charged is not known)
-const nowhere = (c) => notLogged(c) && !c.place && c.position?.lat == null;
-const placeLabel = (c) => chargerLocation(c.place?.name || c.address?.short) || spotText(c) || (nowhere(c) ? 'Place not known' : 'Unnamed spot');
+const placeLabel = (c) => chargerLocation(c.place?.name || c.address?.short) || spotText(c) || 'Unnamed spot';
 const placeHref = (c) => (c.place?.id ? state.buildUrl('places', { query: { place: c.place.id } })
   : c.position?.lat != null ? state.buildUrl('places', { query: { lat: c.position.lat.toFixed(5), lon: c.position.lon.toFixed(5), new: 1 } }) : null);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -119,7 +115,7 @@ export async function mount(ctx) {
   rest.catch(() => {}); // (awaited once the charge is in: a charge that is not there is what the page says first)
   try { c = await chargeRead(ctx); } catch (e) {
     if (e.status === 404) {
-      e.message = `There is no charge with this number for ${car.name}. It may have been rebuilt under a new number, an estimated charge gives way when the real one is logged, or it belongs to a car your account may not see; find it on Charges.`;
+      e.message = `There is no charge with this number for ${car.name}. It may have been rebuilt under a new number, or it belongs to a car your account may not see; find it on Charges.`;
     }
     ctx.fail(e, e.status === 404 ? { retry: null } : {});
     return;
@@ -128,8 +124,6 @@ export async function mount(ctx) {
   const live = !!c.flags?.in_progress;
   if (live && changed) ctx.refresh(); // (once this page is ready and on screen)
   const t0 = c.start_ms, t1 = c.end_ms ?? ctx.api.now();
-  // an estimate: no input logged it, so it has a window and an energy, and no times, power or curve of its own
-  const nl = notLogged(c);
   const dc = c.kind === 'dc', ac = c.kind === 'ac';
   // where the data came from: SMO measures; the Tesla API alone and an import only estimate the energy
   const apiAlone = apiOnly(c);
@@ -145,7 +139,7 @@ export async function mount(ctx) {
       : c.place?.id ? ctx.api.get(`places/${encodeURIComponent(c.place.id)}`).catch((e) => { placeErr = e; return null; }) : null,
     'drive_before' in c ? c.drive_before : driveBeforeOf(ctx, cid, t0),
     'drive_after' in c ? c.drive_after : live ? null : driveAfterOf(ctx, cid, t1),
-    dc && !nl ? ctx.api.get(`cars/${encodeURIComponent(cid)}/charging-stats/dc-curve`, { from_ms: t0 - 365 * DAY, to_ms: t1 + 1 }).catch(() => null) : null,
+    dc ? ctx.api.get(`cars/${encodeURIComponent(cid)}/charging-stats/dc-curve`, { from_ms: t0 - 365 * DAY, to_ms: t1 + 1 }).catch(() => null) : null,
   ]);
   let curve = curveRead[0];
   if (!live) {
@@ -157,7 +151,7 @@ export async function mount(ctx) {
   if (!ctx.alive()) return;
 
   const day = dayKey(t0, tz);
-  const when = nl ? `${formatDate(t0, tz, { year: 'auto', now: ctx.api.now() })}, estimated` : `${formatDate(t0, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(t0, tz)}`;
+  const when = `${formatDate(t0, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(t0, tz)}`;
   ctx.setTitle(`Charge ${when}`);
   ctx.setCrumbs([{ label: 'All cars', href: '/' }, { label: car.name, href: ctx.link('car') }, { label: 'Charges', href: ctx.link('charges') }, { label: when }]);
 
@@ -174,10 +168,10 @@ export async function mount(ctx) {
     h('a', { href: backHref }, 'Charges'));
   const zone = zoneName(t0, tz);
   const otherZone = viewerZone && viewerZone !== tz
-    ? nl ? `${windowText(c, viewerZone, ctx.api.now())} ${zoneName(t0, viewerZone)} where you are` : `${formatTime(t0, viewerZone)} – ${live ? 'now' : formatTime(t1, viewerZone)} ${zoneName(t0, viewerZone)} where you are` : null;
+    ? `${formatTime(t0, viewerZone)} – ${live ? 'now' : formatTime(t1, viewerZone)} ${zoneName(t0, viewerZone)} where you are` : null;
 
   /* ---------- the figures */
-  const why = nl ? 'Not logged' : live ? 'Still charging' : imported || apiAlone ? notIn : 'Not recorded';
+  const why = live ? 'Still charging' : imported || apiAlone ? notIn : 'Not recorded';
   // kept only (AC's energy drawn, a DC charge's imported energy used, the cost editor's grid basis); billed kWh is
   // shown on its own, whatever kind the charge is listed as (the server matches invoices to fast charges only), and
   // so are the kWh billed as entered with the cost
@@ -190,9 +184,7 @@ export async function mount(ctx) {
   // a DC charge's kept grid energy is its import's energy used: the car's own reading at the inlet, as TeslaMate works
   // it out, never the fast charger's grid side
   const IMPORTED_USED = 'as imported: the car’s own reading at the inlet, not the charger’s grid side';
-  const nlEnergy = 'estimated from the range or % the battery gained';
-  const drawn = nl ? metric(dc ? 'Energy used' : 'Energy drawn', c.energy_grid_kwh, 'energy', { explain: c.energy_grid_kwh == null ? null : entered ? BILLED : 'estimated, by the usual efficiency of your other charges here', why: 'Not known' })
-    : invoiced != null ? metric('From the grid', invoiced, 'energy', { cover: 'cd.stat.energy_used', explain: c.dc_inlet_kwh != null ? `${BILLED}; ${format(c.dc_inlet_kwh, 'energy')} at the inlet` : BILLED })
+  const drawn = invoiced != null ? metric('From the grid', invoiced, 'energy', { cover: 'cd.stat.energy_used', explain: c.dc_inlet_kwh != null ? `${BILLED}; ${format(c.dc_inlet_kwh, 'energy')} at the inlet` : BILLED })
     : ac && worked == null ? metric('Energy drawn', gridKwh, 'energy', { cover: 'cd.stat.energy_used', explain: est ? estWord : 'from the supply, AC line volts × amps', why: c.energy_grid_note || (imported || apiAlone ? notIn : why) })
     : worked != null && !dc ? metric('Energy drawn', worked, 'energy', { cover: 'cd.stat.energy_used', explain: 'estimated from the volts and amps, or the charging power, the car reported' })
     : worked != null ? metric('Energy used', worked, 'energy', { cover: 'cd.stat.energy_used', explain: 'estimated from the charging power the car reported; not the charger’s grid side' })
@@ -217,9 +209,7 @@ export async function mount(ctx) {
   const stats = panel({ title: 'Figures', icon: 'stats', cls: 'charge-figures-panel', side: live ? h('span', { class: 'row' }, h('span', { class: 'pill pill--warm' }, icon('bolt'), 'so far'),
     // (the limit and when it is done are the car's now, on its Overview)
     panelLink(`${state.buildUrl('car', { car: cid })}#charging`, 'Limit and finish time')) : null },
-    nl ? h('div', { class: 'charge-figures' },
-      metric('Energy added', c.energy_added_kwh, 'energy', { explain: c.energy_added_kwh == null ? null : nlEnergy, why: 'Not known' }), drawn)
-    : h('div', { class: 'charge-figures' },
+    h('div', { class: 'charge-figures' },
       metric('Charging time', c.charging_ms, 'duration', { cover: 'cd.stat.duration', explain: c.plugged_ms != null ? `plugged in for ${formatDuration(c.plugged_ms)}` : 'first to last charging second' }),
       metric('Energy added', c.energy_added_kwh, 'energy', { cover: 'cd.stat.energy_added', explain: tookNone ? 'nothing measurable reached the battery; the car most likely used the power itself' : c.energy_added_kwh != null && c.energy_note ? 'worked out from the range added' : est ? estWord : "into the pack, the pack's volts × amps", why: c.energy_note || why }),
       drawn, eff,
@@ -235,24 +225,23 @@ export async function mount(ctx) {
           c.energy_added_kwh && socAdded > 0 ? h('span', { class: 'faint' }, ` · ${format(c.energy_added_kwh / socAdded, 'energy')} per %`) : null)),
       h('div', { class: 'r', cover: ['cd.stat.soc_end', 'cd.stat.range_end'] }, h('span', { class: 'lbl' }, live ? 'Now' : 'End'), h('b', null, format(c.end_soc_pct, 'percent')), h('span', null, format(c.end_range_km, 'range')))),
     h('p', { class: 'note' }, `Battery % and range as the car's screen shows them${getUnits().range === 'ideal' ? ' (charges keep no ideal range)' : ''}.`),
-    nl ? h('p', { class: 'note' }, `${NOT_LOGGED} Its charging time, power and efficiency are not known.`) : null,
     h('dl', { class: 'charge-facts' },
       h('dt', null, 'Odometer'), h('dd', null, format(c.odometer_km, 'odometer')),
       c.fast_charger ? [h('dt', null, 'Charger'), h('dd', null, [c.fast_charger.brand, c.fast_charger.type === 'supercharger' ? 'Supercharger' : c.fast_charger.type, c.fast_charger.class].filter(Boolean).join(' '))] : null,
       c.flags?.gap_ms ? [h('dt', null, 'Missing'), h('dd', { class: 'warn' }, `${formatDuration(c.flags.gap_ms)} without data`)] : null,
-      c.charger_type && !nl ? [h('dt', null, 'Kind of charger'), h('dd', null, chargerPick(ctx, c, base))] : null,
+      c.charger_type ? [h('dt', null, 'Kind of charger'), h('dd', null, chargerPick(ctx, c, base))] : null,
       [h('dt', null, 'Source'), h('dd', null, srcMark(c, { estimated: true }))]));
 
   /* ---------- where */
   const mapEl = h('div', { class: 'map', role: 'img', 'aria-label': `Map of where the car charged: ${placeLabel(c)}` });
   const pHref = placeHref(c);
   const placeCard = h('div', { class: 'glass-card place-card charge-place', cover: ['cd.stat.location', 'web.charge-cost.location'] },
-    h('span', { class: 'eyebrow' }, c.place?.kind ? `${c.place.kind[0].toUpperCase()}${c.place.kind.slice(1)}` : nowhere(c) ? 'Where it charged' : 'Not a saved place'),
+    h('span', { class: 'eyebrow' }, c.place?.kind ? `${c.place.kind[0].toUpperCase()}${c.place.kind.slice(1)}` : 'Not a saved place'),
     h('b', null, pHref ? h('a', { href: pHref }, chargePlace(placeLabel(c), c)) : chargePlace(placeLabel(c), c)),
     c.address?.short && c.place && chargerLocation(c.address.short) !== placeLabel(c) ? h('span', null, chargerLocation(c.address.short)) : null,
     // (a spot with no name is already named by its coordinates: not twice)
     c.position?.accuracy_m != null || c.position?.lat == null || spotText(c) !== placeLabel(c)
-      ? h('span', { class: 'faint' }, c.position?.accuracy_m != null ? `GPS within ${format(c.position.accuracy_m, 'length')}` : c.position?.lat != null ? spotText(c) : nowhere(c) ? 'No one position is known for it' : 'No GPS fix') : null,
+      ? h('span', { class: 'faint' }, c.position?.accuracy_m != null ? `GPS within ${format(c.position.accuracy_m, 'length')}` : c.position?.lat != null ? spotText(c) : 'No GPS fix') : null,
     pHref ? h('a', { class: 'panel-link', href: pHref }, c.place ? 'Edit this place' : 'Save as a place', icon('chev-r', 'ico--sm')) : null,
     ctx.admin && (c.place?.id || c.position?.lat != null) ? h('button', { class: 'btn btn--sm set-price', type: 'button',
       title: c.place?.id ? `Set the price at ${placeLabel(c)}` : 'Save this spot as a place, then set its price',
@@ -329,8 +318,8 @@ export async function mount(ctx) {
     h('span', { class: 'explain' }, cost ? [COST_SOURCE[cost.source] || cost.source,
       isManual ? manualWhy : c.price_per_kwh?.value != null ? ` · ${format(c.price_per_kwh.value, 'price_energy', { currency: cost.currency })} ${PRICE_BASIS[c.price_per_kwh.basis] || PRICE_BASIS.pack}` : '',
       !isManual ? taxText(cost, taxWhySaid) : '']
-      : nl ? `${nowhere(c) ? 'Where it charged is not known, so none could be worked out.' : 'None could be worked out from your other charges here.'} Enter it if you know it.` : price ? 'The place has a price, but it gave no figure for this charge.' : placeErr ? `The price of ${c.place.name} could not be loaded: ${placeErr.message}` : c.place ? `${c.place.name} has no price yet: add one on Places, or enter the cost of this charge here.` : 'Not at a saved place with a price: enter the cost of this charge here, or save the spot as a place with a price.'),
-    cost?.source === 'manual' ? tag('Entered by hand', 'warm') : cost?.source === 'estimated' ? estimatedTag() : null);
+      : price ? 'The place has a price, but it gave no figure for this charge.' : placeErr ? `The price of ${c.place.name} could not be loaded: ${placeErr.message}` : c.place ? `${c.place.name} has no price yet: add one on Places, or enter the cost of this charge here.` : 'Not at a saved place with a price: enter the cost of this charge here, or save the spot as a place with a price.'),
+    cost?.source === 'manual' ? tag('Entered by hand', 'warm') : null);
   const invoices = invoiceFacts(c);
   const parts = (bd.parts || []).map((p) => ({ ...p }));
   // an entered cost shows the rate as it was entered, with what it was multiplied by
@@ -368,10 +357,10 @@ export async function mount(ctx) {
   });
 
   const facts = kv([
-    ['When', h('span', { cover: 'web.charge-cost.dates' }, nl ? `${windowInFull(c, tz, ctx.api.now())} ${zone}` : `${formatDate(t0, tz, { weekday: false })} ${formatTime(t0, tz)} – ${live ? 'now' : formatTime(t1, tz)} ${zone}`, otherZone ? h('span', { class: 'faint block' }, otherZone) : null)],
-    nl ? null : ['Charging time', h('span', { cover: 'web.charge-cost.duration' }, formatDuration(c.charging_ms), h('span', { class: 'faint block' }, 'pauses under 3 min count as one charge'))],
+    ['When', h('span', { cover: 'web.charge-cost.dates' }, `${formatDate(t0, tz, { weekday: false })} ${formatTime(t0, tz)} – ${live ? 'now' : formatTime(t1, tz)} ${zone}`, otherZone ? h('span', { class: 'faint block' }, otherZone) : null)],
+    ['Charging time', h('span', { cover: 'web.charge-cost.duration' }, formatDuration(c.charging_ms), h('span', { class: 'faint block' }, 'pauses under 3 min count as one charge'))],
     ['Energy', h('span', { cover: 'web.charge-cost.energy' }, `${format(c.energy_added_kwh, 'energy')} into the pack`,
-      h('span', { class: 'faint block' }, nl ? `${c.energy_added_kwh != null ? nlEnergy : 'not known for this charge'}${c.energy_grid_kwh != null ? `; ${format(c.energy_grid_kwh, 'energy')} ${entered ? BILLED : 'drawn, estimated'}` : ''}` : ac && gridKwh != null ? `${format(gridKwh, 'energy')} drawn${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : invoiced != null ? `${format(invoiced, 'energy')} billed${entered ? ', as entered' : ' by the Supercharger invoice'} (not measured)${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : worked != null ? `${format(worked, 'energy')} used, estimated from the charging power${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : dc && gridKwh != null ? `${format(gridKwh, 'energy')} used as imported (the car’s inlet reading, not the charger’s grid side)${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : dc ? `${format(c.dc_inlet_kwh, 'energy')} delivered; grid energy unknown` : 'energy drawn unknown'))],
+      h('span', { class: 'faint block' }, ac && gridKwh != null ? `${format(gridKwh, 'energy')} drawn${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : invoiced != null ? `${format(invoiced, 'energy')} billed${entered ? ', as entered' : ' by the Supercharger invoice'} (not measured)${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : worked != null ? `${format(worked, 'energy')} used, estimated from the charging power${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : dc && gridKwh != null ? `${format(gridKwh, 'energy')} used as imported (the car’s inlet reading, not the charger’s grid side)${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : dc ? `${format(c.dc_inlet_kwh, 'energy')} delivered; grid energy unknown` : 'energy drawn unknown'))],
     ['Place', price ? `${placeLabel(c)}: ${[price.per_kwh != null ? format(price.per_kwh, 'price_energy', { currency: price.currency }) : null, price.tiers?.steps?.length ? TI.tiersSummary(price.tiers, price.currency) : null, price.per_minute != null ? format(price.per_minute, 'price_time', { currency: price.currency }) : null, (price.rates || []).length ? `${price.rates.length} time rates` : null, price.session_fee ? `${formatMoney(price.session_fee, price.currency)} per session` : null].filter(Boolean).join(', ') || 'priced'}` : placeErr ? `${placeLabel(c)}: the price could not be loaded` : `${placeLabel(c)}: no price`],
   ]);
 
@@ -382,9 +371,8 @@ export async function mount(ctx) {
       back: null,
       eyebrow: trail,
       title: [chargePlace(placeLabel(c), c)],
-      titleExtra: nl ? estimatedTag('Estimated charge') : live ? h('span', { class: 'pill pill--lg pill--warm' }, icon('bolt'), 'Charging now') : h('span', { class: 'tag', title: c.kind_inferred ? c.kind_note : null }, KIND_WORDS[c.kind] ? `${KIND_WORDS[c.kind]}${c.kind_inferred ? ' (inferred)' : ''}` : 'Charge'),
-      sub: nl ? [`${windowInFull(c, tz, ctx.api.now())} ${zone}`, c.energy_added_kwh != null ? `about ${format(c.energy_added_kwh, 'energy')}` : null, srcMark(c)]
-        : [`${formatDate(t0, tz, { weekday: 'long', month: 'long' })}, ${formatTime(t0, tz)} – ${live ? 'now' : formatTime(t1, tz)} ${zone}`, format(c.energy_added_kwh, 'energy'), formatDuration(c.charging_ms), srcMark(c, { estimated: true })],
+      titleExtra: live ? h('span', { class: 'pill pill--lg pill--warm' }, icon('bolt'), 'Charging now') : h('span', { class: 'tag', title: c.kind_inferred ? c.kind_note : null }, KIND_WORDS[c.kind] ? `${KIND_WORDS[c.kind]}${c.kind_inferred ? ' (inferred)' : ''}` : 'Charge'),
+      sub: [`${formatDate(t0, tz, { weekday: 'long', month: 'long' })}, ${formatTime(t0, tz)} – ${live ? 'now' : formatTime(t1, tz)} ${zone}`, format(c.energy_added_kwh, 'energy'), formatDuration(c.charging_ms), srcMark(c, { estimated: true })],
       actions: [
         back,
         c.prev || c.next ? h('span', { class: 'page-steps' },
@@ -396,10 +384,9 @@ export async function mount(ctx) {
       ],
     }),
     h('div', { class: 'charge-layout' }, stats, mapPanel),
-    nl ? h('section', { class: 'panel charts-panel', 'aria-label': 'Through the charge' },
-      h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('signals'), 'Through the charge')),
-      h('p', { class: 'note' }, 'This charge was not logged, so it has no curve.'))
-      : [chargePanel, wallChargePanel(c.wall_connector, c), h('div', { class: 'charge-lower' }, supplyPanel, curvePanel)],
+    chargePanel,
+    wallChargePanel(c.wall_connector, c),
+    h('div', { class: 'charge-lower' }, supplyPanel, curvePanel),
     h('section', { class: 'panel panel-pad cost-panel', 'aria-label': 'Cost', id: 'cost' },
       h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('book'), 'Cost')),
       h('div', { class: 'cost-grid' },
@@ -732,14 +719,14 @@ function invoiceFacts(c) {
 /* ---------- the cost editor: a total, a price per kWh or per minute, the currency, the energy basis and
    the kWh the charger billed (a charge whose grid side the car did not measure gets its efficiency from them) */
 function costEditor(ctx, { c, base, manual, cur, gridKwh, dc }) {
-  const can = !!ctx.admin, nl = notLogged(c);
+  const can = !!ctx.admin;
   const minutes = (c.charging_ms || 0) / 60000;
   // (free is kept as a total of 0)
   const free = !!manual && manual.mode === 'total' && manual.amount === 0;
   const startMode = free ? 'free' : manual?.mode && manual.mode !== 'tariff' ? manual.mode : 'total';
   const startAmount = free ? null : manual ? manual.amount : c.cost ? c.cost.amount : null;
   const mode = field({ label: 'The amount is', name: 'mode', type: 'select', value: startMode, path: 'mode',
-    options: [['total', 'The total for this charge'], ['per_kwh', 'A price per kWh'], ...(nl ? [] : [['per_minute', 'A price per minute of charging']]), ['free', 'Free: this charge cost nothing']] });
+    options: [['total', 'The total for this charge'], ['per_kwh', 'A price per kWh'], ['per_minute', 'A price per minute of charging'], ['free', 'Free: this charge cost nothing']] });
   const amount = field({ label: 'Amount', name: 'amount', type: 'number', value: startAmount ?? '', required: true, path: 'amount',
     hint: 'Rates may have up to 5 decimals (0.34500); only the total shown is rounded. Below zero is refused: enter a credit as 0 and note it.',
     attrs: { min: '0', max: '100000', step: startMode === 'total' ? '0.01' : '0.00001', inputmode: 'decimal' } });
@@ -751,8 +738,7 @@ function costEditor(ctx, { c, base, manual, cur, gridKwh, dc }) {
     hint: dc ? 'On a fast charge the grid energy is unknown, so a price per kWh is over the energy added to the pack.' : null });
   // (a grid energy the car measured stays: the box is there only to change or clear what was entered)
   const billed = field({ label: 'kWh the charger billed (optional)', name: 'kwh_billed', type: 'number', value: manual?.kwh_billed ?? '', path: 'kwh_billed',
-    // (an estimated charge never has an efficiency)
-    hint: nl ? 'From the receipt or the charger’s app. A price per kWh is then over it.' : 'From the receipt or the charger’s app. With it this charge shows its efficiency, and a price per kWh is over it.',
+    hint: 'From the receipt or the charger’s app. With it this charge shows its efficiency, and a price per kWh is over it.',
     attrs: { min: '0.001', max: '1000', step: '0.001', inputmode: 'decimal' } });
   billed.el.hidden = c.energy_grid_source === 'measured' && manual?.kwh_billed == null;
   const preview = h('p', { class: 'cost-preview', 'aria-live': 'polite' });
@@ -777,7 +763,7 @@ function costEditor(ctx, { c, base, manual, cur, gridKwh, dc }) {
     removeBtn.disabled = true;
     try {
       await ctx.api.del(`${base}/cost`);
-      flash(nl ? 'Entered cost removed.' : 'Entered cost removed: the place price applies again.', { next: true });
+      flash('Entered cost removed: the place price applies again.', { next: true });
       ctx.reload();
     } catch (err) { if (err?.name !== 'AbortError') f.setMessage(err?.message || 'The cost could not be removed. Try again.'); removeBtn.disabled = false; }
   } }, icon('reset', 'ico--sm'), 'Remove the entered cost');
@@ -790,7 +776,7 @@ function costEditor(ctx, { c, base, manual, cur, gridKwh, dc }) {
       if (v.kwh_billed != null) body.kwh_billed = v.kwh_billed;
       else if (v.mode === 'per_kwh') body.energy_basis = v.energy_basis;
       await ctx.api.put(`${base}/cost`, body);
-      flash(nl ? 'Cost saved. It goes to the real charge if that one is logged after all.' : 'Cost saved. It stays with this charge when charges are rebuilt.', { next: true });
+      flash('Cost saved. It stays with this charge when charges are rebuilt.', { next: true });
       ctx.reload();
     },
   });
@@ -803,7 +789,7 @@ function costEditor(ctx, { c, base, manual, cur, gridKwh, dc }) {
   const fs = h('fieldset', { class: 'cost-fieldset', disabled: !can }, f.el);
   return h('div', { class: 'cost-edit' },
     h('h3', { class: 'cost-edit-title' }, manual ? 'Change the entered cost' : 'Enter the cost'),
-    h('p', { class: 'note' }, can && nl ? 'If you know what it cost. A cost entered here is kept, and goes to the real charge if that one is logged after all and has no cost entered by hand.' : can ? 'For a receipt that differs from the place price. A cost entered here is kept when charges are rebuilt and is never repriced; remove it to go back to the place price.'
+    h('p', { class: 'note' }, can ? 'For a receipt that differs from the place price. A cost entered here is kept when charges are rebuilt and is never repriced; remove it to go back to the place price.'
       : 'Only an admin can enter or change a cost.'),
     fs);
 }

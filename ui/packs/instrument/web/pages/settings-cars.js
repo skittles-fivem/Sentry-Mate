@@ -1218,7 +1218,7 @@ async function mountCar(ctx) {
       priceSetting()));
   }
 
-  /* ---- the default price per kWh ({ value, currency } or null): Statistics estimates unpriced charges at it */
+  /* ---- the default price per kWh ({ value, currency } or null): no charge gets a cost from it, an import offers its currency */
   // (one bound for every currency: a kWh costs some 30 yen and over 1,000 rupiah; a server with a lower limit says so
   // under the field)
   const PRICE_MAX = 100000;
@@ -1243,7 +1243,7 @@ async function mountCar(ctx) {
       if (!Object.keys(bad).length) patchSettings({ default_price_per_kwh: { value: n, currency: c } }, what, onErrs);
     };
     for (const f of [val, cur]) f.input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
-    return setting(what, 'Charges without a price are estimated at it on Statistics, shown apart as estimated.',
+    return setting(what, 'No charge gets a cost from it: a charge without a cost stays without one. Its currency is offered when an import asks for one. To price the charges at a place, give the place a price in Places.',
       [h('div', { class: 'sc-price' }, val.el, cur.el),
         ro ? null : h('div', { class: 'sc-price-acts' },
           h('button', { class: 'btn btn--sm', type: 'button', onclick: save }, 'Save'),

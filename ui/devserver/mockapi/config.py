@@ -86,7 +86,6 @@ class Config:
     now_scene: str = "data"
     pack_bricks: int = 0
     provisional: bool = False
-    not_logged: bool = False
     car_pictures: str = "some"
     live_now: str = "none"
     can_import: str = "none"
@@ -181,13 +180,15 @@ def parse_args(argv=None) -> Config:
                     help="Tesla's Service-mode battery health test: ongoing (car c2 has one that ran through, car c1 "
                          "one in its discharge with the CAN Bridge unpowered), done (the finished one only) or none "
                          "(the default; ui/tools/check.js asks for ongoing)")
-    ap.add_argument("--now-scene", choices=("data", "parked-sentry", "asleep", "never-seen", "flags-only"),
+    ap.add_argument("--now-scene", choices=("data", "parked-sentry", "asleep", "never-seen", "flags-only", "updating",
+                                               "updating-old"),
                     default="data",
                     help="car c1's Now: as the made-up data has it (data); parked at home with Sentry on and only the "
                          "vehicle bus awake, every flag current (parked-sentry); asleep for 2 h, the flags the last ones "
                          "sent (asleep); parked-sentry with the display, accessory power and parking brake never "
-                         "sent (never-seen); or parked-sentry with Sentry on in the flags but no awake reason listed, "
-                         "as an older server sent it (flags-only)")
+                         "sent (never-seen); parked-sentry with Sentry on in the flags but no awake reason listed, "
+                         "as an older server sent it (flags-only); or parked-sentry while a software update installs, "
+                         "heard just now (updating) or 22 min ago, the car silent about it since (updating-old)")
     ap.add_argument("--pack-bricks", type=int, default=0,
                     help="car c1's pack reports this many bricks instead of 96, to see the other pack layouts (106: a Model 3 "
                          "LFP, 108, 110: a Model S/X with five modules across the car, 92, or a number with no published "
@@ -207,9 +208,6 @@ def parse_args(argv=None) -> Config:
                     help="the history is behind: a drive or charge under way is served as the server serves one it has "
                          "no row of yet (flags.provisional, only its start, time and odometer distance; the Now's "
                          "drive.provisional)")
-    ap.add_argument("--not-logged", action="store_true",
-                    help="two past charges of car c1 were not logged: the server shows an estimate for each "
-                         "(flags.not_logged), one with the cost of its other charges at home, one with its energy alone")
     ap.add_argument("--car-pictures", choices=CAR_PICTURES, default="some",
                     help="the cars' top-down pictures and body colours: some (the default: car c2 has a made-up picture, "
                          "car c3 a body colour of its own over the paint it reports, car c1 neither, so its drawn car is "
@@ -248,7 +246,6 @@ def parse_args(argv=None) -> Config:
                   release_check=a.release_check, teslamate_trouble=a.teslamate_trouble,
                   full_rebuild=a.full_rebuild, drives=a.drives, health_test=a.health_test,
                   now_scene=a.now_scene, pack_bricks=a.pack_bricks, provisional=a.provisional,
-                  not_logged=a.not_logged,
                   car_pictures=a.car_pictures, live_now=a.live_now, can_import=a.can_import, link=a.link,
                   allocator=a.allocator, car_removal=a.car_removal)
 

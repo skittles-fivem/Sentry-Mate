@@ -5,7 +5,8 @@
 //! Kept in memory only, never written anywhere: no sample, no Now, no log, no record is made of it (the car's logs,
 //! uploaded as before, are its history). A server restart forgets it, and a value no frame repeated for
 //! [`timeline::SampleParams::hold_ms`] is gone from it, as from a log's second. A car whose live stream is turned off
-//! is let go at once ([`Engine::live_can_close`]).
+//! is let go at once ([`Engine::live_can_close`]). When it last drove and its last word on an update that installs are
+//! kept past that: they tell whether one does ([`crate::query::now::off_can_now`]).
 //!
 //! The values are made by the same table and rules a log's samples are ([`timeline::SampleBuilder`]); the bridge is
 //! asked only for the messages the live values are read from ([`timeline::live_message_ids`]: none carries a
@@ -266,15 +267,37 @@ struct State {
     watch: &'static [&'static str],
 }
 
+/// The last word a car's stream gave of whether an update installs (its OTA bit; frame times, ms).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LiveOta {
+    pub on: bool,
+    pub at_ms: u64,
+    /// When it last was on.
+    pub on_ms: Option<u64>,
+}
+
 /// The engine's live CAN view ([`crate::Inner::live_can`]).
 pub(crate) struct LiveCan {
     state: Mutex<State>,
+    /// When (the server's clock, ms) each car's stream last showed it driving: kept when its view is let go
+    /// ([`Engine::live_drove_ms`]).
+    drove: Mutex<HashMap<CarId, u64>>,
+    /// Each car's stream's last word on an update that installs, kept as `drove` ([`Engine::live_ota`]).
+    ota: Mutex<HashMap<CarId, LiveOta>>,
+    /// The cars whose Now says that an update installs, and since when ([`Engine::live_note_install`]).
+    installs: Mutex<HashMap<CarId, u64>>,
     tx: broadcast::Sender<CarId>,
 }
 
 impl Default for LiveCan {
     fn default() -> Self {
-        LiveCan { state: Mutex::new(State::default()), tx: broadcast::channel(256).0 }
+        LiveCan {
+            state: Mutex::new(State::default()),
+            drove: Mutex::default(),
+            ota: Mutex::default(),
+            installs: Mutex::default(),
+            tx: broadcast::channel(256).0,
+        }
     }
 }
 
@@ -336,7 +359,7 @@ impl Engine {
             (live, named, watch)
         };
         let guard = self.guard(car);
-        {
+        let (drives, ota) = {
             // (the car's own lock alone, never with the view's: the frames of other cars go on meanwhile)
             let mut c = lock(&car_live);
             let c = &mut *c;
@@ -457,7 +480,15 @@ impl Engine {
                 c.doing_odometer_km = None;
             }
             c.doing_odometer_km = c.doing_odometer_km.or(sample.odometer_km);
+            let ota = sample.extra.update_installing.map(|on| (on, sample.t_ms));
             c.now = Some(sample);
+            (doing == 1, ota)
+        };
+        if drives {
+            self.note_live_drive(car, now);
+        }
+        if let Some((on, at_ms)) = ota {
+            self.live_says_ota(car, on, at_ms);
         }
         let _ = self.inner.live_can.tx.send(car);
         if self.live_now_on(car) {
@@ -467,6 +498,52 @@ impl Engine {
             self.live_tick_hidden_wake();
         }
         true
+    }
+
+    /// The car's stream shows it driving at `now`: an install its Now told of since before that is over, so the list
+    /// of cars reads it again and its Now is sent again, once (MQTT has nothing else of the stream).
+    fn note_live_drive(&self, car: CarId, now: u64) {
+        lock(&self.inner.live_can.drove).insert(car, now);
+        let over = {
+            let mut m = lock(&self.inner.live_can.installs);
+            m.get(&car).is_some_and(|since| *since < now) && m.remove(&car).is_some()
+        };
+        if over {
+            crate::query::now::listed_forget(self, car);
+            self.live_send_ask(car);
+        }
+    }
+
+    /// The car's stream says at `at_ms` whether an update installs: once that changes the list of cars reads the car
+    /// again and its Now is sent again, as [`Engine::note_live_drive`] does.
+    fn live_says_ota(&self, car: CarId, on: bool, at_ms: u64) {
+        let changed = {
+            let mut m = lock(&self.inner.live_can.ota);
+            let was = m.get(&car).copied();
+            let on_ms = if on { Some(at_ms) } else { was.and_then(|w| w.on_ms) };
+            m.insert(car, LiveOta { on, at_ms, on_ms });
+            was.is_none_or(|w| w.on != on)
+        };
+        if changed {
+            crate::query::now::listed_forget(self, car);
+            self.live_send_ask(car);
+        }
+    }
+
+    /// The last word of the car's stream on an update that installs, since the server started: its logs have it later.
+    pub(crate) fn live_ota(&self, car: CarId) -> Option<LiveOta> {
+        lock(&self.inner.live_can.ota).get(&car).copied()
+    }
+
+    /// When the car's stream last showed it driving (the server's clock, ms), since the server started: its logs may
+    /// not have the drive yet.
+    pub(crate) fn live_drove_ms(&self, car: CarId) -> Option<u64> {
+        lock(&self.inner.live_can.drove).get(&car).copied()
+    }
+
+    /// A Now of the car says that an update installs, since `since_ms`: a drive its stream shows ends that at once.
+    pub(crate) fn live_note_install(&self, car: CarId, since_ms: u64) {
+        lock(&self.inner.live_can.installs).insert(car, since_ms);
     }
 
     /// The cars with a live view (frames came, or a stream opened them), opted in to the Overview or not.
@@ -631,6 +708,8 @@ impl Engine {
             st.other.insert(car, crate::now_ms());
             st.cars.remove(&car).is_some()
         };
+        lock(&self.inner.live_can.drove).remove(&car);
+        lock(&self.inner.live_can.ota).remove(&car);
         self.live_can_gone(car, had);
     }
 

@@ -500,7 +500,7 @@ def preview(req):
     api_vals, sources = _off_can_values(n, u)
     vals.update(api_vals)
     inst = (n.get("off_can") or {}).get("update_installing")
-    if vals.get("installing") is None and inst is not None:  # CAN first, then the APIs' word
+    if inst is not None:  # the server's one answer of every input; "false" (above) stands for a car with CAN alone
         vals["installing"] = "" if inst["stale"] else _tf(inst["value"])
         sources["installing"] = {"kind": inst["sources"][0]["kind"], "label": inst["sources"][0]["label"],
                                  "at_ms": inst["at_ms"], "stale": inst["stale"]}

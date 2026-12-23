@@ -474,7 +474,7 @@ the position), and `location` is the tracker's JSON.
 | `binary_sensor.sentry_mate_c1_update_available` | Software update | on/off (update) |  | An update is waiting (available, scheduled, downloading or installing). From an API input (the Tesla API, TeslaFi or local TeslaMate): not on CAN. |
 | `sensor.sentry_mate_c1_update_version` | Update version | text |  | The waiting update's version. From an API input (the Tesla API, TeslaFi or local TeslaMate): not on CAN. Diagnostic. |
 | `sensor.sentry_mate_c1_update_download` | Update downloaded | number | % | How much of the waiting update is downloaded. From an API input (the Tesla API, TeslaFi or local TeslaMate): not on CAN. |
-| `binary_sensor.sentry_mate_c1_installing` | Software installing | on/off (update) |  | From CAN, else from an API input. |
+| `binary_sensor.sentry_mate_c1_installing` | Software installing | on/off (update) |  | On while CAN or any API input says an update installs. The car may be silent meanwhile: the last word stands until a newer one, the car's own word on CAN going from on to off, a drive, the new version, or 2 h. |
 
 ### The build
 

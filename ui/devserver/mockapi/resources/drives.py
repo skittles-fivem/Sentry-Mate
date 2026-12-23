@@ -20,8 +20,6 @@ from ..placing import drive_pids
 from .. import gapfill
 from ..rows import charge_row, drive_row, in_progress, place_obj, provisional_drive, provisional_split
 from ..util import DAY, HOUR, iso_utc, local_dt, median, r
-from ..derive import shown_charges
-from .charges import not_logged_part
 
 SORTS = {"start": lambda d: d["start_ms"], "distance": lambda d: d["distance_km"], "duration": lambda d: d["duration_ms"],
          "energy": lambda d: d["energy_kwh"], "wh_per_km": lambda d: _figure_whkm(d),
@@ -752,8 +750,7 @@ def trip(req):
                     "energy_kwh": {"drive_net": 0.0, "gross": 0.0, "added_ac": 0.0, "added_dc": 0.0,
                                    "added_unknown": 0.0},
                     "wh_per_km": {"net": None, "gross": None},
-                    "cost": {"by_currency": [], "per_100km": [], "priced": 0, "unpriced": 0}, **not_logged_part([]),
-                    "markers": [],
+                    "cost": {"by_currency": [], "per_100km": [], "priced": 0, "unpriced": 0}, "markers": [],
                     "value_sources": {}})
         return out
     end = min(b, req.now)
@@ -786,7 +783,7 @@ def trip(req):
             tm["parked_awake"] += y - x
     drives = [d for d in _drives(req, h, a, end)]
     drows = [cached_drive_row(req, h, d) for d in drives]
-    charges = shown_charges(h, a, end, req.now, estimates=True)
+    charges = [c for c in h.charges if a <= c.start < end and c.start <= req.now and h.shown(c)]
     crows = [charge_row(req.app, h, c, req.now) for c in charges]
     vs = {}
     if drows:
@@ -840,7 +837,7 @@ def trip(req):
         "cost": {"by_currency": [{"currency": k, "amount": round(v, 2)} for k, v in sorted(by_cur.items())],
                  "per_100km": [{"currency": k, "amount": round(v / dist * 100, 2)} for k, v in sorted(by_cur.items())]
                  if dist > 1 else [], "priced": priced, "unpriced": unpriced},
-        **not_logged_part(crows), "markers": markers,
+        "markers": markers,
         "drives": [x["id"] for x in drows], "charges": [c["id"] for c in crows],
         "value_sources": vs,
     })

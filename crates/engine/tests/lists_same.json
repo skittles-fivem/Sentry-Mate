@@ -157,6 +157,7 @@
             "soc_pct": 6.0,
             "stale": true,
             "state": "driving",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",
@@ -197,6 +198,7 @@
             "soc_pct": 40.0,
             "stale": true,
             "state": "parked",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",
@@ -237,6 +239,7 @@
             "soc_pct": 80.0,
             "stale": true,
             "state": "parked",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",
@@ -277,6 +280,7 @@
             "soc_pct": 50.0,
             "stale": true,
             "state": "parked",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",
@@ -316,6 +320,7 @@
             "soc_pct": 70.0,
             "stale": true,
             "state": "parked",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",
@@ -356,6 +361,7 @@
             "soc_pct": 60.0,
             "stale": true,
             "state": "parked",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",
@@ -393,6 +399,7 @@
             "soc_pct": 5.0,
             "stale": true,
             "state": "parked",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",
@@ -432,6 +439,7 @@
             "soc_pct": null,
             "stale": true,
             "state": "unknown",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-sx-legacy",
@@ -473,6 +481,7 @@
             "soc_pct": 40.0,
             "stale": true,
             "state": "parked",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",
@@ -513,6 +522,7 @@
             "soc_pct": 50.0,
             "stale": true,
             "state": "parked",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",
@@ -554,6 +564,7 @@
             "soc_pct": 6.0,
             "stale": true,
             "state": "driving",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",
@@ -593,6 +604,7 @@
             "soc_pct": null,
             "stale": true,
             "state": "unknown",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-sx-legacy",
@@ -627,6 +639,7 @@
             "soc_pct": 70.0,
             "stale": true,
             "state": "parked",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",
@@ -664,6 +677,7 @@
             "soc_pct": 5.0,
             "stale": true,
             "state": "parked",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",
@@ -704,6 +718,7 @@
             "soc_pct": 60.0,
             "stale": true,
             "state": "parked",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",
@@ -744,6 +759,7 @@
             "soc_pct": 80.0,
             "stale": true,
             "state": "parked",
+            "updating": null,
             "usable_soc_pct": null
           },
           "profile": "tesla-3y",

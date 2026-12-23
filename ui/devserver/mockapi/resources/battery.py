@@ -116,21 +116,17 @@ def _lifetime(req, h):
         rg = x["regen_kwh"] if x["regen_kwh"] is not None else e * d.regen_share
         regen += rg
         drive += e + rg
-    unknown = 0.0  # the pack's own counters count every charge as AC or DC; an estimated one may be of no told kind
-    for c in derive.shown_charges(h, 0, req.now + 1, req.now, estimates=True):
+    for c in derive.shown_charges(h, 0, req.now + 1, req.now):
         x = cached_charge_row(req, h, c)
         if x["kind"] == "dc":
             dc += x["energy_added_kwh"] or 0.0
-        elif x["kind"] != "ac":
-            unknown += x["energy_added_kwh"] or 0.0
         else:
             ac += x["energy_added_kwh"] or 0.0
     stand = pre_stand + derive.standing_kwh(h, 0, req.now + 1, req.now)
     discharged = drive + stand
     new_usable = car.full_new_kwh - car.buffer_kwh
-    return {"charged_kwh": r(ac + dc + unknown, 1), "discharged_kwh": r(discharged, 1), "ac_kwh": r(ac, 1),
-            "dc_kwh": r(dc, 1),
-            "unknown_kwh": r(unknown, 1),
+    return {"charged_kwh": r(ac + dc, 1), "discharged_kwh": r(discharged, 1), "ac_kwh": r(ac, 1), "dc_kwh": r(dc, 1),
+            "unknown_kwh": 0.0,  # the pack's own counters count every charge as AC or DC
             "regen_kwh": r(regen, 1), "drive_kwh": r(drive, 1), "standing_kwh": r(stand, 1),
             "equivalent_cycles": r(discharged / new_usable, 1), "basis": "pack counters"}
 

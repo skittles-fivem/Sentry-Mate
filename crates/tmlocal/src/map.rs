@@ -88,7 +88,8 @@ pub enum MetaField {
     Locked,
     /// The software version.
     Version,
-    /// `true`: an update is available (`software_update_status` `available`).
+    /// `true`: an update is available (`software_update_status` `available`). That one installs is the state's word
+    /// (`updating`).
     UpdateAvailable,
     UpdateVersion,
     /// An ISO 8601 time.
@@ -361,6 +362,13 @@ pub struct Car {
     /// new time (it would be shown over the car's newer figure).
     soc_new: bool,
     usable_new: bool,
+    /// Whether an update is available, as TeslaMate said last (as [`tesla::ApiMeta`]'s status: `available`, or empty),
+    /// and whether that is only the broker's kept copy.
+    waits: Option<String>,
+    waits_kept: bool,
+    /// TeslaMate's state is `updating`: `true` while it says so itself, `false` where that is not known (the broker's
+    /// kept copy, of any age, or TeslaMate has not reached the car since). `None`: it is not.
+    installs: Option<bool>,
     /// The message being taken is the broker's kept copy ([`Car::apply_as`]).
     replaying: bool,
     /// The newest battery % and usable % stored before this reader began (after a start), for the broker's kept
@@ -462,8 +470,10 @@ impl Car {
             MetaField::UpdateAvailable => {
                 // true: one is available; false: none waiting ("" as the Tesla API writes it)
                 let w = flag(p).map(|a| if a { "available" } else { "" }.to_string());
-                put(&mut m.software_update_status, w.clone().filter(|w| !w.is_empty()))
-                    | put(&mut m.off_can.update_status, w)
+                (self.waits, self.waits_kept) = (w.clone(), self.replaying);
+                let changed = put(&mut m.software_update_status, w.filter(|w| !w.is_empty()));
+                let status = self.update_status();
+                put(&mut self.meta.off_can.update_status, status) | changed
             }
             MetaField::UpdateVersion => {
                 put(&mut m.software_update_version, text(p)) | put(&mut m.off_can.update_version, text(p))
@@ -486,21 +496,49 @@ impl Car {
         changed
     }
 
+    /// The update's status as an API gives it: `installing` while TeslaMate says it updates the car, none (no word of
+    /// it) where it may, else whether one is available. The kept copy of that alone, with no state yet, is no word that
+    /// none installs: the state may still come.
+    fn update_status(&self) -> Option<String> {
+        match self.installs {
+            Some(true) => Some("installing".to_string()),
+            Some(false) => None,
+            None if self.state.is_none() && self.waits_kept => None,
+            None => self.waits.clone(),
+        }
+    }
+
+    /// Takes the state `w` for whether an update installs, before it is the car's.
+    fn note_installs(&mut self, w: &str) {
+        let was = self.installs;
+        self.installs = match api_state(w) {
+            _ if w == "updating" => Some(!self.replaying || was == Some(true)),
+            Some(ApiState::Online | ApiState::Asleep) => None,
+            _ => was.map(|_| false),
+        };
+        if was.is_some() && self.installs.is_none() {
+            // (it left the install: a word that ends it, also where it never said whether one is available)
+            self.waits.get_or_insert_default();
+        }
+    }
+
     fn set_state(&mut self, p: &str, now_ms: u64) -> Applied {
         let w = p.to_ascii_lowercase();
         if w.is_empty() || w.len() > 32 {
             return Applied::Nothing;
         }
         self.state_seen_ms = now_ms;
-        if self.state.as_deref() == Some(w.as_str()) {
-            return Applied::Nothing;
+        self.note_installs(&w);
+        let same = self.state.as_deref() == Some(w.as_str());
+        if !same {
+            self.state_since_ms = now_ms;
+            self.state = Some(w.clone());
+            self.dirty = true;
+            self.values.charging = Some(w == "charging");
         }
-        self.state_since_ms = now_ms;
-        self.state = Some(w.clone());
-        self.dirty = true;
-        self.values.charging = Some(w == "charging");
-        self.values.extra.update_installing = Some(w == "updating");
-        Applied::State(w)
+        let status = self.update_status();
+        self.meta_dirty |= put(&mut self.meta.off_can.update_status, status);
+        if same { Applied::Nothing } else { Applied::State(w) }
     }
 
     fn location(&mut self, p: &str) -> bool {
@@ -1100,6 +1138,59 @@ mod tests {
         assert_eq!(parse_time("2026-11-22T06:00:00.000+01:00"), Some(1_795_323_600_000));
         assert_eq!(parse_time("1970-01-01T00:00:01Z"), Some(1_000));
         assert_eq!(parse_time("not a time"), None);
+    }
+
+    #[test]
+    fn the_state_updating_is_an_update_being_installed() {
+        let status = |c: &Car| c.meta.off_can.update_status.clone();
+        let is = |w: &str| Some(w.to_string());
+        let mut c = Car::default();
+        c.apply("state", "online", 1);
+        c.apply("update_available", "true", 1);
+        c.apply("update_version", "2026.38.1", 1);
+        assert_eq!(status(&c), is("available"));
+        c.apply("state", "updating", 2);
+        assert_eq!(status(&c), is("installing"));
+        assert!(c.meta_dirty, "it is sent on");
+        // whether one is available, said meanwhile, does not end it
+        c.apply("update_available", "false", 3);
+        assert_eq!(status(&c), is("installing"));
+        // TeslaMate cannot reach the car: no word of it; back: installing again
+        c.apply("state", "offline", 4);
+        assert_eq!(status(&c), None);
+        c.apply("state", "updating", 5);
+        assert_eq!(status(&c), is("installing"));
+        c.apply("state", "online", 6);
+        assert_eq!(status(&c), is(""), "none waits any more");
+        assert_eq!(c.meta.software_update_status, None);
+        // the sample's flag is the car's own on CAN
+        assert_eq!(c.values.extra.update_installing, None);
+        // it never said whether one is available: leaving the state ends it all the same
+        let mut c = Car::default();
+        c.apply("state", "updating", 1);
+        c.apply("state", "asleep", 2);
+        assert_eq!(status(&c), is(""));
+    }
+
+    /// After a start the broker sends its kept copies, however old: `updating` among them is no new word of an install,
+    /// and one available is none that it is over, before the state came.
+    #[test]
+    fn a_kept_updating_is_no_new_word_of_an_install() {
+        let mut c = Car::default();
+        c.apply_as("update_available", "true", true, 1);
+        assert_eq!(c.meta.off_can.update_status, None);
+        c.apply_as("state", "updating", true, 1);
+        assert_eq!(c.meta.off_can.update_status, None);
+        // TeslaMate says it itself; the kept copy after a reconnection changes nothing
+        c.apply("state", "updating", 2);
+        assert_eq!(c.meta.off_can.update_status.as_deref(), Some("installing"));
+        c.apply_as("state", "updating", true, 3);
+        assert_eq!(c.meta.off_can.update_status.as_deref(), Some("installing"));
+        // a kept state that is another: it left the install meanwhile
+        let mut c = Car::default();
+        c.apply_as("update_available", "true", true, 1);
+        c.apply_as("state", "online", true, 1);
+        assert_eq!(c.meta.off_can.update_status.as_deref(), Some("available"));
     }
 
     #[test]

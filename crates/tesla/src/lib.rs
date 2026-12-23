@@ -393,7 +393,7 @@ impl<S: Sink> Service<S> {
                 let e = (opts.endpoints)(a.region);
                 let mut h = e.hosts();
                 if opts.cadence.invoices {
-                    h.extend(e.invoice_host());
+                    h.extend(e.invoice_hosts());
                 }
                 h
             })

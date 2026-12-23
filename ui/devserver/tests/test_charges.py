@@ -22,9 +22,7 @@ class Charges(ServerCase):
         self.assertEqual(set(t), {"count", "energy_added_kwh", "energy_grid_kwh", "energy_grid_known",
                                   "energy_grid_invoiced", "energy_grid_imported", "energy_grid_typed", "energy_grid_estimated",
                                   "dc_inlet_kwh", "cost_by_currency",
-                                  "unpriced", "avg_duration_ms", "charges_not_logged",
-                                  "cost_not_logged_by_currency"})
-        self.assertEqual((t["charges_not_logged"], t["cost_not_logged_by_currency"]), (0, []))
+                                  "unpriced", "avg_duration_ms"})
         self.assertGreater(t["count"], 500)
         currencies = {c["currency"] for c in t["cost_by_currency"]}
         self.assertEqual(currencies, {"USD", "CAD"})
@@ -248,7 +246,6 @@ class Charges(ServerCase):
         for x in pl["items"]:
             self.assertTrue({"place", "label", "lat", "lon", "sessions", "energy_added_kwh", "cost_by_currency",
                              "price_per_kwh"} <= set(x))
-            self.assertEqual((x["charges_not_logged"], x["cost_not_logged_by_currency"]), (0, []))
         dc = self.c.get("/api/v1/cars/c1/charging-stats/dc-curve")
         self.assertTrue(dc["sessions"])
         socs = [p["soc_pct"] for p in dc["median"]]

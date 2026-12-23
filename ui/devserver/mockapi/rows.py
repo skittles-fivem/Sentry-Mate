@@ -12,7 +12,6 @@ from . import placing
 from .util import DAY, MIN, local_dt, local_hour, r
 from . import gapfill
 from . import sources as S
-from .dataset import notlogged
 
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
@@ -141,9 +140,8 @@ def _provisional(row):
     for k in ("gap_ms", "lost_frames"):
         if k in out["flags"]:
             out["flags"][k] = 0
-    for k in ("reduced_range", "not_logged"):
-        if k in out["flags"]:
-            out["flags"][k] = False
+    if "reduced_range" in out["flags"]:
+        out["flags"]["reduced_range"] = False
     if "value_sources" in row:
         out["value_sources"] = {}
     return out
@@ -376,24 +374,6 @@ def _tariff_cost(app, c, f, end, price, tz, pl):
                        "mode": "tariff", "cycle": cycle}
 
 
-def charge_estimate(app, car_id, c, row, now):
-    """{amount, currency} for a charge that has no cost (row["cost"] is None), or None: the price of the
-    place it is at now (a price set after the charge ended), else the car's `default_price_per_kwh` on its
-    energy from the grid, else the energy added. Statistics shows it apart; it never becomes the cost."""
-    added, grid = row["energy_added_kwh"], row["energy_grid_kwh"]
-    pl = place_obj(app, placing.piece_pid(app, c))
-    if pl and pl.get("price") and not row["flags"]["not_logged"]:  # (a tariff needs the hours it charged)
-        f = {"added": added or 0.0, "grid": grid, "inlet": row["dc_inlet_kwh"], "gap_ms": row["flags"]["gap_ms"]}
-        end = min(now, c.data_end)
-        cost = _tariff_cost(app, c, f, end, pl["price"], pl["time_zone"], pl)[0]
-        return {"amount": cost["amount"], "currency": cost["currency"]}
-    dp = (app.store.car_settings.get(car_id) or {}).get("default_price_per_kwh")
-    kwh = grid if grid is not None else added
-    if dp is None or kwh is None:
-        return None
-    return {"amount": round(dp["value"] * kwh, 2), "currency": dp["currency"]}
-
-
 # the share of a DC charge's grid energy (measured at the charger, or billed) shown as its efficiency (as the server)
 DC_EFF_MIN, DC_EFF_MAX = 0.5, 1.0
 
@@ -447,44 +427,7 @@ def charger_type(app, c, place, address):
     return "other", False
 
 
-def _not_logged_row(app, h, c, now):
-    """An estimated charge (--not-logged): what the battery gained in its window, with the grid energy and cost its
-    other charges there have; nothing that needs a measured charge. An entered cost is its own."""
-    row = charge_row(app, h, c.was, now, with_breakdown=True)
-    f = c.figures()
-    added, own = row["energy_added_kwh"], app.store.costs.get(c.id)
-    if own:
-        cost, ppk, bd = charge_cost(app, h.car.id, c, f, now)
-    elif c.few or row["cost"] is None:
-        cost, ppk, bd = None, None, _no_cost(0)
-    else:
-        cost = dict(row["cost"], source="estimated")
-        over = f["grid"] or added
-        ppk = {"value": round(cost["amount"] / over, 4), "basis": "grid" if f["grid"] else "pack"} if over else None
-        bd = dict(_no_cost(0), total=cost["amount"], mode="estimated")
-    paid = (own or {}).get("kwh_billed")  # typed with its cost: over the estimated grid energy
-    grid = r(f["grid"], 3) if paid is None else paid
-    row.update({k: None for k in (
-        "charging_ms", "plugged_ms", "fast_charger", "dc_inlet_kwh", "losses_kwh", "efficiency_pct", "efficiency_basis",
-        "efficiency_note", "energy_grid_note", "range_per_hour_km", "power_max_kw", "power_max_source", "power_avg_kw",
-        "power_avg_note", "outside_avg_c", "battery_avg_c")})
-    row.update({
-        "id": c.id, "start_ms": c.start, "end_ms": c.end, "kind": None if c.few else row["kind"],
-        "energy_note": notlogged.NOTE, "energy_grid_kwh": grid,
-        "energy_grid_source": "typed" if paid is not None else None if grid is None else "estimated",
-        "charger_type": None, "charger_type_set": False,
-        "cost": cost, "price_per_kwh": ppk, "has_gaps": False, "_breakdown": bd,
-        "flags": {"in_progress": False, "gap_ms": 0, "provisional": False, "not_logged": True},
-    })
-    return row
-
-
 def charge_row(app, h, c, now, with_breakdown=False):
-    if notlogged.is_estimate(c):
-        row = _not_logged_row(app, h, c, now)
-        if not with_breakdown:
-            row.pop("_breakdown")
-        return row
     car = h.car
     meta = app.store.car_meta(car.id)
     live = in_progress(c, now)
@@ -535,7 +478,7 @@ def charge_row(app, h, c, now, with_breakdown=False):
         "power_avg_kw": r(f["pavg"], 1), "power_avg_note": None,
         "outside_avg_c": r(c.outside, 1), "battery_avg_c": None if tm else r(f["batt_avg"], 1),
         **S.of_seg(c), "has_gaps": bool(c.gaps) or c.cut_ms is not None,
-        "flags": {"in_progress": live, "gap_ms": int(f["gap_ms"]), "provisional": False, "not_logged": False},
+        "flags": {"in_progress": live, "gap_ms": int(f["gap_ms"]), "provisional": False},
     }
     gapfill.fill_row(app, h, c, row, lambda t: charge_row(app, h, t, now))
     row["charger_type"], row["charger_type_set"] = charger_type(app, c, row["place"], row["address"]["short"])
@@ -603,11 +546,10 @@ def timeline_row(app, h, s, now):
             "soc_end_pct": c["end_soc_pct"], "soc_delta_pct": r(c["end_soc_pct"] - c["start_soc_pct"], 1),
             "range_end_km": c["end_range_km"], "range_delta_km": c["range_added_km"],
             "energy_delta_kwh": c["energy_added_kwh"], "energy_basis": (
-                "measured" if s.source == "can" and getattr(s, "inputs", None) != ["tesla_api"]
-                and not c["flags"]["not_logged"] else "estimated"
+                "measured" if s.source == "can" and getattr(s, "inputs", None) != ["tesla_api"] else "estimated"
             ),
             "outside_avg_c": c["outside_avg_c"], "cost": c["cost"], "ref": {"charge": s.id},
-            "awake_reasons": [] if c["flags"]["not_logged"] else ["charging"], "flags": c["flags"],
+            "awake_reasons": ["charging"], "flags": c["flags"],
         })
         return base
     end = now if live else s.end

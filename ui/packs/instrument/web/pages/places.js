@@ -25,7 +25,6 @@ import { createMap, mapFallback, boundsOf } from '../core/map.js';
 import { field, once } from '../core/form.js';
 import { openDialog, confirmDialog } from '../core/dialog.js';
 import { flash } from '../core/flash.js';
-import { chargesText, NOT_LOGGED } from './not-logged.js';
 import { openPriceEditor, pricesOf, priceOnDay, priceLine, fromWord, dayIn, sourceWord, invoiceNote, isFree, isTime, typedTime, timeError } from '../shared/prices.js';
 
 const PRICE_CLS = { btn: 'btn', primary: 'btn--primary', ghost: 'btn--ghost', input: 'input', select: 'select' };
@@ -329,7 +328,7 @@ async function mountList(ctx, q) {
     const nc = p.counts?.charges || 0, nd = p.counts?.drives || 0, nv = p.counts?.visits || 0;
     const per = byCar.get(p.id) || [];
     const split = per.reduce((n, x) => n + x.drives, 0);   // less than nd when a car's drives could not be read
-    const charges = nc ? h('a', { class: 'link', href: chargesHref(p.id), title: `Every charge here, every car, all time${p.counts.charges_not_logged ? `. Estimated: ${NOT_LOGGED}` : ''}` }, chargesText(p.counts))
+    const charges = nc ? h('a', { class: 'link', href: chargesHref(p.id), title: 'Every charge here, every car, all time' }, plural(nc, 'charge', 'charges'))
       : h('span', { class: 'faint' }, 'No charges');
     let drives;
     if (!nd) drives = h('span', { class: 'faint' }, 'No drives');
@@ -657,7 +656,7 @@ async function mountEditor(ctx, q) {
   ctx.on(window, 'beforeunload', (e) => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
 
   const subs = cur
-    ? [kindLabel(cur.kind), plural(cur.counts?.drives || 0, 'drive', 'drives'), chargesText(cur.counts), plural(cur.counts?.visits || 0, 'stop', 'stops'), cur.last_visit_ms ? `last visit ${ago(cur.last_visit_ms)}` : 'not visited yet']
+    ? [kindLabel(cur.kind), plural(cur.counts?.drives || 0, 'drive', 'drives'), plural(cur.counts?.charges || 0, 'charge', 'charges'), plural(cur.counts?.visits || 0, 'stop', 'stops'), cur.last_visit_ms ? `last visit ${ago(cur.last_visit_ms)}` : 'not visited yet']
     : ['Not saved yet'];
   // (a phone: its parts in one text over the lines it needs, not a line each: the name's field is on the first screen)
   const onPhone = !!document.documentElement.dataset.phone;

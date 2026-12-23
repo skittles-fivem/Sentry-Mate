@@ -314,12 +314,12 @@ fn the_legacy_set_has_none() {
 #[test]
 fn the_bridge_is_asked_for_every_message_of_them_within_its_limit() {
     let ids = timeline::live_message_ids(dbc::Profile::Tesla3Y);
-    assert_eq!(ids.len(), 66);
+    assert_eq!(ids.len(), 67);
     assert!(ids.len() <= timeline::MAX_LIVE_MESSAGES && ids.windows(2).all(|w| w[0].0 < w[1].0));
     for id in [0x243, 0x261, 0x2BF, 0x2C1, 0x2E1, 0x315, 0x332, 0x376, 0x381, 0x677, 0x73A] {
         assert!(ids.contains(&(id, true)), "{id:x} has pages: {ids:x?}");
     }
-    for id in [0x241, 0x2A1, 0x2A4, 0x2F3, 0x321, 0x353, 0x395, 0x396, 0x3FC] {
+    for id in [0x241, 0x2A1, 0x2A4, 0x2F3, 0x321, 0x343, 0x353, 0x395, 0x396, 0x3FC] {
         assert!(ids.contains(&(id, false)), "{id:x} has none: {ids:x?}");
     }
     assert_eq!(ids.iter().filter(|(_, p)| *p).count(), 17, "{ids:x?}");

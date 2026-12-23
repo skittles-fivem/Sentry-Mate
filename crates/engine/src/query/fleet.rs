@@ -44,6 +44,8 @@ pub struct CarNow {
     pub place: Option<PlaceBrief>,
     pub plugged: Option<bool>,
     pub charge_power_kw: Option<f64>,
+    /// The update it installs, as its Now's `off_can.update_installing` says; none while none does, and for a sold car.
+    pub updating: Option<super::now::Updating>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -399,6 +401,7 @@ fn car_now(
         place: place.map(|p| PlaceBrief { id: place_ref(p.id), name: p.name.clone() }),
         plugged: l.plugged,
         charge_power_kw: l.charge_power_kw,
+        updating: l.updating,
     }
 }
 
@@ -1711,7 +1714,8 @@ pub struct CarSettings {
     /// TeslaFi, local TeslaMate). Absent on records written before it was kept: the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_order: Option<model::SourceOrder>,
-    /// What a charge without a price is estimated at on Statistics (never kept as its cost).
+    /// A price the owner typed for the car. No charge gets a cost from it: the pages offer its currency where one is
+    /// asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_price_per_kwh: Option<PricePerKwh>,
 }
@@ -1774,7 +1778,7 @@ pub struct SettingsView {
     pub import_gap_fill_on: bool,
     pub pack_replaced_date: Option<String>,
     pub pack_new_kwh: Option<f64>,
-    /// What a charge without a price is estimated at on Statistics (null: none is estimated but at a place price).
+    /// The owner's typed price (null: none). No charge gets a cost from it.
     pub default_price_per_kwh: Option<PricePerKwh>,
     /// What the car's build gives for the three reference values when the owner has typed none (the inputs'
     /// prefill; the owner's value, where typed, still wins), and where it comes from (`vehicle_info`, else null).

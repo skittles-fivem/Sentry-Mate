@@ -749,7 +749,7 @@ fn lone_rows(k: &Kit) -> (model::Drive, model::Charge) {
     (d, ch)
 }
 
-/// The ids of the drives and of the charges the lists show, estimates too.
+/// The ids of the drives and of the charges the lists show.
 fn ids(k: &Kit) -> (Vec<String>, Vec<String>) {
     let page = Paging::first(100);
     let drives = query::drives::drives(&k.engine, k.car, &Default::default(), &page).unwrap().body.items;
@@ -763,7 +763,6 @@ fn counted(k: &Kit) -> (usize, usize) {
     let n = (drives.len(), charges.len());
     let t = j(&query::reports::totals(&k.engine, k.car, None).unwrap());
     assert_eq!((t["drives"].clone(), t["charges"].clone()), (json!(n.0), json!(n.1)), "{t}");
-    assert_eq!(t["charges_not_logged"], 0, "{t}");
     let days: Vec<_> = (0..8).map(|d| day(k, noon(d) - 12 * H)).collect();
     let sum = |v: Vec<&Value>| v.into_iter().filter_map(Value::as_u64).sum::<u64>() as usize;
     assert_eq!((sum(days.iter().map(|d| &d.0).collect()), sum(days.iter().map(|d| &d.2).collect())), n, "{days:?}");
@@ -781,7 +780,7 @@ fn counted(k: &Kit) -> (usize, usize) {
 }
 
 /// A drive and a charge that only the import not shown has fill the hole of the one shown: in every list and total,
-/// once, with no estimate beside them. They come and go with the import that has them.
+/// once. They come and go with the import that has them.
 #[test]
 fn what_only_the_hidden_import_logged_is_shown_where_the_other_has_a_hole() {
     let k = kit();
@@ -881,10 +880,10 @@ fn a_live_row_of_it_written_later_takes_its_place() {
     assert!(charges.contains(&ch.id.to_string()));
 }
 
-/// TeslaMate's odometer moved 1 km between two drives, and the battery rose: an estimated charge. TeslaFi's drive of
-/// that km does not take the estimate away.
+/// TeslaMate's odometer moved 1 km between two drives, which may be its rounding: TeslaFi's drive of that km stays
+/// hidden.
 #[test]
-fn a_drive_of_a_km_leaves_an_estimated_charge_beside_it() {
+fn a_drive_of_a_km_stays_hidden() {
     let k = kit();
     two_imports(&k, false);
     let (tm, tf) = (Source::Teslamate, Source::Teslafi);
@@ -892,12 +891,11 @@ fn a_drive_of_a_km_leaves_an_estimated_charge_beside_it() {
     k.db.delete::<model::Charge>(k.car, &night).unwrap();
     let evening = drive(&k, tm, 103, noon(2) + 6 * H, noon(2) + 7 * H, 1260.0, 39.0);
     k.db.upsert(k.car, &[with_soc(evening, 60.0, 45.0)]).unwrap();
-    let estimated = || j(&query::reports::totals(&k.engine, k.car, None).unwrap())["charges_not_logged"].clone();
     let before = ids(&k);
-    assert_eq!((before.0.len(), estimated()), (16, json!(1)));
+    assert_eq!(before.0.len(), 16);
     let moved = drive(&k, tf, 50, noon(2) + 8 * H, noon(2) + 8 * H + 5 * MIN, 1299.0, 1.0);
     k.db.upsert(k.car, &[moved]).unwrap();
-    assert_eq!((ids(&k), estimated()), (before, json!(1)));
+    assert_eq!(ids(&k), before);
 }
 
 /// The last charge both imports' time has is TeslaFi's alone: with nothing after it, it is not shown and not priced.

@@ -182,8 +182,9 @@
     [The Tesla API input](#the-tesla-api-input).
   - **TeslaFi**: to `www.teslafi.com` only, once an admin adds a TeslaFi token. See
     [The TeslaFi input](#the-teslafi-input).
-  - **Supercharger invoices**: to `ownership.tesla.com` (Tesla) and TeslaFi's charge log, only once an admin turns
-    them on in Settings → Integrations. See [Supercharger invoices](#supercharger-invoices).
+  - **Supercharger invoices**: to `ownership.tesla.com` and `akamai-apigateway-charging-ownership.tesla.com` (Tesla)
+    and TeslaFi's charge log, only once an admin turns them on in Settings → Integrations. See
+    [Supercharger invoices](#supercharger-invoices).
   - **Local TeslaMate**: to the owner's own TeslaMate MQTT broker (`teslamate_mqtt`) and, when turned on, its
     database (`teslamate_db`), at the host and port an admin typed, once an admin adds them. See
     [The local TeslaMate input](#the-local-teslamate-input).
@@ -448,14 +449,21 @@ The server can fetch your paid Supercharger sessions, their costs and their invo
 with what Tesla billed. Each input has its own switch (Settings → Integrations, "Supercharger invoices"), **off until
 an admin turns it on** (the password asked again, an audit entry written): before that nothing below is fetched.
 
-- **From Tesla**, with the Tesla account's own Owner API tokens (no new sign-in), from one more of Tesla's hosts,
-  fixed in the program: `ownership.tesla.com` (the host Tesla's app reads its charging history from; global accounts
-  only: no public source names one for China, where Tesla's charging history is not open yet). Two reads, both
-  `GET`, nothing else:
-  - a page of a car's charging history: `/mobile-app/charging/history?vin=<the car's VIN>&deviceLanguage=en&
-    deviceCountry=US&operationName=getChargingHistoryV2&pageNo=N&pageSize=25`. The VIN goes to Tesla because Tesla
-    asks for it by VIN; it is held in memory only (from the car list) and never kept or logged here;
-  - an invoice's PDF: `/mobile-app/charging/invoice/<Tesla's id of it>` (with the same language, country and VIN).
+- **From Tesla**, with the Tesla account's own Owner API tokens (no new sign-in), from two more of Tesla's hosts,
+  fixed in the program: `ownership.tesla.com` and `akamai-apigateway-charging-ownership.tesla.com` (the hosts Tesla's
+  app reads its charging history from; global accounts only: no public source names one for China, where Tesla's
+  charging history is not open yet). Two kinds of read, nothing else:
+  - a page of a car's charging history, `GET` from `ownership.tesla.com`: `/mobile-app/charging/history?vin=<the
+    car's VIN>&deviceLanguage=en&deviceCountry=US&operationName=getChargingHistoryV2`, the page asked for with
+    `pageNo=N&pageSize=25`, or with `pageNumber=N&pageSize=25&sortBy=start_datetime&sortOrder=DESC` (or `ASC`).
+    Where none of these reaches the oldest session, the same history by the GraphQL query of Tesla's app: a `POST`
+    to `akamai-apigateway-charging-ownership.tesla.com/graphql` (the same language, country and VIN), its body one
+    query fixed in the program that only reads (`query getChargingHistoryV2`, no `mutation`), with no VIN in it. The
+    VIN goes to Tesla because Tesla asks for it by VIN; it is held in memory only (from the car list) and never kept
+    or logged here. A session is the car's its own VIN names; one of a car not known here is listed with no car, one
+    of a car left out is not kept;
+  - an invoice's PDF, `GET` from `ownership.tesla.com`: `/mobile-app/charging/invoice/<Tesla's id of it>` (with the
+    same language, country and VIN).
   The records are the shape Tesla documents for its Fleet API's charging history (`sessionId`, `siteLocationName`,
   start and stop times, `fees` with their currency, rates, amounts billed and owed, `invoices` with `contentId`).
   Tesla does not document this route for Owner API tokens; if Tesla refuses it, the status says so and the cars go
@@ -476,11 +484,16 @@ an admin turns it on** (the password asked again, an audit entry written): befor
   waited out as it asks). The first time, the whole history is read page by
   page (resumable: a restart goes on where it was); then once a day, and soon after a DC charge (TeslaFi: a charge)
   ends. An error waits half an hour, doubling up to a day; Tesla's or TeslaFi's `Retry-After` is followed.
-  Tesla's history is read to an empty page; a daily look reads its first pages, up to a session known to lead it the
-  last time. A page Tesla fails waits like any error, but only that car's history: the other cars, the daily looks and
-  the PDFs go on. A page past the first that fails four times in a row (some hours) is taken for the end for now, and
-  asked for again once a day; when it comes, the history is read on from it. The update that brought this reads each
-  car's history once more by itself.
+  Tesla's history is read to its oldest session; a daily look reads its first pages, up to a session known to lead it
+  the last time. Tesla may ignore the page asked for and give its newest 25 sessions again: that is not taken for the
+  end, nor is one full page with nothing after it. The next way of asking (above) then goes on, until one reached the
+  oldest session; that way is asked first from then on. A page Tesla fails waits like any error, but only that car's
+  history: the other cars, the daily looks and the PDFs go on. A page that fails four times in a row (some hours) ends
+  that way of asking. When no way reaches the oldest session, each way that gave some pages before it was refused, or
+  that failed only in passing (its host down, out of reach or limiting requests), is asked again once a day; one Tesla
+  plainly refused from the start is not. Settings → Integrations says how many bills were read, the date of the
+  oldest, and whether that is all, Tesla refused more or could not be reached, or it kept giving the same page. The update that brought this reads each car's history once more by
+  itself.
 - **Kept sealed, once.** Each session (one per Tesla session id or TeslaFi charge id) and each PDF (at most 4 MiB,
   only a file that is a PDF) is kept in the server's database, sealed with the vault like everything else, and moves
   and is backed up with it. It is kept as it came: rebuilding the cars' history never changes it, and a full rebuild

@@ -708,6 +708,9 @@ test('Supercharger invoices: a job event keeps the month picked, and the session
       const t = document.querySelector('#tesla-invoices')?.textContent || '';
       return /2 not available: Tesla did not give them/.test(t) && !/All downloaded/.test(t);
     }, null, { timeout: 10000 });
+    // how far Tesla's history was read, and that some may be missing
+    await page.evaluate((d) => window.__send('job', d), { kind: 'invoices', id: 'tesla', status: { ...status, backfill: 'done', end: 'same_page' } });
+    await page.waitForFunction(() => /bills read, the oldest from .*Tesla kept giving the same page/.test(document.querySelector('#tesla-invoices .inv-history')?.textContent || ''), null, { timeout: 10000 });
     // a session more
     sites = ['Alphaville', 'Betatown'];
     await page.evaluate((d) => window.__send('job', d), { kind: 'invoices', id: 'tesla', status: { ...status, sessions: status.sessions + 1, unmatched: status.unmatched + 1 } });

@@ -309,10 +309,21 @@ fn merge(
         let mut s = s.clone();
         match all.get_mut(&s.key) {
             Some(old) => {
+                // (another account that does not know whose it is: the car known stays)
+                if s.vehicle.is_none() && s.car.is_none() && old.car.is_some() && s.account != old.account {
+                    out.same += 1;
+                    continue;
+                }
                 // (read again with no invoice named: the one known stays)
                 if s.invoice_id.is_none() {
                     s.invoice_id.clone_from(&old.invoice_id);
                     s.invoice_name = s.invoice_name.or_else(|| old.invoice_name.clone());
+                }
+                // (nor is what it cost forgotten when Tesla lists it again without its fees)
+                if s.source == "tesla" && s.fees.is_empty() && s.total.is_none() && old.total.is_some() {
+                    s.fees.clone_from(&old.fees);
+                    s.currency.clone_from(&old.currency);
+                    (s.total, s.kwh_billed, s.minutes_billed) = (old.total, old.kwh_billed, old.minutes_billed);
                 }
                 if same(old, &s) {
                     out.same += 1;
@@ -1067,6 +1078,25 @@ mod tests {
         let (out, _) = merge(&mut all, &[s("tesla-3", Some(3.0), "EUR"), s("tesla-1", Some(1.5), "EUR")], 20, 2);
         assert_eq!((out.new, out.changed, out.left_out), (0, 1, 1));
         assert_eq!((all.len(), all["tesla-1"].total), (2, Some(1.5)));
+    }
+
+    #[test]
+    fn a_session_read_again_loses_neither_its_cost_nor_its_car() {
+        let mut all = BTreeMap::new();
+        let mut known = s("tesla-1", Some(5.0), "EUR");
+        (known.account, known.vehicle, known.car) = ("ta1".into(), Some("tv1".into()), Some(7));
+        merge(&mut all, std::slice::from_ref(&known), 10, 9);
+        // listed again without its fees
+        let bare = Session { fees: Vec::new(), total: None, kwh_billed: None, currency: None, ..known.clone() };
+        let (out, _) = merge(&mut all, &[bare], 20, 9);
+        assert_eq!((out.same, all["tesla-1"].total, all["tesla-1"].fees.len()), (1, Some(5.0), 1));
+        // read with another account, that does not know the car
+        let nobodys = Session { account: "ta2".into(), vehicle: None, car: None, ..known.clone() };
+        let (out, _) = merge(&mut all, std::slice::from_ref(&nobodys), 30, 9);
+        assert_eq!((out.same, all["tesla-1"].car, all["tesla-1"].account.as_str()), (1, Some(7), "ta1"));
+        // the account it was read with takes back what it said of the car
+        let (out, _) = merge(&mut all, &[Session { account: "ta1".into(), ..nobodys }], 40, 9);
+        assert_eq!((out.changed, all["tesla-1"].car), (1, None));
     }
 
     #[test]

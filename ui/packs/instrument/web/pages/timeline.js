@@ -23,7 +23,6 @@ import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { when, ago, statePill, placeText, noPlaces, NO_PLACE, dateTime, date, joinParts, lastKnown } from '../core/fmt.js';
 import { srcText, srcTitle, isImported, hasKind } from '../core/source.js';
-import { notLogged, NOT_LOGGED } from './not-logged.js';
 import { firstReads, takeLeftList, timelineFilters, timelineStatesRead, timelineActivityRead, timelineOverlapsRead, timelineQuery, timelineList, TIMELINE_PAGE as PAGE } from '../core/first-reads.js';
 
 export const id = 'timeline';
@@ -43,6 +42,11 @@ const KIND = {
   health_test: { word: 'Battery health test', plural: 'Battery health tests', icon: 'battery', state: 'charging' },
 };
 const KIND_COUNT = Object.keys(KIND).length;
+// The filter's choices: one is on at a time. What happened to an update (installed, offered, gone) is one choice.
+const CHOICES = [
+  { kinds: ['drive'], word: 'Drives' }, { kinds: ['charge'], word: 'Charges' }, { kinds: ['parked'], word: 'Parked' }, { kinds: ['gap'], word: 'Gaps' },
+  { kinds: ['update', 'update_offered', 'update_gone'], word: 'Updates' }, { kinds: ['health_test'], word: 'Battery tests' },
+];
 const GAP = {
   no_log: 'No log arrived for this time.',
   arriving: 'A log arrived for this time and is being added.',
@@ -101,11 +105,6 @@ export function timelineRow(r, { car, tz, compact = false }) {
     title = [h('span', null, out === 'ongoing' ? 'Service mode test, going on' : out === 'aborted' ? 'Service mode test, aborted' : 'Service mode test')];
     bits.push(...seg, r.flags?.nfp_before_kwh != null && r.flags?.nfp_after_kwh != null ? `full pack ${format(r.flags.nfp_before_kwh, 'energy')} → ${format(r.flags.nfp_after_kwh, 'energy')}` : null,
       r.flags?.service_health_pct != null ? `${formatNumber(r.flags.service_health_pct, { maximumFractionDigits: 1 })}% in Service mode` : null);
-  } else if (r.kind === 'charge' && notLogged(r)) {
-    // no input logged it: worked out from how far the battery rose, some time in the row's window
-    title = [h('span', { title: NOT_LOGGED }, 'Estimated charge at '), placeLink(r.start) || h('span', null, 'an unknown spot')];
-    bits.push(r.energy_delta_kwh != null ? `about ${format(r.energy_delta_kwh, 'energy')} added` : null, 'some time in this window', r.range_delta_km != null ? `${sign(r.range_delta_km, 'range')} range` : null,
-      r.cost ? `${format(r.cost, 'money')}${r.cost.source === 'estimated' ? ' (estimated)' : ''}` : null);
   } else if (r.kind === 'charge') {
     title = [h('span', null, 'Charging at '), placeLink(r.start) || h('span', null, 'an unknown spot')];
     bits.push(r.flags?.health_test ? 'part of the battery health test' : null, r.energy_delta_kwh != null ? `${format(r.energy_delta_kwh, 'energy')} added${est ? ' (estimated)' : ''}` : null, r.range_delta_km != null ? `${sign(r.range_delta_km, 'range')} range` : null,
@@ -157,8 +156,6 @@ export function timelineRow(r, { car, tz, compact = false }) {
   // an update offered or gone is seen at a moment, or between two, and one installed between two readings is shown at
   // the second: a moment has one time and no length
   const moment = ['update', 'update_offered', 'update_gone'].includes(r.kind) && end === r.start_ms;
-  // (nor has an estimated charge a length: its window is when it may have been)
-  const noLength = moment || r.detected_by === 'fingerprint' || (r.kind === 'charge' && notLogged(r));
   const t0 = formatTime(r.start_ms, tz), t1 = moment ? null : end ? formatTime(end, tz) : 'now';
   // where the entry's data came from is its hover title, not a line of its own
   return h('div', { class: ['tl-item', isImported(r) && !hasKind(r, 'smo') && !hasKind(r, 'tesla_api') && 'is-imported'], dataset: { state: k.state, kind: r.kind }, title: srcTitle(r) || null },
@@ -171,7 +168,7 @@ export function timelineRow(r, { car, tz, compact = false }) {
         h('span', { class: 'tl-what' }, title)),
       detail.length ? h('span', { class: 'detail' }, detail) : null,
       awake ? h('span', { class: 'detail tl-awake' }, `Kept awake by ${awake.join(', ')}`) : null),
-    h('span', { class: 'tl-dur' }, noLength ? '' : r.duration_ms != null ? formatDuration(r.duration_ms) : end ? formatDuration(end - r.start_ms) : ''),
+    h('span', { class: 'tl-dur' }, moment || r.detected_by === 'fingerprint' ? '' : r.duration_ms != null ? formatDuration(r.duration_ms) : end ? formatDuration(end - r.start_ms) : ''),
     detailHref ? h('a', { class: 'row-chev', href: detailHref, 'aria-label': `Open the ${k.word.toLowerCase()}` }, icon('chev-r')) : h('span', { class: 'row-chev' }));
 }
 
@@ -213,20 +210,24 @@ export async function mount(ctx) {
   const waitPanel = (title, ic, cls) => panel({ title, icon: ic, cls }, h('div', { class: 'skel skel--block', 'aria-hidden': 'true' }));
 
   // filters
-  // every kind shows at first ("All"): a press on one then shows it alone, and later presses add one or take it away
+  // every kind shows at first ("All"): a press on a choice shows it alone, a press on the one that is on shows all again
   const allKinds = () => kinds.size === KIND_COUNT;
   const everyKind = () => { for (const k of Object.keys(KIND)) kinds.add(k); };
+  // (an address may name some of a choice's kinds alone, or more than one choice: each of them reads as on)
+  const chosen = (c) => !allKinds() && c.kinds.some((k) => kinds.has(k));
   const kindBtns = h('div', { class: 'seg seg--grid', role: 'group', 'aria-label': 'Kinds of entry', cover: ['timeline.filter.action', 'timeline.table.column_filter'] },
     h('button', { class: 'seg-btn', type: 'button', title: 'Show every kind of entry', onclick: () => { if (allKinds()) return; everyKind(); reload(); } }, 'All'),
-    Object.entries(KIND).map(([k, v]) => h('button', {
-      class: 'seg-btn', type: 'button', dataset: { state: v.state, kind: k },
+    CHOICES.map((c) => h('button', {
+      class: 'seg-btn', type: 'button', dataset: { state: KIND[c.kinds[0]].state, kind: c.kinds[0] },
       onclick: () => {
-        if (allKinds()) { kinds.clear(); kinds.add(k); } else if (!kinds.has(k)) kinds.add(k); else if (kinds.size > 1) kinds.delete(k); else everyKind();
+        const on = chosen(c);
+        kinds.clear();
+        if (on) everyKind(); else for (const k of c.kinds) kinds.add(k);
         reload();
       },
-    }, h('span', { class: 'dot' }), v.plural)));
+    }, h('span', { class: 'dot' }), c.word)));
   const paintFilters = () => {
-    for (const b of kindBtns.children) b.setAttribute('aria-pressed', String(b.dataset.kind ? !allKinds() && kinds.has(b.dataset.kind) : allKinds()));
+    [...kindBtns.children].forEach((b, i) => b.setAttribute('aria-pressed', String(i ? chosen(CHOICES[i - 1]) : allKinds())));
     clearBtn.hidden = allKinds() && !placeId && !text;
   };
   const clearBtn = h('button', { class: 'btn btn--sm', type: 'button', onclick: () => {
@@ -377,7 +378,7 @@ export async function mount(ctx) {
         const names = [...kinds].map((k) => KIND[k].plural.toLowerCase());
         const kindWords = names.length > 1 ? `${names.slice(0, -1).join(', ')} or ${names[names.length - 1]}` : names[0];
         replace(list, emptyState({ icon: 'timeline', title: 'Nothing to show', text: text ? `No entry in this period contains "${text}".` : placeId ? 'Nothing happened at this place in the period.'
-          : kinds.size < KIND_COUNT ? `No ${kindWords} in this period. Turn more kinds on above, or pick a longer period.` : 'Nothing in this period. Pick a longer one.' }));
+          : kinds.size < KIND_COUNT ? `No ${kindWords} in this period. Press All above, or pick a longer period.` : 'Nothing in this period. Pick a longer one.' }));
       }
       return true;
     } catch (e) {

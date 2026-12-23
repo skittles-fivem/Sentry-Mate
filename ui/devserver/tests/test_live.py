@@ -674,6 +674,39 @@ class VehicleScenes(unittest.TestCase):
 
 
 
+class UpdatingScenes(unittest.TestCase):
+    """--now-scene updating, updating-old: c1 installs a software update, in its Now and in the car list."""
+
+    def look(self, scene):
+        from .helpers import Running
+        srv = Running(now_scene=scene)
+        try:
+            c = srv.client()
+            now = c.get("/api/v1/cars/c1/now")
+            return now, {x["id"]: x["now"]["updating"] for x in c.get("/api/v1/cars")["items"]}
+        finally:
+            srv.close()
+
+    def test_the_install_its_version_and_age(self):
+        now, cars = self.look("updating")
+        o = now["off_can"]
+        self.assertEqual((o["update_installing"]["value"], o["update_installing"]["stale"]), (True, False))
+        self.assertEqual(o["update_version"]["value"], cars["c1"]["version"])
+        self.assertIn("software_update", now["awake_reasons"])
+        self.assertEqual([k for k, v in cars.items() if v], ["c1"], "no other car installs one")
+        old, cars = self.look("updating-old")
+        self.assertTrue(old["off_can"]["update_installing"]["value"])
+        age = old["off_can"]["update_available"]["at_ms"] - old["off_can"]["update_installing"]["at_ms"]
+        self.assertGreater(age, 15 * 60_000)
+        self.assertIsNotNone(cars["c1"])
+
+    def test_a_downloading_update_is_not_installing(self):
+        now, cars = self.look("parked-sentry")
+        self.assertIs(now["off_can"]["update_installing"]["value"], False)
+        self.assertNotIn("software_update", now["awake_reasons"])
+        self.assertIsNone(cars["c1"])
+
+
 class WakeReasons(unittest.TestCase):
     def test_built_from_the_flags_in_the_servers_order(self):
         # as the server's wake_reasons: an open door and service mode are reasons, read from the flags, in its order

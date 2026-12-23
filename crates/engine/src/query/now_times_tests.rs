@@ -298,10 +298,10 @@ fn an_old_can_charge_limit_and_climate_give_way_to_the_tesla_apis_newer_ones() {
 }
 
 /// The car never said Sentry or someone in the car: MQTT publishes the Tesla API's words, as the page shows them; the
-/// car's own words stay first, however old. An update the last log saw being installed gives way to the API's word of
-/// none, on the page and on MQTT, once that is more than ten minutes newer.
+/// car's own words stay first, however old. An update the last log saw being installed stands whatever the API says of
+/// it, on the page and on MQTT alike.
 #[test]
-fn mqtt_has_the_tesla_apis_sentry_and_presence_and_its_newer_word_of_an_installation() {
+fn mqtt_has_the_tesla_apis_sentry_and_presence_and_the_cars_word_of_an_installation() {
     let api = crate::now_ms() / 1_000 * 1_000 - 30_000;
     let told = |k: &Kit| {
         let mut rec = crate::records::ApiMetaRec::default();
@@ -317,8 +317,9 @@ fn mqtt_has_the_tesla_apis_sentry_and_presence_and_its_newer_word_of_an_installa
         let page = (flag("sentry"), flag("user_present"), v.off_can.update_installing.map(|u| u.value));
         let n = published_now(&k.e, k.car).unwrap().unwrap();
         let x = &n.sample.extra;
-        let installing = x.update_installing.or(n.off_can.update_installing.as_ref().map(|u| u.value));
+        let installing = n.off_can.update_installing.as_ref().map(|u| u.value);
         assert_eq!((x.sentry_mode, x.user_present, installing), page);
+        assert_eq!(x.update_installing, None, "one place says it");
         page
     };
     let log = |t: u64| {
@@ -327,19 +328,275 @@ fn mqtt_has_the_tesla_apis_sentry_and_presence_and_its_newer_word_of_an_installa
         s
     };
     let k = kit();
-    k.e.note_now_live(k.car, &[log(api - CAN_GIVES_WAY_MS)], Input::Smo).unwrap();
-    told(&k);
-    assert_eq!(both(&k), (Some(true), Some(false), Some(true)), "ten minutes newer, not more");
-    let k = kit();
     k.e.note_now_live(k.car, &[log(api - CAN_GIVES_WAY_MS - 1_000)], Input::Smo).unwrap();
     told(&k);
-    assert_eq!(both(&k), (Some(true), Some(false), Some(false)));
+    assert_eq!(both(&k), (Some(true), Some(false), Some(true)));
+    let k = kit();
+    k.e.note_now_live(k.car, &[log(api - 2 * STALE_MS)], Input::Smo).unwrap();
+    told(&k);
+    assert_eq!(both(&k), (Some(true), Some(false), Some(false)), "two hours with nothing new");
     let k = kit();
     let mut s = log(api - 5 * CAN_GIVES_WAY_MS);
     (s.extra.sentry_mode, s.extra.user_present) = (Some(false), Some(true));
     k.e.note_now_live(k.car, &[s], Input::Smo).unwrap();
     told(&k);
-    assert_eq!(both(&k), (Some(false), Some(true), Some(false)), "the car's own words first");
+    assert_eq!(both(&k), (Some(false), Some(true), Some(true)), "the car's own words first");
+}
+
+/// What `input` reads at `at_ms` of an update: the version the car runs, the status word and the version that waits.
+fn reads(k: &Kit, input: Input, at_ms: u64, runs: &str, status: Option<&str>, waits: Option<&str>) {
+    let off_can = model::OffCan {
+        version: Some(runs.into()),
+        update_status: status.map(str::to_owned),
+        update_version: waits.map(str::to_owned),
+        ..model::OffCan::default()
+    };
+    if input == Input::TeslaApi {
+        let software_update_status = off_can.update_status.clone();
+        let meta = tesla::ApiMeta { at_ms, off_can, software_update_status, ..tesla::ApiMeta::default() };
+        k.e.put_api_meta_values(input, k.car, meta).unwrap();
+        // (the background's part of it: the version noted)
+        crate::records::note_input_version(k.e.db(), k.car, input, runs, at_ms).unwrap();
+    } else {
+        k.e.put_off_can(input, k.car, at_ms, off_can).unwrap();
+    }
+}
+
+/// The update the car installs, its version and when that was last said: the Now page's, after a look that the list of
+/// cars, MQTT and the reasons the car is awake say the same.
+fn installs(k: &Kit) -> Option<(Option<String>, u64)> {
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
+    let told = v.off_can.update_installing.filter(|i| i.value);
+    let out = told.map(|i| (v.off_can.update_version.map(|x| x.value), i.at_ms));
+    assert_eq!(listed(k).updating.map(|u| (u.version, u.at_ms)), out, "the list of cars");
+    let mqtt = published_now(&k.e, k.car).unwrap().unwrap().off_can.update_installing;
+    assert_eq!(mqtt.is_some_and(|i| i.value), out.is_some(), "MQTT");
+    if v.state == "parked" {
+        assert_eq!(v.awake_reasons.contains(&"software_update"), out.is_some(), "{:?}", v.awake_reasons);
+    }
+    out
+}
+
+const RUNS: &str = "2026.32.5";
+const NEXT: &str = "2026.38.1";
+
+/// A car parked an hour ago (its drive in the history), read by the Tesla API since. Also a time ten minutes ago.
+fn parked_an_hour() -> (Kit, u64) {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 10 * MIN;
+    k.e.db().upsert(k.car, &[drive(&k, t - 80 * MIN, t - 50 * MIN)]).unwrap();
+    k.e.db().upsert(k.car, &[span(&k, model::State::Online, t - 80 * MIN, t, &["can0"])]).unwrap();
+    k.e.db().set_now(standing(&k, model::State::Online, t)).unwrap();
+    reads(&k, Input::TeslaApi, t - 5 * MIN, RUNS, Some("available"), Some(NEXT));
+    assert_eq!(installs(&k), None);
+    (k, t)
+}
+
+/// The car's OTA bit on CAN at `t_ms`, as a log gives it.
+fn ota(k: &Kit, t_ms: u64, on: bool) {
+    let mut s = Sample { gear: Some(model::Gear::P), speed_kmh: Some(0.0), ..frame(t_ms, 12.0, None) };
+    s.extra.update_installing = Some(on);
+    k.e.note_now_live(k.car, &[s], Input::Smo).unwrap();
+}
+
+#[test]
+fn an_install_any_input_says_stands_beside_the_others_words() {
+    for input in [Input::TeslaApi, Input::TeslafiApi, Input::TeslamateLocal] {
+        let (k, t) = parked_an_hour();
+        reads(&k, input, t + MIN, RUNS, Some("installing"), Some(NEXT));
+        let on = Some((Some(NEXT.to_owned()), t + MIN));
+        assert_eq!(installs(&k), on, "{input:?}");
+        // the car's bit off, newer, is no evidence against it; a reading with no word of an update neither
+        ota(&k, t + 2 * MIN, false);
+        assert_eq!(installs(&k), on, "{input:?}");
+        reads(&k, input, t + 3 * MIN, RUNS, None, None);
+        assert_eq!(installs(&k), on, "{input:?}");
+        // the input's own newer word ends it, for good
+        reads(&k, input, t + 4 * MIN, RUNS, Some(""), None);
+        assert_eq!(installs(&k), None, "{input:?}");
+        reads(&k, input, t + 5 * MIN, RUNS, None, None);
+        assert_eq!(installs(&k), None, "{input:?}");
+    }
+    // the car's bit alone, and off again
+    let (k, t) = parked_an_hour();
+    ota(&k, t + MIN, true);
+    assert_eq!(installs(&k), Some((Some(NEXT.to_owned()), t + MIN)));
+    ota(&k, t + 2 * MIN, false);
+    assert_eq!(installs(&k), None);
+}
+
+#[test]
+fn an_old_answer_does_not_bring_an_install_back_after_a_drive_or_the_new_version() {
+    // TeslaFi goes on answering with the install; the car drove since
+    let (k, t) = parked_an_hour();
+    reads(&k, Input::TeslafiApi, t + MIN, RUNS, Some("installing"), Some(NEXT));
+    assert!(installs(&k).is_some());
+    k.e.db().upsert(k.car, &[drive(&k, t + 2 * MIN, t + 4 * MIN)]).unwrap();
+    k.e.db().set_now(standing(&k, model::State::Online, t + 5 * MIN)).unwrap();
+    assert_eq!(installs(&k), None);
+    reads(&k, Input::TeslafiApi, t + 6 * MIN, RUNS, Some("installing"), Some(NEXT));
+    assert_eq!(installs(&k), None, "said since before the drive");
+
+    // the Tesla API reads the new version: over, whatever TeslaFi repeats, also after a word of none between
+    let (k, t) = parked_an_hour();
+    reads(&k, Input::TeslafiApi, t + MIN, RUNS, Some("installing"), Some(NEXT));
+    reads(&k, Input::TeslaApi, t + 2 * MIN, NEXT, Some(""), None);
+    assert_eq!(installs(&k), None);
+    reads(&k, Input::TeslafiApi, t + 3 * MIN, RUNS, Some("installing"), Some(NEXT));
+    assert_eq!(installs(&k), None);
+    reads(&k, Input::TeslafiApi, t + 4 * MIN, NEXT, Some(""), None);
+    reads(&k, Input::TeslafiApi, t + 5 * MIN, RUNS, Some("installing"), Some(NEXT));
+    assert_eq!(installs(&k), None);
+}
+
+/// The car's bit on CAN may still be on in the logs after the new version was read: the install stays over.
+#[test]
+fn the_cars_bit_still_on_after_the_new_version_does_not_bring_an_install_back() {
+    let (k, t) = parked_an_hour();
+    reads(&k, Input::TeslaApi, t + MIN, RUNS, Some("installing"), Some(NEXT));
+    ota(&k, t + MIN, true);
+    assert!(installs(&k).is_some());
+    reads(&k, Input::TeslaApi, t + 2 * MIN, NEXT, Some(""), None);
+    assert_eq!(installs(&k), None);
+    ota(&k, t + 3 * MIN, true);
+    assert_eq!(installs(&k), None);
+}
+
+/// The car's own word going off ends an install the Tesla API goes on telling of, for good; a later one shows. By the
+/// logs alone, so all of it is stored: a restarted server says the same.
+#[test]
+fn the_cars_own_word_going_off_ends_an_install_the_api_still_tells_of() {
+    let (k, t) = parked_an_hour();
+    let api = |at_ms: u64, status: &str| reads(&k, Input::TeslaApi, at_ms, RUNS, Some(status), Some(NEXT));
+    api(t, "installing");
+    ota(&k, t + 1_000, false);
+    assert!(installs(&k).is_some(), "the car has not begun yet");
+    ota(&k, t + MIN, true);
+    assert!(installs(&k).is_some());
+    ota(&k, t + 3 * MIN, false);
+    assert_eq!(installs(&k), None);
+    assert_eq!(crate::records::now_at(k.e.db(), k.car).unwrap().get(crate::pipeline::OTA_ON), Some(&(t + MIN)));
+    api(t + 4 * MIN, "installing");
+    ota(&k, t + 5 * MIN, false);
+    assert_eq!(installs(&k), None, "said again");
+    // the next one
+    api(t + 6 * MIN, "available");
+    api(t + 7 * MIN, "installing");
+    ota(&k, t + 8 * MIN, false);
+    assert_eq!(installs(&k), Some((Some(NEXT.to_owned()), t + 7 * MIN)));
+}
+
+/// The log with the car's "on" comes after the one with its "off".
+#[test]
+fn a_late_log_with_the_cars_on_ends_an_install_too() {
+    let (k, t) = parked_an_hour();
+    reads(&k, Input::TeslaApi, t, RUNS, Some("installing"), Some(NEXT));
+    ota(&k, t + 3 * MIN, false);
+    assert!(installs(&k).is_some());
+    ota(&k, t + 2 * MIN, true);
+    assert_eq!(installs(&k), None);
+}
+
+/// The live stream has the car's own word before its logs: on and off at once for the page, the list of cars, MQTT and
+/// the reasons the car is awake.
+#[test]
+fn the_live_streams_word_of_an_install_counts_at_once() {
+    let (k, t) = parked_an_hour();
+    ota(&k, t, false);
+    k.e.live_can_open(k.car).unwrap();
+    let live = |on: bool| streams(&k, 0x343, "VCRIGHT_OTAState", f64::from(u8::from(on)));
+    live(false);
+    assert_eq!(installs(&k), None);
+    let before = crate::now_ms();
+    live(true);
+    assert!(installs(&k).is_some_and(|(_, at)| at >= before), "the car alone");
+    // (an older log leaves the stream's newer word)
+    ota(&k, t + MIN, false);
+    assert!(installs(&k).is_some());
+    live(false);
+    assert_eq!(installs(&k), None);
+
+    // beside an API that says so since before, and goes on
+    reads(&k, Input::TeslafiApi, t + 2 * MIN, RUNS, Some("installing"), Some(NEXT));
+    assert_eq!(installs(&k), None, "began before the car's off");
+    k.e.live_can_close(k.car);
+    assert_eq!(installs(&k), None, "the stream gone");
+    let now = crate::now_ms();
+    reads(&k, Input::TeslaApi, now, RUNS, Some("installing"), Some(NEXT));
+    assert_eq!(installs(&k), Some((Some(NEXT.to_owned()), now)), "one since");
+}
+
+/// A frame of the car's live stream, sent now: the message `id` with `signal` at `value`.
+fn streams(k: &Kit, id: u32, signal: &str, value: f64) {
+    let msg = &dbc::Profile::Tesla3Y.dbc().messages[&id];
+    let (bytes, _) = dbc::encode_message(msg, &[(signal, value)]).unwrap();
+    let mut data = [0u8; 64];
+    data[..bytes.len()].copy_from_slice(&bytes);
+    let time_us = crate::now_ms() * 1000;
+    let f = logfmt::Frame { time_us, bus: 0, id, extended: false, len: bytes.len() as u8, data };
+    assert!(k.e.live_can_frames(k.car, &[f]));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+}
+
+/// A drive the live stream alone saw (its logs still to come) ends an install for the page, the list of cars and MQTT
+/// alike, also once the car stands again and the stream is gone.
+#[test]
+fn a_drive_only_the_live_stream_saw_ends_an_install_for_good() {
+    let (k, t) = parked_an_hour();
+    let gear = |g: f64| streams(&k, 0x118, "DI_gear", g);
+    reads(&k, Input::TeslafiApi, t + MIN, RUNS, Some("installing"), Some(NEXT));
+    k.e.live_can_open(k.car).unwrap();
+    // (1: P, 4: D)
+    gear(1.0);
+    assert!(installs(&k).is_some(), "parked");
+    gear(4.0);
+    assert_eq!(installs(&k), None);
+    gear(1.0);
+    assert_eq!(installs(&k), None, "parked again");
+    k.e.live_can_close(k.car);
+    assert_eq!(installs(&k), None, "the stream gone");
+    reads(&k, Input::TeslafiApi, t + 2 * MIN, RUNS, Some("installing"), Some(NEXT));
+    assert_eq!(installs(&k), None, "an old answer again");
+    // one said since the drive shows
+    let now = crate::now_ms();
+    reads(&k, Input::TeslaApi, now, RUNS, Some("installing"), Some(NEXT));
+    assert_eq!(installs(&k), Some((Some(NEXT.to_owned()), now)));
+}
+
+/// Two hours with nothing new ends it, by the clock alone: the car's Now is sent again then, and shows none.
+#[test]
+fn an_install_nothing_tells_of_any_more_ends_after_two_hours() {
+    let (k, _) = parked_an_hour();
+    let said = crate::now_ms() - 2 * STALE_MS + 10 * MIN;
+    let k2 = kit();
+    k2.e.db().set_now(standing(&k2, model::State::Asleep, said)).unwrap();
+    reads(&k2, Input::TeslaApi, said, RUNS, Some("installing"), Some(NEXT));
+    assert_eq!(installs(&k2), Some((Some(NEXT.to_owned()), said)), "nearly two hours of silence");
+    let end = said + model::off_can::INSTALLING_MAX_AGE_MS;
+    let next = super::now::state_changes(&k2.e, k2.car).unwrap();
+    assert!(next <= end + 2 * MIN, "{next} is long after {end}");
+    // said more than two hours ago
+    let old = crate::now_ms() - 2 * STALE_MS - MIN;
+    reads(&k, Input::TeslafiApi, old, RUNS, Some("installing"), Some(NEXT));
+    assert_eq!(installs(&k), None);
+}
+
+/// Nor does a sold car show one in the list.
+#[test]
+fn a_car_that_drives_installs_nothing() {
+    let (k, t) = parked_an_hour();
+    reads(&k, Input::TeslafiApi, t + MIN, RUNS, Some("installing"), Some(NEXT));
+    assert!(installs(&k).is_some());
+    let x = k.e.db().entry(k.car).unwrap().unwrap();
+    let meta = Arc::new(crate::records::meta(k.e.db(), k.car).unwrap());
+    let shows = |sold: bool| {
+        let n = x.summary.now.as_ref();
+        super::now::listed_now(&k.e, &x.car, n, &meta, sold, false, crate::now_ms()).updating.is_some()
+    };
+    assert_eq!((shows(false), shows(true)), (true, false));
+    let s = Sample { gear: Some(model::Gear::D), speed_kmh: Some(40.0), ..frame(t + 2 * MIN, 12.0, None) };
+    k.e.note_now_live(k.car, &[s], Input::Smo).unwrap();
+    assert_eq!(installs(&k), None);
 }
 
 /// The Tesla API's preconditioning is the cabin's: it is the climate's word and never the battery's.

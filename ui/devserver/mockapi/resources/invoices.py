@@ -387,6 +387,8 @@ def block(req, source):
         "pdfs_waiting": sum(1 for s in rows if not s["pdf"]),
         "pdfs_unavailable": 0,
         "backfill": state["backfill"] if enabled or state["backfill"] == "done" else "off",
+        "oldest_ms": min((s["start_ms"] for s in rows), default=None),
+        "end": "reached" if source == "tesla" and enabled and state["backfill"] == "done" else None,
         "last_check_ms": last,
         "next_check_ms": (max(last + CHECK_EVERY_MS, req.now) if last else req.now + 5 * MIN) if enabled and accounts else None,
         "requests_today": state["requests_today"], "last_error": None,

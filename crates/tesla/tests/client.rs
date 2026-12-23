@@ -9,6 +9,7 @@ use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tesla::invoices::Way;
 use tesla::{AccountState, ApiError, AuthError, Client, Http, HttpError, Options, Redirect, Secret, Service, Tesla};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -323,7 +324,7 @@ async fn charging_history_and_an_invoice_pdf_over_http2() {
         "invoices": [{"fileName": "MADE-UP.pdf", "contentId": "made-up-42"}]}]});
     f.can("/mobile-app/charging/history", 200, vec![], page.to_string());
     let vin = tesla::FullVin::new(VIN_A);
-    let p = c.charging_history(&t.access, &vin, 0).await.unwrap();
+    let p = c.charging_history(&t.access, &vin, Way::PageNo, 0).await.unwrap();
     assert_eq!((p.records, p.sessions[0].total), (1, Some(18.4)));
     f.can(
         "/mobile-app/charging/invoice/made-up-42",
@@ -338,7 +339,7 @@ async fn charging_history_and_an_invoice_pdf_over_http2() {
     assert_eq!(c.invoice_pdf(&t.access, "made-up-43", None).await.unwrap_err(), ApiError::BadAnswer);
     // a refused history is the API's error, never a wake or anything else
     f.can("/mobile-app/charging/history", 403, vec![], String::new());
-    assert_eq!(c.charging_history(&t.access, &vin, 1).await.unwrap_err(), ApiError::Forbidden);
+    assert_eq!(c.charging_history(&t.access, &vin, Way::PageNo, 1).await.unwrap_err(), ApiError::Forbidden);
     let seen = f.seen();
     let hist: Vec<_> = seen.iter().filter(|s| s.path == "/mobile-app/charging/history").collect();
     assert_eq!(hist.len(), 2);
@@ -346,4 +347,32 @@ async fn charging_history_and_an_invoice_pdf_over_http2() {
     assert_eq!(hist[0].bearer.as_deref(), Some(t.access.expose()));
     assert!(seen.iter().all(|s| s.method == "GET" || s.path == "/oauth2/v3/token"));
     assert!(seen.iter().all(|s| !s.path.contains("wake") && !s.path.contains("command")));
+}
+
+/// The GraphQL query for a page of the history: Tesla's own operation, as JSON, with the token, the VIN only in the
+/// address. An answer that tells of errors is none.
+#[tokio::test]
+async fn a_history_page_over_graphql() {
+    let f = Fake::start(true).await;
+    f.add_refresh("r0");
+    let h = http(&f);
+    let t = tesla::auth::refresh(&h, &Secret::new("r0")).await.unwrap();
+    let c = Client::new(h.clone());
+    let vin = tesla::FullVin::new(VIN_A);
+    let history = json!({"data": [{"sessionId": 42, "vin": VIN_A, "chargeStartDateTime": "2026-07-27T11:43:45-07:00"}],
+        "totalResults": 60, "hasMoreData": true, "pageNumber": 2});
+    f.can("/graphql", 200, vec![], json!({"data": {"me": {"charging": {"historyV2": history}}}}).to_string());
+    let p = c.charging_history(&t.access, &vin, Way::Graphql, 2).await.unwrap();
+    assert_eq!((p.sessions[0].id.as_str(), p.total, p.more), ("42", Some(60), Some(true)));
+    f.can("/graphql", 200, vec![], json!({"data": null, "errors": [{"message": "Made-up error"}]}).to_string());
+    assert_eq!(c.charging_history(&t.access, &vin, Way::Graphql, 1).await.unwrap_err(), ApiError::BadAnswer);
+    let seen = f.seen();
+    let sent: Vec<_> = seen.iter().filter(|s| s.path == "/graphql").collect();
+    assert_eq!((sent.len(), sent[0].method.as_str()), (2, "POST"));
+    assert_eq!(sent[0].bearer.as_deref(), Some(t.access.expose()));
+    assert!(sent[0].query.contains(VIN_A) && sent[0].query.contains("operationName=getChargingHistoryV2"));
+    let body: serde_json::Value = serde_json::from_str(&sent[0].body).unwrap();
+    assert_eq!(body["variables"], json!({"sortBy": "start_datetime", "sortOrder": "DESC", "pageNumber": 2}));
+    assert!(body["query"].as_str().unwrap().starts_with("query getChargingHistoryV2("));
+    assert!(!sent[0].body.contains(VIN_A));
 }

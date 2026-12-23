@@ -172,10 +172,11 @@ one gets `401 bad_token` and has to use the car's upload token.)
 - `GET /api/can/live` names the messages to send (`ids`, hex; `paged` those with a multiplexer): those of every
   value the car's Overview and the Stream Deck show that is read on the CAN bus (speed, gear, battery, range, pack,
   temperatures, drive units, 12 V, charging and the cable, the charge port pins, the odometer, the tyres, each door,
-  the trunk and frunk, Sentry, climate, Tow mode, the trailer and the rest of the Doors and modes card) and those
+  the trunk and frunk, Sentry, climate, Tow mode, the trailer and the rest of the Doors and modes card, and whether
+  the car installs an update: 0x343) and those
   of the Thermal page's readings (`timeline::thermal`: pumps, flows, valves, refrigerant, motor oil, fluids, the cabin's air) and of a
   lithium 12 V battery's cells (`timeline::lv_cells`), never one that carries a position or an elevation (a message with one is left out whatever else it carries; 0x3D9's
-  heading, sent beside the speed and the speed limit, is never shown from the stream). A Model 3/Y set asks for 66
+  heading, sent beside the speed and the speed limit, is never shown from the stream). A Model 3/Y set asks for 67
   messages (17 with pages: 0x142, 0x219, 0x243, 0x261, 0x2BF, 0x2C1, 0x2E1, 0x315, 0x332, 0x352, 0x376, 0x381, 0x677,
   0x73A, 0x757, 0x75D, 0x7D5), the legacy S/X set for 12; never more than 72 (`timeline::MAX_LIVE_MESSAGES`): the bridge sends each,
   and each page, at least once a second, so the stream's load grows with their number (0x381 alone has 27 pages). The

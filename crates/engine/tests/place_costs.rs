@@ -180,7 +180,6 @@ fn everywhere(e: &Engine, car: CarId) -> Vec<f64> {
     let st = query::reports::statistics(e, &[car], "all", &Period::all(), &Paging::default()).unwrap();
     let st = serde_json::to_value(&st).unwrap();
     let stat = st["items"][0]["cost_by_currency"][0]["amount"].as_f64().unwrap_or(0.0);
-    assert_eq!(st["items"][0]["charges_estimated"], 0, "nothing is left to estimate: {st}");
     vec![
         (rows * 100.0).round() / 100.0,
         sum(&l.totals.cost_by_currency),

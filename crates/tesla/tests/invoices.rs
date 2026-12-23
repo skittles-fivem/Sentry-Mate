@@ -1,6 +1,7 @@
 //! Supercharger invoices on a virtual clock, against a fake Tesla with made-up sessions and made-up PDFs: off by
 //! default, the whole history paged once, every PDF downloaded once, the daily check, a restart in the middle of the
-//! backfill, the caps, and pages numbered from 1. Everything is made up.
+//! backfill, the caps, pages numbered from 1, and a Tesla that ignores or refuses some ways of asking for a page.
+//! Everything is made up.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -9,7 +10,7 @@ use common::{parked_data, vault};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use tesla::invoices::{Found, Page};
+use tesla::invoices::{End, Found, Page, Way};
 use tesla::stream::{StreamHandle, Streamer};
 use tesla::{
     Account, AccountCar, AccountState, ApiError, AuthError, CarState, Credentials, FullVin, HttpError, Match, Poller,
@@ -18,6 +19,58 @@ use tesla::{
 
 const T0: u64 = 1_800_000_000_000;
 const DAY: u64 = 86_400_000;
+
+/// How a way of asking for the history is answered.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Served {
+    #[default]
+    Refused,
+    /// The page asked for.
+    Pages,
+    /// The first page, whatever its number.
+    OnePage,
+    /// Its host can't be reached.
+    Down,
+}
+
+impl World {
+    /// A page asked for another way than by `pageNo`.
+    fn other(&self, way: Way, page: u32) -> Result<Page, ApiError> {
+        let size = tesla::invoices::PAGE_SIZE as usize;
+        let served = match way {
+            Way::PageNumber => self.number,
+            Way::OldestFirst => self.oldest,
+            _ => self.graphql,
+        };
+        let at = match served {
+            Served::Refused => return Err(ApiError::Tesla { status: 400 }),
+            Served::Down => return Err(ApiError::Http(HttpError::Connect)),
+            Served::Pages => (page as usize - 1) * size,
+            Served::OnePage => 0,
+        };
+        let mut all = self.sessions.clone();
+        if way == Way::OldestFirst && !self.order_ignored {
+            all.reverse();
+        }
+        let total = all.len();
+        let data: Vec<Value> = all.into_iter().skip(at).take(size).collect();
+        if way != Way::Graphql {
+            return Ok(self.get_page(data));
+        }
+        let told = if self.page_totals { data.len() } else { total };
+        let history = json!({"data": data, "totalResults": told, "hasMoreData": at + size < total});
+        Ok(tesla::invoices::page(&json!({"data": {"me": {"charging": {"historyV2": history}}}})).unwrap())
+    }
+
+    fn get_page(&self, data: Vec<Value>) -> Page {
+        let mut v = json!({ "data": data });
+        if self.says_25 {
+            v["totalResults"] = json!(25);
+            v["hasMoreData"] = json!(false);
+        }
+        tesla::invoices::page(&v).unwrap()
+    }
+}
 
 #[derive(Default)]
 struct World {
@@ -40,6 +93,28 @@ struct World {
     refused_calls: u32,
     /// A page past the last is answered with this status (0: an empty page).
     past_end: u16,
+    /// No page comes by `pageNo`.
+    no_page_no: bool,
+    /// How the other ways of asking are answered.
+    number: Served,
+    oldest: Served,
+    graphql: Served,
+    /// The order asked for does nothing: the newest first, always.
+    order_ignored: bool,
+    /// Every page but GraphQL's says there are 25 sessions in all and no more after it.
+    says_25: bool,
+    /// GraphQL's count of the sessions is that of the page.
+    page_totals: bool,
+    /// The second vehicle has sessions too: `pageNo` gives the newest page of the one asked for, whatever its number,
+    /// GraphQL those of both.
+    two_cars: bool,
+    /// Every third request for a page fails.
+    flaky: bool,
+    /// Sessions of other cars are listed too: their PDFs are asked for with their VIN, or none.
+    other_cars: bool,
+    /// Every request for a page of the first vehicle, whatever the way.
+    way_calls: Vec<(Way, u32)>,
+    /// The pages asked for by `pageNo`.
     history_calls: Vec<u32>,
     pdf_calls: Vec<String>,
     /// Ids Tesla gives no PDF for.
@@ -90,7 +165,8 @@ impl Tesla for FakeTesla {
             display_name: Some("Made-up three".into()),
             state: CarState::Asleep,
         }];
-        if self.0.lock().unwrap().refused_car {
+        let w = self.0.lock().unwrap();
+        if w.refused_car || w.two_cars {
             list.push(Vehicle {
                 id: "1000".into(),
                 vehicle_id: None,
@@ -113,14 +189,32 @@ impl Tesla for FakeTesla {
         Ok(Tokens { access: Secret::new("at-1"), refresh: None, expires_in_s: 300 * 86_400 })
     }
 
-    async fn charging_history(&self, _access: &Secret, vin: &FullVin, page: u32) -> Result<Page, ApiError> {
+    async fn charging_history(&self, _access: &Secret, vin: &FullVin, way: Way, page: u32) -> Result<Page, ApiError> {
         let mut w = self.0.lock().unwrap();
         if w.refused_car && vin.expose() == common::VIN_B {
             w.refused_calls += 1;
             return Err(ApiError::Forbidden);
         }
+        if w.two_cars {
+            w.way_calls.push((way, page));
+            if way != Way::PageNo {
+                return w.other(way, page);
+            }
+            let own = w.sessions.iter().filter(|s| s["vin"] == vin.expose());
+            return Ok(w.get_page(own.take(tesla::invoices::PAGE_SIZE as usize).cloned().collect()));
+        }
         assert_eq!(vin.expose(), common::VIN_A);
+        w.way_calls.push((way, page));
+        if w.flaky && w.way_calls.len().is_multiple_of(3) {
+            return Err(ApiError::Tesla { status: 500 });
+        }
+        if way != Way::PageNo {
+            return w.other(way, page);
+        }
         w.history_calls.push(page);
+        if w.no_page_no {
+            return Err(ApiError::Tesla { status: 400 });
+        }
         if let Some(one) = w.failing.iter_mut().find(|x| x.0 == page && x.2 > 0) {
             one.2 -= 1;
             return Err(ApiError::Tesla { status: one.1 });
@@ -145,12 +239,14 @@ impl Tesla for FakeTesla {
             return Err(ApiError::Tesla { status: w.past_end });
         }
         let data: Vec<Value> = w.sessions.iter().skip(at).take(size).cloned().collect();
-        Ok(tesla::invoices::page(&json!({ "data": data })).unwrap())
+        Ok(w.get_page(data))
     }
 
     async fn invoice_pdf(&self, _access: &Secret, id: &str, vin: Option<&FullVin>) -> Result<Vec<u8>, ApiError> {
-        assert_eq!(vin.map(FullVin::expose), Some(common::VIN_A));
         let mut w = self.0.lock().unwrap();
+        if !w.other_cars {
+            assert_eq!(vin.map(FullVin::expose), Some(common::VIN_A));
+        }
         w.pdf_calls.push(id.to_string());
         if w.no_pdf.iter().any(|x| x == id) {
             return Err(ApiError::NotFound);
@@ -313,6 +409,36 @@ impl Rig {
             self.cadence.clone(),
         )
         .unwrap();
+    }
+
+    /// [`Rig::run`], the server started again after each request for a page.
+    async fn run_restarting(&mut self, for_ms: u64) {
+        let end = self.now + for_ms;
+        while self.now < end {
+            let asked = self.asked().len();
+            let next = self.p.tick(self.now).await.expect("account still there");
+            self.now = next.min(end);
+            if self.asked().len() > asked {
+                self.restart();
+            }
+        }
+    }
+
+    fn kept(&self) -> usize {
+        self.sink.sessions.lock().unwrap().len()
+    }
+
+    fn progress(&self) -> tesla::invoices::Progress {
+        self.store.invoice_progress("ta1").unwrap()
+    }
+
+    /// How the history of the first vehicle is said to have ended.
+    fn end(&self) -> Option<End> {
+        self.progress().end(&["1001".into()])
+    }
+
+    fn asked(&self) -> Vec<(Way, u32)> {
+        self.tesla.0.lock().unwrap().way_calls.clone()
     }
 
     fn history(&self) -> Vec<u32> {
@@ -486,14 +612,15 @@ async fn a_passing_error_does_not_end_the_history() {
     }
 }
 
-/// A page fails for hours: the history ends there for now, and is read on from it a day later.
+/// A page fails for hours, and no other way of asking works: the history ends there for now, and is read on from it a
+/// day later.
 #[tokio::test]
 async fn a_history_ended_by_errors_goes_on_when_the_page_comes() {
     let mut r = rig(120, on());
     r.tesla.0.lock().unwrap().failing = vec![(2, 503, tesla::invoices::END_TRIES)];
-    r.run(4 * 60 * 60_000).await;
+    r.run(20 * 60 * 60_000).await;
     let b = r.store.invoice_progress("ta1").unwrap().backfill["1001"].clone();
-    assert!(b.done && b.ended_by_error, "{b:?}");
+    assert!(b.done && b.ended_by_error && b.end == Some(End::Refused), "{b:?}");
     assert_eq!(r.sink.sessions.lock().unwrap().len(), 50);
     // (a restart in between keeps it)
     r.restart();
@@ -501,7 +628,7 @@ async fn a_history_ended_by_errors_goes_on_when_the_page_comes() {
     assert_eq!(r.sink.sessions.lock().unwrap().len(), 120);
     assert_eq!(r.sink.pdfs.lock().unwrap().len(), 120);
     let b = r.store.invoice_progress("ta1").unwrap().backfill["1001"].clone();
-    assert!(b.done && !b.ended_by_error, "{b:?}");
+    assert!(b.done && !b.ended_by_error && b.end == Some(End::Reached), "{b:?}");
 }
 
 /// Tesla refuses the history of the account's first vehicle: the other's comes all the same, with its PDFs and its
@@ -518,9 +645,10 @@ async fn a_refused_history_holds_up_no_other_vehicle() {
     assert_eq!(r.sink.pdfs.lock().unwrap().len(), 61);
     let p = r.store.invoice_progress("ta1").unwrap();
     assert!(p.backfill["1001"].done && !p.backfill["1000"].done);
+    assert_eq!((p.end(&["1001".into()]), p.end(&["1000".into()])), (Some(End::Reached), Some(End::Refused)));
     assert_eq!(p.last_error.map(|e| e.code).as_deref(), Some("forbidden"));
     let asked = r.tesla.0.lock().unwrap().refused_calls;
-    assert!((2..10).contains(&asked), "asked again, each time later: {asked}");
+    assert_eq!(asked, 4 * tesla::invoices::END_TRIES, "each way asked again, each time later");
 }
 
 /// Puts `n` new sessions before the others.
@@ -532,7 +660,6 @@ fn add_new(r: &Rig, n: usize) {
 /// page, where Tesla gives few on a page, and where a page fails in passing or for hours.
 #[tokio::test]
 async fn a_daily_check_leaves_no_new_session_behind() {
-    type Change = fn(&mut World);
     let cases: [(&str, usize, u64, Change); 5] = [
         ("the first page twice", 40, 1, |w| w.zero_is_one = true),
         ("many short pages", 150, 1, |w| w.most = 10),
@@ -599,7 +726,7 @@ async fn an_empty_page_0_is_not_the_end_of_the_history() {
         assert_eq!(r.history(), if sessions == 0 { vec![0, 1] } else { vec![0, 1, 2, 3, 4] });
         // new ones come at the daily check
         add_new(&r, 30);
-        r.run(DAY + 60 * 60_000).await;
+        r.run(2 * DAY).await;
         assert_eq!(r.sink.sessions.lock().unwrap().len(), sessions + 30);
     }
 }
@@ -645,18 +772,333 @@ async fn a_first_page_given_twice_does_not_end_the_history() {
     assert_eq!(r.history(), vec![0, 1, 2, 3, 4]);
 }
 
-/// The page number does nothing: the same page a third time is the end.
+type Change = fn(&mut World);
+
+/// What a made-up Tesla does, how many sessions it holds and how many of them are read, how the history is said to
+/// have ended, and the way that is remembered to reach the oldest one.
+type Case = (&'static str, Change, usize, usize, End, Option<Way>);
+
+const TESLAS: [Case; 13] = [
+    ("nothing out of the way", |_| {}, 120, 120, End::Reached, Some(Way::PageNo)),
+    (
+        "pageNo ignored, pageNumber honoured",
+        |w| (w.one_page, w.number) = (true, Served::Pages),
+        120,
+        120,
+        End::Reached,
+        Some(Way::PageNumber),
+    ),
+    (
+        "only the order honoured",
+        |w| (w.one_page, w.number, w.oldest) = (true, Served::OnePage, Served::OnePage),
+        40,
+        40,
+        End::Reached,
+        Some(Way::OldestFirst),
+    ),
+    (
+        "only the order honoured, and some between the newest and the oldest",
+        |w| (w.one_page, w.number, w.oldest) = (true, Served::OnePage, Served::OnePage),
+        60,
+        50,
+        End::SamePage,
+        None,
+    ),
+    (
+        "the same, and GraphQL answers",
+        |w| {
+            (w.one_page, w.number, w.oldest) = (true, Served::OnePage, Served::OnePage);
+            w.graphql = Served::Pages;
+        },
+        60,
+        60,
+        End::Reached,
+        Some(Way::Graphql),
+    ),
+    (
+        "only GraphQL answers",
+        |w| (w.no_page_no, w.graphql) = (true, Served::Pages),
+        60,
+        60,
+        End::Reached,
+        Some(Way::Graphql),
+    ),
+    (
+        "everything ignored",
+        |w| {
+            (w.one_page, w.number, w.oldest) = (true, Served::OnePage, Served::OnePage);
+            (w.order_ignored, w.graphql) = (true, Served::OnePage);
+        },
+        60,
+        25,
+        End::SamePage,
+        None,
+    ),
+    ("GraphQL's host can't be reached", |w| (w.one_page, w.graphql) = (true, Served::Down), 60, 25, End::Refused, None),
+    (
+        "GraphQL counts the sessions of the page only",
+        |w| (w.one_page, w.graphql, w.page_totals) = (true, Served::Pages, true),
+        60,
+        60,
+        End::Reached,
+        Some(Way::Graphql),
+    ),
+    ("fewer than a page in all", |_| {}, 10, 10, End::Reached, Some(Way::PageNo)),
+    ("one full page in all", |w| w.graphql = Served::Pages, 25, 25, End::Reached, Some(Way::Graphql)),
+    ("one full page in all, and nothing that says so", |_| {}, 25, 25, End::Unsure, None),
+    (
+        "said to be 25 in all, and more",
+        |w| (w.one_page, w.says_25, w.graphql) = (true, true, Served::Pages),
+        60,
+        60,
+        End::Reached,
+        Some(Way::Graphql),
+    ),
+];
+
+/// Whatever Tesla ignores or refuses, also where every third request fails: every session it can be made to give is
+/// read once, with its PDF, and how it ended is told. A new session then comes at the daily check, at no more than a
+/// request or two.
 #[tokio::test]
-async fn the_same_page_each_time_ends_the_history() {
-    let mut r = rig(60, on());
-    r.tesla.0.lock().unwrap().one_page = true;
-    r.run(60 * 60_000).await;
-    assert_eq!(r.history(), vec![0, 1, 2]);
-    assert!(r.store.invoice_progress("ta1").unwrap().backfill["1001"].done);
+async fn every_session_tesla_gives_is_read() {
+    for (what, change, held, read, end, way) in TESLAS {
+        for flaky in [false, true] {
+            let what = format!("{what} (flaky: {flaky})");
+            let mut r = rig(held, on());
+            {
+                let mut w = r.tesla.0.lock().unwrap();
+                change(&mut w);
+                w.flaky = flaky;
+            }
+            r.run(2 * DAY).await;
+            assert_eq!((r.kept(), r.end()), (read, Some(end)), "{what}: {:?}", r.asked());
+            assert_eq!(r.sink.pdfs.lock().unwrap().len(), read, "{what}");
+            let p = r.progress();
+            assert_eq!(p.way, way, "{what}");
+            assert!(p.backfill["1001"].done && p.last_error.is_none(), "{what}: {p:?}");
+            assert!(!format!("{p:?}").contains(&common::VIN_A[9..]), "{what}: no VIN is kept");
+            r.tesla.0.lock().unwrap().flaky = false;
+            r.tesla.0.lock().unwrap().sessions.insert(0, record(999));
+            let asked = r.asked().len();
+            r.run(DAY).await;
+            assert_eq!(r.kept(), read + 1, "{what}");
+            let more = &r.asked()[asked..];
+            assert!((1..=2).contains(&more.len()), "{what}: {more:?}");
+        }
+    }
 }
 
-/// A page past the last is refused, or fails each time, instead of being empty: the history is done, no error stays,
-/// and the PDFs come.
+/// The server started again after every request for a page: the same requests, none of them twice.
+#[tokio::test]
+async fn a_restart_goes_on_with_the_way_and_the_page_it_was_at() {
+    for (what, change, held, read, end, _) in TESLAS {
+        let mut steady = rig(held, on());
+        change(&mut steady.tesla.0.lock().unwrap());
+        steady.run(20 * 60 * 60_000).await;
+        let mut r = rig(held, on());
+        change(&mut r.tesla.0.lock().unwrap());
+        r.run_restarting(20 * 60 * 60_000).await;
+        assert_eq!(r.asked(), steady.asked(), "{what}");
+        assert_eq!((r.kept(), r.end()), (read, Some(end)), "{what}");
+    }
+}
+
+/// The owner's case: an older server took the same page again for the end. After the update the history is read again
+/// by itself, once.
+#[tokio::test]
+async fn a_history_an_older_server_ended_at_the_same_page_is_read_on_after_the_update() {
+    let mut r = rig(60, on());
+    {
+        let mut w = r.tesla.0.lock().unwrap();
+        (w.one_page, w.graphql) = (true, Served::Pages);
+    }
+    let old = json!({"backfill": {"1001": {"next_page": 3, "first": 0, "top": ["tesla-5000000"], "done": true,
+        "found": 25, "car": 7, "read_as": 3}}, "last_check_ms": T0, "next_check_ms": T0 + DAY});
+    r.store.set_invoice_progress("ta1", &serde_json::from_value(old).unwrap()).unwrap();
+    r.restart();
+    r.run(DAY).await;
+    assert_eq!((r.kept(), r.end()), (60, Some(End::Reached)));
+    let graphql = |r: &Rig| r.asked().iter().filter(|a| a.0 == Way::Graphql).count();
+    let asked = graphql(&r);
+    r.restart();
+    r.run(3 * DAY).await;
+    assert_eq!(graphql(&r), asked, "read again once only");
+}
+
+/// More new sessions than a page holds came since the last check, and Tesla gives only the newest page: the history is
+/// read again, the way that reached its end first.
+#[tokio::test]
+async fn new_sessions_a_check_cannot_reach_are_read_all_the_same() {
+    let mut r = rig(60, on());
+    {
+        let mut w = r.tesla.0.lock().unwrap();
+        (w.one_page, w.graphql) = (true, Served::Pages);
+    }
+    r.run(20 * 60 * 60_000).await;
+    assert_eq!(r.kept(), 60);
+    add_new(&r, 30);
+    let asked = r.asked().len();
+    r.run(DAY).await;
+    assert_eq!((r.kept(), r.end()), (90, Some(End::Reached)));
+    let ways: Vec<Way> = r.asked()[asked..].iter().map(|a| a.0).collect();
+    assert_eq!(ways[..4], [Way::PageNo, Way::PageNo, Way::PageNo, Way::Graphql]);
+}
+
+/// The history lists other cars' sessions too: each goes to the car its VIN says, one of a car not known here to none,
+/// and never to the car asked for.
+#[tokio::test]
+async fn another_cars_session_never_goes_to_the_car_asked_for() {
+    let mut r = rig_of(60, on(), true);
+    {
+        let mut w = r.tesla.0.lock().unwrap();
+        (w.one_page, w.graphql, w.other_cars) = (true, Served::Pages, true);
+        // (the first page comes by both ways, the others by GraphQL only)
+        w.sessions[3]["vin"] = json!(common::VIN_B);
+        w.sessions[4]["vin"] = json!("LRW3E7EK0PF000003");
+        w.sessions[40]["vin"] = json!(common::VIN_B);
+        w.sessions[41]["vin"] = json!("LRW3E7EK0PF000003");
+        for n in [5, 42] {
+            w.sessions[n].as_object_mut().unwrap().remove("vin");
+        }
+    }
+    r.run(DAY).await;
+    assert_eq!(r.kept(), 60);
+    let whose = |n: usize| {
+        let s = r.sink.sessions.lock().unwrap();
+        let f = &s[&format!("tesla-{}", 5_000_000 + n)];
+        (f.vehicle.clone(), f.car)
+    };
+    let (asked, other) = ((Some("tv1".to_string()), Some(7)), (Some("tv2".to_string()), None));
+    assert_eq!((whose(0), whose(59)), (asked.clone(), asked.clone()));
+    assert_eq!((whose(3), whose(40)), (other.clone(), other));
+    assert_eq!((whose(4), whose(41)), ((None, None), (None, None)));
+    // one that names no VIN: the car's that was asked for by its VIN, not where every car's are listed
+    assert_eq!((whose(5), whose(42)), (asked, (None, None)));
+}
+
+/// GraphQL's host is out of reach while the history is read, and no other way gives the older sessions: it is asked
+/// again once a day. They come when it is back; a plain no ends that.
+#[tokio::test]
+async fn a_way_out_of_reach_is_asked_again_until_it_answers() {
+    for (then, kept, end) in [(Served::Pages, 60, End::Reached), (Served::Refused, 25, End::SamePage)] {
+        let mut r = rig(60, on());
+        {
+            let mut w = r.tesla.0.lock().unwrap();
+            (w.one_page, w.graphql) = (true, Served::Down);
+        }
+        let graphql = |r: &Rig| r.asked().iter().filter(|a| a.0 == Way::Graphql).count();
+        r.run(DAY).await;
+        let b = r.progress().backfill["1001"].clone();
+        assert_eq!((r.kept(), b.done, b.ended_by_error, b.end), (25, true, true, Some(End::Refused)));
+        let asked = graphql(&r);
+        r.run(3 * DAY).await;
+        assert!((2..=4).contains(&(graphql(&r) - asked)), "once a day: {:?}", r.asked());
+        r.restart();
+        r.tesla.0.lock().unwrap().graphql = then;
+        r.run(DAY + 60 * 60_000).await;
+        assert_eq!((r.kept(), r.end()), (kept, Some(end)));
+        let asked = graphql(&r);
+        r.run(3 * DAY).await;
+        assert_eq!(graphql(&r), asked, "nothing more to ask for");
+    }
+}
+
+/// A second car is matched after the first one's history was read by GraphQL, which lists both cars' sessions, the
+/// first one's before all of the second's: its history is read once, and its checks stay as cheap as the other's.
+/// While it is left out nothing of it is kept.
+#[tokio::test]
+async fn a_car_matched_later_is_read_once_and_nothing_of_one_left_out_is_kept() {
+    let mut r = rig_of(60, on(), true);
+    let matched = |r: &Rig, m: Match| {
+        let second = |a: &mut Account| a.cars.iter_mut().find(|c| c.tesla_id == "1000").unwrap().matched = Some(m);
+        r.store.update("ta1", None, |a, _| second(a)).unwrap();
+    };
+    matched(&r, Match::LeaveOut);
+    r.restart();
+    {
+        let mut w = r.tesla.0.lock().unwrap();
+        (w.refused_car, w.two_cars, w.graphql, w.other_cars) = (false, true, Served::Pages, true);
+        w.sessions.iter_mut().skip(30).for_each(|s| s["vin"] = json!(common::VIN_B));
+    }
+    r.run(DAY).await;
+    assert_eq!((r.kept(), r.end(), r.progress().way), (30, Some(End::Reached), Some(Way::Graphql)));
+    assert_eq!(r.tesla.0.lock().unwrap().pdf_calls.len(), 30);
+    matched(&r, Match::Car { car: 8 });
+    r.restart();
+    r.run(DAY).await;
+    let cars = ["1000".to_string(), "1001".to_string()];
+    assert_eq!((r.kept(), r.progress().end(&cars)), (60, Some(End::Reached)));
+    let of = |car: u32| r.sink.sessions.lock().unwrap().values().filter(|f| f.car == Some(car)).count();
+    assert_eq!((of(7), of(8)), (30, 30));
+    let asked = r.asked().len();
+    r.run(3 * DAY).await;
+    let more = &r.asked()[asked..];
+    assert!((4..=8).contains(&more.len()), "a page a day for each car: {more:?}");
+    assert_eq!(r.progress().end(&cars), Some(End::Reached));
+}
+
+/// A car sold since is not on Tesla's list any more: its sessions, listed with the other car's, stay its own.
+#[tokio::test]
+async fn a_session_of_a_car_that_left_the_account_stays_its_own() {
+    let mut r = rig_of(60, on(), true);
+    let tag = r.store.vin_tag(&FullVin::new(common::VIN_B));
+    let sold = |a: &mut Account| {
+        let c = a.cars.iter_mut().find(|c| c.tesla_id == "1000").unwrap();
+        (c.vin_tag, c.matched) = (Some(tag), Some(Match::Car { car: 8 }));
+    };
+    r.store.update("ta1", None, |a, _| sold(a)).unwrap();
+    r.restart();
+    {
+        let mut w = r.tesla.0.lock().unwrap();
+        (w.refused_car, w.one_page, w.graphql, w.other_cars) = (false, true, Served::Pages, true);
+        for n in [3, 40] {
+            w.sessions[n]["vin"] = json!(common::VIN_B);
+        }
+    }
+    r.run(DAY).await;
+    assert_eq!((r.kept(), r.end()), (60, Some(End::Reached)));
+    let s = r.sink.sessions.lock().unwrap();
+    for n in [3, 40] {
+        let f = &s[&format!("tesla-{}", 5_000_000 + n)];
+        assert_eq!((f.vehicle.as_deref(), f.car), (Some("tv2"), Some(8)));
+    }
+}
+
+/// Tesla refuses every way: said so, asked again once a day and no more, and read when it answers.
+#[tokio::test]
+async fn a_history_refused_every_way_is_told_and_read_once_it_opens() {
+    let mut r = rig(60, on());
+    r.tesla.0.lock().unwrap().no_page_no = true;
+    r.run(DAY).await;
+    let p = r.progress();
+    assert_eq!((r.kept(), r.end(), p.backfill["1001"].done), (0, Some(End::Refused), false));
+    assert_eq!(p.last_error.map(|e| e.code).as_deref(), Some("tesla_error"));
+    let asked = r.asked().len();
+    r.run(10 * DAY).await;
+    let more = r.asked().len() - asked;
+    assert!((40..=55).contains(&more), "each way once a day: {more}");
+    r.tesla.0.lock().unwrap().no_page_no = false;
+    r.run(DAY + 60 * 60_000).await;
+    assert_eq!((r.kept(), r.end()), (60, Some(End::Reached)));
+    assert!(r.progress().last_error.is_none());
+}
+
+/// Tesla closes the way the checks ask: another that gives the new sessions is found.
+#[tokio::test]
+async fn a_check_whose_way_is_closed_finds_another() {
+    let mut r = rig(60, on());
+    r.tesla.0.lock().unwrap().number = Served::Pages;
+    r.run(60 * 60_000).await;
+    assert_eq!((r.kept(), r.progress().newest_by), (60, Some(Way::PageNo)));
+    r.tesla.0.lock().unwrap().no_page_no = true;
+    add_new(&r, 3);
+    r.run(2 * DAY).await;
+    assert_eq!((r.kept(), r.end()), (63, Some(End::Reached)));
+    assert_eq!((r.progress().newest_by, r.progress().way), (Some(Way::PageNumber), Some(Way::PageNumber)));
+}
+
+/// A page past the last is refused, or fails each time, instead of being empty, and no other way of asking works: the
+/// history is done, no error stays, and the PDFs come.
 #[tokio::test]
 async fn a_page_past_the_end_that_fails_is_the_end() {
     for status in [400, 500] {

@@ -1,7 +1,8 @@
 // Settings: Integrations, the "Supercharger invoices" block of the Tesla section (#tesla) and of the TeslaFi
 // section (#teslafi): the opt-in switch (PATCH integrations/tesla or /teslafi `invoices`, the password asked again
 // like the pace), what was found (sessions, invoices downloaded, matched and not), the last check, the read of
-// older sessions and the last error; for Tesla "Download all invoices" (a zip) and for both a month's CSV. A short
+// older sessions and the last error; for Tesla how many bills its history gave, the oldest one's date and whether
+// that is all, "Download all invoices" (a zip) and for both a month's CSV. A short
 // list of the sessions not matched to a charge is read with the block (GET integrations/invoices?matched=false).
 //
 // The block is drawn from the input's overview (`ov.invoices`) by the section's paint(); its sessions list is read
@@ -13,7 +14,7 @@
 import { h } from '../shared/dom.js';
 import { formatMoney } from '../shared/units.js';
 import { formatDate } from '../shared/time.js';
-import { backfillLabel, invoicesZipUrl, invoicesCsvUrl, invoiceMonths, INVOICES_BASE } from '../shared/invoices.js';
+import { backfillLabel, historyWords, invoicesZipUrl, invoicesCsvUrl, invoiceMonths, INVOICES_BASE } from '../shared/invoices.js';
 import { icon } from '../core/icons.js';
 import { metric, figures } from '../core/page.js';
 import { ago, num, time } from '../core/fmt.js';
@@ -114,6 +115,7 @@ function blockEl(ctx, { source, ov, base, unmatched = [], guarded, withPw, after
   });
   const err = inv.last_error;
   const check = inv.last_check_ms ? `${ago(inv.last_check_ms)}` : 'not yet';
+  const history = source === 'tesla' ? historyWords(inv, (ms) => formatDate(ms, LOCAL, { weekday: false, year: true })) : '';
   return h('div', { class: 'panel panel-pad inv-block', id, cover: `inv.settings.${source}` },
     h('div', { class: 'panel-head' }, h('h3', { class: 'panel-title' }, icon('book'), 'Invoices')),
     h('div', { class: 'switch-row switch-row--inline' }, h('span', { class: 'switch' }, input, h('i', { 'aria-hidden': 'true' })),
@@ -123,8 +125,9 @@ function blockEl(ctx, { source, ov, base, unmatched = [], guarded, withPw, after
     figures([
       metric('Sessions found', inv.sessions, 'number', { size: 'sm', digits: 0, explain: `${num(inv.matched)} matched to a charge, ${num(inv.unmatched)} not.${inv.unmatched_with_car ? ` ${num(inv.unmatched_with_car)} of the car found no charge at their time.` : ''}${inv.matched_hidden ? ` ${num(inv.matched_hidden)} only on a charge row the lists hide.` : ''}` }),
       source === 'tesla' ? metric('Invoices (PDF)', inv.pdfs, 'number', { size: 'sm', digits: 0, explain: `${inv.pdfs_waiting ? `${num(inv.pdfs_waiting)} still to download.` : inv.pdfs_unavailable ? '' : 'All downloaded.'}${inv.pdfs_unavailable ? ` ${num(inv.pdfs_unavailable)} not available: Tesla did not give them, or their account was removed here.` : ''}${inv.pdfs ? ` Tax read from ${num(inv.pdfs_taxed ?? 0)} of ${num(inv.pdfs)}.` : ''}` }) : null,
-      metric('Last check', check, null, { size: 'sm', explain: `${inv.next_check_ms ? `Next ${time(inv.next_check_ms, LOCAL)}. ` : ''}${backfillLabel(inv.backfill)}. ${num(inv.requests_today)} requests today.` }),
+      metric('Last check', check, null, { size: 'sm', explain: `${inv.next_check_ms ? `Next ${time(inv.next_check_ms, LOCAL)}. ` : ''}${backfillLabel(inv.backfill, inv.end)}. ${num(inv.requests_today)} requests today.` }),
     ].filter(Boolean), 'si-figs'),
+    history ? h('p', { class: 'note inv-history' }, history) : null,
     err ? h('p', { class: 'si-last-error warn' }, icon('warn', 'ico--sm'), ' Last error: ', h('b', null, err.message || err.code), err.at_ms ? ` (${ago(err.at_ms)})` : '', '.')
       : h('p', { class: 'si-last-error faint' }, icon('check', 'ico--sm'), ' No error.'),
     h('div', { class: 'inv-downloads' },

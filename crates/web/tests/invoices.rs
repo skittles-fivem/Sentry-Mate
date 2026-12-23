@@ -273,6 +273,68 @@ async fn a_pdf_nothing_asks_for_is_not_still_to_download() {
     assert_eq!(pdfs(r), (json!(1), json!(0), json!(1)));
 }
 
+/// How the read of Tesla's history ended is told, with the oldest session's date: the worst of the cars', none while
+/// one is still read, and a car left out holds nothing up.
+#[tokio::test]
+async fn the_integrations_page_is_told_how_the_history_ended() {
+    use tesla::invoices::{Backfill, End};
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    seed(&w);
+    let r = admin
+        .patch(
+            "/api/v1/integrations/tesla",
+            json!({ "version": 1, "invoices": true, "confirm_password": ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    // (the account comes after the switch: nothing is started for it)
+    let car = |n: u32, matched| tesla::AccountCar {
+        vehicle: format!("tv{n}"),
+        tesla_id: format!("100{n}"),
+        tesla_vehicle_id: None,
+        vin_prefix: None,
+        vin_tag: None,
+        model: None,
+        year: None,
+        display_name: None,
+        matched,
+    };
+    let account = tesla::Account {
+        id: String::new(),
+        label: "Made-up account".into(),
+        region: tesla::Region::Global,
+        redirect: tesla::Redirect::App,
+        added_ms: T0,
+        version: 0,
+        paused: false,
+        location: tesla::Location::default(),
+        state: tesla::AccountState::Ok,
+        last_ok_ms: None,
+        last_error: None,
+        cars: vec![car(1, None), car(2, None), car(3, Some(tesla::Match::LeaveOut))],
+    };
+    let creds =
+        tesla::Credentials { refresh: tesla::Secret::new("made-up-refresh-token"), access: None, access_expires_ms: 0 };
+    w.svc.store().add(account, &creds).unwrap();
+    let done = |end| Backfill { done: true, end: Some(end), ..Backfill::default() };
+    let cases = [
+        (vec![done(End::Reached)], json!("running"), Value::Null),
+        (vec![done(End::Reached), done(End::Reached)], json!("done"), json!("reached")),
+        (vec![done(End::Reached), done(End::Unsure)], json!("done"), json!("unsure")),
+        (vec![done(End::SamePage), done(End::Unsure)], json!("done"), json!("same_page")),
+        (vec![done(End::SamePage), done(End::Refused)], json!("done"), json!("refused")),
+    ];
+    for (cars, backfill, end) in cases {
+        let mut p = w.svc.invoice_progress("ta1").unwrap();
+        p.backfill = cars.into_iter().zip(1..).map(|(b, n)| (format!("100{n}"), b)).collect();
+        w.svc.store().set_invoice_progress("ta1", &p).unwrap();
+        let inv = admin.get("/api/v1/integrations/tesla").await.json()["invoices"].clone();
+        assert_eq!((inv["backfill"].clone(), inv["end"].clone()), (backfill, end), "{inv}");
+        assert_eq!((inv["sessions"].clone(), inv["oldest_ms"].clone()), (json!(2), json!(T0 + MIN)));
+    }
+}
+
 /// An admin limited to some cars sees only the Supercharger sessions of cars they see: one of another car, or of no
 /// car known, is not in the list, the totals, a PDF or the zip.
 #[tokio::test]

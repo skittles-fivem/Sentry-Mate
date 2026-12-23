@@ -377,6 +377,32 @@ async fn a_report_without_a_start_has_every_session() {
     w.svc.stop();
 }
 
+/// A charge that has no price (where it was is not known, so no place's price is its) has no cost in the report, as on
+/// its page: its session is not priced at the connector's place's flat price instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_charge_without_a_price_has_no_cost_in_the_report() {
+    let w = world().await;
+    let (priced, without) = (MIDNIGHT - 5 * 24 * H, MIDNIGHT - 3 * 24 * H);
+    for (start, placed) in [(priced, true), (without, false)] {
+        w.session(start, 2, 10.0);
+        w.charge_of(model::Source::Live, start, start, 2, 9.0, placed);
+    }
+    let mut admin = w.s.admin().await;
+    let r = admin.get(&format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", priced - 24 * H, MIDNIGHT)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let rep = r.json();
+    let of = |start: u64| rep["items"].as_array().unwrap().iter().find(|x| x["start_ms"] == start).unwrap().clone();
+    assert_eq!(of(priced)["cost"], json!(2.5), "{rep}");
+    let x = of(without);
+    assert_eq!(x["car"], json!(format!("c{}", w.car)), "{x}");
+    assert_eq!((x["cost"].clone(), x["currency"].clone()), (Value::Null, Value::Null), "{x}");
+    let t = rep["totals"].clone();
+    assert_eq!((t["energy_kwh"].clone(), t["cost"].clone()), (json!(20.0), json!(2.5)), "{rep}");
+    let page = admin.get(&format!("/api/v1/cars/c{}/charges/{without}", w.car)).await.json();
+    assert_eq!((page["cost"].clone(), page["wall_connector"]["cost"].clone()), (Value::Null, Value::Null), "{page}");
+    w.svc.stop();
+}
+
 /// Sessions paid in two currencies: a total of each, and no sum of the two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn costs_in_two_currencies_are_never_added() {

@@ -39,8 +39,7 @@ pub struct Row {
     pub end: Option<Point>,
     pub odometer_km: Option<f64>,
     pub distance_km: Option<f64>,
-    /// Null only for a charge no input logged: its row is the window it lies in ([`super::not_logged`]).
-    pub duration_ms: Option<u64>,
+    pub duration_ms: u64,
     pub soc_end_pct: Option<f64>,
     pub soc_delta_pct: Option<f64>,
     pub range_end_km: Option<f64>,
@@ -257,7 +256,7 @@ fn stretch_rows(
             end: None,
             odometer_km: before.odometer_km,
             distance_km: None,
-            duration_ms: Some(to - from),
+            duration_ms: to - from,
             // the battery %, the range and the energy are filled in for the rows of a page only ([`fill_energy`])
             soc_end_pct: None,
             soc_delta_pct: None,
@@ -302,7 +301,7 @@ fn stretch_rows(
             end: after.and_then(|a| a.start.clone()),
             odometer_km: None,
             distance_km: None,
-            duration_ms: Some(gb - ga),
+            duration_ms: gb - ga,
             soc_end_pct: None,
             soc_delta_pct: None,
             range_end_km: None,
@@ -618,7 +617,7 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             end: v.end_ms.map(|_| point(&v.end)),
             odometer_km: v.end_odometer_km,
             distance_km: v.distance_km,
-            duration_ms: Some(v.duration_ms),
+            duration_ms: v.duration_ms,
             soc_end_pct: v.end_soc_pct,
             soc_delta_pct: r(v.end_soc_pct.zip(v.start_soc_pct).map(|(x, y)| x - y), 1),
             range_end_km: v.end_range_km,
@@ -642,10 +641,10 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
         })
     };
     // the charges as the charges list shows them, filled too
-    let row_of = |ch: &Charge, v: &super::charges::ChargeView| {
-        let measured = super::charge_mend::has_can(ch) && !v.flags.not_logged;
+    let charge_row = |ch: &Charge| -> QResult<Row> {
+        let v = super::charges::view_filled(e, &c, ch, &cx, &gaps)?;
         let place = v.place.as_ref().map(|p| super::PlaceBrief { id: p.id.clone(), name: p.name.clone() });
-        Row {
+        Ok(Row {
             id: format!("charge:{}", ch.start_ms),
             kind: "charge",
             start_ms: ch.start_ms,
@@ -666,12 +665,18 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             range_end_km: v.end_range_km,
             range_delta_km: v.range_added_km,
             energy_delta_kwh: v.energy_added_kwh,
-            energy_basis: Some(if measured { "measured" } else { "estimated" }),
+            energy_basis: Some(
+                if ch.source == Source::Live && (ch.inputs.is_empty() || ch.inputs.contains(model::Input::Smo)) {
+                    "measured"
+                } else {
+                    "estimated"
+                },
+            ),
             outside_avg_c: v.outside_avg_c,
             cost: v.cost.clone(),
             reference: Some(serde_json::json!({ "charge": v.id })),
             parked_ms: None,
-            awake_reasons: if v.flags.not_logged { Vec::new() } else { vec!["charging"] },
+            awake_reasons: vec!["charging"],
             gap_reason: None,
             from: v.from.clone(),
             value_sources: v.value_sources.clone(),
@@ -681,10 +686,8 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             detected_by: None,
             changed_modules: None,
             ends: Ends::default(),
-        }
+        })
     };
-    let charge_row =
-        |ch: &Charge| -> QResult<Row> { Ok(row_of(ch, &super::charges::view_filled(e, &c, ch, &cx, &gaps)?)) };
     let mut pieces: Vec<Piece> = Vec::new();
     for d in super::drives::rows(e, car, &per, None)? {
         pieces.push((d.start_ms, d.end_ms, drive_row(&d)?, d.source));
@@ -797,7 +800,7 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             end: None,
             odometer_km: None,
             distance_km: None,
-            duration_ms: Some(up.end_ms.unwrap_or(at).saturating_sub(at)),
+            duration_ms: up.end_ms.unwrap_or(at).saturating_sub(at),
             soc_end_pct: None,
             soc_delta_pct: None,
             range_end_km: None,
@@ -824,10 +827,6 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
         });
     }
     health_test_rows(e, car, now, &mut out)?;
-    // the charges no input logged: rows of their own beside the parked time and the gaps they lie in
-    for n in super::not_logged::Estimates::new(e, &c, None, &shown)?.between(a, b)? {
-        out.push(row_of(&n.charge, &n.view(e, &c, &cx)?));
-    }
     super::offers::timeline_rows(e, car, &mut out)?;
     out.retain(|row| row.start_ms >= a && row.start_ms < b);
     out.sort_by_key(|row| row.start_ms);
@@ -854,7 +853,7 @@ fn cut_parked(out: &mut Vec<Row>, start: u64, end: u64, open_end: u64) {
         let old = row_end - row.start_ms;
         let trim = |row: &mut Row, from: u64, to: u64| {
             let new = to.saturating_sub(from);
-            row.duration_ms = Some(new);
+            row.duration_ms = new;
             if let Some(p) = row.parked_ms.as_mut() {
                 let scale = |x: u64| (x as f64 * new as f64 / old.max(1) as f64).round() as u64;
                 *p = ParkedMs {
@@ -942,7 +941,7 @@ fn health_test_rows(e: &Engine, car: CarId, now: u64, out: &mut Vec<Row>) -> QRe
             end: None,
             odometer_km: r(t.odometer_km, 1),
             distance_km: None,
-            duration_ms: Some(end - t.start_ms),
+            duration_ms: end - t.start_ms,
             soc_end_pct: r(t.soc_end, 1),
             soc_delta_pct: r(t.soc_end.zip(t.soc_start).map(|(x, y)| x - y), 1),
             range_end_km: None,
@@ -977,8 +976,9 @@ fn health_test_rows(e: &Engine, car: CarId, now: u64, out: &mut Vec<Row>) -> QRe
 /// `/parked` measures a spell. At an end a gap or a health test cut, the values are those of the row's own sample
 /// nearest to it: never one from across the cut, whose loss is not this row's. With no sample in the row they are
 /// not known there.
-/// A stay the car drove in with no log of it has no energy lost, as on `/parked`; one a gap cut has the loss of its own
-/// side of the gap. Nor has any part of one a charge no input logged lies in: what the battery gained hides it.
+/// A stay the car drove in with no log of it has no energy lost, as on `/parked`, nor has a row over which the
+/// battery rose ([`super::parked::rose`]) unless the counter tells it; one a gap cut has the loss of its own side of
+/// the gap.
 fn fill_energy(e: &Engine, c: &Car, rows: &mut [Row]) -> QResult<()> {
     let (car, now) = (c.id, crate::now_ms());
     let whole = |r: &Row| r.kind == "parked" && !r.ends.start.cut && !r.ends.end.cut;
@@ -990,7 +990,6 @@ fn fill_energy(e: &Engine, c: &Car, rows: &mut [Row]) -> QResult<()> {
         Some((a, b)) => super::parked::moved_stays(e, c, a, b)?,
         None => Vec::new(),
     };
-    let charged = super::not_logged::Estimates::new(e, c, None, &super::system::Shown::new(e, car, None)?)?;
     let mut rated = super::parked::Rated::new(e, c);
     let mut sampler: Option<super::parked::Sampler<'_>> = None;
     for row in rows.iter_mut().filter(|r| r.kind == "parked") {
@@ -1016,7 +1015,8 @@ fn fill_energy(e: &Engine, c: &Car, rows: &mut [Row]) -> QResult<()> {
         let (k, method) = rated.energy(Some(&first), Some(&last), start.range_km, end.range_km)?;
         // (driving with no log of it is no energy lost while parked)
         let drove = !start.cut && !end.cut && moved.iter().any(|&(a, b)| a < y && x < b);
-        let k = k.filter(|_| !drove && charged.meeting(x, y).is_none());
+        let rose = super::parked::rose((start.soc, end.soc), (start.range_km, end.range_km));
+        let k = k.filter(|_| !drove && (!rose || method == "counter"));
         row.energy_delta_kwh = r(k.map(|k| -k), 3);
         row.energy_basis = k.map(|_| if method == "range" { "estimated" } else { "measured" });
     }
@@ -1534,13 +1534,45 @@ const PENDING_JUDGED_BEFORE_MS: u64 = 86_400_000;
 /// ([`ingest::judge::Judge::judged_since`]), never the keys' whole books. Of the car's own keys only: what the
 /// timeline says "arriving" for.
 pub(crate) fn pending_spans(e: &Engine, car: CarId) -> QResult<Vec<(u64, u64)>> {
+    use crate::records;
     let c = car_of(e, car)?;
-    let mut starts: Vec<u64> = logs_held(e, &c)?.booked.clone();
+    let db = e.db();
+    let meta = records::meta(db, car)?;
+    let at: Vec<(&String, Option<(u64, usize)>)> =
+        c.vehicle_keys.iter().map(|k| (k, e.judge().changes_here(k))).collect();
+    let since = meta.newest_ms.unwrap_or(0).saturating_sub(PENDING_LOOK_MS);
+    // (kept while the keys' records and the car's records of its logs stay the same)
+    let extra = crate::memo::key(&(&at, since, meta.last_done_ms, meta.decoded, meta.holes));
+    let booked = e.memo(car, "pending-logs", crate::memo::On::Imported, extra, || -> QResult<Vec<u64>> {
+        let mut out = Vec::new();
+        let mut day: Option<(u32, std::sync::Arc<records::DayRec>)> = None;
+        for key in &c.vehicle_keys {
+            // (only the records judged from a little before the look on: a log is judged after its minute, so every
+            // log whose name starts in the look is among them; answered from what the judge's own writes kept, never
+            // a copy of the key's whole history, nor a hold of a key too big to mirror at every look)
+            let judged = e.judge().judged_since_here(key, since.saturating_sub(PENDING_JUDGED_BEFORE_MS));
+            for (name, r) in judged {
+                if r.status == ingest::judge::Status::Waiting {
+                    continue;
+                }
+                let Some(start) = records::name_start_ms(&name).filter(|&s| s >= since) else { continue };
+                let d = records::day_of(start);
+                if day.as_ref().is_none_or(|(x, _)| *x != d) {
+                    day = Some((d, records::day_shared(db, car, d)?));
+                }
+                if day.as_ref().is_some_and(|(_, rec)| !rec.logs.contains_key(&name)) {
+                    out.push(start);
+                }
+            }
+        }
+        Ok(out)
+    })?;
+    let mut starts: Vec<u64> = booked.as_ref().clone();
     {
         let told = crate::lock(&e.inner.told);
         for key in &c.vehicle_keys {
             if let Some(q) = told.get(key) {
-                starts.extend(q.iter().filter_map(|n| crate::records::name_start_ms(n)));
+                starts.extend(q.iter().filter_map(|n| records::name_start_ms(n)));
             }
         }
     }
@@ -1555,57 +1587,6 @@ pub(crate) fn pending_spans(e: &Engine, car: CarId) -> QResult<Vec<(u64, u64)>> 
         }
     }
     Ok(out)
-}
-
-/// The minutes of the car's logs that wait for a sidecar, as [`pending_spans`] looks for the others.
-pub(crate) fn waiting_spans(e: &Engine, car: CarId) -> QResult<Vec<(u64, u64)>> {
-    let held = logs_held(e, &car_of(e, car)?)?;
-    Ok(held.waiting.iter().map(|&s| (s, s.saturating_add(60_000))).collect())
-}
-
-/// When the logs the judge holds that the car has no record of start.
-#[derive(Debug, Default)]
-struct LogsHeld {
-    /// Judged, and not worked on yet.
-    booked: Vec<u64>,
-    /// Waiting for a sidecar.
-    waiting: Vec<u64>,
-}
-
-fn logs_held(e: &Engine, c: &Car) -> QResult<std::sync::Arc<LogsHeld>> {
-    use crate::records;
-    let (db, car) = (e.db(), c.id);
-    let meta = records::meta(db, car)?;
-    let at: Vec<(&String, Option<(u64, usize)>)> =
-        c.vehicle_keys.iter().map(|k| (k, e.judge().changes_here(k))).collect();
-    let since = meta.newest_ms.unwrap_or(0).saturating_sub(PENDING_LOOK_MS);
-    // (kept while the keys' records and the car's records of its logs stay the same)
-    let extra = crate::memo::key(&(&at, since, meta.last_done_ms, meta.decoded, meta.holes));
-    e.memo(car, "pending-logs", crate::memo::On::Imported, extra, || -> QResult<LogsHeld> {
-        let mut out = LogsHeld::default();
-        let mut day: Option<(u32, std::sync::Arc<records::DayRec>)> = None;
-        for key in &c.vehicle_keys {
-            // (only the records judged from a little before the look on: a log is judged after its minute, so every
-            // log whose name starts in the look is among them; answered from what the judge's own writes kept, never
-            // a copy of the key's whole history, nor a hold of a key too big to mirror at every look)
-            let judged = e.judge().judged_since_here(key, since.saturating_sub(PENDING_JUDGED_BEFORE_MS));
-            for (name, r) in judged {
-                let Some(start) = records::name_start_ms(&name).filter(|&s| s >= since) else { continue };
-                if r.status == ingest::judge::Status::Waiting {
-                    out.waiting.push(start);
-                    continue;
-                }
-                let d = records::day_of(start);
-                if day.as_ref().is_none_or(|(x, _)| *x != d) {
-                    day = Some((d, records::day_shared(db, car, d)?));
-                }
-                if day.as_ref().is_some_and(|(_, rec)| !rec.logs.contains_key(&name)) {
-                    out.booked.push(start);
-                }
-            }
-        }
-        Ok(out)
-    })
 }
 
 /// The tail after the car's newest data (`[t, now)`) as unknown spans with their word: where logs arrived that are
@@ -1834,7 +1815,7 @@ mod tests {
             end: None,
             odometer_km: None,
             distance_km: None,
-            duration_ms: Some(b.map_or(0, |b| b - a)),
+            duration_ms: b.map_or(0, |b| b - a),
             soc_end_pct: None,
             soc_delta_pct: None,
             range_end_km: None,
@@ -1869,9 +1850,10 @@ mod tests {
         // the stay's values stay at its own two ends: what the car had at the cuts is for the rows' samples to say
         assert_eq!(rows[0].ends, Ends { start: end(80.0), end: ParkedEnd::CUT });
         assert_eq!(rows[1].ends, Ends { start: ParkedEnd::CUT, end: end(70.0) });
-        let asleep = |r: &Row| r.parked_ms.as_ref().unwrap().asleep;
-        let got: Vec<(&str, u64, Option<u64>, u64, u64)> =
-            rows.iter().map(|r| (r.id.as_str(), r.start_ms, r.end_ms, r.duration_ms.unwrap(), asleep(r))).collect();
+        let got: Vec<(&str, u64, Option<u64>, u64, u64)> = rows
+            .iter()
+            .map(|r| (r.id.as_str(), r.start_ms, r.end_ms, r.duration_ms, r.parked_ms.as_ref().unwrap().asleep))
+            .collect();
         let (a, b) = (format!("parked:{}", 8 * H), format!("parked:{}", 11 * H));
         assert_eq!(
             got,

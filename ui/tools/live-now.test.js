@@ -228,7 +228,7 @@ test('the values come as they change, up to four a second; the panels drawn betw
   assert.deepEqual(set(['location']), ['live', 'marker', 'place']);
   // (what was left open or low, on the gauge; the route and the charge schedule, on the place card)
   assert.deepEqual(set(['tyres_kpa']), ['gauge', 'live']);
-  assert.deepEqual(set(['off_can']), ['gauge', 'live', 'place']);
+  assert.deepEqual(set(['off_can']), ['gauge', 'head', 'live', 'place']);
   // (the gauge's big %: what can be used now)
   assert.deepEqual(set(['usable_soc_pct']), ['gauge', 'live']);
   // (the gauge too: its cold snowflake)

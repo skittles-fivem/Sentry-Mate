@@ -11,7 +11,6 @@ import bisect
 
 from .. import sources as S
 from ..util import DAY, local_date
-from . import notlogged
 from . import places as P
 from .cars import featured_specs, sold_spec
 from .sim import Sim
@@ -21,7 +20,7 @@ from .synthetic import SyntheticFleet
 class CarHistory:
     """One featured car: its pieces in time order, and quick lookups."""
 
-    def __init__(self, car, segs, shadow, overlaps, import_overlaps=None, not_logged=()):
+    def __init__(self, car, segs, shadow, overlaps, import_overlaps=None):
         self.car = car
         self.segs = segs
         self.starts = [s.start for s in segs]
@@ -34,9 +33,8 @@ class CarHistory:
         self.drives.sort(key=lambda s: (s.start, s.id))
         self.charges = [s for s in segs if s.kind == "charge"] + [s for s in shadow if s.kind == "charge"]
         self.charges.sort(key=lambda s: (s.start, s.id))
-        self.not_logged = list(not_logged)  # estimated charges (--not-logged), never among `charges`
         self.updates = [s for s in segs if s.kind == "update"]
-        self.by_id = {s.id: s for s in self.drives + self.charges + self.not_logged + self.updates}
+        self.by_id = {s.id: s for s in self.drives + self.charges + self.updates}
         self.first_ms = segs[0].start if segs else None
 
     def seg_index_at(self, t):
@@ -103,10 +101,7 @@ class Dataset:
             overlaps = []
             if sim.can_from is not None and sim.tm_until is not None:
                 overlaps.append({"start_ms": sim.can_from, "end_ms": sim.tm_until, "shown": "can"})
-            segs, estimates = sim.segs, []
-            if getattr(cfg, "not_logged", False) and spec.id == notlogged.CAR:
-                segs, estimates = notlogged.apply(spec, segs, sim.shadow, cfg.now_ms)
-            self.featured[spec.id] = CarHistory(spec, segs, sim.shadow, overlaps, _import_overlaps(sim), estimates)
+            self.featured[spec.id] = CarHistory(spec, sim.segs, sim.shadow, overlaps, _import_overlaps(sim))
         # a fleet of N cars counts the sold car among them (c4 to c<N-1> are the synthetic ones)
         self.synthetic = SyntheticFleet(cfg.cars - 1 if cfg.cars > 3 else cfg.cars, cfg.now_ms, cfg.seed)
         self.places = P.PLACES

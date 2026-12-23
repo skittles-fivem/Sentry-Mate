@@ -378,7 +378,9 @@ from. Nothing connects to Tesla until you add an account.
 You need an admin account on Sentry Mate, and the server must be able to
 reach `auth.tesla.com`, `owner-api.teslamotors.com` and
 `streaming.vn.teslamotors.com` on port 443 (for a China account,
-`auth.tesla.cn` and `owner-api.vn.cloud.tesla.cn`). A proxy for outgoing
+`auth.tesla.cn` and `owner-api.vn.cloud.tesla.cn`); with Supercharger
+invoices on also `ownership.tesla.com` and
+`akamai-apigateway-charging-ownership.tesla.com`. A proxy for outgoing
 connections is set in Settings (`outbound.proxy`).
 
 **Sign in at Tesla** (the usual way):

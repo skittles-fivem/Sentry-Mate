@@ -4,7 +4,7 @@
 //
 // Pure functions, no DOM: each pack draws its own cells and blocks and calls these.
 
-import { t } from './i18n.js';
+import { t, tn } from './i18n.js';
 import { startOf, addPeriod, bucketKey, dateFormat } from './time.js';
 
 export const INVOICES_BASE = 'integrations/invoices';
@@ -17,7 +17,6 @@ export const COST_SOURCE_LABELS = Object.freeze({
   teslamate: 'From TeslaMate',
   tesla_invoice: 'From Tesla invoice',
   teslafi: 'From TeslaFi',
-  estimated: 'Estimated, as your other charges here cost',
 });
 
 /** The cost source in words ("From Tesla invoice"); '' for none or an unknown source. */
@@ -102,11 +101,36 @@ export const invoicesZipUrl = (source = 'tesla', { from_ms, to_ms } = {}) =>
 export const invoicesCsvUrl = (source, { from_ms, to_ms } = {}) =>
   `/api/v1/${INVOICES_BASE}${qs({ source, from_ms, to_ms, format: 'csv' })}`;
 
-/** The invoices block's backfill state in words. */
-export function backfillLabel(state) {
+/** The invoices block's backfill state in words; end: how Tesla's history ended (none for TeslaFi). */
+export function backfillLabel(state, end) {
   if (state === 'running') return t('Reading older invoices');
-  if (state === 'done') return t('Older invoices read');
+  if (state === 'done') return !end || end === 'reached' ? t('Older invoices read') : t('Older invoices not all read');
   return t('Older invoices not read');
+}
+
+/** Why bills may be missing, by how the read of Tesla's history ended (`end`). */
+const HISTORY_ENDS = Object.freeze({
+  reached: 'That is all Tesla has.',
+  unsure: 'Tesla gave no more, but there may be older ones it did not give.',
+  same_page: 'Tesla kept giving the same page, so some bills may be missing.',
+  refused: 'Tesla refused to give more or could not be reached, so some bills may be missing. It is asked again once a day.',
+});
+
+/**
+ * How far Tesla's charging history is read, in plain words: "12 bills read, the oldest from 3 May 2025. That is all
+ * Tesla has." inv: the InvoicesBlock; date: writes a time (ms) as a day. '' while invoices are off.
+ */
+export function historyWords(inv, date) {
+  if (!inv?.enabled || !inv.available || inv.backfill === 'off') return '';
+  const n = inv.sessions || 0;
+  if (!n && inv.end === 'reached') return t('No bills: Tesla has none.');
+  const read = !n ? t('No bills read yet.')
+    : inv.oldest_ms == null ? tn(n, '{n} bill read.', '{n} bills read.')
+      : tn(n, '{n} bill read, from {date}.', '{n} bills read, the oldest from {date}.', { date: date(inv.oldest_ms) });
+  let why = '';
+  if (Object.prototype.hasOwnProperty.call(HISTORY_ENDS, String(inv.end))) why = t(HISTORY_ENDS[inv.end]);
+  else if (inv.backfill === 'running') why = t('Still reading older ones.');
+  return why ? `${read} ${why}` : read;
 }
 
 /**

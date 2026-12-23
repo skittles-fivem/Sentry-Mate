@@ -171,6 +171,9 @@ export async function mount(ctx) {
     const w = when(ms, tz), i = w.lastIndexOf(', '), day = w.slice(0, i + 1), time = `${w.slice(i < 0 ? 0 : i + 2)}${zoneTail(ms, tz, shownZone(ctx.tz))}`;
     return ['since ', day ? [h('span', null, day), ' '] : null, h('span', null, time)];
   };
+  // a car installing an update: a small blue tag beside its state, as the Overview's
+  const updatingBeside = (pill, u) => (u ? h('span', { class: 'state-pills' }, pill, ' ',
+    h('span', { class: 'pill pill--updating', title: `The car is installing ${u.version ? `the update ${u.version}` : 'a software update'} (last heard ${ago(u.at_ms)}).` }, h('span', { class: 'dot', 'aria-hidden': 'true' }), 'Updating')) : pill);
   const columns = [
     { key: 'name', label: 'Car', sort: 'name', firstDir: 'asc', render: (c) => h('span', { class: 'car-cell' },
       h('span', { class: 'car-name-row' }, h('a', { class: 'car-name main', href: state.linkTo('car', { car: c.id }) }, c.name || `Unnamed ${c.model || 'car'}`), isSold(c) ? h('span', { class: 'tag tag--plain' }, 'Sold') : null),
@@ -178,7 +181,7 @@ export async function mount(ctx) {
         !c.name && isAdmin() ? [' · ', h('a', { class: 'link', href: state.buildUrl('settings-cars', { car: c.id }) }, 'Name it')] : null),
       srcMark(c, { short: true, cls: 'car-src' })) },
     { key: 'state', label: 'State', render: (c) => isSold(c) ? h('span', { class: 'cell-since' }, h('b', { class: 'sold-word' }, 'Sold'), h('span', null, c.sold_date ? `on ${formatDayKey(c.sold_date)}` : 'date not given')) : h('span', { class: 'cell-since' },
-      statePill(c.now?.state, { stale: c.now?.stale }),
+      updatingBeside(statePill(c.now?.state, { stale: c.now?.stale }), c.now?.updating),
       h('span', null, c.now?.since_ms ? sinceWords(c.now.since_ms, shownZone(c.time_zone)) : 'no data yet')) },
     { key: 'soc', label: 'Battery', sort: 'soc', firstDir: 'desc', title: 'Battery % as the car shows it (what can be used now) and estimated range, last known value', render: (c) => {
       if (isSold(c)) return soldCell(c);

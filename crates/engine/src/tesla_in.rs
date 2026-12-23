@@ -31,6 +31,7 @@ use crate::pipeline::{MOVING_KMH, NEW_CAR_NAME, merge_points, name_from_vin};
 use crate::records;
 use crate::{Engine, Event, Result, Work, lock, now_ms};
 use db::UpdateRow;
+use model::off_can::Installing;
 use model::{Car, CarId, Gear, Input, Inputs, Sample, Source, Stream, Update, VinInfo};
 use std::collections::BTreeMap;
 use timeline::streamed::is_record;
@@ -838,8 +839,14 @@ impl Engine {
         if let Some(v) = values.version.as_deref() {
             records::note_input_version(db, car, input, v, at_ms)?;
         }
-        self.update_heard(input, car, (kept.at_ms, &kept.values), (at_ms, &values));
-        records::put_off_can_of(db, car, input, &records::TeslafiOffCan { at_ms, values })?;
+        let (before, now) = ((kept.at_ms, &kept.values), (at_ms, &values));
+        self.update_heard(input, car, before, now);
+        let installing = Installing::after(kept.installing.as_ref(), before, now);
+        let list_again = installing != kept.installing || values.version != kept.values.version;
+        records::put_off_can_of(db, car, input, &records::TeslafiOffCan { at_ms, values, installing })?;
+        if list_again {
+            crate::query::now::listed_forget(self, car);
+        }
         Ok(true)
     }
 
@@ -856,10 +863,23 @@ impl Engine {
         if meta.at_ms <= rec.meta.at_ms {
             return Ok(false);
         }
-        self.update_heard(input, car, (rec.meta.at_ms, &rec.meta.off_can), (meta.at_ms, &meta.off_can));
-        rec.meta = meta;
+        let list_again = self.api_meta_over(input, car, &mut rec, meta);
         records::put_api_meta(db, car, input, &rec)?;
+        if list_again {
+            crate::query::now::listed_forget(self, car);
+        }
         Ok(true)
+    }
+
+    /// Puts an API input's newer values into its record `rec`, with what they say of an update: whether the list of
+    /// cars is to read the car again for it (once `rec` is written).
+    fn api_meta_over(&self, input: Input, car: CarId, rec: &mut records::ApiMetaRec, meta: tesla::ApiMeta) -> bool {
+        let (before, now) = ((rec.meta.at_ms, &rec.meta.off_can), (meta.at_ms, &meta.off_can));
+        self.update_heard(input, car, before, now);
+        let installing = Installing::after(rec.installing.as_ref(), before, now);
+        let list_again = installing != rec.installing || now.1.version != before.1.version;
+        (rec.meta, rec.installing) = (meta, installing);
+        list_again
     }
 
     /// Whether SMO sends live data for the car (its newest log came in the last few minutes).
@@ -1432,6 +1452,7 @@ impl Engine {
         {
             let nl = self.now_lock(car);
             let _now = lock(&nl);
+            let mut list_again = version.is_some() && version != rec.version;
             let mut rec = records::api_meta(db, car, input)?;
             if let Some(v) = version {
                 records::note_input_version(db, car, input, &v, meta.at_ms)?;
@@ -1439,13 +1460,15 @@ impl Engine {
                 rec.version_seen_ms = Some(meta.at_ms);
             }
             // (values the fast path kept meanwhile that are newer stay)
-            if meta.at_ms >= rec.meta.at_ms {
-                if meta.at_ms > rec.meta.at_ms {
-                    self.update_heard(input, car, (rec.meta.at_ms, &rec.meta.off_can), (meta.at_ms, &meta.off_can));
-                }
+            if meta.at_ms > rec.meta.at_ms {
+                list_again |= self.api_meta_over(input, car, &mut rec, meta);
+            } else if meta.at_ms == rec.meta.at_ms {
                 rec.meta = meta;
             }
             records::put_api_meta(db, car, input, &rec)?;
+            if list_again {
+                crate::query::now::listed_forget(self, car);
+            }
         }
         // (the Now read with the car's Now lock let go)
         self.emit_now(car);

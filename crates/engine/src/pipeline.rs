@@ -1362,6 +1362,7 @@ impl Engine {
                 overlay(&mut merged, s, &mut at, &mut from, input, &order);
             }
         }
+        let ota_on = at.get(OTA_ON) != before.at.get(OTA_ON);
         // (when the car was last read by these samples: a broker's kept copies say nothing of that)
         let read_ms = samples.iter().rev().find(|s| !s.is_kept_copy()).map(|s| s.t_ms);
         let at_ms = kept.as_ref().map_or(last.t_ms, |n| n.at_ms.max(read_ms.unwrap_or(0)));
@@ -1496,6 +1497,10 @@ impl Engine {
         let t = Instant::now();
         // (the very Now stored already: nothing written to the fleet's journal, [`Db::set_now`])
         let now_moved = db.set_now(now)?;
+        if ota_on {
+            // (of a late log it may be all that changed: the list of cars reads the car again for it)
+            crate::query::now::listed_forget(self, car);
+        }
         if live {
             self.inner.live.note_spent(Spend::SetNow, t);
         }
@@ -1508,16 +1513,18 @@ impl Engine {
 
     /// What an SMO log older than the car's Now still gives it: the tyre sensors' batteries, which are sent mostly
     /// while driving, so the newest logs often have none (a car parked since its last drive, after a full rebuild
-    /// that reads them for the first time). Nothing else of the Now changes, its time neither. Under the Now lock.
+    /// that reads them for the first time). Nothing else of the Now changes, its time neither, but for when the car
+    /// last said that an update installs ([`note_ota_on`]). Under the Now lock.
     fn note_older_tire_batteries(&self, car: CarId, kept: &Now, samples: &[Sample], live: bool) -> Result<NowMerged> {
         let db = &self.inner.db;
         let (mut now, mut at, mut from) = (kept.clone(), records::now_at(db, car)?, Default::default());
         let order = self.source_order(car);
-        let mut filled = false;
+        let (mut filled, mut ota_on) = (false, false);
         for s in samples {
             filled |= overlay_tire_batteries(&mut now.sample, s, &mut at, &mut from, Input::Smo, &order);
+            ota_on |= note_ota_on(s, &mut at, Input::Smo);
         }
-        if !filled {
+        if !filled && !ota_on {
             return Ok(NowMerged::NOTHING);
         }
         let _writing = self.now_writing(car)?;
@@ -1533,6 +1540,9 @@ impl Engine {
             }
         }
         db.set_now(now)?;
+        if ota_on {
+            crate::query::now::listed_forget(self, car);
+        }
         Ok(NowMerged { changed: true, newest: false })
     }
 
@@ -4519,6 +4529,22 @@ fn soc_takes(
     crate::rank::soc_takes(t, input, kept, order)
 }
 
+/// The car's bit that an update installs, among the times and inputs of the Now's values.
+pub(crate) const OTA: &str = "extra.update_installing";
+/// When that bit last was on, among the times of the Now's values ([`note_ota_on`]).
+pub(crate) const OTA_ON: &str = "extra.update_installing.on";
+
+/// Notes when the car's bit (CAN) was on in `s`, kept once it is off: the end of an install
+/// ([`model::off_can::Did::can_on_ms`]). Also of a log that comes late. Whether it was newer than what was noted.
+fn note_ota_on(s: &Sample, at: &mut std::collections::BTreeMap<String, u64>, input: Input) -> bool {
+    let on = input == Input::Smo && s.extra.update_installing == Some(true);
+    let newer = on && at.get(OTA_ON).is_none_or(|t| *t < s.t_ms);
+    if newer {
+        at.insert(OTA_ON.to_string(), s.t_ms);
+    }
+    newer
+}
+
 /// The usable battery %'s name among the times and inputs of the Now's values.
 const USABLE_SOC: &str = "extra.usable_soc";
 
@@ -4857,6 +4883,7 @@ fn overlay(
         battery_heating_active,
         waste_heat_type
     );
+    note_ota_on(s, at, input);
     // a GPS heading of raw 0 or 1 ([`model::heading_near_north`]: 0° or 0.0078°) is one only while the car sends other
     // headings too (the sample builder's rule): one of SMO's held that a newer sample of the car's does not give again
     // goes (a Now kept from before that rule holds the 0 or 0.0078° of a car that sends nothing else); any other

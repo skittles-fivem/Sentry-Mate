@@ -26,7 +26,6 @@ import { loadUPlot, mountPlot, valueAxis, colors, hexA, chartFont } from '../cor
 import { firstReads, groupOf, statsFleetRead, statsList, mileageList, longestRead, carsInView, carsWords, CARS_AT_ONCE } from '../core/first-reads.js';
 import { placePopover } from '../core/popover.js';
 import { rpx } from '../core/display.js';
-import { countText, NOT_LOGGED } from './not-logged.js';
 
 export const id = 'statistics';
 export const css = true;
@@ -86,13 +85,13 @@ const perDistStack = (list) => stack((list || []).filter((x) => x.amount != null
 const moneyCsv = (list) => (list || []).map((x) => `${x.amount ?? x.value} ${x.currency}`).join('; ');
 // money per 100 km or mi: the number in the person's distance unit plus the currency (the unit is in the header)
 const perDistCsv = (list) => (list || []).filter((x) => x.amount != null).map((x) => `${Math.round(convert(x.amount, 'money_per_distance') * 10000) / 10000} ${x.currency}`).join('; ');
-// the total cost of a row: priced plus estimated, per currency (an older server sends only the priced cost)
-const totalOf = (r) => r.cost_total_by_currency || r.cost_by_currency || [];
+// the cost of a row, per currency: its charges that have a cost alone (the others are only counted)
+const totalOf = (r) => r.cost_by_currency || [];
 // the days its costs are over: up to where the car's data stopped (an older server does not say: the row's whole length)
 const recordedDays = (r) => r.days ?? (r.period_end_ms - r.period_start_ms) / DAY;
 const daysOf = (r) => Math.max(1, recordedDays(r));
 const scaled = (list, f) => (list || []).filter((x) => x.amount != null).map((x) => ({ currency: x.currency, amount: x.amount * f }));
-// the total per 100 km and per day of a row: from the server, else worked out from the row
+// that cost per 100 km and per day of a row: from the server, else worked out from the row
 const totalPer100 = (r) => r.cost_total_per_100km || ((r.distance_logged_km ?? 0) > 1 ? scaled(totalOf(r), 100 / r.distance_logged_km) : []);
 const totalPerDay = (r) => r.cost_total_per_day || scaled(totalOf(r), 1 / daysOf(r));
 const moneyCsv2 = (list) => (list || []).filter((x) => x.amount != null).map((x) => `${Math.round(x.amount * 100) / 100} ${x.currency}`).join('; ');
@@ -260,13 +259,12 @@ export async function mount(ctx) {
     : h('span', { class: 'faint', cover: cv }, '0'));
   const twoLine = (main, sub, title = null) => h('span', { class: 'cell-text cell-num', title },
     h('span', { class: 'main' }, main), sub ? h('span', { class: 'sub' }, sub) : null);
-  // the total cost, then what part of it is estimated or how many charges have no price
+  // the cost, then how many charges have none
   const costCell = (r) => {
     const main = moneyStack(totalOf(r));
-    if (!main) return h('span', { class: 'faint' }, r.charges ? 'no price' : '—');
-    const est = (r.cost_estimated_by_currency || []).filter((x) => x.amount);
-    const sub = est.length ? `est. ${est.map((x) => formatMoney(x.amount, x.currency)).join(', ')}`
-      : r.charges_priced != null && r.charges && r.charges_priced < r.charges ? `${formatNumber(r.charges_priced)} of ${formatNumber(r.charges)} priced` : null;
+    if (!main) return h('span', { class: 'faint' }, r.charges ? `${formatNumber(r.charges)} without a cost` : '—');
+    const without = r.charges_priced == null ? 0 : r.charges - r.charges_priced;
+    const sub = without > 0 ? `${formatNumber(without)} without a cost` : null;
     return h('span', { class: 'cell-text cell-num' }, h('span', { class: 'main' }, main), sub ? h('span', { class: 'sub' }, sub) : null);
   };
   const completeCell = (r) => {
@@ -324,17 +322,12 @@ export async function mount(ctx) {
     { key: 'grid', label: 'Energy from grid', csv: column('Energy from grid', 'energy_grid_kwh', 'energy'), cls: 'st-hide', render: null },
     { key: 'n_grid', label: 'Charges with energy from grid', cls: 'st-hide', render: null, csv: (r) => r.charges_with_grid },
     { key: 'charges', label: 'Charges', num: true, sort: true, value: (r) => r.charges, cover: ['statistics.col.charges_count', 'statistics.link.charges'], title: 'Charges that started in the period; opens them on Charges',
-      render: (r) => (r.charges_not_logged ? h('span', { class: 'cell-text cell-num', title: NOT_LOGGED }, countLink(r.charges, 'charges', r, 'charges', 'statistics.link.charges'), h('span', { class: 'sub' }, `${formatNumber(r.charges_not_logged)} estimated`))
-        : countLink(r.charges, 'charges', r, 'charges', 'statistics.link.charges')), csv: { label: 'Charges', value: (r) => r.charges } },
-    { key: 'n_not_logged', label: 'Charges not logged (estimated)', cls: 'st-hide', render: null, csv: (r) => r.charges_not_logged ?? 0 },
+      render: (r) => countLink(r.charges, 'charges', r, 'charges', 'statistics.link.charges'), csv: { label: 'Charges', value: (r) => r.charges } },
     { key: 'per_charge', label: 'Per charge', num: true, sort: true, value: (r) => r.energy_per_charge_kwh, cover: 'statistics.col.avg_energy_per_charge', title: 'Energy added per charge, on average',
       render: (r) => format(r.energy_per_charge_kwh, 'energy'), csv: column('Energy per charge', 'energy_per_charge_kwh', 'energy') },
-    { key: 'cost', label: 'Cost', num: true, sort: true, value: (r) => totalOf(r)[0]?.amount ?? null, cover: 'statistics.col.costs', title: 'Total charging cost: priced charges plus estimates, summed per currency (never added across currencies)',
+    { key: 'cost', label: 'Cost', num: true, sort: true, value: (r) => totalOf(r)[0]?.amount ?? null, cover: 'statistics.col.costs', title: 'Total charging cost of the charges that have one, summed per currency (never added across currencies); the others are counted under it',
       render: costCell, csv: { label: 'Priced cost (amount and currency)', value: (r) => moneyCsv(r.cost_by_currency) } },
     { key: 'n_priced', label: 'Charges priced', cls: 'st-hide', render: null, csv: (r) => r.charges_priced },
-    { key: 'n_est', label: 'Charges estimated', cls: 'st-hide', render: null, csv: (r) => r.charges_estimated },
-    { key: 'cost_est', label: 'Estimated cost (amount and currency)', cls: 'st-hide', render: null, csv: (r) => moneyCsv(r.cost_estimated_by_currency) },
-    { key: 'cost_total', label: 'Total cost (amount and currency)', cls: 'st-hide', render: null, csv: (r) => moneyCsv(totalOf(r)) },
     { key: 'total_p100', label: `Total cost per 100 ${unitLabel('distance')} (amount and currency)`, cls: 'st-hide', render: null, csv: (r) => perDistCsv(totalPer100(r)) },
     { key: 'total_day', label: 'Total cost per day (amount and currency)', cls: 'st-hide', render: null, csv: (r) => moneyCsv2(totalPerDay(r)) },
     { key: 'ppk', label: 'Per kWh', num: true, cover: 'statistics.col.cost_per_kwh', title: 'Cost over the energy it paid for: grid energy for AC, energy added for DC',
@@ -441,15 +434,12 @@ export async function mount(ctx) {
     // over the drives that know their energy: unknown when there are drives and none does
     const withEnergy = sum(rows.map((r) => r.drives_with_energy ?? (r.energy_used_kwh != null ? r.drives : 0)));
     const used = drives && !withEnergy ? null : sum(rows.map((r) => r.energy_used_kwh));
-    const charges = sum(rows.map((r) => r.charges)), unlogged = sum(rows.map((r) => r.charges_not_logged ?? 0));
+    const charges = sum(rows.map((r) => r.charges));
     const tW = sum(rows.map((r) => (r.outside_avg_c != null ? r.outside_avg_c * (r.time_driven_ms || 0) : 0)));
     const tMs = sum(rows.map((r) => (r.outside_avg_c != null ? r.time_driven_ms || 0 : 0)));
-    // the total cost per currency (priced plus estimated), never added across currencies
-    const total = new Map(), est = new Map();
-    for (const r of rows) {
-      for (const c of totalOf(r)) total.set(c.currency, (total.get(c.currency) || 0) + (c.amount || 0));
-      for (const c of r.cost_estimated_by_currency || []) if (c.amount) est.set(c.currency, (est.get(c.currency) || 0) + c.amount);
-    }
+    // the total cost per currency, of the charges that have one; never added across currencies
+    const total = new Map();
+    for (const r of rows) for (const c of totalOf(r)) total.set(c.currency, (total.get(c.currency) || 0) + (c.amount || 0));
     const tagCur = total.size > 1;
     const costList = [...total].map(([currency, amount]) => ({ currency, amount: Math.round(amount * 100) / 100 }));
     const curText = (amount, c, kind = 'money') => `${format({ amount, currency: c }, kind)}${tagCur ? ` ${c}` : ''}`;
@@ -459,17 +449,16 @@ export async function mount(ctx) {
     for (const r of rows) spanOf.set(r.car, (spanOf.get(r.car) || 0) + recordedDays(r));
     const days = Math.max(1, ...spanOf.values());
     const priced = rows.some((r) => r.charges_priced != null) ? sum(rows.map((r) => r.charges_priced)) : null;
-    // (what an estimated charge is worked out to cost is an estimate here, and its cost on Charges: it is not one without a price)
-    const guessed = unlogged ? sum(rows.map((r) => r.charges_estimated ?? 0)) : 0;
-    const pricedText = priced == null ? (tagCur ? 'per currency, never added across' : null) : `priced ${formatNumber(priced)} of ${formatNumber(charges)} ${charges === 1 ? 'charge' : 'charges'}${guessed ? `, ${formatNumber(guessed)} estimated` : ''}`;
+    const pricedText = priced == null ? (tagCur ? 'per currency, never added across' : null)
+      : priced < charges ? `${formatNumber(charges - priced)} of ${formatNumber(charges)} charges without a cost`
+        : `${formatNumber(charges)} ${charges === 1 ? 'charge' : 'charges'}`;
     const costMore = [
-      est.size ? `${[...est].map(([c, a]) => curText(a, c)).join(', ')} estimated` : null,
       logged > 1 ? costList.map((x) => curText((x.amount / logged) * 100, x.currency, 'money_per_distance')).join(', ') : null,
       `${costList.map((x) => curText(x.amount / days, x.currency)).join(', ')} per day`,
     ].filter(Boolean).join(' · ');
-    // (some logged ones have no price: the words lead to those)
+    // (some have no cost: the words lead to those)
     const costExplain = [
-      priced != null && charges - priced > unlogged ? h('a', { class: 'link', title: 'List the charges without a price', href: state.buildUrl('charges', {
+      priced != null && priced < charges ? h('a', { class: 'link', title: 'List the charges without a price', href: state.buildUrl('charges', {
         car: fixedCar?.id ?? null, period: state.current().period, query: { cars: fixedCar ? null : q.cars || null, priced: 'no' } }) }, pricedText) : pricedText,
       pricedText ? ` · ${costMore}` : costMore,
     ];
@@ -501,11 +490,11 @@ export async function mount(ctx) {
           explain: `${distBy}; ${format(logged, 'distance')} in logged drives${notLogged > GAP_KM ? `, ${format(notLogged, 'distance')} not logged` : ''}${odoDropped > 0 ? `; ${formatNumber(odoDropped)} odometer ${odoDropped === 1 ? 'reading' : 'readings'} left out` : ''}` }),
         metric('Time driving', none ? null : ms, 'duration', { why: 'No data in this period', explain: `over ${formatNumber(drives)} ${drives === 1 ? 'drive' : 'drives'}` }),
         metric('Energy used', none || used == null ? null : used + (standing ?? 0), 'energy', { why: none ? 'No data in this period' : 'No drive recorded its energy', explain: usedText }),
-        metric('Energy added', none ? null : added, 'energy', { why: 'No data in this period', explain: `into the pack over ${formatNumber(charges)} ${charges === 1 ? 'charge' : 'charges'}${unlogged ? ` (${countText(unlogged)})` : ''}${grid ? `; ${format(grid, 'energy')} from the grid${withGrid < charges ? ` over ${formatNumber(withGrid)} of ${formatNumber(charges)} charges` : ''} (measured on AC; billed, imported or estimated on fast charging)` : ''}` }),
+        metric('Energy added', none ? null : added, 'energy', { why: 'No data in this period', explain: `into the pack over ${formatNumber(charges)} ${charges === 1 ? 'charge' : 'charges'}${grid ? `; ${format(grid, 'energy')} from the grid${withGrid < charges ? ` over ${formatNumber(withGrid)} of ${formatNumber(charges)} charges` : ''} (measured on AC; billed, imported or estimated on fast charging)` : ''}` }),
         metric('Net consumption', net, 'efficiency', { why: noNet, explain: 'driving energy over the distance of drives with energy' }),
         metric('Gross consumption', gross, 'efficiency', { why: net != null ? 'Parked use is not known' : noNet, explain: net && gross ? `with parked use: ${pctText(((gross - net) / net) * 100, 0)} on top of driving` : 'driving and parked energy over the distance of drives with energy' }),
         metric('Outside while driving', tMs ? tW / tMs : null, 'temperature', { why: 'No drive', explain: 'average, weighted by driving time' }),
-        metric('Total cost', costList.length ? moneyStack(costList) : null, null, { why: charges ? 'No charge has a price' : 'No charge', explain: costList.length ? costExplain : null }),
+        metric('Total cost', costList.length ? moneyStack(costList) : null, null, { why: charges ? 'No charge has a cost' : 'No charge', explain: costList.length ? costExplain : null }),
         metric('Data recorded', recorded, 'percent', { digits: 1, why: 'No data in this period', explain: [since, unknown ? `${formatDuration(unknown)} unknown` : 'no unknown time', dropped ? `${formatNumber(dropped)} dropped ${dropped === 1 ? 'stretch' : 'stretches'}` : null, open ? `${formatNumber(open)} still open` : null, imported ? `${formatNumber(imported)} imported rows (estimated energy)` : null].filter(Boolean).join(' · ') }))));
   }
 

@@ -12,7 +12,6 @@ test('every cost source in words', () => {
   assert.equal(I.costSourceLabel('teslamate'), 'From TeslaMate');
   assert.equal(I.costSourceLabel('tesla_invoice'), 'From Tesla invoice');
   assert.equal(I.costSourceLabel('teslafi'), 'From TeslaFi');
-  assert.equal(I.costSourceLabel('estimated'), 'Estimated, as your other charges here cost');
   assert.equal(I.costSourceLabel(null), '');
   assert.equal(I.costSourceLabel('toString'), '', 'no inherited keys');
   assert.equal(I.costSourceLabel('something-new'), '');
@@ -59,6 +58,25 @@ test('backfill words', () => {
   assert.equal(I.backfillLabel('running'), 'Reading older invoices');
   assert.equal(I.backfillLabel('done'), 'Older invoices read');
   assert.equal(I.backfillLabel('off'), 'Older invoices not read');
+  assert.equal(I.backfillLabel('done', 'reached'), 'Older invoices read');
+  for (const end of ['unsure', 'same_page', 'refused']) assert.equal(I.backfillLabel('done', end), 'Older invoices not all read');
+});
+
+test('how far the history is read, in words', () => {
+  setLocale('en-US');
+  const words = (inv) => I.historyWords({ enabled: true, available: true, backfill: 'done', sessions: 12, oldest_ms: 5, end: null, ...inv }, (ms) => `day ${ms}`);
+  assert.equal(words({ end: 'reached' }), '12 bills read, the oldest from day 5. That is all Tesla has.');
+  assert.equal(words({ end: 'reached', sessions: 1 }), '1 bill read, from day 5. That is all Tesla has.');
+  assert.equal(words({ end: 'unsure' }), '12 bills read, the oldest from day 5. Tesla gave no more, but there may be older ones it did not give.');
+  assert.equal(words({ end: 'same_page' }), '12 bills read, the oldest from day 5. Tesla kept giving the same page, so some bills may be missing.');
+  assert.equal(words({ end: 'refused' }), '12 bills read, the oldest from day 5. Tesla refused to give more or could not be reached, so some bills may be missing. It is asked again once a day.');
+  assert.equal(words({ backfill: 'running' }), '12 bills read, the oldest from day 5. Still reading older ones.');
+  assert.equal(words({}), '12 bills read, the oldest from day 5.', 'a server that does not say');
+  assert.equal(words({ backfill: 'running', end: 'refused', sessions: 0, oldest_ms: null }), 'No bills read yet. Tesla refused to give more or could not be reached, so some bills may be missing. It is asked again once a day.');
+  assert.equal(words({ end: 'reached', sessions: 0, oldest_ms: null }), 'No bills: Tesla has none.');
+  assert.equal(words({ enabled: false }), '');
+  assert.equal(words({ backfill: 'off' }), '');
+  assert.equal(I.historyWords(null), '');
 });
 
 test('months for the per-period CSV', () => {

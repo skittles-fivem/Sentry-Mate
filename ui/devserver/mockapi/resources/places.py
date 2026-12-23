@@ -17,7 +17,6 @@ import re
 from .. import derive, placing
 from ..conventions import page
 from ..dataset import places as P
-from ..dataset.notlogged import is_estimate
 from ..errors import bad_input, conflict, invalid, not_found
 from ..rows import charge_cost
 from ..util import date_str, haversine_m, not_plain_text, r, trimmed, valid_zone
@@ -40,20 +39,17 @@ def _cars(req):
 
 
 def place_counts(req):
-    """{place id: {drives, charges, charges_not_logged, visits, last_visit_ms}} over the cars this account sees."""
+    """{place id: {drives, charges, visits, last_visit_ms}} over the cars this account sees."""
     cars = tuple(_cars(req))
     key = (cars, req.store.places_rev, tuple(derive.started(req.ds.history(c), req.now) for c in cars))
     return derive.memo(req.app, "place_counts", key, lambda: _counts(req, cars))
-
-
-NO_COUNTS = {"drives": 0, "charges": 0, "charges_not_logged": 0, "visits": 0, "last_visit_ms": None}
 
 
 def _counts(req, cars):
     out = {}
 
     def at(pid):
-        return out.setdefault(pid, dict(NO_COUNTS))
+        return out.setdefault(pid, {"drives": 0, "charges": 0, "visits": 0, "last_visit_ms": None})
 
     for cid in cars:
         h = req.ds.history(cid)
@@ -67,11 +63,11 @@ def _counts(req, cars):
                 b = None
             for pid in {a, b} - {None}:
                 at(pid)["drives"] += 1
-        for c in derive.shown_charges(h, 0, req.now + 1, req.now, estimates=True):
-            pid = placing.piece_pid(req.app, c)
-            if pid:
-                at(pid)["charges"] += 1
-                at(pid)["charges_not_logged"] += is_estimate(c)
+        for c in h.charges:
+            if c.start <= req.now and h.shown(c):
+                pid = placing.piece_pid(req.app, c)
+                if pid:
+                    at(pid)["charges"] += 1
         for v in derive.visits(req.app, h, req.now):
             if v["pid"]:
                 e = at(v["pid"])
@@ -83,12 +79,12 @@ def _counts(req, cars):
 
 def view(req, p, counts=None):
     counts = place_counts(req) if counts is None else counts
-    c = counts.get(p["id"], NO_COUNTS)
+    c = counts.get(p["id"], {"drives": 0, "charges": 0, "visits": 0, "last_visit_ms": None})
     return {"id": p["id"], "name": p["name"], "kind": p["kind"], "lat": p["lat"], "lon": p["lon"],
             "radius_m": p["radius_m"], "time_zone": p["time_zone"], "address": p["address"],
             "price": placing.price_on(p, req.now), "price_source": placing.source_on(p, req.now),
             "prices": copy.deepcopy(placing.prices_of(p)),
-            "counts": {k: c[k] for k in ("drives", "charges", "charges_not_logged", "visits")},
+            "counts": {"drives": c["drives"], "charges": c["charges"], "visits": c["visits"]},
             "last_visit_ms": c["last_visit_ms"], "created_ms": p.get("created_ms"), "version": p["version"]}
 
 

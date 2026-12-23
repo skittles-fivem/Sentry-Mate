@@ -313,6 +313,33 @@ for (const pack of packs) {
   }
 }
 
+for (const pack of packs) {
+  test(`${pack}: the Updating tag of the Overview and of the car list reaches 4.5:1 in both themes`, { skip: SKIP, timeout: 240000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack, ['--now-scene', 'updating-old']);
+    try {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      await context.route(/^https?:\/\/(?!127\.0\.0\.1)/, (r) => r.abort());   // nothing leaves the machine
+      const page = await context.newPage();
+      for (const theme of ['light', 'dark']) {
+        const saved = await context.request.patch(`${server.origin}/api/v1/me/preferences`, { headers: { 'X-Sentry-Mate': '1' }, data: { theme } });
+        assert.equal(saved.status(), 200);
+        for (const [route, id, selector] of [['/cars/c1', 'car', 'h1 .pill--updating'], ['/', 'fleet', '.fleet-table .pill--updating']]) {
+          await page.goto(server.origin + route);
+          await page.waitForFunction((id) => document.documentElement.dataset.ready === id, id, { timeout: 30000 });
+          assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), theme);
+          await page.waitForTimeout(500);
+          const c = await contrastOf(page, selector);
+          assert.ok(c.ratio >= 4.5, `${theme} ${route} "${c.text}": ${c.ratio.toFixed(2)}:1`);
+        }
+      }
+    } finally {
+      await server.stop();
+      await browser.close();
+    }
+  });
+}
+
 /** One finding per kind of text and colour (the lowest seen), with how often it was seen. */
 function gather(seen, route, low) {
   for (const l of low) {

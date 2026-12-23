@@ -35,12 +35,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/cars/{car}/charging-stats/dc-curve", get(dc_curve))
 }
 
-/// `not_logged=yes|no`: only the charges no input logged (estimates, [`q::not_logged`]), or none of them.
-fn not_logged(p: &Params) -> ApiResult<Option<bool>> {
-    Ok(p.one_of("not_logged", &["yes", "no"])?.map(|v| v == "yes"))
-}
-
-/// The list's filters (the stats take the period, `places`, `min_duration_min` and `not_logged` of them).
+/// The list's filters (the stats take the period, `places` and `min_duration_min` of them).
 fn query(p: &Params) -> ApiResult<q::charges::ChargesQuery> {
     Ok(q::charges::ChargesQuery {
         period: period(p)?,
@@ -56,7 +51,6 @@ fn query(p: &Params) -> ApiResult<q::charges::ChargesQuery> {
         min_duration_min: p.float("min_duration_min", 0.0, 1e6)?,
         source: p.source()?.map(str::to_string),
         flags: p.list("flags", Some(&["gap", "in_progress"]), 2)?.map(|f| f.join(",")),
-        not_logged: not_logged(p)?,
         sort: p.one_of("sort", &["start", "energy", "duration", "cost", "power_max", "end_soc"])?.map(str::to_string),
         dir: p.one_of("dir", &["asc", "desc"])?.map(str::to_string),
     })
@@ -67,7 +61,6 @@ fn stats_query(p: &Params) -> ApiResult<q::charges::ChargesQuery> {
         period: period(p)?,
         places: text(p, "places")?,
         min_duration_min: p.float("min_duration_min", 0.0, 1e6)?,
-        not_logged: not_logged(p)?,
         ..Default::default()
     })
 }

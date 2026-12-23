@@ -9,7 +9,7 @@ from .helpers import ServerCase
 ITEM = {"id", "name", "model", "year", "vin_prefix", "trim", "profile", "time_zone", "time_zone_source",
         "last_activity_ms", "now", "attention", "sources", "source_label", "sold", "sold_date"}
 NOW_KEYS = {"state", "since_ms", "at_ms", "received_ms", "smo_received_ms", "stale", "soc_pct", "usable_soc_pct", "range_km",
-            "ideal_range_km", "place", "plugged", "charge_power_kw"}
+            "ideal_range_km", "place", "plugged", "charge_power_kw", "updating"}
 
 
 class Cars(ServerCase):

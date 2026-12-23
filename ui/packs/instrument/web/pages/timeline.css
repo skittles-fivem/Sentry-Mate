@@ -1,5 +1,5 @@
 /* Timeline (pages/timeline.js): filters, the state summary, the strip, the rows. */
-.tl-filters .seg { flex-wrap: wrap; gap: round(0.375rem, var(--e)); } /* (each one is on or off by itself: a gap between, or they read as one bar) */
+.tl-filters .seg { flex-wrap: wrap; gap: round(0.375rem, var(--e)); } /* (they wrap: a gap between the lines too) */
 .tl-kinds { min-width: 0; max-width: 100%; }
 .tl-filters .field--search { flex-basis: round(18rem, var(--e)); max-width: none; }
 /* the place list arrives after the page: the select keeps one width, so the row does not wrap when it does */
@@ -42,6 +42,10 @@
    chevron on top, what happened under them over the whole width (wrapping, never cut), and the rail on the left */
 :root[data-phone] .tl-filters > * { flex: 1 1 100%; min-width: 0; }
 :root[data-phone] .tl-filters > .btn { flex: 0 1 auto; }
+/* (All and the six kinds: four on the first line, three on the next, no hole at the end) */
+:root[data-phone="tall"] .tl-filters .seg.seg--grid { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+:root[data-phone="tall"] .tl-filters .seg.seg--grid > .seg-btn { grid-column: span 3; }
+:root[data-phone="tall"] .tl-filters .seg.seg--grid > .seg-btn:nth-child(n + 5) { grid-column: span 4; }
 :root[data-phone] .tl-filters .select, :root[data-phone] .tl-filters .field--search { width: 100%; }
 /* (fewer words in the bar, so the title, the count and the button share a line from 360 px) */
 :root[data-phone] .tl-rows .tl-wide { display: none; }
