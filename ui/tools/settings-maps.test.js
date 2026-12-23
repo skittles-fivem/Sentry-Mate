@@ -175,5 +175,9 @@ test('on a phone the sign of the line at the top is beside its words, not on a l
       return [box(el.querySelector('svg').getBoundingClientRect()), box(r.getClientRects()[0])];
     });
     assert.ok(sign.top < words.bottom && sign.bottom > words.top, JSON.stringify([sign, words]));
+    // a map's facts that go on in a second line begin it with words, not with the dot between them
+    const metas = await page.locator('.tp-meta').allTextContents();
+    assert.ok(metas.some((x) => /United States only/.test(x)));
+    for (const x of metas) assert.doesNotMatch(x, / \u00b7/, x);
   });
 });

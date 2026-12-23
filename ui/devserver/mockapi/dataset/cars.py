@@ -100,8 +100,8 @@ def featured_specs():
             (-181, 18.05, 520, "no_log", "drive_cut"),
             (-150, 3.0, 110, "failed_check", "parked"),
             (-86, 0.6, 430, "no_log", "charge_cut"),
-            (-44, 14.0, 6, "dropped_frames", "parked"),
-            (-12, 2.2, 4, "dropped_frames", "parked"),
+            (-44, 14.0, 6, "dropped_frames", "parked"),  # (too short for the list of gaps, the next one is not)
+            (-12, 2.2, 14, "dropped_frames", "parked"),
         ],
     )
     c2 = CarSpec(

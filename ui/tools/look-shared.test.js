@@ -1,8 +1,9 @@
 // The shared look of the pages (app.css and core/), in Chromium on the dev server with made-up data, on an upright phone
 // (390 x 844, a finger) and a computer (1440 x 900). What pages put together from shared classes is measured on a small
 // made-up part added to a page, so it holds whichever page uses it:
-//   - a head's facts run on as text; its car and period buttons are not repeated on a phone; buttons in even rows, the
-//     arrows beside the link back; the first line of every head at one height;
+//   - a head's facts run on as text; its buttons stand at its right on every wide screen;
+//     its car and period buttons are not repeated on a phone; buttons in even rows, the arrows beside the link back;
+//     the first line of every head at one height;
 //   - a table's bar in two rows; a panel's button at one of two places; choices in even columns; figures two across;
 //   - a value keeps its column and its line; chart keys and bar values keep their edge; notes stand apart;
 //   - a switch takes a whole finger; the menu and the car switcher leave the keyboard down; a tap shows at once;
@@ -171,6 +172,36 @@ test('A head\'s buttons stand in even rows on a phone, its arrows beside the lin
   });
 });
 
+test('A head\'s buttons stand at its right on every wide screen, however long its text; the text wraps beside them', RUN, async () => {
+  const fact = '<span>Made-up fact number one</span><span class="sep"></span>';
+  const head = (long, words) => `<div class="page-head" data-t="head"><div class="page-head-text" data-t="text"><h1 class="page-title" data-t="title">A page</h1>${long ? `<p class="page-sub">${fact.repeat(8)}<span>The last one</span></p><p class="page-purpose">${'What this page is for, at some length. '.repeat(6)}</p>` : ''}</div>
+    <div class="page-actions" data-t="actions">${words.map((w) => `<a class="btn" href="#" data-t="btn">${w}</a>`).join('')}</div></div>`;
+  // (the last one: 3840 x 2160 at 125 %, where the page is drawn bigger and the menu is a rail of icons)
+  for (const size of [{ viewport: { width: 1024, height: 768 } }, DESKTOP, { viewport: { width: 1920, height: 1080 } },
+    { viewport: { width: 1440, height: 900 }, screen: { width: 3072, height: 1728 }, deviceScaleFactor: 1.25 }]) {
+    await withPage(size, async ({ page }) => {
+      await open(page, '/cars/c1/drives', 'drives');
+      const at = JSON.stringify(size);
+      for (const words of [['Reload'], ['Switch car', 'Compare cars'], ['A car', 'A period of time', 'Reload', 'Server and storage', 'One more button', 'And another one']]) {
+        for (const long of [false, true]) {
+          const got = await part(page, head(long, words)), h1 = got.head[0], text = got.text[0], acts = got.actions[0];
+          assert.ok(acts.left >= text.right && acts.top < text.bottom, `${at}: ${words.length} buttons beside the text, ${long ? 'long' : 'short'}`);
+          near(Math.max(...got.btn.map((b) => b.right)), h1.right, 1.5, `${at}: they end at the right edge`);
+          for (const b of got.btn) assert.ok(b.left >= text.right && b.right <= h1.right + 1.5, `${at}: none over the text or past the edge`);
+          assert.ok(text.width >= 380, `${at}: the text keeps its room (${text.width})`);
+        }
+      }
+    });
+  }
+  // a narrow window: under the text, from its left edge, where both do not fit in one row
+  await withPage({ viewport: { width: 768, height: 1024 } }, async ({ page }) => {
+    await open(page, '/cars/c1/drives', 'drives');
+    const got = await part(page, head(true, ['Switch car', 'Compare cars']));
+    assert.ok(got.actions[0].top >= got.text[0].bottom);
+    near(got.btn[0].left, got.text[0].left, 1, 'they begin where the text does');
+  });
+});
+
 test('The first line of a head stands at one height, link or not', RUN, () => withPage(PHONE, async ({ page }) => {
   await open(page, '/cars/c1/drives', 'drives');
   const mid = (b) => (b.top + b.bottom) / 2;
@@ -227,6 +258,14 @@ test('A table\'s bar takes two rows at most on a phone, its count at the right e
   // with no order to pick, the title, the count and the button share one row
   const bar = await part(page, `<section class="panel tbl-panel"><div class="tbl-bar"><h2 class="panel-title" data-t="item">By energy</h2><span class="tbl-count" data-t="item">2 rows</span><span class="tbl-csv" data-t="item"><button class="btn btn--sm csv-btn" type="button">CSV</button></span></div></section>`);
   assert.equal(rows(bar.item).length, 1, JSON.stringify(bar));
+  // a long title takes two lines before the button stands alone; a search has the row under them
+  for (const width of [360, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    const long = await part(page, `<section class="panel tbl-panel"><div class="tbl-bar"><h2 class="panel-title" data-t="item">Module firmware history</h2><label class="field field--search" data-t="search" style="width: 100%"><input class="input"></label><span class="tbl-count" data-t="item">13 rows</span><span class="tbl-csv" data-t="item"><button class="btn btn--sm csv-btn" type="button">CSV</button></span></div></section>`);
+    assert.equal(rows(long.item).length, 1, `${width}: ${JSON.stringify(long)}`);
+    assert.ok(long.search[0].top >= Math.max(...long.item.map((x) => x.bottom)) - 1, `${width}: ${JSON.stringify(long)}`);
+  }
+  await page.setViewportSize(PHONE.viewport);
   // All cars picks the order in the list above it
   await open(page, '/', 'fleet');
   await page.locator('.fleet-table .csv-btn').first().waitFor({ timeout: 15000 });

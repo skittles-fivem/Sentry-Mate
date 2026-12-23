@@ -1,6 +1,6 @@
 // Signals over time: any decoded signal of one car on a timeline you drag, wheel and pinch.
 // A picker over the car's signals (search, add, remove); a number becomes a line, a signal with named values bands.
-// With none chosen it shows the usual four stored series (battery %, pack power, battery temperature, charging
+// With none chosen it shows the usual four stored series (battery %, battery temperature, pack power, charging
 // power). The chosen signals and the view are in the address (?series=a,b&start=<ms>&end=<ms>), so a link opens
 // the same view. The signals a person chose are kept for the car on this device too (not the view), for an address that
 // names none.

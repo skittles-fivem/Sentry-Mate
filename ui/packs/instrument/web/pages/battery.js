@@ -92,6 +92,13 @@ function healthSources(cap) {
           : src ? 'usable when new is what the car’s build gives' : 'usable when new is not known';
   return `${now}; ${when}.`;
 }
+// the value when new is a whole pack (the early readings), its usable part that less the buffer: health compares whole packs
+const fullBasis = (cap) => cap.new_basis === 'full_pack' && cap.new_usable_kwh != null && cap.new_kwh - cap.new_usable_kwh > 0.05;
+// the capacity at the warranty line, usable as the chart's readings; where the line is of the whole pack, that too, since the
+// usable figure alone is not that share of "Usable when new"
+const warrantyKwh = (p) => (p.usable_kwh_at_warranty != null && p.full_pack_kwh_at_warranty - p.usable_kwh_at_warranty > 0.05
+  ? `${format(p.usable_kwh_at_warranty, 'energy')} usable, ${format(p.full_pack_kwh_at_warranty, 'energy')} with the buffer`
+  : format(p.usable_kwh_at_warranty ?? p.full_pack_kwh_at_warranty, 'energy'));
 const NOTES = {
   new_value_typed: 'The “when new” values are the ones typed under Reference values.',
   new_value_from_early_readings: 'No value was typed, so “when new” is the median of the earliest pack readings. Type the real figure under Reference values if you know it.',
@@ -315,7 +322,7 @@ export async function mount(ctx) {
           metric('Brick voltage spread', bat.brick_spread_v == null ? null : h('span', { class: 'q' }, h('span', { class: 'q-v' }, formatNumber(bat.brick_spread_v * 1000, { maximumFractionDigits: 0 })), '\u00a0', h('span', { class: 'q-u' }, 'mV')), null, { explain: 'Highest minus lowest cell group in the newest log: the pack’s balance. Under 30 mV is well balanced.', why: 'Not reported' }),
         )),
       h('div', { class: 'cap-explain', cover: ['bh.capacity.help', 'bh.gauge.degradation_help'] },
-        h('p', { class: 'note cap-sources' }, icon('info', 'ico--sm'), ` Health is usable now as a share of usable when new. ${healthSources(cap)} It is a guide, not a lab test: it moves a little with temperature and with how long since the pack last balanced.`),
+        h('p', { class: 'note cap-sources' }, icon('info', 'ico--sm'), ` ${fullBasis(cap) ? 'Health is the full pack now as a share of the full pack when new, the buffer the car keeps back counted in both.' : 'Health is usable now as a share of usable when new.'} ${healthSources(cap)} It is a guide, not a lab test: it moves a little with temperature and with how long since the pack last balanced.`),
         warranty != null ? h('p', { class: 'note' }, h('i', { class: 'k-warranty', 'aria-hidden': 'true' }), ` Warranty line: ${pct(warranty)} health. Above it the pack is inside the usual battery warranty threshold; the threshold is set under Reference values.`) : null,
         packLine, notesEl));
 
@@ -566,7 +573,7 @@ export async function mount(ctx) {
         slope == null ? 'Not enough readings for a trend yet.'
           : slope >= 0 ? 'The pack is not losing capacity at the moment.'
             : `Trend: ${format(Math.abs(slope) / convert(1, 'distance'), 'energy')} less per ${formatNumber(10000)} ${unitLabel('distance')} driven.`,
-        proj ? ` At this rate the pack reaches the ${pct(proj.warranty_pct)} warranty line (${format(proj.usable_kwh_at_warranty ?? proj.full_pack_kwh_at_warranty, 'energy')}) at about ${format(proj.odometer_km, 'odometer')}, around ${formatDate(proj.t_ms, tz, { weekday: false, month: 'long' })}. A straight line is a rough guide: packs usually lose more early and less later.` : '',
+        proj ? ` At this rate the pack reaches the ${pct(proj.warranty_pct)} warranty line (${warrantyKwh(proj)}) at about ${format(proj.odometer_km, 'odometer')}, around ${formatDate(proj.t_ms, tz, { weekday: false, month: 'long' })}. A straight line is a rough guide: packs usually lose more early and less later.` : '',
         h('span', { class: 'cap-method' }, ' Per charge: the energy the charge stored over the % it added, on the same basis as the BMS (usable, pack side): the rated range it added × the car’s own energy per distance of range from the BMS. Not the energy added: that also counts what charging loses in the pack and reads a few % high; the grid energy (wall side) is never used.',
           anyAdded ? ' Charges marked “energy added” had no BMS energy readings to work with and read high.' : '',
           ' Per day and the monthly median: the BMS’s own reading (full pack minus the buffer).')));

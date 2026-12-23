@@ -145,7 +145,7 @@ test('the labels: ages count, and only CAN is called live', () => {
   const two = (at_ms, also_ms) => cc.olderText({ at_ms, also_ms }, vals, T), H = 3_600_000;
   assert.deepEqual([two(T, T), two(T, T - 3 * H), two(T - 3 * H, T), two(T - 2 * H, T - 3 * H)], ['', 'doors: 3 h ago', 'lock: 3 h ago', '3 h ago']);
   const un = { ...read({}), control: 'unpaired' };
-  assert.deepEqual(cc.chips(un, { locked: at(T - 72 * H), asleep: at(T) }, T).map((x) => x.text), ['Not paired', 'Last heard 3 days ago']);
+  assert.deepEqual(cc.chips(un, { locked: at(T - 72 * H), asleep: at(T) }, T).map((x) => x.text), ['Not paired', 'Heard 3 days ago']);
   assert.deepEqual(cc.chips(un, {}, T).map((x) => x.id), ['control']);
   assert.equal(cc.olderText({ value: 1, at_ms: null }, vals, T), '');
   // nobody says the gear now: the last one of a log, as what it is

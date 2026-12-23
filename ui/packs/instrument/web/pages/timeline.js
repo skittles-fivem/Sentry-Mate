@@ -21,7 +21,7 @@ import { activityStrip, KINDS as STRIP_KINDS } from '../core/strip.js';
 import { openCarSwitcher } from '../core/carswitch.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
-import { when, ago, statePill, spotText, dateTime, date, joinParts, lastKnown } from '../core/fmt.js';
+import { when, ago, statePill, placeText, noPlaces, NO_PLACE, dateTime, date, joinParts, lastKnown } from '../core/fmt.js';
 import { srcText, srcTitle, isImported, hasKind } from '../core/source.js';
 import { firstReads, takeLeftList, timelineFilters, timelineStatesRead, timelineActivityRead, timelineOverlapsRead, timelineQuery, timelineList, TIMELINE_PAGE as PAGE } from '../core/first-reads.js';
 
@@ -52,7 +52,7 @@ const GAP = {
   dropped_frames: 'The log lost frames here.',
 };
 const AWAKE_WORD = {
-  sentry: 'Sentry', keep_climate_on: 'keep climate', keep_climate_dog: 'dog mode', keep_climate_camp: 'camp mode', user_present: 'someone inside',
+  sentry: 'Sentry', keep_climate_on: 'keep climate', keep_climate_dog: 'dog mode', keep_climate_camp: 'camp mode', user_present: 'someone in or near the car',
   preconditioning_cabin: 'cabin preconditioning', preconditioning_battery: 'battery preconditioning', charging: 'charging', keep_warm: 'battery kept warm',
   door_open: 'a door open', accessory_power: 'keep accessory power', service_mode: 'service mode', service_mode_plus: 'Service Mode Plus', software_update: 'a software update',
 };
@@ -64,12 +64,11 @@ const FP_NAMED = {
   // the import sources: an imported update of the same install (TeslaMate's or TeslaFi's update history)
   teslamate: 'named from TeslaMate\'s update history', teslafi: 'named from TeslaFi\'s history',
 };
-const placeLabel = (p) => p?.place?.name || p?.label || (typeof p?.address === 'string' ? p.address : p?.address?.short) || spotText(p) || null;
 // the place editor for a point: an existing place opens for editing, else a new one starts there
 const placeHref = (p) => (p?.place?.id ? state.buildUrl('places', { query: { place: p.place.id } })
   : p?.lat != null ? state.buildUrl('places', { query: { lat: p.lat.toFixed(5), lon: p.lon.toFixed(5), new: 1 } }) : null);
 function placeLink(p, extra = null) {
-  const text = placeLabel(p);
+  const text = placeText(p);
   if (!text) return null;
   const href = placeHref(p);
   return href ? h('a', { class: 'tl-place-link', href, title: p.place ? `Edit the place ${p.place.name}` : 'Make this spot a place' }, text, extra) : h('span', null, text);
@@ -91,7 +90,8 @@ export function timelineRow(r, { car, tz, compact = false }) {
   let title, detail;
   const bits = [];
   if (r.kind === 'drive') {
-    title = [placeLink(r.start), h('span', { class: 'tl-arrow', 'aria-hidden': 'true' }, ' → '), r.end && r.end_ms != null ? placeLink(r.end) : h('span', null, r.end_ms == null ? 'driving now' : '…')];
+    const at = (p) => placeLink(p) || h('span', null, NO_PLACE);
+    title = noPlaces(r) ? [h('span', null, NO_PLACE)] : [at(r.start), h('span', { class: 'tl-arrow', 'aria-hidden': 'true' }, ' → '), r.end && r.end_ms != null ? at(r.end) : h('span', null, r.end_ms == null ? 'driving now' : '…')];
     bits.push(format(r.distance_km, 'distance'), r.energy_delta_kwh != null ? `${format(-r.energy_delta_kwh, 'energy')} used${est ? ' (estimated)' : ''}` : null);
   } else if (r.kind === 'health_test') {
     // the discharge and the charge it is made of, with the energy of each
@@ -336,7 +336,7 @@ export async function mount(ctx) {
   // the list
   const list = h('div', { class: 'tl-list', role: 'list' });
   const count = h('span', { class: 'tbl-count' });
-  const csvSlot = h('span');
+  const csvSlot = h('span', { class: 'tbl-csv' });
   const more = h('button', { class: 'btn btn--sm', type: 'button' }, icon('chev-d', 'ico--sm'), 'Show older entries');
   const footErr = h('span', { class: 'note warn', role: 'alert', hidden: true });
   const foot = h('div', { class: 'list-foot row', hidden: true }, footErr, more);
@@ -363,7 +363,8 @@ export async function mount(ctx) {
       }
       shown += items.length;
       foot.hidden = pager.done;
-      count.textContent = `${formatNumber(shown)} ${shown === 1 ? 'entry' : 'entries'}${pager.done ? '' : ' so far'}`;
+      const word = shown === 1 ? 'entry' : 'entries';
+      replace(count, `${formatNumber(shown)} `, pager.done ? word : [h('span', { class: 'tl-wide' }, `${word} `), 'so far']);
       if (!shown) {
         const names = [...kinds].map((k) => KIND[k].plural.toLowerCase());
         const kindWords = names.length > 1 ? `${names.slice(0, -1).join(', ')} or ${names[names.length - 1]}` : names[0];
@@ -448,7 +449,7 @@ export async function mount(ctx) {
     h('section', { class: 'panel tl-rows', 'aria-label': 'Entries', cover: ['timeline.table', 'projects.dash', 'timeline.row.drive', 'timeline.row.charging', 'timeline.row.parking', 'timeline.row.missing', 'timeline.row.parking_gap_overlap', 'timeline.row.updating',
       'timeline.col.start', 'timeline.col.end', 'timeline.col.action', 'timeline.col.start_address', 'timeline.col.end_address', 'timeline.col.odometer', 'timeline.col.duration', 'timeline.col.distance', 'timeline.col.range', 'timeline.col.range_diff', 'timeline.col.energy_diff', 'timeline.col.soc', 'timeline.col.soc_diff', 'timeline.col.temp',
       'timeline.link.trip_span', 'timeline.link.slot_details', 'timeline.link.geofence_start', 'timeline.link.geofence_end', 'timeline.link.place_cells_other_rows'] },
-    h('div', { class: 'tbl-bar' }, h('h2', { class: 'panel-title' }, icon('timeline'), 'Entries, newest first'), count, csvSlot),
+    h('div', { class: 'tbl-bar' }, h('h2', { class: 'panel-title' }, icon('timeline'), h('span', null, 'Entries', h('span', { class: 'tl-wide' }, ', newest first'))), count, csvSlot),
     h('p', { class: 'note tl-legend-note' }, 'A time opens that span as a trip. A kind opens the drive, charge or software page. A place name opens the place editor. A gap is never counted as parked time. The text filter only hides rows; it never changes their figures.'),
     overlapNote(), list, foot),
     help);

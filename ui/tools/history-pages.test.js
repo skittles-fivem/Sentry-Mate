@@ -376,6 +376,54 @@ test('Timeline: an update found from fingerprints says when it was, not how long
   assert.match(await row(2).locator('.detail').innerText(), /0\.60\skWh used/); // (under 1 kWh: two decimals, on every page)
 }));
 
+test('A drive with no position at either end is named once: never as two dashes with an arrow', { skip: SKIP, timeout: 120000 }, () => withPage(async (page) => {
+  const list = (await (await page.request.get(`${server.origin}/api/v1/cars/c1/drives?limit=25`)).json()).items.filter((d) => d.end_ms != null && !d.flags?.in_progress);
+  const [none, half] = list;
+  const nowhere = { lat: null, lon: null, place: null, address: { short: null }, label: null };
+  let going = false; // (the first one as still under way)
+  // the first drive with neither end, the second with no start, in every answer that has them
+  const blank = (v) => {
+    if (Array.isArray(v)) { v.forEach(blank); return v; }
+    if (!v || typeof v !== 'object') return v;
+    if (v.start && typeof v.start === 'object' && v.start_ms != null) {
+      if (v.start_ms === none.start_ms) { v.start = { ...nowhere }; v.end = { ...nowhere }; }
+      if (going && v.start_ms === none.start_ms) { v.end_ms = null; v.flags = { ...v.flags, in_progress: true }; }
+      if (v.start_ms === half.start_ms) v.start = { ...nowhere };
+    }
+    Object.values(v).forEach(blank);
+    return v;
+  };
+  await page.route(/\/api\/v1\/cars\/c1\/(drives|timeline)/, async (route) => {
+    const response = await route.fetch();
+    if (!/json/.test(response.headers()['content-type'] || '')) { await route.fulfill({ response }); return; }
+    await route.fulfill({ response, json: blank(await response.json()) });
+  });
+  const clean = (s) => s.replace(/\s+/g, ' ').trim();
+  const span = `from=${half.start_ms - HOUR}&to=${none.end_ms + HOUR}`;
+
+  await page.goto(`${server.origin}/cars/c1/drives?${span}`);
+  await ready(page, 'drives');
+  const route = (d) => page.locator('.drives-table tr', { has: page.locator(`a.main[href*="${d.id}"]`) }).locator('.col-route .cell-text');
+  assert.equal(clean(await route(none).innerText()), 'Place not known');
+  assert.match(clean(await route(half).innerText()), /^Place not known → [^—]+$/);
+
+  await page.goto(`${server.origin}/cars/c1/drives/${none.id}`);
+  await ready(page, 'drive');
+  assert.equal(clean(await page.locator('.page-head h1').innerText()), 'Place not known');
+  assert.deepEqual((await page.locator('.route-end b').allInnerTexts()).map(clean), ['Place not known', 'Place not known']);
+  going = true;
+  await page.reload();
+  await ready(page, 'drive');
+  assert.match(clean(await page.locator('.page-head h1').innerText()), /^Place not known → driving now/, 'one under way has no end yet');
+  going = false;
+
+  await page.goto(`${server.origin}/cars/c1/timeline?${span}`);
+  await ready(page, 'timeline');
+  const titles = (await page.locator('.tl-rows .tl-item:not(.tl-skel)').allInnerTexts()).map(clean).filter((t) => t.includes('Place not known'));
+  assert.equal(titles.length, 2, titles.join(' | '));
+  assert.equal(titles.filter((t) => /Place not known →/.test(t)).length, 1, titles.join(' | '));
+}));
+
 test('Charges: a chosen place that is not on the page of places read is still named as chosen', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
   await page.route((u) => u.pathname === '/api/v1/places', (route) => route.fulfill({ json: { items: [{ id: 'p1', name: 'Home', lat: 34, lon: -118, kind: 'home', radius_m: 100, counts: { charges: 3 } }], next: null } }));
   await page.goto(`${server.origin}/cars/c1/charges?places=p9999`);

@@ -234,9 +234,9 @@ def _mode(req, a, c):
 def _polls_today(req, a):
     if a["paused"] or a["state"] != "ok":
         return 0
-    # since midnight in the viewer's own time zone, else UTC (as the real server)
-    midnight = req.viewer_midnight()[0]
-    return int((req.now - midnight) / 60_000 * 1.4)
+    # since midnight in the viewer's own time zone, else UTC (as the real server); the Overview's own count
+    from . import overview
+    return next((overview.today_count(req, c) for c in overview._tesla_rows(req, req.now) if c.account == a["id"]), 0)
 
 
 def _suggest(req, c):

@@ -106,6 +106,9 @@ test('a phone', OPTS, (t) => each(t, PHONE, [
       return { head: right(document.querySelector('.hl-signals th.is-num')), signals, title: edges(card.querySelector('.co-card-title')), go: edges(card.querySelector('.co-card-go')), wide,
         day: getComputedStyle(day).gridTemplateColumns.replace(/\([^)]*\)/g, '').split(' ').length, names };
     });
+    const rows = page.locator('.hl-tesla .kv');
+    await rows.waitFor({ timeout: 15000 });
+    assert.equal(await rows.evaluate((e) => getComputedStyle(e).marginTop), '0px', 'the Tesla API rows stand as close under their heading as the other blocks');
     assert.ok(got.signals.length, 'signals are listed');
     for (const r of got.signals) near(r, got.head, 'a value ends where its heading ends');
     assert.ok(got.go.t < got.title.b && got.go.l > got.title.l, `Open beside the card's title: ${JSON.stringify([got.title, got.go])}`);
@@ -119,6 +122,19 @@ test('a phone', OPTS, (t) => each(t, PHONE, [
     }
     assert.equal(await page.locator('.head-car').count(), 1);
     assert.equal(await page.locator('.head-period').count(), 1);
+  }],
+  ['Server and storage', '/system', 'health', '.hl-mem > .bar', async (page) => {
+    const got = await page.locator('.hl-mem').evaluateAll((l) => l.map((m) => {
+      const bar = m.querySelector('.bar'), fill = edges(bar.querySelector('i'));
+      return { row: edges(m.querySelector('.hl-mem-row')), bar: edges(bar), high: parseFloat(getComputedStyle(bar).height), fill, share: parseFloat(getComputedStyle(bar).getPropertyValue('--w')) };
+    }));
+    assert.equal(got.length, 2, 'the upload memory and the day cache');
+    for (const { row, bar, high, fill, share } of got) {
+      near(bar.w, row.w, 'a bar is as wide as the figures over it');
+      assert.ok(bar.h > 3 && Math.abs(bar.h - high) < 1, `it is drawn: ${JSON.stringify(bar)}`);
+      assert.ok(share > 0 && share < 100);
+      near(fill.w, (bar.w * share) / 100, 'filled as far as the share says', 2);
+    }
   }],
   ['Software', '/cars/c1/software?preset=all', 'software', '.sw-fw-val', async (page) => {
     const got = await page.evaluate(() => ({
@@ -248,6 +264,11 @@ test('a phone', OPTS, (t) => each(t, PHONE, [
   ['Signals', '/cars/c1/signals-chart', 'signals-chart', '.sig-row', async (page) => {
     const got = await page.evaluate(() => [edges(document.querySelector('.sig-list')).l, edges(document.querySelector('.sig-row-text')).l]);
     near(got[0], got[1], 'a signal starts at the panel\'s edge');
+    for (const width of [360, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      const tops = await page.locator('.scrub-chip').evaluateAll((l) => l.map((e) => Math.round(e.getBoundingClientRect().top)));
+      assert.ok(tops.length === 4 && tops[0] === tops[1] && tops[2] === tops[3] && tops[2] > tops[0], `the usual four stand two and two at ${width}: ${tops}`);
+    }
   }],
 ]));
 
@@ -255,6 +276,8 @@ test('a computer', OPTS, (t) => each(t, DESK, [
   ['Software', '/cars/c1/software?preset=all', 'software', '.sw-page th', async (page) => {
     const heads = await page.locator('.sw-page th').allTextContents();
     assert.ok(heads.some((x) => x.trim() === 'Changed since'), heads.join(' | '));
+    const typed = await page.locator('.sw-page .sw-table tbody tr', { hasText: '2026.2.6' }).first().innerText();
+    assert.match(typed, /Named by an admin/, 'who named it, as for the updates named by a source');
   }],
   ['Server and access', '/settings/server', 'settings-server', '.ss-duo .tbl-box tbody tr', async (page) => {
     const got = await page.$$eval('.ss-duo .tbl-box', (bs) => bs.map((b) => [b.clientHeight, b.querySelector('table').offsetHeight]));
@@ -280,6 +303,8 @@ test('a computer', OPTS, (t) => each(t, DESK, [
     assert.ok(got.dates.every((n) => n === 1), 'a date stays on one line');
     near(got.note, got.facts, 'the table\'s text starts where the panel\'s does', 1.5);
     assert.match(await page.locator('.im-drop-main').textContent(), /drop them here/);
+    const zone = /times in (.+)/.exec(await page.locator('main').innerText())?.[1];
+    assert.ok(zone && !zone.includes('_'), `the zone as the other pages write it: ${zone}`);
   }],
   ['Logs', '/cars/c1/logs', 'logs', '.lg-log--can .lg-row', async (page) => {
     const got = await page.evaluate(() => ({

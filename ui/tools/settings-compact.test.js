@@ -107,6 +107,13 @@ test('Server and access: no access panel, sessions and audit log side by side, e
     assert.ok(Math.abs(shaBox.y + shaBox.height / 2 - (copyBox.y + copyBox.height / 2)) < 4, 'Copy beside the SHA-256');
     assert.match(await safety.locator('.ss-status').innerText(), /Everything is encrypted at rest[\s\S]*recovery key/i);
     assert.equal(await safety.locator('.ss-status > li').count(), 3);
+    const rows = await safety.locator('.ss-status > li').evaluateAll((l) => l.map((e) => { const r = e.getBoundingClientRect(); return { t: r.top, b: r.bottom }; }));
+    for (const a of rows) for (const b of rows) if (b.t >= a.b) assert.ok(b.t - a.b >= 7, `the rows keep apart: ${JSON.stringify(rows)}`);
+    // (side by side they have no row under another: the gap itself then)
+    assert.ok(await safety.locator('.ss-status').evaluate((e) => parseFloat(getComputedStyle(e).rowGap)) >= 7, 'the gap between two rows');
+    // "Signed in as" and "sees every car" on one line of text, though the "?" is higher than both
+    const words = await page.locator('.ss-you').evaluate((p) => [p.firstChild, p.querySelector('.nowrap').firstChild].map((n) => { const r = document.createRange(); r.selectNodeContents(n); return r.getBoundingClientRect().top; }));
+    assert.ok(Math.abs(words[0] - words[1]) <= 1, `level words: ${words}`);
     // how to update: behind an "i", not a line of its own
     assert.doesNotMatch(await page.locator('#updates').innerText(), /docs\/install\.md/);
     assert.match(await page.locator('#updates .ss-upd-how .tip-text').textContent(), /docs\/install\.md/);
@@ -215,7 +222,7 @@ test('Import: rows that need a car in one line per file and likely car, given a 
     assert.equal(await groups.count(), 4, 'two TeslaFi files, one named lot and one run of lots moved off Maple, not 78 lines');
     assert.equal(await page.locator('.im-grps-head .tbl-count').innerText(), '78 lots in 4 lines');
     const first = groups.filter({ hasText: 'TeslaFiData-2025-01-to-2025-07.csv.gz' });
-    assert.match(await first.innerText(), /40 lots · 844 rows/);
+    assert.match(await first.innerText(), /40 lots\s· 844 rows/);
     assert.match(await first.locator('.im-fits').innerText(), /odometer fits maple/i);
     assert.equal(await first.locator('.im-grp-head select').inputValue(), 'c2', 'the car the odometer fits, chosen already');
     assert.equal(await groups.filter({ hasText: 'Grey Seal' }).locator('.im-fits').count(), 0, 'no car fits Grey Seal');
@@ -257,7 +264,7 @@ test('Import: lots moved off one car day after day are one line that opens to th
     assert.equal(await run.count(), 1, 'the 30 day-lots moved off Maple in one line');
     const text = await run.locator('.im-grp-head').innerText();
     assert.match(text, /Rows moved off Maple/);
-    assert.match(text, /\S+ to .+ · 30 lots · [\d,]+\srows · [\d,]+\s(km|mi) to [\d,]+\s(km|mi)/, 'the same order as every line: dates, lots, rows, odometer');
+    assert.match(text, /\S+ to .+\s· 30 lots\s· [\d,]+\srows\s· [\d,]+\s(km|mi) to [\d,]+\s(km|mi)/, 'the same order as every line: dates, lots, rows, odometer');
     assert.match(text, /27 of 30 fit Maple/i, 'three lots fit no car');
     const tipText = await run.locator('.im-grp-head .tip-btn').getAttribute('title');
     assert.match(tipText, /27 of them fit Maple now/);

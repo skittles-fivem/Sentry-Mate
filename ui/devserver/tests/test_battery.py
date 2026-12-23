@@ -36,6 +36,13 @@ class Battery(ServerCase):
             if usable is not None:
                 self.assertLessEqual(usable, b["soc_pct"], car)
 
+    def test_the_energy_in_the_pack_holds_the_buffer_once(self):
+        """The reading less the buffer is the battery % of the usable capacity, as the Battery page works it out."""
+        for car in ("c1", "c2"):
+            b = self.c.get(f"/api/v1/cars/{car}/battery")
+            cap = b["capacity"]
+            self.assertAlmostEqual(b["energy_now_kwh"] - cap["buffer_kwh"], cap["usable_kwh"] * b["soc_pct"] / 100, delta=0.4, msg=car)
+
     def test_health_and_sources(self):
         b1 = self.c.get("/api/v1/cars/c1/battery")
         cap = b1["capacity"]
@@ -91,6 +98,10 @@ class Battery(ServerCase):
             self.assertAlmostEqual(it["stored_kwh"], stored, delta=0.05, msg=it["charge"])
             self.assertEqual(it["energy_added_kwh"], ch["energy_added_kwh"])
         self.assertLess(cap["trend"]["slope_kwh_per_10000_km"], 0)
+        # the warranty line is the share of the value when new that health is told on
+        now = self.c.get("/api/v1/cars/c1/battery")["capacity"]
+        self.assertEqual(now["new_basis"], "usable")
+        self.assertAlmostEqual(cap["trend"]["projection"]["usable_kwh_at_warranty"], now["new_usable_kwh"] * now["warranty_pct"] / 100, delta=0.02)
         day = self.c.get("/api/v1/cars/c1/battery/capacity?group=day&limit=500")
         self.assertTrue(all(x["method"] == "bms" for x in day["items"]))
         month = self.c.get("/api/v1/cars/c1/battery/capacity?group=month&limit=500")["items"]

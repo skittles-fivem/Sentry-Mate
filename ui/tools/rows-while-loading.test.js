@@ -4,6 +4,8 @@
 //   the energy heard meanwhile are on the page; a finished one is not built again (a drive's series and route, which may
 //   lack its end, are read once more), and one that failed to load is not read over and over;
 // - Travel, Trip, Logbook and Places show the rows that came while they loaded;
+// - Travel shows its map before its routes, rows do not cut their read off or take drawn routes away, and rows that keep
+//   coming do not build it over and over;
 // - Software is ready with its version drawn, also when an update is heard of before its list is in.
 // Run: node --test ui/tools/rows-while-loading.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -277,5 +279,90 @@ for (const [id, at, read, put, then, now, words] of [
     assert.equal(await send(page, 'rows', rows('drives')), 1, 'the one stream');
     held.settle();
     await says(page, id, words);
+  }));
+}
+
+/** GET /tracks held read by read: n is how many were asked for, cut how many were given up; let(i) lets the i-th (from
+ * 0) and every one before it be answered. */
+async function heldTracks(page, { status = 200 } = {}) {
+  const got = { n: 0, cut: 0 };
+  let upTo = -1, wake = gate();
+  got.let = (i) => { upTo = i; wake.settle(); wake = gate(); };
+  const isTracks = (r) => new URL(r.url()).pathname === '/api/v1/tracks';
+  page.on('requestfailed', (r) => { if (isTracks(r)) got.cut++; });
+  await page.route((u) => u.pathname === '/api/v1/tracks', async (route) => {
+    const i = got.n++;
+    while (i > upTo) await wake.done;
+    if (status !== 200) { await route.fulfill({ status, json: { error: { code: 'server_error', message: 'Made up.' } } }).catch(() => {}); return; }
+    await route.continue().catch(() => {}); // (the page may have left it)
+  });
+  return got;
+}
+const until = async (what, f, ms = 30000) => {
+  const end = Date.now() + ms;
+  while (!await f()) { assert.ok(Date.now() < end, what); await new Promise((r) => { setTimeout(r, 50); }); }
+};
+// (in main: a page being built again is outside it)
+const routeWords = (page) => page.locator('main .tv-route-read').innerText();
+const mapDrawn = (page) => page.locator('main .tv-map canvas').first().waitFor({ timeout: 30000 });
+
+test('travel: the map is up before its routes, and rows neither cut their read off nor take them away', OPTS, () => withPage(async (page) => {
+  const tracks = await heldTracks(page);
+  await page.goto(`${server.origin}/travel?preset=30d`);
+  await until('the routes are asked for', () => tracks.n === 1);
+  await ready(page, 'travel');
+  await mapDrawn(page);
+  assert.match(await routeWords(page), /^Loading the routes/);
+  await send(page, 'rows', rows('drives'));
+  await page.waitForTimeout(2500); // (rows build the page again 1.5 s after they come)
+  assert.deepEqual([tracks.n, tracks.cut], [1, 0], 'the read under way goes on');
+  tracks.let(0);
+  await until('the routes are said', async () => /positions/.test(await routeWords(page)));
+  // the rows heard meanwhile: the page is built again once, and stands in for the one on screen only with its routes
+  await until('the page is built again', () => tracks.n === 2);
+  assert.equal(tracks.cut, 0);
+  await page.waitForTimeout(7500);
+  assert.match(await routeWords(page), /positions/, 'the drawn routes stay while the new ones are read');
+  tracks.let(1);
+  await page.waitForFunction(() => !document.querySelector('.view-stage'), null, { timeout: 30000 });
+  assert.match(await routeWords(page), /positions/);
+  assert.deepEqual([tracks.n, tracks.cut], [2, 0]);
+}));
+
+test('travel: rows that keep coming do not build the page over and over, and the last of them is on it', OPTS, () => withPage(async (page) => {
+  const tracks = await heldTracks(page);
+  tracks.let(Infinity);
+  await page.goto(`${server.origin}/travel?preset=30d`);
+  await ready(page, 'travel');
+  await until('the routes are said', async () => /positions/.test(await routeWords(page)));
+  for (let i = 0; i < 24; i++) { await send(page, 'rows', rows('drives')); await page.waitForTimeout(500); }
+  assert.equal(tracks.n, 2, 'built again once in 12 seconds');
+  await until('and again for those that came after', () => tracks.n === 3);
+  assert.equal(tracks.cut, 0);
+}));
+
+test('travel: routes that cannot be loaded leave the map and its stops', OPTS, () => withPage(async (page) => {
+  const tracks = await heldTracks(page, { status: 500 });
+  await page.goto(`${server.origin}/travel?preset=30d`);
+  await ready(page, 'travel');
+  await mapDrawn(page);
+  tracks.let(Infinity);
+  await until('the routes are said to fail', async () => /could not be loaded/.test(await routeWords(page)));
+  assert.equal(await page.locator('main .tv-map canvas').count(), 1);
+  assert.equal(await page.locator('main .tv-map .map-fallback').count(), 0);
+}));
+
+for (const [what, drives] of [['drives but no stop waits for its routes', true], ['neither says so', false]]) {
+  test(`travel: a period with ${what}`, OPTS, () => withPage(async (page) => {
+    const asked = gate(), held = gate();
+    for (const list of ['cities', 'places']) await answer(page, `/api/v1/visits/${list}`, (b) => { b.items = []; b.next = null; });
+    await answer(page, '/api/v1/tracks', (b) => { if (!drives) Object.assign(b, { drives: [], points: 0 }); }, { asked, held });
+    await page.goto(`${server.origin}/travel?preset=30d`);
+    await asked.done;
+    await ready(page, 'travel');
+    assert.equal(await page.locator('main .tv-map .map-fallback').count(), 0, 'nothing is said before the routes are read');
+    held.settle();
+    if (drives) await mapDrawn(page);
+    else await page.locator('main .tv-map .map-fallback', { hasText: 'nothing to map' }).waitFor({ timeout: 30000 });
   }));
 }

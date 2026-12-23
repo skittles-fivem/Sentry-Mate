@@ -517,7 +517,7 @@ def dc_curve(req):
         t = c.start + 30_000
         while t <= end:
             v = c.curve(t)
-            if v is not None:
+            if v is not None and v["power_kw"] > 0.05:  # (readings without power do not count, as on the real server)
                 s = int(v["soc_pct"])
                 if s != last:
                     pts.append({"soc_pct": s, "power_kw": v["power_kw"], "battery_c": v["battery_c"]})

@@ -260,6 +260,9 @@ class Health(ServerCase):
             for r in lc["failed_runs"]:
                 self.assertLessEqual(r["first_start_ms"], r["last_start_ms"])
         self.assertGreater(self.c.get("/api/v1/cars/c3/health")["log_checks"]["failed"], 0)
+        # c1's logs that failed though they are signed: as many as its unsigned logs' answer says are never used
+        c1 = self.c.get("/api/v1/cars/c1/health")["log_checks"]
+        self.assertEqual(c1["bad_signature"], self.c.get("/api/v1/cars/c1/logs/unsigned")["never"])
 
     def test_rebuild(self):
         self.c.error("POST", "/api/v1/cars/c1/rebuild", 400, "bad_input", body={"from_ms": "yesterday"})

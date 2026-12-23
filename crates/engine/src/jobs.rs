@@ -7,6 +7,9 @@
 //! one of every car, for any car): its period widened, its work and causes added. A rebuild a saved setting asks for
 //! waits [`crate::Options::rebuild_settle_ms`] first (each later ask moves that on), so a few saves in a row are one
 //! rebuild; one asked for while the car's job runs waits for it to end, and the asks meanwhile are one job after it.
+//! An admin's plain ask brings no change of its own: a whole rebuild under way that holds its period does it, whatever
+//! asked for that one, and one a look at the car carries on after a restart goes on where it is
+//! ([`Engine::goes_on_with`]), what it made kept.
 //!
 //! **Only what changed.** A job does the least that gives the same history ([`What`]): a car's GPS layout changed,
 //! only its logs whose positions came from the Screenmate's own GPS frames are decoded again (the rest read the same
@@ -519,11 +522,15 @@ impl Engine {
                     return Err(crate::Error::Other(crate::STOPPED_HERE.into()));
                 };
                 for car in self.rebuild_cars(scope.car)? {
-                    self.mark_rebuild_left(&held, car, from_ms, to_ms)?;
+                    self.mark_rebuild_left(&held, car, (from_ms, to_ms), std::slice::from_ref(&cause))?;
                 }
             }
             return Err(crate::Error::Other(crate::STOPPED_HERE.into()));
         };
+        // (an admin's ask the car's mark covers: the mark is what a restart carries on from, no note besides, which the
+        // next start would make the whole of again)
+        let covered = |c| self.goes_on_with(c, (from_ms, to_ms), std::slice::from_ref(&cause)).is_some();
+        let marked = what.whole && scope.car.is_some_and(covered);
         let settle_until = if settle { now_ms().saturating_add(self.inner.opts.rebuild_settle_ms) } else { 0 };
         let st = {
             let _asks = lock(&ASKS);
@@ -531,7 +538,7 @@ impl Engine {
             if let Some(st) = self.owners_job_running(scope.car, (from_ms, to_ms), what, &cause) {
                 return Ok(st.view());
             }
-            if what.whole {
+            if what.whole && !marked {
                 self.note_asked(scope.car, (from_ms, to_ms))?;
             }
             let mut pending = lock(&self.inner.pending_jobs);
@@ -623,8 +630,8 @@ impl Engine {
     }
 
     /// The rebuild under way that an ask by the owner (a whole one of `span`, of the same car or of every car) is
-    /// covered by: one the owner asked for too, holding all of the span. `None` for any other ask: a change stored
-    /// since the job began (a preferred key, rows moved) is not in what it has made already.
+    /// covered by: a whole one holding all of the span, whatever it was asked for. `None` for any other ask: a change
+    /// stored since the job began (a preferred key, rows moved) is not in what it has made already.
     fn owners_job_running(
         &self,
         car: Option<CarId>,
@@ -632,8 +639,7 @@ impl Engine {
         what: What,
         cause: &Cause,
     ) -> Option<Arc<JobState>> {
-        let owner = |c: &Cause| c.code == "owner";
-        if !what.whole || !owner(cause) {
+        if !what.whole || cause.code != "owner" {
             return None;
         }
         lock(&self.inner.jobs)
@@ -645,9 +651,29 @@ impl Engine {
                     && !j.cancelled()
                     && lock(&j.what).whole
                     && holds_all(j.period(), span)
-                    && lock(&j.causes).iter().any(owner)
             })
             .cloned()
+    }
+
+    /// The car's rebuild mark that a whole rebuild of `span` asked for by `causes` goes on with, never clearing the
+    /// car again over what was made since: an admin's plain ask alone (it brings no change of its own), the mark holding
+    /// all of the span. `None` where the car must be made from the start: a change asks (a preferred key, times dated
+    /// again), or one asked for is not begun yet; the drives table was repaired and is not whole; the last look at the
+    /// car or its last rebuild failed, as on stored data that only a clearing mends; a full rebuild for a new version
+    /// is owed, until which logs made with older rules are passed over.
+    fn goes_on_with(&self, car: CarId, span: (u64, u64), causes: &[Cause]) -> Option<RebuildMark> {
+        let db = &self.inner.db;
+        if causes.is_empty() || causes.iter().any(|c| c.code != "owner") {
+            return None;
+        }
+        let mark = records::rebuild_mark(db, car).ok()?.filter(|m| holds_all((m.from_ms, m.to_ms), span))?;
+        let repair = self.repair_report(car).ok()?;
+        let whole = !records::rebuild_asked(db, car).ok()?.is_empty()
+            || self.repair_running(car)
+            || repair.is_some_and(|r| r.running() || r.cut_off())
+            || self.version_held(car)
+            || lock(&self.inner.look_failed).contains(&car);
+        (!whole).then_some(mark)
     }
 
     /// Whether a rebuild of the car is left to do: its mark there, a narrow one noted, or a whole one asked for.
@@ -715,12 +741,14 @@ impl Engine {
     /// the next start, never half done. A narrow rebuild's note stays on its car until it is done (put before it was
     /// asked for: [`Engine::note_redo`]), so the next start's look at the car does it; a whole rebuild leaves its mark
     /// on each car of it it did not put one on yet (merged with a mark there: the next start clears the whole of both,
-    /// the same every time, then works on the logs), and the mark it put stays as it stands.
+    /// the same every time, then works on the logs), and the mark it put stays as it stands; so does one an admin's
+    /// plain ask goes on with ([`Engine::goes_on_with`]).
     pub(crate) fn rebuild_left_for_next_start(&self, st: &JobState) -> Result<()> {
         if !lock(&st.what).whole {
             return Ok(());
         }
-        let (from_ms, to_ms) = st.period();
+        let span = st.period();
+        let causes = lock(&st.causes).clone();
         // (the job's own writer is held while it runs: one is always held here)
         let Some(held) = self.writer_while_held() else {
             return Err(crate::Error::Other("a rebuild's mark is put only while a writer is held".into()));
@@ -729,7 +757,7 @@ impl Engine {
             if lock(&st.marked).contains(&car) {
                 continue;
             }
-            if self.mark_rebuild_left(&held, car, from_ms, to_ms)? {
+            if self.mark_rebuild_left(&held, car, span, &causes)? {
                 lock(&st.marked).insert(car);
             }
         }
@@ -987,14 +1015,21 @@ impl Engine {
     }
 
     /// A whole rebuild of `car` over `from_ms..to_ms` left for the next start: its mark put (merged with a mark there:
-    /// the next start clears the whole of both, the same every time, then works on the logs). False: no such car.
+    /// the next start clears the whole of both, the same every time, then works on the logs), unless `causes` go on with
+    /// the mark there ([`Engine::goes_on_with`]), left as it stands then. False: no such car.
     ///
     /// Under the car's clearing gate, then its lock, as a rebuild job puts its mark: a look at the car that clears an
     /// old mark meanwhile never deletes this one. Whoever holds the gate ends at its next step, the engine stopping.
     ///
     /// `_held`: a writer ([`Engine::writer_while_held`]), so a stop waits for the mark ([`Engine::stop_writers`]) and
     /// no caller without one writes it once the stop ended.
-    fn mark_rebuild_left(&self, _held: &crate::Writer, car: CarId, from_ms: u64, to_ms: u64) -> Result<bool> {
+    fn mark_rebuild_left(
+        &self,
+        _held: &crate::Writer,
+        car: CarId,
+        (from_ms, to_ms): (u64, u64),
+        causes: &[Cause],
+    ) -> Result<bool> {
         let db = &self.inner.db;
         if db.car(car)?.is_none() {
             return Ok(false);
@@ -1004,6 +1039,9 @@ impl Engine {
         let l = self.car_lock(car);
         let _held = lock(&l);
         let _by = self.held_by(car, "a rebuild the stop left marking the time the next start makes again");
+        if self.goes_on_with(car, (from_ms, to_ms), causes).is_some() {
+            return Ok(true);
+        }
         let (from_ms, to_ms) = match records::rebuild_mark(db, car)? {
             Some(m) => (m.from_ms.min(from_ms), m.to_ms.max(to_ms)),
             None => (from_ms, to_ms),
@@ -1122,6 +1160,7 @@ impl Engine {
             None => crate::query::all_cars(self).map_err(|e| crate::Error::Other(e.to_string()))?,
         };
         let what = *lock(&st.what);
+        let causes = lock(&st.causes).clone();
         let (from_ms, to_ms) = st.period();
         let started_ms = st.started_ms.load(Ordering::SeqCst);
         for car in cars {
@@ -1148,61 +1187,89 @@ impl Engine {
             // meanwhile leaves it to the job, never clears it again over what the job has made again)
             let gate = self.clear_gate(car);
             let clearing = self.hold_clear_gate(car, &gate);
-            {
-                // (one quick hold: the mark put; the clearing goes a part at a time below)
-                let l = self.car_lock(car);
-                let _held = lock(&l);
-                let _by = self.held_by(car, "a rebuild job marking the time it makes again");
-                // (before the clearing: it takes the row away that tells; worked out again as the part that ends at
-                // the period's end is cleared, should a log worked on meanwhile have made a drive or charge across it)
-                let cut_from_ms = if to_ms == u64::MAX { None } else { self.cut_from(car, to_ms)? };
-                let end_clear = to_ms == u64::MAX || cut_from_ms.is_none();
-                let mark = RebuildMark {
-                    from_ms,
-                    to_ms,
-                    started_ms,
-                    cleared: false,
-                    end_clear,
-                    cut_from_ms,
-                    cleared_ms: None,
-                };
-                records::put_rebuild_mark(db, car, Some(&mark))?;
-                // (from here on the mark is what a restart carries on from; taken away before the clearing, so a
-                // change asked for from now on keeps a note of its own)
-                self.asked_marked(car, (from_ms, to_ms))?;
+            // (an admin's plain ask of what a look at the car carries on after a restart: it goes on there, the look
+            // passing over the logs this job works on and the job those of the look)
+            let on = self.goes_on_with(car, (from_ms, to_ms), &causes).filter(|m| m.cleared);
+            let (window, cleared_ms) = if let Some(m) = &on {
                 lock(&st.marked).insert(car);
-            }
-            // (a part at a time, the car let go between them: the whole history's clearing held it for long)
-            if !self.clear_in_parts(car, from_ms, to_ms, started_ms)? {
-                // a full rebuild switched the car meanwhile (its mark went with its history): it made all of it again
-                tracing::info!("car {car}: switched by its full rebuild while its rebuild cleared it; left to that");
-                continue;
-            }
-            let window = {
-                let l = self.car_lock(car);
-                let _held = lock(&l);
-                let _by = self.held_by(car, "a rebuild job taking up its mark again");
-                // (the mark as it is now: gone or another's, a full rebuild switched the car after the last part; its
-                // window grown over a damaged file, or its end's drive worked out again by the clearing)
-                let Some(mut mark) = records::rebuild_mark(db, car)?.filter(|m| m.started_ms == started_ms) else {
-                    continue;
+                ((m.from_ms, m.to_ms), m.cleared_ms.unwrap_or(m.started_ms))
+            } else {
+                // (`all`: the time the mark is of; `part`: what is cleared of it; `older`: the mark there before)
+                let (all, part, older) = {
+                    // (one quick hold: the mark put; the clearing goes a part at a time below)
+                    let l = self.car_lock(car);
+                    let _held = lock(&l);
+                    let _by = self.held_by(car, "a rebuild job marking the time it makes again");
+                    // (a rebuild cut off that reaches past this job's period and is not finished yet: the mark is of
+                    // both from now on, or nothing would know of the rest of that one any more. Its clearing not
+                    // done, all of both is cleared; done, this job's period alone: what was made since stays)
+                    let own = (from_ms, to_ms);
+                    let (all, part, older) = match records::rebuild_mark(db, car)? {
+                        Some(m) if !holds_all(own, (m.from_ms, m.to_ms)) => {
+                            let both = (m.from_ms.min(from_ms), m.to_ms.max(to_ms));
+                            if m.cleared { (both, own, Some(m)) } else { (both, both, None) }
+                        }
+                        _ => (own, own, None),
+                    };
+                    // (before the clearing: it takes the row away that tells; worked out again as the part that ends
+                    // at the period's end is cleared, should a log worked on meanwhile have made a drive or charge
+                    // across it. Not told where only a part is cleared: a window per log then)
+                    let cut_from_ms =
+                        if all.1 == u64::MAX || older.is_some() { None } else { self.cut_from(car, all.1)? };
+                    let end_clear = older.is_none() && cut_from_ms.is_none();
+                    let mark = RebuildMark {
+                        from_ms: all.0,
+                        to_ms: all.1,
+                        started_ms,
+                        cleared: false,
+                        end_clear,
+                        cut_from_ms,
+                        cleared_ms: None,
+                    };
+                    records::put_rebuild_mark(db, car, Some(&mark))?;
+                    // (from here on the mark is what a restart carries on from; taken away before the clearing, so a
+                    // change asked for from now on keeps a note of its own)
+                    self.asked_marked(car, own)?;
+                    lock(&st.marked).insert(car);
+                    (all, part, older)
                 };
-                // (a window grown over a damaged file: its end is another)
-                if (mark.from_ms, mark.to_ms) != (from_ms, to_ms) {
-                    mark.end_clear = false;
-                    mark.cut_from_ms = None;
+                // (a part at a time, the car let go between them: the whole history's clearing held it for long)
+                if !self.clear_in_parts(car, part.0, part.1, started_ms)? {
+                    // a full rebuild switched the car meanwhile (its mark went with its history): it made all of it
+                    // again
+                    tracing::info!(
+                        "car {car}: switched by its full rebuild while its rebuild cleared it; left to that"
+                    );
+                    continue;
                 }
-                mark.cleared = true;
-                mark.cleared_ms = Some(now_ms());
-                records::put_rebuild_mark(db, car, Some(&mark))?;
-                (mark.from_ms, mark.to_ms)
+                {
+                    let l = self.car_lock(car);
+                    let _held = lock(&l);
+                    let _by = self.held_by(car, "a rebuild job taking up its mark again");
+                    // (the mark as it is now: gone or another's, a full rebuild switched the car after the last part;
+                    // its window grown over a damaged file, or its end's drive worked out again by the clearing)
+                    let Some(mut mark) = records::rebuild_mark(db, car)?.filter(|m| m.started_ms == started_ms) else {
+                        continue;
+                    };
+                    // (a window grown over a damaged file: its end is another)
+                    if (mark.from_ms, mark.to_ms) != all {
+                        mark.end_clear = false;
+                        mark.cut_from_ms = None;
+                    }
+                    let now = now_ms();
+                    mark.cleared = true;
+                    // (what was cleared is cleared by now: a repair that came before this is covered by it; of the
+                    // time of an older mark cleared before, only as of then)
+                    mark.cleared_ms = Some(older.as_ref().map_or(now, |m| m.cleared_ms.unwrap_or(m.started_ms)));
+                    records::put_rebuild_mark(db, car, Some(&mark))?;
+                    (if older.is_some() { part } else { (mark.from_ms, mark.to_ms) }, now)
+                }
             };
             // (the job's look at the car below reads it afresh, but is the job's: a look left to the job meanwhile is
             // one of no job, which also does what only such a look does, as the narrow rebuilds noted; asked for
             // again after the job's look, whatever its end)
-            let owed = clearing.then_look();
-            // (what was cleared is cleared by now: a repair that came before this is covered by it)
-            let cleared_ms = now_ms();
+            // (one gone on with too: it began before this job, so a narrow rebuild noted since is not in what it made)
+            let owed = clearing.then_look() || on.is_some();
             let looked = self.reconcile_car(car, Some(st));
             // (cancelled: the car's window is cleared, the logs this job did not reach are worked on now, in the
             // background; only those, what it redid is kept)
@@ -1216,7 +1283,7 @@ impl Engine {
             // (a drives table repaired meanwhile: the owner's purposes go back on the drives made again)
             self.repair_after_rebuild(car, cleared_ms, window.0, window.1)?;
             // (the whole history made again: the narrow rebuilds noted are done with it)
-            if from_ms == 0 && to_ms == u64::MAX {
+            if on.is_none() && from_ms == 0 && to_ms == u64::MAX {
                 self.job_clear_hook();
                 for (what, generation) in [(Redo::Positions, gen_p), (Redo::Inputs, gen_i)] {
                     if let Some(generation) = generation {

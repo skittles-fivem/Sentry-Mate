@@ -221,9 +221,9 @@ export async function mount(ctx) {
     const otherEl = others ? h('span', { class: 'sub sw-others warn', title: 'Another source gave this update a version that does not agree with the one shown' }, icon('warn', 'ico--sm'), ` ${others}`) : null;
     if (r.detected_by === 'fingerprint') {
       return h('span', { class: 'cell-text' }, main,
-        h('span', { class: 'sub sw-mods' }, inputNamed(r) || (r.named_by === 'auto' ? 'Named from an earlier update with the same fingerprints' : `Changed: ${moduleNames(r.changed_modules).join(', ')}`)),
+        h('span', { class: 'sub sw-mods' }, inputNamed(r) || (r.version && r.named_by === 'owner' ? 'Named by an admin' : r.named_by === 'auto' ? 'Named from an earlier update with the same fingerprints' : `Changed: ${moduleNames(r.changed_modules).join(', ')}`)),
         otherEl,
-        h('a', { class: 'link sw-fp-jump', href: `#fp-${r.id}`, title: 'The fingerprints that changed, between which drives, and the name box' }, admin ? (r.version ? 'Details and override' : 'Details, name it') : 'Details'));
+        h('a', { class: 'link sw-fp-jump', href: `#fp-${r.id}`, title: 'The fingerprints that changed, between which drives, and the name box' }, admin ? (r.named_by === 'owner' ? 'Details, edit name' : r.version ? 'Details and override' : 'Details, name it') : 'Details'));
     }
     const sub = r.version
       ? (r.changed_modules?.length ? `Changed: ${moduleNames(r.changed_modules).join(', ')}` : null)

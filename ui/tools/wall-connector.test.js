@@ -395,6 +395,8 @@ for (const pack of PACKS) {
           const box = l.locator('.wcr-conn[data-connector="wc2"] .wcr-temps');
           const says2 = (re) => l.waitForFunction((src) => new RegExp(src, 'i').test(document.querySelector('.wcr-conn[data-connector="wc2"] .wcr-temps')?.innerText || ''), re, { timeout: 20000 });
           await says2('now\\s*Handle\\s*(31|88|87\\.8)(\\.0)?\\s*°[CF]\\s*Electronics\\s*—');
+          age = 60_000; // ("last read" says a minute too: never "now" beside it)
+          await says2('as read 1\\s+min ago\\s*Handle');
           const high = (await box.boundingBox()).height;
           c = 35; age = 12 * 60_000;
           await says2('as read 12\\s+min ago\\s*Handle\\s*(35|95)(\\.0)?\\s*°[CF]');

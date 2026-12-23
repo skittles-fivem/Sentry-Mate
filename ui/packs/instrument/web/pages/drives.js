@@ -11,11 +11,12 @@
 import * as state from '../shared/state.js';
 import { h, replace, holdScroll, setVars, quantity, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column } from '../shared/csv.js';
+import { shareText } from '../shared/storage.js';
 import { format, toMetric, unitLabel, convert } from '../shared/units.js';
 import { formatTime, formatDate, formatDuration, formatDayKey, isoWeek, getAccountZone, dayRange } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
-import { spotText, placeDetail } from '../core/fmt.js';
+import { placeText, noPlaces, NO_PLACE, placeDetail } from '../core/fmt.js';
 import { pageHead, metric, tag, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
@@ -34,7 +35,7 @@ export const css = true;
 // mount asks for the places before the lists: the router sends prefetch()'s reads as it mounts
 export const readsAhead = true;
 
-const placeLabel = (p) => p?.place?.name || p?.label || p?.address?.short || spotText(p) || '—';
+const placeLabel = (p) => placeText(p) || NO_PLACE;
 const placeHref = (p) => (p?.place?.id ? state.buildUrl('places', { query: { place: p.place.id } })
   : p?.lat != null ? state.buildUrl('places', { query: { lat: p.lat.toFixed(5), lon: p.lon.toFixed(5), new: 1 } }) : null);
 const placeCell = (p, cover) => {
@@ -183,6 +184,7 @@ export async function mount(ctx) {
     h('span', { class: 'filter filter-place', cover: 'drives.filter.geofence' }, icon('pin', 'ico--sm'), placeSel, sideSel),
     h('label', { class: 'field field--search', cover: 'drives.filter.location' }, icon('search'), textIn),
     moreFilters, filterHint);
+  const tail = h('span', { class: 'filter-tail' });
   // how many of the folded filters are on, shown on the closed "More filters"
   const paintMoreCount = () => {
     const n = [f.min_distance, f.min_speed, f.source, f.flags, f.exclude].filter(Boolean).length;
@@ -190,7 +192,10 @@ export async function mount(ctx) {
     clearBtn.hidden = !n && !f.places && !f.q;
   };
   const layoutFilters = () => {
-    if (document.documentElement.dataset.phone) { moreBody.append(...moreFilters, filterHint); filters.append(moreBox, clearBtn); } else { moreBox.remove(); filters.append(...moreFilters, clearBtn, filterHint); }
+    if (document.documentElement.dataset.phone) { tail.remove(); moreBody.append(...moreFilters, filterHint); filters.append(moreBox, clearBtn); return; }
+    moreBox.remove();
+    tail.append(...moreFilters.slice(-2), clearBtn);
+    filters.append(...moreFilters.slice(0, -2), tail, filterHint);
   };
   layoutFilters(); paintMoreCount();
   const phoneWatch = new MutationObserver(() => { layoutFilters(); placePicks(); });
@@ -279,8 +284,10 @@ export async function mount(ctx) {
         d.flags?.gap_ms || framesLost(d) ? h('span', { class: 'flag-ico', title: d.flags.gap_ms ? `Data missing for ${formatDuration(d.flags.gap_ms)}` : 'Some frames were lost, but no long stretch' }, icon('warn', 'ico--sm')) : null)),
       csv: (d) => new Date(d.start_ms).toISOString() },
     // the start, and the destination on a line of its own: a long start never hides it
-    { key: 'route', label: 'Route', cls: 'col-route col-grow', cover: ['drives.table.start', 'drives.table.destination', 'drives.table.link.geofence_start', 'drives.table.link.geofence_end'], render: (d) => h('span', { class: 'cell-text', title: routeTitle(d) },
-      endLine(d.start), d.end && d.end_ms != null ? endLine(d.end, '→ ') : h('span', { class: 'route' }, h('span', { class: 'tl-arrow' }, '→ '), d.end_ms == null ? 'driving now' : '…')), csv: (d) => `${placeLabel(d.start)} → ${placeLabel(d.end)}` },
+    { key: 'route', label: 'Route', cls: 'col-route col-grow', cover: ['drives.table.start', 'drives.table.destination', 'drives.table.link.geofence_start', 'drives.table.link.geofence_end'], render: (d) => h('span', { class: 'cell-text', title: noPlaces(d) ? 'No position is known for where this drive began or ended' : routeTitle(d) },
+      noPlaces(d) ? h('span', { class: 'route' }, NO_PLACE)
+        : [endLine(d.start), d.end && d.end_ms != null ? endLine(d.end, '→ ') : h('span', { class: 'route' }, h('span', { class: 'tl-arrow' }, '→ '), d.end_ms == null ? 'driving now' : '…')]),
+      csv: (d) => (noPlaces(d) ? '' : `${placeText(d.start) || ''} → ${placeText(d.end) || ''}`) },
     { key: 'duration', label: 'Time', cls: 'col-time', num: true, sort: 'duration', cover: 'drives.table.duration', render: (d) => formatDuration(d.duration_ms) },
     // a narrow table and a phone's card have no Time column: the time goes under the distance
     { key: 'distance', label: 'Distance', num: true, sort: 'distance', cover: 'drives.table.distance', render: (d) => h('span', { class: 'cell-text cell-num' },
@@ -490,7 +497,7 @@ export async function mount(ctx) {
           csvSmall('drive-speed-bands', () => now.bands, [column('From', 'from_kph', 'speed'), column('To', 'to_kph', 'speed'), column('Time (s)', 'seconds'), column('Share', 'share_pct', 'percent')])),
           bands.length ? h('ul', { class: 'hbars' }, bands.map((b) => {
             const bar = h('i'); setVars(bar, { '--w': `${((b.share_pct || 0) / maxBand) * 100}%` });
-            return h('li', null, h('span', { class: 'hbar-label' }, bandLabel(b)), h('span', { class: 'hbar' }, bar), h('span', { class: 'hbar-val' }, `${format(b.share_pct, 'percent')} · ${formatDuration(b.seconds * 1000)}`));
+            return h('li', null, h('span', { class: 'hbar-label' }, bandLabel(b)), h('span', { class: 'hbar' }, bar), h('span', { class: 'hbar-val' }, `${shareText(Math.max(b.share_pct || 0, 0.001) / 100)} · ${formatDuration(b.seconds * 1000)}`));
           })) : h('p', { class: 'note' }, 'No driving in the period.'),
           h('p', { class: 'note' }, 'Counted second by second while driving, from 1 Hz speed.')),
         h('div', { cover: 'ds.chart.top_destinations' }, h('div', { class: 'list-head' }, h('h3', { class: 'list-title' }, 'Most frequent destinations'),

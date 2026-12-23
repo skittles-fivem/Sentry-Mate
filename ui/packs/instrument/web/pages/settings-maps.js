@@ -138,8 +138,9 @@ export async function mount(ctx) {
     const tilePresets = [...(mt.presets || [])].sort((a, b) => (b.id === 'osm') - (a.id === 'osm'));
     const presetId = mt.preset || t.preset || tilePresets.find((p) => p.url === t.online_url)?.id || (t.online_url ? 'custom' : 'osm');
     const tilePreset = tilePresets.find((p) => p.id === presetId) || null;
-    const region = (p) => (p.region ? ` · ${p.region === 'US' ? 'United States only' : `${p.region} only`}` : '');
-    const presetMeta = (p) => `${presetHosts(p).join(', ')} · up to zoom ${p.max_zoom}${region(p)}`;
+    // (a line that wraps ends with the dot, none begins with it)
+    const region = (p) => (p.region ? `\u00a0· ${p.region === 'US' ? 'United States only' : `${p.region} only`}` : '');
+    const presetMeta = (p) => `${presetHosts(p).join(', ')}\u00a0· up to zoom ${p.max_zoom}${region(p)}`;
     const presetOpt = (p) => h('span', { class: 'tp-opt' }, h('b', null, p.name), h('span', { class: 'tp-meta' }, presetMeta(p)));
     const tSource = tilePresets.length ? sChoice('Online map', [...tilePresets.map((p) => [p.id, presetOpt(p)]), ['custom', h('span', { class: 'tp-opt' }, h('b', null, 'Custom address'), h('span', { class: 'tp-meta' }, 'Your own tile server, below'))]], presetId, (v) => {
       if (v !== 'custom') return patch(() => ({ tiles: { mode: server.tiles?.mode, preset: v } }), 'Online map', [tUrl, tAttr]);

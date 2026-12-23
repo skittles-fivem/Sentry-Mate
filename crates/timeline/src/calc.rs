@@ -160,6 +160,9 @@ const FIX_SLACK_KM: f64 = 3.0;
 /// How many runs of agreeing fixes back a run looks for one it can follow (keeps a noisy day linear).
 const RUN_LOOKBACK: usize = 256;
 
+/// How many runs before the last a fix is compared with the ends of, to tell that it is back from a jump.
+const BACK_RUNS: usize = 8;
+
 /// The value a 28-bit signed position field with all but its sign bit clear decodes to (0x04F's lowest raw value,
 /// 1e-6 degrees a step): a placeholder, never a real latitude or longitude.
 pub const FIX_PLACEHOLDER_DEG: f64 = 134.217728;
@@ -270,12 +273,29 @@ impl FixRuns {
             let f = (lat, lon, x.t_ms);
             let k = self.real;
             self.real += 1;
+            let back = self.back_from_a_jump(f);
             match self.runs.last_mut() {
-                Some(r) if reachable(r.to, f, self.max_kmh) => (r.last, r.to) = (k, f),
+                Some(r) if !back && reachable(r.to, f, self.max_kmh) => (r.last, r.to) = (k, f),
                 _ => self.runs.push(FixRun { first: k, last: k, from: f, to: f }),
             }
         }
         kind
+    }
+
+    /// Whether the fix `f` is back near where one of the last runs before this one ended, nearer than to this run's
+    /// last fix, itself more than the slack away: a run of its own then, though in the time between them (a minute
+    /// between two polls, a night) the car could have come from that last fix. Else one stale fix would take every fix
+    /// after it into its own run, and with it out of the chain. (A step possible as before stays possible from run to
+    /// run, so a cut never makes the chain lose a fix.)
+    fn back_from_a_jump(&self, f: (f64, f64, u64)) -> bool {
+        let Some((last, before)) = self.runs.split_last() else { return false };
+        if before.is_empty() {
+            return false;
+        }
+        let km = |r: &FixRun| haversine_km((r.to.0, r.to.1), (f.0, f.1));
+        let step = km(last);
+        step > FIX_SLACK_KM
+            && before.iter().rev().take(BACK_RUNS).any(|r| km(r) < step && reachable(r.to, f, self.max_kmh))
     }
 
     /// The runs left out: all but the chain of runs with the most fixes in which each can be reached from the one
@@ -499,7 +519,7 @@ pub(crate) fn min(values: impl Iterator<Item = f64>) -> Option<f64> {
 }
 
 /// A sample as a position, when it has one.
-pub(crate) fn position(x: &Sample) -> Option<Position> {
+pub fn position(x: &Sample) -> Option<Position> {
     Some(Position {
         t_ms: x.t_ms,
         lat: x.lat?,
@@ -688,6 +708,30 @@ mod tests {
         v.push(Sample { t_ms: 10 * 3_600_000, lat: Some(40.0), lon: Some(-90.0), ..Sample::default() });
         assert_eq!(drop_bad_fixes(&mut v, MAX_FIX_KMH), 0);
         assert!(real_fix(40.0, -100.0) && !real_fix(0.0, 0.0) && !real_fix(91.0, 0.0) && !real_fix(f64::NAN, 1.0));
+    }
+
+    #[test]
+    fn a_stale_fix_never_takes_the_fixes_after_it_with_it() {
+        // a minute of driving, a stale fix 8 km north a second later, then 20 fixes where the car is: a minute on, or
+        // the next morning (from the stale fix the car could have come there in that time)
+        for later in [60_000, 10 * 3_600_000] {
+            let mut v = eastward(60);
+            let last = v[59].clone();
+            v.push(Sample { t_ms: 60_000, lat: Some(40.072), ..last.clone() });
+            v.extend((0..20).map(|i| Sample { t_ms: 60_000 + later + i * 1000, ..last.clone() }));
+            assert_eq!(drop_bad_fixes(&mut v, MAX_FIX_KMH), 1, "{later} ms later");
+            assert!(v[60].lat.is_none() && v[61..].iter().all(|x| x.lat == Some(40.0)), "{later} ms later");
+        }
+        // a stretch decoded wrong, going on far away the next morning, stays left out whole
+        let mut v = eastward(80);
+        for (i, x) in v.iter_mut().enumerate().skip(60) {
+            x.lon = x.lon.map(|l| l + 16.777216);
+            if i >= 70 {
+                x.t_ms += 10 * 3_600_000;
+            }
+        }
+        assert_eq!(drop_bad_fixes(&mut v, MAX_FIX_KMH), 20);
+        assert!(v[60..].iter().all(|x| x.lat.is_none()));
     }
 
     #[test]

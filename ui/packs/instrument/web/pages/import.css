@@ -107,7 +107,7 @@
 .im-skip p + p { margin-top: round(0.25rem, var(--e)); }
 .im-skip b { color: var(--text); }
 .im-tdesc { display: block; color: var(--text-3); font-size: max(0.75rem, var(--fs-floor)); white-space: normal; max-width: round(26rem, var(--e)); }
-.im-badval { display: inline-block; margin-right: round(0.5rem, var(--e)); white-space: nowrap; }
+.im-badval { display: inline-block; margin-right: round(0.25rem, var(--e)); white-space: nowrap; }
 .im-badval:not(:last-child)::after { content: ","; }
 /* (the "i" stays beside the name's last word) */
 :root:not([data-phone]) .im-tname { white-space: nowrap; }
@@ -129,6 +129,7 @@
   .im-facts { grid-template-columns: minmax(0, 1fr); }
 }
 /* (the list of imports is wider than its half of a window narrower than this) */
+.im-overlap .im-go > .link { display: inline-flex; align-items: center; } /* (the arrow level with the word) */
 .im-go-in { display: none; }
 @container page (max-width: 108rem) {
   .im-top, .im-two { grid-template-columns: minmax(0, 1fr); }

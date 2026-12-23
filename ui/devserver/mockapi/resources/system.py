@@ -758,7 +758,9 @@ LOG_MS = 10 * MIN  # a made-up CAN Bridge log's length
 
 def log_checks(req, h, waiting):
     """`log_checks` of `/cars/{car}/health`: every log as the CAN Bridge app is told it now, counted (one log per
-    ten minutes of history; a failed_check stretch is a run of failed logs, unsigned; waiting logs are pending)."""
+    ten minutes of history; a failed_check stretch is a run of failed logs, unsigned; waiting logs are pending; the
+    logs of canlogs.py that failed for another reason than no signature are failed here too)."""
+    from . import canlogs
     out = {"verified": 0, "pending": waiting, "failed": 0, "mismatch": 0, "bad_signature": 0, "unsigned": 0,
            "chain_break": 0, "failed_runs": [], "runs_total": 0}
     if h is None or not h.segs:
@@ -775,6 +777,12 @@ def log_checks(req, h, waiting):
             out["failed_runs"].append({"first_start_ms": s.start, "last_start_ms": s.start + (n - 1) * LOG_MS,
                                        "logs": n, "mismatch": 0, "bad_signature": 0, "unsigned": n,
                                        "chain_break": 0})
+    for x in canlogs.made_up(req, h.car.id):
+        if x["result"] == "failed" and x["unsigned_kind"] is None:
+            out["failed"] += 1
+            out["bad_signature"] += 1
+            out["failed_runs"].append({"first_start_ms": x["start_ms"], "last_start_ms": x["start_ms"], "logs": 1,
+                                       "mismatch": 0, "bad_signature": 1, "unsigned": 0, "chain_break": 0})
     out["runs_total"] = len(out["failed_runs"])
     out["failed_runs"] = out["failed_runs"][-200:]
     out["verified"] = max(0, (req.now - first) // LOG_MS - out["failed"] - waiting)

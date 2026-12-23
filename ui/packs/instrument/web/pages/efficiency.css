@@ -13,12 +13,12 @@
 .ef-filters .filter { flex-wrap: wrap; }
 .ef-filters .form-label { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); font-weight: 500; }
 .ef-filter-note { margin: round(0.75rem, var(--e)) 0 0; }
-.ef-cars { margin-left: auto; }
-.ef-cars-pop { position: relative; }
+/* (it takes the rest of its row, so its menu, which begins with it, has room and stays inside the card) */
+.ef-cars { position: relative; flex: 1 1 auto; min-width: 0; }
 .ef-cars-pop > summary { list-style: none; cursor: pointer; }
 .ef-cars-pop > summary::-webkit-details-marker { display: none; }
 .ef-cars-count { color: var(--text-3); font-weight: 500; margin-left: round(0.25rem, var(--e)); }
-.ef-cars-menu { position: absolute; right: 0; top: calc(100% + round(0.375rem, var(--e))); z-index: 5; width: round(18rem, var(--e)); max-width: calc(100vw - round(2rem, var(--e))); padding: round(0.875rem, var(--e)); display: flex; flex-direction: column; gap: round(0.625rem, var(--e)); background: var(--panel-solid); }
+.ef-cars-menu { position: absolute; left: 0; top: calc(100% + round(0.375rem, var(--e))); z-index: 5; width: round(18rem, var(--e)); max-width: 100%; padding: round(0.875rem, var(--e)); display: flex; flex-direction: column; gap: round(0.625rem, var(--e)); background: var(--panel-solid); }
 .ef-cars-menu .faint { margin: 0; font-size: max(0.78125rem, var(--fs-floor)); }
 .ef-cars-list { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); max-height: round(16rem, var(--e)); overflow: auto; }
 .ef-cars-search { width: 100%; }
@@ -127,11 +127,9 @@
 }
 @container page (max-width: 50rem) {
   .ef-cons-figs { grid-template-columns: minmax(0, 1fr); }
-  .ef-cars { margin-left: 0; }
-  .ef-cars-menu { left: 0; right: auto; }
   .ef-whcell .bar { display: none; }
 }
-@container page (max-width: 36rem) { .ef-filter-row > .filter { flex-wrap: wrap; max-width: 100%; } .ef-cars-menu { max-width: calc(100vw - round(7.5rem, var(--e))); } }
+@container page (max-width: 36rem) { .ef-filter-row > .filter { flex-wrap: wrap; max-width: 100%; } }
 .tp-day-body p.note > i { vertical-align: middle; } /* the keys in a line of text share one centre */
 
 /* phone (<html data-phone>): filter controls wrap at full width, the three figures of a temperature
@@ -143,7 +141,6 @@
 :root[data-phone] .ef-filter-row .seg-btn { flex: 1 1 auto; justify-content: center; }
 :root[data-phone] .efficiency-page .panel-pad .tbl:not(.tbl--keep) > tbody > tr { padding-inline: 0; }
 :root[data-phone] .efficiency-page .panel-side { justify-content: flex-start; }
-:root[data-phone] .ef-cars-menu { max-width: calc(100vw - 2 * var(--gutter)); }
 :root[data-phone] .tp-miss { display: block; } /* (a paragraph each: what is in brackets goes on after the name) */
 :root[data-phone] .tp-miss > :is(.k-asleep, .k-unknown) { margin-right: round(0.4375rem, var(--e)); }
 :root[data-phone] .tp-cov { grid-template-columns: minmax(round(3rem, var(--e)), 1fr) auto auto; }

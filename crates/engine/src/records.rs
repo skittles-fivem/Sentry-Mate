@@ -33,7 +33,8 @@
 //! engine  car/<id>/api_since_seed  API data stored since a full rebuild of the car began its copy (built in at its
 //!                               switch)
 //! engine  car/<id>/stream_out   the seconds of the stored Tesla API samples that are no reading of the car, as runs
-//! engine  car/<id>/stream_checked  set once the car's stored samples were looked through for them ([`crate::stream_out`])
+//! engine  car/<id>/stream_checked  set once the car's stored samples were looked through for them, and its rows
+//!                               for places left out ([`crate::stream_out`])
 //! engine  car/<id>/left_out     per input, how many readings were left out as they could not be right ([`crate::guarding`])
 //! engine  car/<id>/api_meta     the Tesla API's newest values beside the samples (version, settings, charger)
 //! engine  car/<id>/teslamate_local_api_meta  local TeslaMate's (the energy added, the estimated range)

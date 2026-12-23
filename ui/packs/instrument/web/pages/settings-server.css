@@ -108,6 +108,7 @@
 /* who is signed in, with the rules of access on the "?" (a hover title, and a link to Help) */
 .ss-you { display: inline-flex; align-items: center; flex-wrap: wrap; gap: round(0.375rem, var(--e)); margin: 0; color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); }
 .ss-you b { color: var(--text); }
+.ss-you > .nowrap { display: inline-flex; align-items: center; } /* (the words level with those before them, though the "?" is higher) */
 .ss-help { display: inline-grid; place-items: center; width: round(1.5rem, var(--e)); height: round(1.5rem, var(--e)); border-radius: 50%; color: var(--text-3); cursor: help; }
 .ss-help:hover { color: var(--live-ink); background: var(--glass-2); }
 @media (pointer: coarse) { /* (44 px to press) */
@@ -137,7 +138,7 @@
 .ss-cert-pin, .ss-cert-told { margin: 0; color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); }
 .ss-cert-told { overflow-wrap: anywhere; }
 /* (a grid, so the page's whole-pixel snap rounds its columns: core/snap.js) */
-.ss-status { display: grid; grid-template-columns: minmax(0, 1fr); gap: round(0.25rem, var(--e)) round(0.5rem, var(--e)); }
+.ss-status { display: grid; grid-template-columns: minmax(0, 1fr); gap: round(0.5rem, var(--e)); }
 .ss-status > .ss-check:not(.ss-check--quiet) { grid-column: 1 / -1; }
 @container ss-safety (min-width: 40rem) {
   .ss-status { grid-template-columns: repeat(3, minmax(0, 1fr)); }

@@ -326,7 +326,7 @@ test('All cars: on a phone the pin stands beside the name; on a computer every a
       const r = await page.evaluate(() => {
         const box = (e) => e.getBoundingClientRect();
         return {
-          pins: [...document.querySelectorAll('.fleet-table tbody tr:has(.pin-btn)')].map((tr) => {
+          pins: [...document.querySelectorAll('.fleet-table tbody tr:has(.pin-btn)')].filter((tr) => tr.getClientRects().length).map((tr) => {
             const n = box(tr.querySelector('.car-name')), p = box(tr.querySelector('.pin-cell'));
             return { beside: p.left >= n.right && p.top < n.bottom && p.bottom > n.top, label: getComputedStyle(tr.querySelector('.col-pin'), '::before').content };
           }),
@@ -358,6 +358,22 @@ test('All cars in your own order, on a narrow phone: the moves of a pinned car l
     return { room: pin.left - box('td').left, clear: ['.car-name', '.car-meta'].every((s) => box(s).right <= pin.left + 1), over: document.documentElement.scrollWidth - innerWidth };
   });
   assert.ok(r.room >= 120 && r.clear && r.over <= 0, JSON.stringify(r));
+}));
+
+test('a phone: where the history came from runs on under its label, as wide as the box', OPTS, () => withPage(PHONE, async ({ page, open }) => {
+  await open('/cars/c1', 'car');
+  await page.locator('.now-inputs-hist .src-text').waitFor({ timeout: 15000 });
+  for (const width of [360, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    const got = await page.evaluate(() => {
+      const box = document.querySelector('.now-inputs-hist'), text = box.querySelector('.src-text');
+      text.textContent = 'Data from SMO, the Tesla API, TeslaFi, TeslaMate and an import of older drives and charges';
+      const r = document.createRange(); r.selectNodeContents(text);
+      const lines = [...r.getClientRects()], b = box.getBoundingClientRect(), label = box.firstElementChild.getBoundingClientRect();
+      return { lines: lines.length, second: lines[1]?.left - b.left, first: Math.abs((lines[0].top + lines[0].bottom - label.top - label.bottom) / 2), over: Math.max(...lines.map((l) => l.right)) - b.right };
+    });
+    assert.ok(got.lines >= 2 && Math.abs(got.second) <= 1 && got.first <= 2 && got.over <= 1, `${width}: ${JSON.stringify(got)}`);
+  }
 }));
 
 test('a phone: the status is as high in every state, its age whole', OPTS, () => withPage(PHONE, async ({ page, open, answer }) => {
@@ -425,4 +441,12 @@ test('Thermal on a phone: what the car does never moves the drawing', OPTS, () =
     return ['', 'Cooling the battery', 'Last known: warming the cabin and the battery with heat from the coolant'].map((t) => { doing.textContent = t; return Math.round(svg.getBoundingClientRect().top * 10) / 10; });
   });
   same(tops, 'the top of the drawing');
+  // the cards beside each other keep apart alike
+  const gaps = await page.evaluate(() => {
+    const row = [...document.querySelectorAll('.th-panel:not([hidden]) .th-card > rect')].map((e) => ({ x: +e.getAttribute('x'), y: +e.getAttribute('y'), w: +e.getAttribute('width'), h: +e.getAttribute('height') }))
+      .filter((b) => b.y < 160 && b.y + b.h > 160).sort((a, b) => a.x - b.x);
+    return row.slice(1).map((b, i) => b.x - row[i].x - row[i].w);
+  });
+  assert.equal(gaps.length, 2);
+  assert.ok(Math.min(...gaps) >= 12 && Math.max(...gaps) - Math.min(...gaps) <= 2, gaps.join());
 }));

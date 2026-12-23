@@ -43,7 +43,8 @@ const SERIES_LANES = {
   battery_c: { label: 'Battery temperature', color: '--c-regen' }, // (not --warm: that is the charging power's orange)
   charge_power_kw: { label: 'Charging power', color: '--c-charge' },
 };
-export const DEFAULT_FIELDS = Object.freeze(['soc_pct', 'power_kw', 'battery_c', 'charge_power_kw']);
+// (the battery's two, then the two powers: as chips they stand two and two on a phone)
+export const DEFAULT_FIELDS = Object.freeze(['soc_pct', 'battery_c', 'power_kw', 'charge_power_kw']);
 
 /** The lane of a field of `/series`: seriesLane('power_kw'). */
 export function seriesLane(field, i = 0, over = {}) {

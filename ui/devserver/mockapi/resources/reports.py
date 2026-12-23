@@ -16,7 +16,7 @@ from ..conventions import page
 from ..errors import bad_input
 from ..placing import eff_pid, place_obj, ref
 from ..rows import charge_estimate, dc_compared
-from ..util import DAY, local_date, local_ms, r
+from ..util import DAY, MIN, local_date, local_ms, r
 from .battery import bms_full
 from .charges import cached_charge_row
 from .drives import cached_drive_row
@@ -441,10 +441,13 @@ def gap_rows(req, h):
     return rows
 
 
+GAP_MS = 10 * MIN  # shorter ones are no rows here (the real server's GAP_MS)
+
+
 def gaps(req):
     a, b = req.period()
     h = req.history()
-    rows = [x for x in gap_rows(req, h) if a <= x["start_ms"] < b] if h is not None else []
+    rows = [x for x in gap_rows(req, h) if a <= x["start_ms"] < b and x["duration_ms"] >= GAP_MS] if h is not None else []
     items, nxt = page(req, rows, key=lambda x: (x["start_ms"],), reverse=True)
     return {"car": req.car, "time_zone": req.tz(), "items": items, "next": nxt}
 

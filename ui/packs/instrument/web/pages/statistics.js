@@ -583,6 +583,11 @@ export async function mount(ctx) {
     const distLogged = axis.map(({ label }) => { const v = cars.map((cid) => mileage.get(cid).items.find((x) => x.label === label)?.logged_km).filter((v) => v != null); return v.length ? sum(v) : null; });
     const distGap = axis.map(({ label }) => sumKnown(cars.map((cid) => mileage.get(cid).items.find((x) => x.label === label)?.not_logged_km)));
 
+    // (never "100%" beside a distance that was not logged)
+    const loggedShare = (r) => {
+      const share = Math.min(100, (r.logged / r.distance) * 100);
+      return r.not_logged > GAP_KM && share >= 99.5 && share < 100 ? pctText(Math.floor(share * 10) / 10, 1) : pctText(share, 0);
+    };
     const perCarTable = dataTable(ctx, {
       title: multi ? 'Each car' : 'This car', icon: 'car', rows: perCar, cls: 'st-percar', cover: 'mi.section.per_car',
       csv: { filename: csvFilename(scopeName, 'mileage per car'), columns: [{ label: 'Car', value: (r) => carName(r.car) }, column('Odometer at start', 'start', 'odometer'), column('Odometer at end', 'end', 'odometer'),
@@ -591,7 +596,7 @@ export async function mount(ctx) {
         { key: 'car', label: 'Car', sort: true, value: (r) => carName(r.car), render: (r) => h('a', { class: 'st-car nowrap', href: state.buildUrl('car', { car: r.car }) }, h('i', { class: 'st-swatch', vars: { '--c': `var(${colorOf.get(r.car)})` } }), carName(r.car)) },
         { key: 'odo', label: 'Odometer', num: true, sort: true, value: (r) => r.end, render: (r) => twoLine(format(r.end, 'odometer'), r.start != null ? `from ${format(r.start, 'odometer')}` : r.failed ? 'could not be loaded' : 'no reading') },
         { key: 'distance', label: 'Distance', num: true, sort: true, value: (r) => r.distance, render: (r) => format(r.distance, 'distance') },
-        { key: 'logged', label: 'Logged', num: true, sort: true, value: (r) => r.logged, render: (r) => twoLine(format(r.logged, 'distance'), r.distance && r.logged != null ? `${pctText(Math.min(100, (r.logged / r.distance) * 100), 0)} of it` : null) },
+        { key: 'logged', label: 'Logged', num: true, sort: true, value: (r) => r.logged, render: (r) => twoLine(format(r.logged, 'distance'), r.distance && r.logged != null ? `${loggedShare(r)} of it` : null) },
         { key: 'not_logged', label: 'Not logged', num: true, sort: true, value: (r) => r.not_logged, render: (r) => twoLine(format(r.not_logged, 'distance'), r.not_logged == null ? null : r.not_logged > GAP_KM ? 'driven in gaps' : 'none') },
         { key: 'per_year', label: 'Per year', num: true, sort: true, value: (r) => r.per_year, title: 'At the pace of this period',
           render: (r) => twoLine(format(r.per_year, 'distance', { digits: 0 }), r.per_year != null ? `pace of ${formatNumber(Math.round(r.basis_days))} days` : 'needs a week of data') },

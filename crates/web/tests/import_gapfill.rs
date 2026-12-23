@@ -171,6 +171,8 @@ async fn kit_with(more: impl FnOnce(&db::Db, CarId)) -> Kit {
     let store = ingest::Store::new(data.join("can"), v);
     let engine = Engine::new(db.clone(), store, engine::Options::default());
     engine.start().unwrap();
+    // (what a start does with the stored rows is done, so no page is read halfway through it)
+    engine.idle().await;
     let (e2, d2) = (engine.clone(), db.clone());
     let s = TestServer::start_with(move |b| b.cars(Arc::new(EngineCars(d2))).service(Arc::new(e2))).await;
     Kit { s, car: format!("c{car}"), _engine: engine, _dir: dir }
@@ -334,7 +336,13 @@ async fn the_chosen_import_fills_what_live_history_lacks() {
 /// as the live row stored when the car's switch is off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trip_and_timeline_fill_a_live_drive_as_the_drives_list_does() {
-    let k = kit().await;
+    // (a drive without a position is one whose samples have none: with fixes in them its row gets its own at the start,
+    // and there is nothing for an import to fill)
+    let no_fix = |db: &db::Db, car: CarId| {
+        let ls: Vec<Sample> = live_samples().into_iter().map(|s| Sample { lat: None, lon: None, ..s }).collect();
+        db.write_points(car, Source::Live, LIVE_AT, LIVE_AT + 20 * MIN, &ls).unwrap();
+    };
+    let k = kit_with(no_fix).await;
     let car = k.car.clone();
     let mut admin = k.s.admin().await;
     let trip = format!("/api/v1/cars/{car}/trip?from_ms={DAY0}&to_ms={}", DAY0 + 5 * H);

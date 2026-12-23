@@ -622,6 +622,9 @@ pub(crate) struct Inner {
     /// holder, which asks for it again as it lets the gate go unless it looks at the car afresh itself
     /// ([`Clearing`]). Taken with the gate tried and let go under it, so none is missed.
     pub(crate) clear_owed: Mutex<std::collections::HashSet<CarId>>,
+    /// The cars whose last look at their stored logs, or last rebuild, failed: a rebuild an admin asks for then clears
+    /// the car afresh, never going on with the one left there ([`jobs`]).
+    pub(crate) look_failed: Mutex<std::collections::HashSet<CarId>>,
     /// Tests: called after each part of a clearing, the car's lock let go.
     pub(crate) clear_part_hook: Mutex<Option<CarHook>>,
     /// Tests: the next CAN key taken from a car stops as by a crash before its samples are taken out.
@@ -1196,6 +1199,7 @@ impl Engine {
                 rezone_small_hook: Mutex::new(None),
                 clear_gates: Mutex::new(HashMap::new()),
                 clear_owed: Mutex::new(std::collections::HashSet::new()),
+                look_failed: Mutex::new(std::collections::HashSet::new()),
                 clear_part_hook: Mutex::new(None),
                 drop_key_crash: std::sync::atomic::AtomicBool::new(false),
                 drop_key_crash_days: std::sync::atomic::AtomicBool::new(false),

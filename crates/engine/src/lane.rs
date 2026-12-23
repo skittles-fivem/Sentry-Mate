@@ -815,6 +815,7 @@ impl Engine {
     /// rebuild cleared, or a layout or order of inputs not followed yet, never waits for a restart. The wait is not
     /// counted as work: a failure that lasts (a damaged file) is tried again every few minutes for as long as it does.
     pub(crate) fn rebuild_owed_later(&self, car: CarId, err: &Error) {
+        crate::lock(&self.inner.look_failed).insert(car);
         // (tests: stopped as by a crash, the next start's to do)
         if !crate::full::left_for_restart(err) && self.rebuild_owed(car) {
             self.look_later(car, false);

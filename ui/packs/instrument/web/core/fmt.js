@@ -170,6 +170,11 @@ export function spotText(p) {
   const lat = p.lat ?? p.position?.lat, lon = p.lon ?? p.position?.lon;
   return Number.isFinite(lat) && Number.isFinite(lon) ? `${lat.toFixed(4)}, ${lon.toFixed(4)}` : null;
 }
+/** What a place point shows where one with no place, no address and no position says so (NO_PLACE): its name, else its position, else null. */
+export const placeText = (p) => placeName(p) || spotText(p);
+export const NO_PLACE = 'Place not known';
+/** Whether nothing says where a finished drive began or ended: it is then named once, never as two empty ends with an arrow. */
+export const noPlaces = (d) => d?.end_ms != null && !placeText(d.start) && !placeText(d.end);
 /** The address line under a place name ('Sanchez St, Noe Valley'), or null when it would repeat the name. */
 export function placeDetail(p) {
   if (!p || typeof p !== 'object') return null;

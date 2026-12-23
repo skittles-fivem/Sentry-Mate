@@ -3203,6 +3203,34 @@ fn a_preferred_key_set_while_the_engine_stops_leaves_its_rebuild_marked_for_the_
     });
 }
 
+/// A rebuild cut off half way, its time cleared and part of it made again, and another asked for as the engine stops:
+/// an admin's plain ask leaves its mark as it stands, so the next start goes on where it was; one for a change (a
+/// preferred key) has the next start make the whole of it again.
+#[test]
+fn a_rebuild_asked_for_as_the_engine_stops_starts_one_cut_off_over_only_for_a_change() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car_of_minutes(&k, 4).await;
+        let key = format!("car/{car}/rebuild");
+        let mark = serde_json::json!({ "from_ms": 0, "to_ms": u64::MAX, "started_ms": 1, "cleared": true });
+        k.db.kv().put("engine", &key, &serde_json::to_vec(&mark).unwrap()).unwrap();
+        let kept = || -> serde_json::Value {
+            serde_json::from_slice(&k.db.kv().get("engine", &key).unwrap().expect("a mark")).unwrap()
+        };
+        let request = k.engine.hold_writer().expect("a writer before the stop");
+        k.engine.stopping();
+        assert!(k.engine.rebuild(Scope::car(car)).is_err());
+        assert_eq!(kept(), mark, "an admin's ask has the next start clear what was made again");
+        let whole = engine::jobs::What::WHOLE;
+        let cause = engine::versions::Cause::preferred_key();
+        assert!(k.engine.rebuild_because(Scope::car(car), whole, cause, false).is_err());
+        assert_eq!(kept()["cleared"], false, "the change is not in what was made before it");
+        drop(request);
+        stop_writers(&k.engine).await;
+        next_start_finishes(&k, car).await;
+    });
+}
+
 /// Once the stop's wait for the writers ended, a whole rebuild asked for by work that holds no writer (a detached task
 /// that was not waited for) writes nothing to the data folder: no mark is put, and none is left running.
 #[test]

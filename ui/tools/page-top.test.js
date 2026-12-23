@@ -230,8 +230,9 @@ for (const pack of BUILT_ON_INSTRUMENT) {
       { id: 'charges', item: 'charge', page: 25, rows: '.charges-table tbody tr[data-href]', link: 'a.main', more: '.charges-table .tbl-foot button', sort: 'added:desc' },
       { id: 'timeline', item: 'drive', page: 50, rows: '.tl-rows .tl-item:not(.tl-skel)', link: '[data-kind="drive"] a.tl-kind', more: '.tl-rows .list-foot button' },
     ];
-    // every row, also one whose page is not there yet (it is no link)
-    const ALL = { drives: '.drives-table tbody tr:not(.tbl-skel)', charges: '.charges-table tbody tr:not(.tbl-skel)', timeline: '.tl-rows .tl-item:not(.tl-skel)' };
+    // every row, also one whose page is not there yet (it is no link); of the page on screen alone: while a live refresh
+    // builds the next one, that one's list is in the document too, outside #view
+    const ALL = { drives: '#view .drives-table tbody tr:not(.tbl-skel)', charges: '#view .charges-table tbody tr:not(.tbl-skel)', timeline: '#view .tl-rows .tl-item:not(.tl-skel)' };
     const rowsOf = (page, l) => page.locator(ALL[l.id]).count();
     const rowsAre = (page, l, n) => page.waitForFunction(([sel, x]) => document.querySelectorAll(sel).length === x, [ALL[l.id], n], { timeout: 30000 });
     // the car with the longest list, and the list's address there over all its history
@@ -327,8 +328,13 @@ for (const pack of BUILT_ON_INSTRUMENT) {
           await go(page, url);
           await ready(page, l.id);
           await rowsAre(page, l, l.page);
-          assert.deepEqual(reads.map((q) => q.get('limit')), [String(l.page)]);
-          if (l.id !== 'timeline') assert.deepEqual([reads[0].get('sort'), reads[0].get('dir')], ['start', 'desc']);
+          // (no read at all when the first visit's own answer is still fresh: a quick run is back here within its 10 s)
+          assert.ok(reads.length <= 1, `at most one read of the list: ${reads.map(String).join(' | ')}`);
+          for (const q of reads) {
+            assert.equal(q.get('limit'), String(l.page));
+            if (l.id !== 'timeline') assert.deepEqual([q.get('sort'), q.get('dir')], ['start', 'desc']);
+          }
+          if (sort) assert.notEqual(await page.evaluate((id) => document.querySelector(`#view .${id}-table .tbl-sort-pick`).value, l.id), sort, 'newest first again');
         });
       });
     }
@@ -345,7 +351,7 @@ for (const pack of BUILT_ON_INSTRUMENT) {
         await ready(page, 'charges');
         // (a press on a page about to be replaced may be lost: pressed again)
         for (let i = 0; i < 10 && (await rowsOf(page, l)) <= l.page; i++) {
-          await page.locator(l.more).click({ timeout: 5000 }).catch(() => {});
+          await page.locator('#view').locator(l.more).click({ timeout: 5000 }).catch(() => {});
           await page.waitForTimeout(1000);
         }
         await swap();

@@ -9,16 +9,31 @@
 //! its switch), and their values taken out of the car's Now. The stored samples themselves are never changed, and no
 //! other day is built again. The car is marked done last (`car/<id>/stream_checked`): cut off, it is all done again to
 //! the same end.
+//!
+//! The same mark's second version looks for the live drives and charges stored with no position though the car's inputs
+//! had fixes in them ([`Engine::fill_placeless`]): one stale fix before them once took every fix after it out of a
+//! window with itself ([`timeline::FixRuns`]). The position alone is filled in the stored row, with the saved place
+//! there; a charge then gets its place's price. The row is never made again: its samples may be gone, or make another
+//! row by the rules of now.
 
 use crate::guarding::settled;
+use crate::pipeline::all_rows;
 use crate::records::{self, DAY_MS, NS};
-use crate::{Engine, Result, lock};
-use model::{CarId, Input, Sample, Stream};
+use crate::{Engine, Error, Event, Result, lock};
+use model::{CarId, Charge, Drive, Input, Position, Sample, Source, Stream};
+use std::collections::HashMap;
 use std::sync::Arc;
 use timeline::streamed::{NEAR_MS, bad_seconds, is_record, needs_others};
 
 /// The version of the check: a car marked with an older one is checked again.
-const CHECK: u32 = 1;
+const CHECK: u32 = 2;
+/// The version that looked for the bad streaming records alone.
+const RECORDS_CHECK: u32 = 1;
+/// How many rows are given their place in one write (the car is held while it is made).
+const AT_ONCE: usize = 200;
+
+/// Rows by id: the span each was looked at with, and the first and last position in it.
+type Ends = HashMap<u64, ((u64, u64), Position, Position)>;
 
 fn out_key(car: CarId) -> String {
     format!("car/{car}/stream_out")
@@ -75,7 +90,8 @@ impl Engine {
         Ok(o)
     }
 
-    /// Looks for bad streaming records in the stored samples of every car not looked at yet.
+    /// Looks for bad streaming records in the stored samples, and for rows without a place they should have, of every
+    /// car not looked at yet.
     pub(crate) fn work_stream_check(&self) -> Result<()> {
         let mut first_err = None;
         for car in crate::rehome::car_ids(self)? {
@@ -83,24 +99,170 @@ impl Engine {
             if self.is_stopping() {
                 break;
             }
-            if let Err(e) = self.check_stored_records(car) {
+            if let Err(e) = self.check_stored(car) {
                 first_err.get_or_insert(e);
             }
         }
         first_err.map_or(Ok(()), Err)
     }
 
-    fn check_stored_records(&self, car: CarId) -> Result<()> {
+    /// Looks through what the car has stored, as far as that was not done yet: for bad streaming records, then for
+    /// rows without a place they should have.
+    fn check_stored(&self, car: CarId) -> Result<()> {
         let db = &self.inner.db;
-        if records::get::<u32>(db, NS, &checked_key(car))?.is_some_and(|v| v >= CHECK) {
+        let done = records::get::<u32>(db, NS, &checked_key(car))?.unwrap_or(0);
+        if done < RECORDS_CHECK {
+            if !self.check_stored_records(car)? {
+                return Ok(());
+            }
+            records::put(db, NS, &checked_key(car), &RECORDS_CHECK)?;
+        }
+        if done >= CHECK || !self.fill_placeless(car)? {
             return Ok(());
         }
+        // (once they are filled: cut off before, those left are found again)
+        records::put(db, NS, &checked_key(car), &CHECK)
+    }
+
+    /// Asks for the look at the car's stored rows again where one waited for the rebuild that just ended.
+    pub(crate) fn stream_check_after_rebuild(&self, car: CarId) -> Result<()> {
+        let done = records::get::<u32>(&self.inner.db, NS, &checked_key(car))?.unwrap_or(0);
+        // (a full rebuild's engine over its copy runs no such work)
+        if done < CHECK && self.handle().is_ok() {
+            self.send(crate::Work::StreamCheck);
+        }
+        Ok(())
+    }
+
+    /// Whether the car's rows are being made again, or are about to be: they are not touched meanwhile.
+    fn rows_to_be_made(&self, car: CarId) -> Result<bool> {
+        Ok(self.rebuild_holds(car)? || self.remade_in_place(car)? || self.rebuild_owed(car) || self.version_held(car))
+    }
+
+    /// Gives the car's live drives and charges stored without a position the one their own stored seconds have. Only
+    /// that is ever changed, in the row as it is stored: a row whose samples are gone, do not read or would make
+    /// another row now stays as it is. Whether it came to the end: not while the car's rows are being made again, or
+    /// are about to be (looked at after a rebuild in place, else at the next start), nor when the server stops.
+    fn fill_placeless(&self, car: CarId) -> Result<bool> {
+        let db = &self.inner.db;
+        if self.rows_to_be_made(car)? {
+            return Ok(false);
+        }
+        let drives = all_rows::<Drive>(db, car, 0, u64::MAX, Some(Source::Live))?
+            .into_iter()
+            .filter(|d| d.start.is_none() || d.end.is_none())
+            .map(|d| (false, d.id, (d.start_ms, d.end_ms)));
+        let mut blind: Vec<(bool, u64, (u64, u64))> = drives.collect();
+        let charges = all_rows::<Charge>(db, car, 0, u64::MAX, Some(Source::Live))?
+            .into_iter()
+            .filter(|c| c.position.is_none())
+            .map(|c| (true, c.id, (c.start_ms, c.end_ms)));
+        blind.extend(charges);
+        for some in blind.chunks(AT_ONCE) {
+            let (mut drives, mut charges) = (Ends::new(), Ends::new());
+            for &(charge, id, span) in some {
+                if self.is_stopping() {
+                    return Ok(false);
+                }
+                if let Some((first, last)) = self.ends_of(car, span)? {
+                    let of = if charge { &mut charges } else { &mut drives };
+                    of.insert(id, (span, first, last));
+                }
+            }
+            if !(drives.is_empty() && charges.is_empty()) && !self.fill_ends(car, &drives, &charges)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The first and the last position of the seconds of a live row, made one from the inputs as its track is. `None`:
+    /// there is none, or a day of them does not read.
+    fn ends_of(&self, car: CarId, (start_ms, end_ms): (u64, u64)) -> Result<Option<(Position, Position)>> {
+        let db = &self.inner.db;
+        let (from, to) = (start_ms, end_ms.max(start_ms).saturating_add(1));
+        // (SMO's fixes that disagree with the other inputs' are used in no row)
+        let smo = records::smo_gps(db, car)?.is_none_or(|g| g.trusted);
+        // (most rows without a position have no fix at all: only those two columns are read then)
+        let mut any = false;
+        for input in self.source_order(car).iter().filter(|&i| smo || i != Input::Smo) {
+            let f = match db.read_fields::<Sample>(car, Stream::from(input), from, to, &["lat", "lon"]) {
+                Ok(f) => f,
+                Err(e) if e.is_damage() => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            let [(_, lat), (_, lon)] = f.values.as_slice() else { continue };
+            any |= lat.iter().zip(lon).any(|(a, b)| a.zip(*b).is_some_and(|(a, b)| timeline::real_fix(a, b)));
+        }
+        if !any {
+            return Ok(None);
+        }
+        let samples = match self.live_fused_by(car, from, to, smo) {
+            Ok(f) => f.samples,
+            Err(Error::Db(e)) if e.is_damage() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let fix = |s: &Sample| timeline::position(s).filter(|p| timeline::real_fix(p.lat, p.lon));
+        Ok(samples.iter().find_map(fix).zip(samples.iter().rev().find_map(fix)))
+    }
+
+    /// Puts the positions found into the rows that still lack them and are still those looked at, with the saved place
+    /// there, and tells of them. `false`: the car's rows are about to be made again.
+    fn fill_ends(&self, car: CarId, drives: &Ends, charges: &Ends) -> Result<bool> {
+        let db = &self.inner.db;
+        let (drives, charges) = {
+            let l = self.car_lock(car);
+            let _held = self.lock_live_named(car, &l, "drives and charges given the place they were stored without");
+            if self.rows_to_be_made(car)? {
+                return Ok(false);
+            }
+            let places = self.places();
+            let place = |p: &Position| places.place_at(p.lat, p.lon).map(|x| x.id);
+            let ids: Vec<u64> = drives.keys().copied().collect();
+            let drives = db.change::<Drive>(car, &ids, |d| {
+                let (_, first, last) = drives.get(&d.id).filter(|f| f.0 == (d.start_ms, d.end_ms))?;
+                if d.start.is_some() && d.end.is_some() {
+                    return None;
+                }
+                let mut d = d.clone();
+                if d.start.is_none() {
+                    (d.start_place, d.start) = (place(first), Some(first.clone()));
+                }
+                if d.end.is_none() {
+                    (d.end_place, d.end) = (place(last), Some(last.clone()));
+                }
+                Some(d)
+            })?;
+            let ids: Vec<u64> = charges.keys().copied().collect();
+            let charges = db.change::<Charge>(car, &ids, |c| {
+                let (_, first, _) = charges.get(&c.id).filter(|f| f.0 == (c.start_ms, c.end_ms))?;
+                c.position.is_none().then(|| Charge { place: place(first), position: Some(first.clone()), ..c.clone() })
+            })?;
+            (drives, charges)
+        };
+        let spans = drives.iter().map(|d| (d.start_ms, d.end_ms)).chain(charges.iter().map(|c| (c.start_ms, c.end_ms)));
+        let span = spans.map(|(a, b)| (a, b.max(a).saturating_add(1))).reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)));
+        let Some((from_ms, to_ms)) = span else { return Ok(true) };
+        tracing::info!(car, drives = drives.len(), charges = charges.len(), "given the place they were stored without");
+        self.emit(Event::Rows { car, kinds: vec!["drives", "charges", "visits"], from_ms, to_ms });
+        // (their place's price, for those with no cost; and the charges beside them the car stood at the same place at)
+        for c in &charges {
+            self.place_costs_in(car, c.start_ms, c.start_ms.saturating_add(1));
+        }
+        self.stayed_soon(car, from_ms, to_ms)?;
+        self.send_now(car);
+        Ok(true)
+    }
+
+    /// Looks for bad streaming records in all of the car's stored samples; whether it came to the end.
+    fn check_stored_records(&self, car: CarId) -> Result<bool> {
+        let db = &self.inner.db;
         let mut days: Vec<u64> = db.days::<Sample>(car, Stream::TeslaApi)?.into_iter().map(|d| d.start_ms).collect();
         days.sort_unstable();
         let (mut found, mut unread) = (0, None);
         for day in days.into_iter().rev() {
             if self.is_stopping() {
-                return Ok(());
+                return Ok(false);
             }
             match self.bad_records(car, day, day.saturating_add(DAY_MS)) {
                 Ok(bad) if bad.is_empty() => {}
@@ -115,7 +277,7 @@ impl Engine {
         if let Some(e) = unread {
             return Err(e);
         }
-        records::put(db, NS, &checked_key(car), &CHECK)
+        Ok(true)
     }
 
     /// Looks for bad streaming records in the Tesla API's data that came since the car's last build of it: each was

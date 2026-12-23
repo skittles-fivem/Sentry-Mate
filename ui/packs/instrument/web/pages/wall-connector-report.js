@@ -36,6 +36,8 @@ const LIVE_PATH = 'wall-connector-report/live';
 const LIVE_MS = 5000;
 // an idle connector is read once a minute: temperatures up to this old are its temperatures now
 const FRESH_MS = 120_000;
+// they are called "now" while "last read" over them says "just now" (shared/time.js formatRelative), then by their age
+const JUST_MS = 45_000;
 // the temperatures' colours, as on the other pages' temperature charts
 const TEMPS = [['handle_temp_max_c', 'Handle', '--warm'], ['pcba_temp_max_c', 'Electronics', '--c-power']];
 const DAY = 86_400_000;
@@ -373,7 +375,7 @@ export async function mount(ctx) {
     const t = c.temps;
     if (!t || !p.temps) return;
     const old = t.at_ms != null && ctx.api.now() - t.at_ms > FRESH_MS;
-    const age = t.at_ms == null ? 'not read yet' : old ? `as read ${ago(t.at_ms)}` : 'now';
+    const age = t.at_ms == null ? 'not read yet' : ctx.api.now() - t.at_ms < JUST_MS ? 'now' : `as read ${ago(t.at_ms)}`;
     draw('age', age, () => { p.age.textContent = age; });
     p.temps.classList.toggle('is-old', old);
     draw('figs', [t.handle_c, t.pcba_c, t.mcu_c].join(), () => replace(p.figs,

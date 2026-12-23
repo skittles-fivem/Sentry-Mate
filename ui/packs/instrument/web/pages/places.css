@@ -193,7 +193,9 @@
 :root[data-phone] .places-page .cell-text > *, :root[data-phone] .pl-hist { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 :root[data-phone] .places-page a.pl-name { display: inline-flex; align-items: center; min-height: var(--tap); margin-block: round(-0.75rem, var(--e)); font-size: max(1rem, var(--fs-floor)); }
 :root[data-phone] .places-page .pl-hist > *, :root[data-phone] .places-page .pl-hist a.link { display: inline-block; --LH: var(--tap); }
-:root[data-phone] .places-page .pl-hist > .pl-hist-cars { order: 1; flex-basis: 100%; } /* (the short facts share the first line) */
+/* (the charges and the stops, the short facts, share the first line; the drives, with their cars, come after them) */
+:root[data-phone] .places-page .pl-hist > :nth-child(2) { order: 1; }
+:root[data-phone] .places-page .pl-hist > .pl-hist-cars { flex-basis: 100%; }
 /* (nothing to press in the line over it: no finger's room between the two) */
 :root[data-phone] .places-page .pl-hist:not(:has(> a.link)) > .pl-hist-cars { margin-top: round(-1.25rem, var(--e)); }
 /* (each of its lines is as tall as a finger, a plain one too: the room between them and the parts around is in there) */

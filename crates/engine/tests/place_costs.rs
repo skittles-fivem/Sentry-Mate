@@ -1239,3 +1239,64 @@ async fn a_cost_left_over_a_fraction_of_a_logged_charge_is_put_over_all_of_it() 
         assert_eq!(shown(&e, &more), cost(9.0, "tariff"));
     }
 }
+
+/// Live drives and charges an older server stored without a position, though their own seconds have fixes, get it after
+/// the update, and a charge its place's price with it. A row whose samples are gone, or give no fix that is used, stays
+/// as it was stored, as does everything else of every row. Looked at again, nothing changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_stored_without_the_place_their_samples_have_get_it_and_none_is_lost() {
+    let d = data();
+    let older = d.start().await;
+    let place = home(&older, d.car, Some(flat(0.30)));
+    older.idle().await;
+    assert!(older.stop_writers(Duration::from_secs(30)));
+    drop(older);
+    let blind = |day: u64| Charge { position: None, ..d.charge(Source::Live, 0, T0 + day * DAY) };
+    let (filled, trimmed, distrusted) = (blind(1), blind(3), blind(5));
+    // (its samples have a speed and fixes but no gear: made again, there would be no drive)
+    let (there, gone) = (drive(d.car, T0 + 7 * DAY, 1000.0), drive(d.car, T0 + 9 * DAY, 1100.0));
+    d.put(&[filled.clone(), trimmed.clone(), distrusted.clone()]);
+    d.db.upsert(d.car, &[there.clone(), gone.clone()]).unwrap();
+    // a reading every 10 s of the row, from 20 s after its start, `step` degrees north of the one before
+    let fixes = |stream: model::Stream, (a, b): (u64, u64), step: f64| {
+        let of = |i: u64| model::Sample {
+            t_ms: a + 20_000 + i * 10_000,
+            lat: Some(HOME.0 + i as f64 * step),
+            lon: Some(HOME.1),
+            speed_kmh: Some(step * 1e5),
+            ..model::Sample::default()
+        };
+        let v: Vec<model::Sample> = (0..(b - a) / 10_000 - 2).map(of).collect();
+        d.db.write_points(d.car, stream, a, b, &v).unwrap();
+        v.last().unwrap().clone()
+    };
+    fixes(model::Stream::TeslaApi, (filled.start_ms, filled.end_ms), 0.0);
+    fixes(model::Stream::Smo, (distrusted.start_ms, distrusted.end_ms), 0.0);
+    let last = fixes(model::Stream::TeslaApi, (there.start_ms, there.end_ms), 0.0005);
+    let word = serde_json::json!({ "trusted": false, "to_ms": T0 + 20 * DAY });
+    d.db.kv().put("engine", &format!("car/{}/smo_gps", d.car), &serde_json::to_vec(&word).unwrap()).unwrap();
+
+    for _ in 0..2 {
+        d.db.kv().delete("engine", &format!("car/{}/stream_checked", d.car)).unwrap();
+        let e = d.start().await;
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+        let charge = |ch: &Charge| d.db.get::<Charge>(d.car, ch.id).unwrap().expect("the charge is kept");
+        let got = charge(&filled);
+        let p = got.position.clone().expect("its own first fix");
+        assert_eq!((p.t_ms, p.lat, p.lon), (filled.start_ms + 20_000, HOME.0, HOME.1));
+        assert_eq!(got, Charge { position: Some(p), place: Some(place), ..filled.clone() });
+        assert_eq!(shown(&e, &filled), cost(6.6, "tariff"), "22 kWh at 0.30");
+        assert_eq!(charge(&trimmed), trimmed, "no samples");
+        assert_eq!(charge(&distrusted), distrusted, "SMO's fixes are not used");
+
+        let drive = |x: &model::Drive| d.db.get::<model::Drive>(d.car, x.id).unwrap().expect("the drive is kept");
+        let got = drive(&there);
+        let (start, end) = (got.start.clone().unwrap(), got.end.clone().unwrap());
+        assert_eq!((start.t_ms, start.lat), (there.start_ms + 20_000, HOME.0));
+        assert!(end.t_ms == last.t_ms && (end.lat - last.lat.unwrap()).abs() < 1e-6, "{end:?}");
+        let want = model::Drive { start: Some(start), end: Some(end), start_place: Some(place), ..there.clone() };
+        assert_eq!(got, want);
+        assert_eq!(drive(&gone), gone, "no samples");
+        assert!(e.stop_writers(Duration::from_secs(30)));
+    }
+}

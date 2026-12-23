@@ -956,6 +956,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false, retrie
     // gone to (an entry more: one step back is then this page): read it when it is needed
     get cameFrom() { return rec.hash === globalThis.location.hash ? cameFrom : null; },
     params: period ? periodParams(period) : {},
+    live, // built off screen for live data, while the page before stays on screen until this one is ready
     // the page's lists: lists.set(name, { count(), sort() }) says how each is now, leftLists how they were when this
     // address was left (Back, Forward) or built again (see leftList in first-reads.js), until the page is ready
     lists: new Map(), leftLists: listsLeft,

@@ -13,8 +13,9 @@ import { formatTime, formatDate, formatDuration, formatDateRange, zoneName, dayK
 import { formatNumber } from '../shared/i18n.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { trackBounds } from '../shared/tracks.js';
+import { shareText } from '../shared/storage.js';
 import { icon } from '../core/icons.js';
-import { spotText, costText, chargerLocation, chargePlace } from '../core/fmt.js';
+import { placeText, NO_PLACE, costText, chargerLocation, chargePlace } from '../core/fmt.js';
 import { pageHead, panel, metric, csvButton, byTouch } from '../core/page.js';
 import { dataTable, warmTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
@@ -40,7 +41,7 @@ const enc = encodeURIComponent;
 const iso = (ms) => (ms == null ? '' : new Date(ms).toISOString());
 const pct = (v) => format(v, 'percent');
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-const placeLabel = (p) => p?.place?.name || p?.label || p?.address?.short || spotText(p) || '—';
+const placeLabel = (p) => placeText(p) || NO_PLACE;
 const pointHref = (p, lat, lon) => (p?.place?.id ? state.buildUrl('places', { query: { place: p.place.id } })
   : lat != null && lon != null ? state.buildUrl('places', { query: { lat: lat.toFixed(5), lon: lon.toFixed(5), new: 1 } }) : null);
 const COST_SOURCE = { tariff: 'place price', manual: 'typed by hand', free_supercharging: 'free Supercharging', teslamate: 'imported', tesla_invoice: 'Tesla invoice', teslafi: 'TeslaFi' };
@@ -283,7 +284,7 @@ export async function mount(ctx) {
   const timePanel = panel({ title: 'Time spent', icon: 'clock', cover: 'trip.chart.time_spent', side: csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'trip', dayKey(from, tz), 'time'), SPLIT.map(([k, l]) => ({ part: l, minutes: Math.round((tm[k] || 0) / 60000), share: splitTotal ? Math.round(((tm[k] || 0) / splitTotal) * 1000) / 10 : null })), [column('Part', 'part'), column('Minutes', 'minutes'), column('Share (%)', 'share')]) }) },
     splitBar,
     h('ul', { class: 'trip-split-legend' }, SPLIT.map(([k, l, tone]) => h('li', null, h('i', { dataset: { tone }, 'aria-hidden': 'true' }), h('span', null, l),
-      h('b', null, formatDuration(tm[k] || 0)), h('span', { class: 'faint' }, splitTotal ? `${formatNumber(((tm[k] || 0) / splitTotal) * 100, { maximumFractionDigits: 0 })}%` : '—')))),
+      h('b', null, formatDuration(tm[k] || 0)), h('span', { class: 'faint' }, splitTotal ? shareText((tm[k] || 0) / splitTotal) : '—')))),
     h('p', { class: 'note' }, 'Parked time is split into awake and asleep; time with no log (a paused recording, a failed check) is “not recorded” and is never counted as sleep.'));
 
   /* ---------- energy used and put back */
@@ -361,8 +362,8 @@ export async function mount(ctx) {
       { key: 'start', label: 'Start', sort: 'start', firstDir: 'asc', cover: ['trip.drives.date', 'trip.drives.link.details'], csv: (d) => iso(d.start_ms),
         render: (d) => h('span', { class: 'cell-text' }, h(d.flags?.provisional ? 'span' : 'a', d.flags?.provisional ? { class: 'main' } : { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }), title: 'Open this drive' }, `${formatDate(d.start_ms, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(d.start_ms, tz)}`),
           h('span', { class: 'sub' }, d.flags?.in_progress ? 'driving now' : `to ${formatTime(d.end_ms, tz)}`)) },
-      { key: 'from', label: 'From', cls: 'col-place col-grow', cover: ['trip.drives.start', 'trip.drives.link.geofence_start'], csv: (d) => placeLabel(d.start), render: (d) => placeCell(d.start, d.start?.lat, d.start?.lon) },
-      { key: 'to', label: 'To', cls: 'col-place col-grow', cover: ['trip.drives.destination', 'trip.drives.link.geofence_end'], csv: (d) => placeLabel(d.end), render: (d) => (d.flags?.in_progress ? h('span', { class: 'cell-text' }, h('span', { class: 'main faint' }, 'driving now')) : placeCell(d.end, d.end?.lat, d.end?.lon)) },
+      { key: 'from', label: 'From', cls: 'col-place col-grow', cover: ['trip.drives.start', 'trip.drives.link.geofence_start'], csv: (d) => placeText(d.start) || '', render: (d) => placeCell(d.start, d.start?.lat, d.start?.lon) },
+      { key: 'to', label: 'To', cls: 'col-place col-grow', cover: ['trip.drives.destination', 'trip.drives.link.geofence_end'], csv: (d) => placeText(d.end) || '', render: (d) => (d.flags?.in_progress ? h('span', { class: 'cell-text' }, h('span', { class: 'main faint' }, 'driving now')) : placeCell(d.end, d.end?.lat, d.end?.lon)) },
       { key: 'duration', label: 'Duration', num: true, sort: 'duration', cover: ['trip.drives.duration', 'trip.drives.link.duration_hint'], csv: (d) => (d.duration_ms == null ? null : Math.round(d.duration_ms / 60000)),
         render: (d) => h('span', { class: 'cell-text cell-num', title: `${hm(d.duration_ms)} (hours:minutes), ${formatTime(d.start_ms, tz)} to ${d.end_ms ? formatTime(d.end_ms, tz) : 'now'}` },
           h('span', { class: 'main' }, formatDuration(d.duration_ms))) },
@@ -385,7 +386,7 @@ export async function mount(ctx) {
       { key: 'start', label: 'Start', sort: 'start', firstDir: 'asc', cover: ['trip.charges.date', 'trip.charges.link.details'], csv: (c) => iso(c.start_ms),
         render: (c) => h('span', { class: 'cell-text' }, h(c.flags?.provisional ? 'span' : 'a', c.flags?.provisional ? { class: 'main' } : { class: 'main', href: state.buildUrl('charge', { car: cid, charge: c.id }), title: 'Open this charge' },`${formatDate(c.start_ms, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(c.start_ms, tz)}`),
           h('span', { class: 'sub' }, c.end_ms ? `${c.kind === 'dc' ? 'DC' : c.kind === 'ac' ? 'AC' : 'AC or DC unknown'}, to ${formatTime(c.end_ms, tz)}` : 'charging now')) },
-      { key: 'place', label: 'Place', cls: 'col-place col-grow', cover: ['trip.charges.location', 'trip.charges.link.geofence'], csv: (c) => placeLabel(chargePoint(c)), render: (c) => placeCell(chargePoint(c), c.position?.lat, c.position?.lon) },
+      { key: 'place', label: 'Place', cls: 'col-place col-grow', cover: ['trip.charges.location', 'trip.charges.link.geofence'], csv: (c) => placeText(chargePoint(c)) || '', render: (c) => placeCell(chargePoint(c), c.position?.lat, c.position?.lon) },
       { key: 'duration', label: 'Charging', num: true, sort: 'duration', cover: 'trip.charges.duration', csv: (c) => (c.charging_ms == null ? null : Math.round(c.charging_ms / 60000)),
         render: (c) => h('span', { class: 'nowrap', title: `Time actually charging; waiting while plugged in is left out${c.plugged_ms != null ? `. Plugged in ${formatDuration(c.plugged_ms)}` : ''}` }, formatDuration(c.charging_ms)) },
       { key: 'cost', label: 'Cost', num: true, sort: 'cost', cover: ['trip.charges.cost', 'trip.charges.link.cost'], csv: (c) => (c.cost ? `${c.cost.amount} ${c.cost.currency}` : ''), render: (c) => costCell(c, cid, admin) },

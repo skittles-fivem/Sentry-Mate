@@ -304,7 +304,10 @@ a.now-link:hover .pill { border-color: var(--dot); }
 :root[data-phone] .now-inputs > .src-inputs { grid-row: 4; }
 :root[data-phone] .now-inputs .src-inputs-label { flex: 1 0 100%; }
 :root[data-phone] .now-inputs > .now-inputs-order { grid-area: 4 / 2; align-self: start; margin-block: round(-0.5rem, var(--e)); }
-:root[data-phone] .now-inputs > .now-inputs-hist { grid-row: 5; }
+/* (the history runs on as text under its label, as wide as the box: beside it, it had a narrow column) */
+:root[data-phone] .now-inputs > .now-inputs-hist { display: block; grid-row: 5; }
+:root[data-phone] .now-inputs-hist > .src { display: inline; vertical-align: baseline; }
+:root[data-phone] .now-inputs-hist .src-marks { margin-right: round(0.375rem, var(--e)); }
 :root[data-phone] .now-inputs > .now-inputs-data { grid-row: 6; }
 
 /* Vehicle info (pages/vehicle-info.js): the car's build facts, each with its source and confidence */

@@ -27,6 +27,11 @@ WEEK_H = 168
 ZONE_OFFSET_H = {"America/Los_Angeles": -8, "America/Chicago": -6, "America/New_York": -5, "America/Denver": -7,
                  "America/Phoenix": -7}
 SERVER_ZONE = "America/Los_Angeles"
+# what the odd failed try outside a problem says
+ODD_ERRORS = {"could_not_sign": "The CAN Bridge could not sign a log: it was left out.",
+              "failed_check": "A log failed its check: it was left out.",
+              "unreadable": "A log could not be read: it was left out.",
+              "unreachable": "One try got no answer."}
 STATUSES = ("live", "idle", "paused", "off", "problem")
 
 
@@ -309,7 +314,10 @@ def _wall_rows(req, now):
             err = s["last_error"] or {}
             since = s["failing_since_ms"] or now
             c.open_since = (since, err.get("code") or code, err.get("message") or "The Wall Connector cannot be read.")
-            c.rate = lambda x, y: 0
+            # it is still tried at its pace, and every try fails: the last error is the last try's
+            c.rate = lambda x, y, step=step: int(max(0, min(y, now) - x) / 1000 / step)
+            if err:
+                c.last_error = dict(err, at_ms=max(since, now - now % (step * 1000)))
         out.append(c)
     return out
 
@@ -336,8 +344,7 @@ def _teslamate_rows(req, now):
     elif t.get("mqtt_quiet"):
         m.status, m.reason = "problem", "quiet"
         m.open_since = (t["mqtt_quiet"], "quiet", "The broker is connected but sends nothing.")
-    else:
-        m.next_ms = m.last_ok_ms + 5_000 if m.last_ok_ms else None
+    # (no next time: its messages come when they come)
 
     d = Conn("teslamate_db", "teslamate_db", "Local TeslaMate (database)", "/settings/integrations#teslamate",
              "requests")
@@ -536,6 +543,13 @@ def _hours(req, c, spans, now):
     return out
 
 
+def today_count(req, conn):
+    """Tries of a connection since the viewer's midnight, from its hourly counters: the pages of the Tesla API and of
+    TeslaFi say the number the Overview says."""
+    since = req.viewer_midnight()[0]
+    return sum(n for a, n, _ in _hours(req, conn, [], req.now) if a >= since)
+
+
 def _pct(ok, n):
     return None if n == 0 else round(100.0 * ok / n, 1)
 
@@ -594,6 +608,11 @@ def _view(req, c, problems, now):
         at = p["end_ms"] - MIN if p["end_ms"] is not None else p["start_ms"]
         if last_error is None or (last_error["at_ms"] or 0) < at:
             last_error = {"code": p["code"], "message": p["message"], "at_ms": at}
+    # the odd failed try outside a problem is an error too: kept where it is the newest
+    odd = next((a for a, _, e in reversed(hours) if e and not _overlap(spans, a, a + HOUR)), None)
+    if odd is not None and (last_error is None or (last_error["at_ms"] or 0) < odd):
+        code = kind_of(odd, 1) if smo else "unreachable"
+        last_error = {"code": code, "message": ODD_ERRORS[code], "at_ms": odd}
     return {
         "id": c.id, "kind": c.kind, "label": c.label, "car": c.car, "account": c.account, "status": c.status,
         "status_reason": c.reason, "last_ok_ms": c.last_ok_ms, "next_ms": c.next_ms, "pace": c.pace,

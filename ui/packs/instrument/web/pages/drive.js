@@ -15,7 +15,7 @@ import { pageHead, panel, metric, tag, csvButton } from '../core/page.js';
 import { createMap, mapAhead, routeEnds, boundsOf, padClear, mapFallback } from '../core/map.js';
 import { loadUPlot, mountPlot, timeAxis, valueAxis, colors, areaFill, hexA } from '../core/chart.js';
 import { rpx } from '../core/display.js';
-import { TYRES, val, spotText, placeDetail } from '../core/fmt.js';
+import { TYRES, val, placeText, noPlaces, NO_PLACE, placeDetail } from '../core/fmt.js';
 import { srcMark, isImported, apiOnly } from '../core/source.js';
 import { tooShort } from './consumption.js';
 import { backToList } from './back-to-list.js';
@@ -25,7 +25,7 @@ export const id = 'drive';
 export const css = true;
 export const title = () => 'Drive';
 
-const placeLabel = (p) => p?.place?.name || p?.label || p?.address?.short || spotText(p) || '—';
+const placeLabel = (p) => placeText(p) || NO_PLACE;
 const placeHref = (p) => (p?.place?.id ? state.buildUrl('places', { query: { place: p.place.id } })
   : p?.lat != null ? state.buildUrl('places', { query: { lat: p.lat.toFixed(5), lon: p.lon.toFixed(5), new: 1 } }) : null);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -141,7 +141,8 @@ export async function mount(ctx) {
     ['speed', 'power', 'soc', 'accuracy'].map((k) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: exp[k], onchange: (e) => { exp[k] = e.target.checked; gpxA.setAttribute('href', expUrl('gpx')); geoA.setAttribute('href', expUrl('geojson')); } }), { speed: 'speed', power: 'power', soc: 'battery %', accuracy: 'accuracy' }[k])));
 
   /* ---------- the layout */
-  const mapEl = h('div', { class: 'map', role: 'img', 'aria-label': `Map of the route from ${placeLabel(d.start)} to ${placeLabel(d.end)}` });
+  const endLabel = live && !placeText(d.end) ? 'driving now' : placeLabel(d.end); // (no end yet: never said to be not known)
+  const mapEl = h('div', { class: 'map', role: 'img', 'aria-label': noPlaces(d) ? 'Map of the route' : `Map of the route from ${placeLabel(d.start)} to ${endLabel}` });
   const readout = h('div', { class: 'glass-card hover-readout', hidden: true, 'aria-hidden': 'true' });
   const colourSeg = h('div', { class: 'seg route-colour', role: 'group', 'aria-label': 'Colour the route by' },
     [['speed', 'Speed'], ['power', 'Power'], ['plain', 'Plain']].map(([v, l]) => h('button', { class: 'seg-btn', type: 'button', 'aria-pressed': String(v === 'speed'), dataset: { colour: v }, onclick: () => colourRoute(v) }, l)));
@@ -225,7 +226,7 @@ export async function mount(ctx) {
     pageHead({
       back: { href: ctx.link('drives'), label: 'Drives' },
       eyebrow: `${live ? 'Drive in progress' : 'Drive'} · ${formatDate(t0, tz, { weekday: 'long', month: 'long' })}`,
-      title: [placeLabel(d.start), ' → ', d.end ? placeLabel(d.end) : 'driving now'],
+      title: noPlaces(d) ? NO_PLACE : [placeLabel(d.start), ' → ', endLabel],
       titleExtra: live ? h('span', { class: 'pill pill--lg pill--live' }, icon('live'), 'Live') : null,
       sub: [h('span', { cover: 'dd.context.drive' }, `${formatTime(t0, tz)} – ${live ? 'now' : formatTime(t1, tz)} ${zoneName(t0, tz)}`), headKm, headTime, h('span', { cover: 'dd.filter.car' }, car.name), srcMark(d, { estimated: true })],
       actions: [

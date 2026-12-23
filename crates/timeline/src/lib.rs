@@ -58,7 +58,8 @@ pub mod vin;
 mod window;
 
 pub use calc::{
-    DriveEnds, FIX_PLACEHOLDER_DEG, Fix, FixRun, FixRuns, MAX_FIX_KMH, drop_bad_fixes, far_islands, fix_of, real_fix,
+    DriveEnds, FIX_PLACEHOLDER_DEG, Fix, FixRun, FixRuns, MAX_FIX_KMH, drop_bad_fixes, far_islands, fix_of, position,
+    real_fix,
 };
 pub use drives::ODOMETER_OVER_GPS;
 pub use facts::{Closed, FactsCollector, LogFacts, NotRecorded};

@@ -30,6 +30,7 @@ class Overview(ServerCase):
                                "teslamate_db", "mqtt", "release_check"])
         # the online map tiles and the address lookup work as before, but are no rows of this list
         self.assertFalse({"tiles", "geocoding"} & set(ids))
+        self.assertIsNone(next(c for c in d["connections"] if c["id"] == "teslamate_mqtt")["next_ms"])  # as they come
         for c in d["connections"]:
             self.assertEqual(set(c), CONN_KEYS, c["id"])
             self.assertIn(c["kind"], KINDS)
@@ -99,6 +100,27 @@ class Overview(ServerCase):
         self.assertGreater(named, 0, "some CAN Bridge row has errors by kind")
         by = {c["id"]: c for c in d["connections"]}
         self.assertGreaterEqual(by["smo:c1"]["week"]["expected"], by["smo:c1"]["day"]["expected"])
+
+    def test_errors_and_the_last_error_agree(self):
+        """A row with errors keeps a last error, no older than the newest hour with one; a row that is tried and fails
+        counts its tries."""
+        d = self.c.get(PATH)
+        for c in d["connections"]:
+            if c["week"]["errors"]:
+                self.assertIsNotNone(c["last_error"], c["id"])
+            bad = [h["hour_ms"] for h in c["hourly"] if h["errors"]]
+            if bad:
+                self.assertGreaterEqual(c["last_error"]["at_ms"], bad[-1] - 60_000, c["id"])
+                self.assertLessEqual(c["last_error"]["at_ms"], NOW, c["id"])
+        wc3 = next(c for c in d["connections"] if c["id"] == "wall_connector:wc3")
+        self.assertGreater(wc3["day"]["count"], 1000)  # a try a minute, none of them good
+        self.assertEqual((wc3["day"]["ok"], wc3["last_error"]["code"]), (0, "no_api"))
+
+    def test_the_pages_of_an_input_count_the_same_requests_today(self):
+        rows = {c["id"]: c["today"]["count"] for c in self.c.get(PATH)["connections"]}
+        self.assertGreater(rows["tesla:ta1"], 0)
+        self.assertEqual(self.c.get("/api/v1/integrations/tesla")["polls_today"], rows["tesla:ta1"])
+        self.assertEqual(self.c.get("/api/v1/integrations/teslafi")["polls_today"], rows["teslafi:fa1"])
 
     def test_hourly(self):
         d = self.c.get(PATH)

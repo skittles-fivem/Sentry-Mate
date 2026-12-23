@@ -48,7 +48,35 @@ const plural = (n, one, many = `${one}s`) => `${formatNumber(n)} ${n === 1 ? one
 // the text search had focus when it reloaded the page: the new box takes the focus back
 let refocusSearch = false;
 
+// Live rows build the page again, the map and its tens of thousands of route points with it: a page built for them
+// stands at least this long, however fast they come (while the server rebuilds its data they come every second)
+const LIVE_REST_MS = 15000;
+// The first draw is not cut off by them: it ends when the map is drawn, or this long after its routes were read (tiles
+// that do not come)
+const DRAW_MS = 10000;
+
 export async function mount(ctx) {
+  /* ---------- live (heard from before the first read: the stream sends a change once, and one that comes while the
+     page loads builds it again once it is ready and its map is drawn: a refresh ends this page's own reads) */
+  const { chosen } = carsInView(ctx.query.cars, []);
+  const restUntil = ctx.live ? performance.now() + LIVE_REST_MS : 0;
+  let liveTimer = 0, drawing = true, wanted = false;
+  ctx.events('rows', (ev) => {
+    const d = ev.data || {};
+    if (d.car && Array.isArray(chosen) && !chosen.includes(d.car)) return;
+    if (d.kinds && !d.kinds.some((k) => k === 'visits' || k === 'drives' || k === 'charges')) return;
+    if (liveTimer) return;   // (words that keep coming, as in a rebuild, never put it off)
+    liveTimer = setTimeout(() => { liveTimer = 0; if (drawing) wanted = true; else ctx.refresh(); }, Math.max(1500, restUntil - performance.now()));
+  });
+  ctx.onCleanup(() => clearTimeout(liveTimer));
+  let drawn = false;
+  try { drawn = await build(ctx); } finally { drawing = false; }
+  // (not a page that failed: the router tries that one again by itself)
+  if (drawn && wanted) ctx.refresh();
+}
+
+/** Builds the page; true once it and its map are drawn, false when it failed or was left. */
+async function build(ctx) {
   const { period } = ctx;
   const q = ctx.query;
   const f = { q: q.q || '', place: q.place || '', country: (q.country || '').toUpperCase(), region: q.region || '' };
@@ -58,26 +86,14 @@ export async function mount(ctx) {
   /* ---------- which cars */
   const { chosen } = carsInView(q.cars, []);
 
-  /* ---------- live (heard from before the first read: the stream sends a change once, and one that comes while the
-     page loads builds it again once it is ready) */
-  let liveTimer = 0;
-  ctx.events('rows', (ev) => {
-    const d = ev.data || {};
-    if (d.car && Array.isArray(chosen) && !chosen.includes(d.car)) return;
-    if (d.kinds && !d.kinds.some((k) => k === 'visits' || k === 'drives' || k === 'charges')) return;
-    if (liveTimer) return;   // (words that keep coming, as in a rebuild, never put it off)
-    liveTimer = setTimeout(() => { liveTimer = 0; ctx.refresh(); }, 1500);
-  });
-  ctx.onCleanup(() => clearTimeout(liveTimer));
-
   // every car, or every one not sold (the usual case): the lists do not depend on the car list, so they are asked for
   // with it, not after it
   let carsParam = Array.isArray(chosen) ? null : chosen;
   let batchP = carsParam ? loadBatch() : null;
   batchP?.catch(() => {}); // handled below
   let fleet = [];
-  try { fleet = (await ctx.api.page('cars', { sort: 'name' }, { limit: 200 })).items || []; } catch (e) { ctx.fail(e); return; }
-  if (!ctx.alive()) return;
+  try { fleet = (await ctx.api.page('cars', { sort: 'name' }, { limit: 200 })).items || []; } catch (e) { ctx.fail(e); return false; }
+  if (!ctx.alive()) return false;
   const carById = new Map(fleet.map((c) => [c.id, c]));
   const view = carsInView(q.cars, fleet);
   const viewCars = view.ids;
@@ -100,7 +116,7 @@ export async function mount(ctx) {
       text: fleet.length ? 'The cars in this address are unknown or hidden from your account. Pick other cars.' : 'Travel lists where the cars have been once a CAN Bridge has sent its first logs.',
       action: fleet.length ? h('a', { class: 'btn', href: state.buildUrl('travel', { period: state.current().period, query: { cars: 'all' } }) }, 'Every car') : null })));
     ctx.ready();
-    return;
+    return true;
   }
 
   // the filters every list takes (the day list adds the city)
@@ -140,8 +156,8 @@ export async function mount(ctx) {
   let summary, countries, regions, cities, placesG, savedPlaces, countryOpts, regionOpts;
   try {
     [summary, countries, regions, cities, placesG, savedPlaces, countryOpts, regionOpts] = await (batchP || loadBatch());
-  } catch (e) { if (ctx.alive()) ctx.fail(e); return; }
-  if (!ctx.alive()) return;
+  } catch (e) { if (ctx.alive()) ctx.fail(e); return false; }
+  if (!ctx.alive()) return false;
   countryOpts ||= countries;
   regionOpts ||= regions;
   const byDays = (a, b) => (b.days - a.days) || (b.visits - a.visits) || compareText(a.label || '', b.label || '');
@@ -550,10 +566,38 @@ export async function mount(ctx) {
   root.append(placesTable.el);
 
   await Promise.all([countryTable.ready, cityTable.ready, recent.ready, daysTable?.ready]);
-  if (!ctx.alive()) return;
+  if (!ctx.alive()) return false;
+
+  /* ---------- the routes (they may take a while: the page is ready, and its map up with the stops, before them) */
+  const placed = (list) => list.filter((r) => r.lat != null && r.lon != null).map((r) => [r.lon, r.lat]);
+  const stops = [...placed(cities.items), ...placed(placesG.items)];
+  let lines = [], pts = stops, routesIn = false; // (pts: what the camera takes in)
+  // (only a 400 on max_points says there are too many drives for one map; anything else is its own trouble)
+  const tooMany = (e) => e.status === 400 && !!e.fields?.max_points;
+  async function readRoutes() {
+    let tracksErr = null;
+    const span = { cars: carsParam, from_ms: ctx.params.from_ms, to_ms: ctx.params.to_ms };
+    for (const max of [40000, 200000]) {
+      try { tracks = await ctx.api.get('tracks', { ...span, max_points: max }); break; } catch (e) { tracksErr = e; if (!tooMany(e)) break; }
+    }
+    if (!ctx.alive()) return;
+    lines = (tracks?.drives || []).filter((d) => d.lat.length > 1).map((d) => ({ type: 'Feature', properties: { car: d.car },
+      geometry: { type: 'LineString', coordinates: d.lat.map((la, i) => [d.lon[i], la]) } }));
+    replace(routeRead, tracks ? `${plural(lines.length, 'drive')} · ${formatNumber(tracks.points || 0)} positions`
+      : tooMany(tracksErr) ? 'The route could not be loaded: too many drives for one map. Pick a shorter period or fewer cars.'
+        : `The route could not be loaded. ${errorWords(tracksErr).text}`);
+    // each drive's ends, without stray fixes (a jump to another state and back)
+    const ends = (tracks?.drives || []).map((d) => { const l = lineOf(d); return dropJumps(l.coords, l.t_ms); }).filter((c) => c.length > 1);
+    pts = [...ends.flatMap((c) => [c[0], c[c.length - 1]]), ...stops];
+    routesIn = true;
+  }
+  replace(routeRead, 'Loading the routes…');
+  const routes = readRoutes();
+  // built again for live rows: the page on screen, its routes drawn, stays until this one has its own
+  if (ctx.live) { await routes; if (!ctx.alive()) return false; }
   ctx.ready();
 
-  /* ---------- the map (after ready: it may take a while) */
+  /* ---------- the map */
   let m = null;
   function hoverText(r) {
     const t = rowTz(r);
@@ -597,48 +641,57 @@ export async function mount(ctx) {
   }
   // cities are warm dots; places: saved ones warm, unnamed spots grey
   const markColour = () => (markMode === 'places' ? ['case', ['==', ['get', 'saved'], 1], cssVar('--warm'), cssVar('--text-3')] : cssVar('--warm'));
-  // (only a 400 on max_points says there are too many drives for one map; anything else is its own trouble)
-  const tooMany = (e) => e.status === 400 && !!e.fields?.max_points;
-  let tracksErr = null;
-  const span = { cars: carsParam, from_ms: ctx.params.from_ms, to_ms: ctx.params.to_ms };
-  for (const max of [40000, 200000]) {
-    try { tracks = await ctx.api.get('tracks', { ...span, max_points: max }); break; } catch (e) { tracksErr = e; if (!tooMany(e)) break; }
+  async function showMap() {
+    // (no stop to open the map on: the routes say where)
+    if (!stops.length) await routes;
+    if (!ctx.alive()) return;
+    if (!pts.length) {
+      mapEl.append(h('div', { class: 'map-fallback' }, tracks ? 'No drive and no stop in this period, so there is nothing to map.' : 'No stop in this period, and its routes could not be loaded.'));
+      return;
+    }
+    try { m = await createMap(mapEl, ctx, { bounds: boundsOf(pts) }); } catch { replace(mapEl, mapFallback()); return; }
+    if (!m) return;
+    let moved = false; // by the reader: the routes that come later leave the camera where it was put
+    m.map.on('movestart', (e) => { if (e.originalEvent instanceof Event) moved = true; });
+    await m.ready;
+    if (!ctx.alive()) return;
+    const carColour = ['match', ['get', 'car'], ...viewCars.flatMap((cid) => [cid, cssVar(colorOf.get(cid))]), cssVar('--live')];
+    const routeData = () => ({ type: 'FeatureCollection', features: lines });
+    const drawnWith = routesIn;
+    m.map.addSource('tv-routes', { type: 'geojson', data: routeData() });
+    const line = { type: 'line', source: 'tv-routes', layout: { 'line-cap': 'round', 'line-join': 'round' } };
+    m.addLayer({ ...line, id: 'tv-casing', paint: { 'line-color': cssVar('--map-casing'), 'line-opacity': 0.6 } }, { 'line-width': () => rpx(4.5) });
+    m.addLayer({ ...line, id: 'tv-line', paint: { 'line-color': carColour, 'line-opacity': 0.85 } }, { 'line-width': () => rpx(2.2) });
+    m.map.addSource('tv-marks', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+    m.addLayer({ id: 'tv-marks', type: 'circle', source: 'tv-marks', paint: { 'circle-color': markColour(), 'circle-opacity': 0.7, 'circle-stroke-color': cssVar('--map-casing') } },
+      { 'circle-radius': () => ['*', ['get', 'r'], rpx(1)], 'circle-stroke-width': () => rpx(1.5) });
+    paintMarks();
+    m.map.on('mousemove', 'tv-marks', (e) => {
+      if (onPhone()) return;
+      m.map.getCanvas().classList.add('is-clickable');
+      const r = markRows()[e.features?.[0]?.properties?.i];
+      if (r) hoverText(r);
+    });
+    m.map.on('mouseleave', 'tv-marks', () => { if (onPhone()) return; m.map.getCanvas().classList.remove('is-clickable'); closeCard(); });
+    m.map.on('click', (e) => {
+      const hit = m.map.queryRenderedFeatures(e.point, { layers: ['tv-marks'] })[0];
+      const r = hit ? markRows()[hit.properties?.i] : null;
+      if (onPhone()) { if (r) hoverText(r); else closeCard(); return; }
+      if (r) markAct(r);
+    });
+    const place = () => { if (pts.length === 1) m.map.jumpTo({ center: pts[0], zoom: 12 }); else m.fit(boundsOf(pts), { padding: padClear(mapEl, legend, { beside: true, right: 72 }), duration: 0, maxZoom: 13 }); };
+    m.frame(place);
+    if (drawnWith) return;
+    await routes;
+    if (!ctx.alive() || !lines.length) return;
+    m.map.getSource('tv-routes').setData(routeData());
+    if (!moved) m.frame(place);
   }
-  if (!ctx.alive()) return;
-  const lines = (tracks?.drives || []).filter((d) => d.lat.length > 1).map((d) => ({ type: 'Feature', properties: { car: d.car },
-    geometry: { type: 'LineString', coordinates: d.lat.map((la, i) => [d.lon[i], la]) } }));
-  replace(routeRead, tracks ? `${plural(lines.length, 'drive')} · ${formatNumber(tracks.points || 0)} positions`
-    : tooMany(tracksErr) ? 'The route could not be loaded: too many drives for one map. Pick a shorter period or fewer cars.'
-      : `The route could not be loaded. ${errorWords(tracksErr).text}`);
-  // each drive's ends, without stray fixes (a jump to another state and back)
-  const ends = (tracks?.drives || []).map((d) => { const l = lineOf(d); return dropJumps(l.coords, l.t_ms); }).filter((c) => c.length > 1);
-  const pts = [...ends.flatMap((c) => [c[0], c[c.length - 1]]), ...cities.items.filter((r) => r.lat != null).map((r) => [r.lon, r.lat]), ...placesG.items.filter((r) => r.lat != null).map((r) => [r.lon, r.lat])];
-  if (!pts.length) { mapEl.append(h('div', { class: 'map-fallback' }, 'No drive and no stop in this period, so there is nothing to map.')); return; }
-  try { m = await createMap(mapEl, ctx, { bounds: boundsOf(pts) }); } catch { replace(mapEl, mapFallback()); return; }
-  if (!m) return;
-  await m.ready;
-  if (!ctx.alive()) return;
-  const carColour = ['match', ['get', 'car'], ...viewCars.flatMap((cid) => [cid, cssVar(colorOf.get(cid))]), cssVar('--live')];
-  m.map.addSource('tv-routes', { type: 'geojson', data: { type: 'FeatureCollection', features: lines } });
-  const line = { type: 'line', source: 'tv-routes', layout: { 'line-cap': 'round', 'line-join': 'round' } };
-  m.addLayer({ ...line, id: 'tv-casing', paint: { 'line-color': cssVar('--map-casing'), 'line-opacity': 0.6 } }, { 'line-width': () => rpx(4.5) });
-  m.addLayer({ ...line, id: 'tv-line', paint: { 'line-color': carColour, 'line-opacity': 0.85 } }, { 'line-width': () => rpx(2.2) });
-  m.map.addSource('tv-marks', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
-  m.addLayer({ id: 'tv-marks', type: 'circle', source: 'tv-marks', paint: { 'circle-color': markColour(), 'circle-opacity': 0.7, 'circle-stroke-color': cssVar('--map-casing') } },
-    { 'circle-radius': () => ['*', ['get', 'r'], rpx(1)], 'circle-stroke-width': () => rpx(1.5) });
-  paintMarks();
-  m.map.on('mousemove', 'tv-marks', (e) => {
-    if (onPhone()) return;
-    m.map.getCanvas().classList.add('is-clickable');
-    const r = markRows()[e.features?.[0]?.properties?.i];
-    if (r) hoverText(r);
-  });
-  m.map.on('mouseleave', 'tv-marks', () => { if (onPhone()) return; m.map.getCanvas().classList.remove('is-clickable'); closeCard(); });
-  m.map.on('click', (e) => {
-    const hit = m.map.queryRenderedFeatures(e.point, { layers: ['tv-marks'] })[0];
-    const r = hit ? markRows()[hit.properties?.i] : null;
-    if (onPhone()) { if (r) hoverText(r); else closeCard(); return; }
-    if (r) markAct(r);
-  });
-  m.frame(() => { if (pts.length === 1) m.map.jumpTo({ center: pts[0], zoom: 12 }); else m.fit(boundsOf(pts), { padding: padClear(mapEl, legend, { beside: true, right: 72 }), duration: 0, maxZoom: 13 }); });
+  const showing = showMap();
+  showing.catch(() => {}); // (said below, once the routes are in)
+  await routes;
+  let waited = 0;
+  await Promise.race([showing, new Promise((r) => { waited = setTimeout(r, DRAW_MS); })]);
+  clearTimeout(waited);
+  return ctx.alive();
 }

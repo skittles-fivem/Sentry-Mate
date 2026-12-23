@@ -722,7 +722,7 @@ export function chips(c, values, nowMs, { asleepKnown = true, list = null, lost_
     out.push({ id: 'control', label: 'Control', text: c.control === 'unpaired' ? 'Not paired' : 'Pair again', tone: 'warm' });
     // (its values are shown all the same: how old the newest is)
     const newest = newestMs(values);
-    if (newest > 0) out.push({ id: 'car', label: 'Car', text: `Last heard ${ageText(nowMs - newest)} ago`, tone: 'plain' });
+    if (newest > 0) out.push({ id: 'car', label: 'Car', text: `Heard ${ageText(nowMs - newest)} ago`, tone: 'plain' });
     return out;
   }
   const age = c.heard_ms != null ? ageText(nowMs - c.heard_ms) : null, lost = lost_ms != null;

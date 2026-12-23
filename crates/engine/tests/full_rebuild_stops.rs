@@ -4516,3 +4516,212 @@ fn a_rebuild_asked_for_again_by_the_owner_while_it_runs_is_the_same_one() {
         assert_eq!(e.jobs().len(), 2);
     });
 }
+
+/// The owner asks for a rebuild while one asked for by something else runs (the history gone from the pages, say): the
+/// one under way makes it all, so it answers, and the car is never cleared a second time.
+#[test]
+fn a_rebuild_the_owner_asks_for_while_one_for_a_change_runs_is_that_one() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.rebuild_log_pause_for_tests(200);
+        let cause = engine::versions::Cause::preferred_key();
+        let one = e.rebuild_because(engine::Scope::car(car), engine::jobs::What::WHOLE, cause, false).unwrap();
+        started(&e, one.id).await;
+        assert_eq!(e.rebuild(engine::Scope::car(car)).unwrap().id, one.id);
+        e.rebuild_log_pause_for_tests(0);
+        assert_eq!(job_over(&e, one.id).await.status, engine::JobStatus::Done);
+        assert_eq!(e.jobs().len(), 1);
+        nothing_owed(&e, car).await;
+    });
+}
+
+/// Waits (a minute at most) until the job no longer waits to start.
+async fn started(e: &Engine, id: u64) {
+    for _ in 0..6_000 {
+        if !e.job(id).unwrap().waiting {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the rebuild job never started: {:#?}", e.job(id));
+}
+
+/// A look at the car carrying on a rebuild a restart cut off, its clearing done, held after the first window it built
+/// until `go`; each window built after that takes 50 ms more.
+async fn held_look(
+    k: &Kit,
+    car: u32,
+) -> (tokio::task::JoinHandle<engine::Result<()>>, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::AtomicBool;
+    cut_off_rebuild(k, car);
+    let (built, go) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    let (b2, g2) = (built.clone(), go.clone());
+    k.engine.noted_piece_hook_for_tests(Some(Arc::new(move |_| {
+        if b2.fetch_add(1, Ordering::SeqCst) == 0 {
+            for _ in 0..60_000 {
+                if g2.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("the look was never let go on");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    })));
+    let e = k.engine.clone();
+    let look = tokio::task::spawn_blocking(move || e.reconcile_car_for_tests(car));
+    for _ in 0..6_000 {
+        if built.load(Ordering::SeqCst) > 0 {
+            return (look, go);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the look built no window");
+}
+
+/// The owner presses Rebuild while the start's look carries on a rebuild a restart cut off: the job goes on where that
+/// is, the car never cleared again, and the history is whole at its end.
+#[test]
+fn a_rebuild_the_owner_asks_for_while_a_start_carries_one_on_goes_on_with_it() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit_with(Options { workers: 2, window_batch: 1, ..Options::default() });
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let before = drives_and_rows(&e, car)["drives"].clone();
+        let (look, go) = held_look(&k, car).await;
+        let parts = Arc::new(AtomicU64::new(0));
+        let p2 = parts.clone();
+        e.clear_part_hook_for_tests(Some(Arc::new(move |_| {
+            p2.fetch_add(1, Ordering::SeqCst);
+        })));
+        let job = e.rebuild(engine::Scope::car(car)).unwrap();
+        started(&e, job.id).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        go.store(true, Ordering::SeqCst);
+        look.await.unwrap().unwrap();
+        assert_eq!(job_over(&e, job.id).await.status, engine::JobStatus::Done);
+        nothing_owed(&e, car).await;
+        e.noted_piece_hook_for_tests(None);
+        e.clear_part_hook_for_tests(None);
+        assert_eq!(parts.load(Ordering::SeqCst), 0, "the car was cleared again over what was made since");
+        assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize);
+        assert_eq!(drives_and_rows(&e, car)["drives"], before);
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    });
+}
+
+/// A rebuild for a change (a preferred key) while a look carries an older one on: it clears the car and makes all of
+/// it again, and the look, done first, leaves the newer one's mark to its job: a restart then still carries it on, and
+/// the ids noted at its clearing are given back only once its rows are made.
+#[test]
+fn a_look_that_carried_an_older_rebuild_on_leaves_the_mark_of_a_newer_one() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit_with(Options { workers: 2, window_batch: 1, ..Options::default() });
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let before = drives_and_rows(&e, car)["drives"].clone();
+        let mark = || -> Option<serde_json::Value> {
+            let bytes = k.db.kv().get("engine", &format!("car/{car}/rebuild")).unwrap()?;
+            Some(serde_json::from_slice(&bytes).unwrap())
+        };
+        let (look, go) = held_look(&k, car).await;
+        e.rebuild_log_pause_for_tests(1_000);
+        let cause = engine::versions::Cause::preferred_key();
+        let job = e.rebuild_because(engine::Scope::car(car), engine::jobs::What::WHOLE, cause, false).unwrap();
+        for _ in 0..6_000 {
+            if mark().is_some_and(|m| m["started_ms"] != 1 && m["cleared"] == true) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        go.store(true, Ordering::SeqCst);
+        look.await.unwrap().unwrap();
+        let left = mark();
+        assert_eq!(e.job(job.id).unwrap().status, engine::JobStatus::Running, "over first: the test proves nothing");
+        assert!(left.is_some_and(|m| m["started_ms"] != 1), "the look took the running rebuild's mark away");
+        e.rebuild_log_pause_for_tests(0);
+        e.noted_piece_hook_for_tests(None);
+        assert_eq!(job_over(&e, job.id).await.status, engine::JobStatus::Done);
+        nothing_owed(&e, car).await;
+        assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize);
+        assert_eq!(drives_and_rows(&e, car)["drives"], before);
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    });
+}
+
+/// The car's stored rebuild mark (`None`: none).
+fn mark_of(k: &Kit, car: u32) -> Option<serde_json::Value> {
+    let bytes = k.db.kv().get("engine", &format!("car/{car}/rebuild")).unwrap()?;
+    Some(serde_json::from_slice(&bytes).unwrap())
+}
+
+/// The first ten minutes of the car's logs, made again for a change (rows dated again, say).
+fn ten_minutes_again(e: &Engine, car: u32) -> engine::Job {
+    let part = engine::Scope { car: Some(car), from_ms: Some(T0_MS), to_ms: Some(T0_MS + 600_000) };
+    let cause = engine::versions::Cause::import_rezoned();
+    e.rebuild_because(part, engine::jobs::What::WHOLE, cause, false).unwrap()
+}
+
+/// A rebuild of ten minutes comes while the mark of a whole one a restart cut off before its clearing was done is
+/// still there: the whole is cleared and made again with it, never forgotten with only the ten minutes made.
+#[test]
+fn a_rebuild_of_a_period_never_drops_a_whole_one_whose_clearing_was_cut_off() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let before = drives_and_rows(&e, car)["drives"].clone();
+        cut_off_rebuild(&k, car);
+        let job = job_over(&e, ten_minutes_again(&e, car).id).await;
+        assert_eq!((job.status, job.done), (engine::JobStatus::Done, N), "{job:#?}");
+        nothing_owed(&e, car).await;
+        assert_eq!(drives_and_rows(&e, car)["drives"], before);
+    });
+}
+
+/// The same where the whole one's clearing was done: only the ten minutes are cleared, what was made since stays, and
+/// the mark is of the whole until all of it is done, so a restart still carries it on.
+#[test]
+fn a_rebuild_of_a_period_keeps_the_mark_of_a_whole_one_and_clears_its_period_alone() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let before = drives_and_rows(&e, car)["drives"].clone();
+        let mark = serde_json::json!({ "from_ms": 0, "to_ms": u64::MAX, "started_ms": 1, "cleared": true });
+        k.db.kv().put("engine", &format!("car/{car}/rebuild"), &serde_json::to_vec(&mark).unwrap()).unwrap();
+        e.rebuild_log_pause_for_tests(300);
+        let id = ten_minutes_again(&e, car).id;
+        let mut seen = None;
+        while e.job(id).unwrap().status == engine::JobStatus::Running && seen.is_none() {
+            seen = mark_of(&k, car).filter(|m| m["started_ms"] != 1 && m["cleared"] == true);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let seen = seen.expect("the job's mark was never seen");
+        assert_eq!((seen["from_ms"].as_u64(), seen["to_ms"].as_u64()), (Some(0), Some(u64::MAX)), "{seen}");
+        e.rebuild_log_pause_for_tests(0);
+        let job = job_over(&e, id).await;
+        assert_eq!(job.status, engine::JobStatus::Done, "{job:#?}");
+        assert!(job.done > 0 && job.done < N, "more than its period was cleared: {job:#?}");
+        nothing_owed(&e, car).await;
+        assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize);
+        assert_eq!(drives_and_rows(&e, car)["drives"], before);
+    });
+}

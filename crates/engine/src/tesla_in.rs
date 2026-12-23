@@ -1588,9 +1588,14 @@ impl Engine {
     /// ([`timeline::Fused::marks`]). A damaged day around the stretch costs what it would have filled; one of the
     /// stretch itself fails.
     pub(crate) fn live_fused(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<LiveFused> {
+        self.live_fused_by(car, from_ms, to_ms, true)
+    }
+
+    /// [`Engine::live_fused`], without SMO's fixes when not `smo_fixes` (they are known to disagree with the others').
+    pub(crate) fn live_fused_by(&self, car: CarId, from_ms: u64, to_ms: u64, smo_fixes: bool) -> Result<LiveFused> {
         let db = &self.inner.db;
         let met = db.damage_met(car);
-        let fused = self.live_fused_past_damage(car, from_ms, to_ms)?;
+        let fused = self.fused_past_damage(car, from_ms, to_ms, smo_fixes)?;
         if db.damage_met(car) != met {
             for input in self.source_order(car).iter() {
                 db.read_points::<Sample>(car, Stream::from(input), from_ms, to_ms)?;
@@ -1601,6 +1606,10 @@ impl Engine {
 
     /// [`Engine::live_fused`] without the days that do not read, also the stretch's own.
     pub(crate) fn live_fused_past_damage(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<LiveFused> {
+        self.fused_past_damage(car, from_ms, to_ms, true)
+    }
+
+    fn fused_past_damage(&self, car: CarId, from_ms: u64, to_ms: u64, smo_fixes: bool) -> Result<LiveFused> {
         let p = &self.inner.opts.fuse;
         let order = self.source_order(car);
         // each input's samples, read as far around the window as its place in the car's order fills seconds
@@ -1608,7 +1617,11 @@ impl Engine {
         for (rank, input) in order.iter().enumerate() {
             let m = p.read_margin_ms(input, rank);
             let (lo, hi) = (from_ms.saturating_sub(m), to_ms.saturating_add(m));
-            by.push((self.input_points_past_damage(car, input, lo, hi)?, input));
+            let mut points = self.input_points_past_damage(car, input, lo, hi)?;
+            if input == Input::Smo && !smo_fixes {
+                points.iter_mut().for_each(|s| *s = crate::live_gps::without_position(s));
+            }
+            by.push((points, input));
         }
         let by: Vec<(&[Sample], Input)> = by.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
         let mut f = timeline::fuse_ordered(&by, &order, p);

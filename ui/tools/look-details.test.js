@@ -259,6 +259,47 @@ test('Trip on a computer: the hint about dragging stands over the charts only, a
   assert.match(fs.readFileSync(path.join(PAGES, 'trip.js'), 'utf8'), /class: 'sub two-lines', title: p\.address\.short/);
 }));
 
+test('Trip: a short time in a long trip is under 1%, never 0%', OPTS, () => withPage(COMPUTER, async ({ page, open }) => {
+  await page.route((u) => u.pathname === '/api/v1/cars/c1/trip', async (route) => {
+    const { 'if-none-match': _, ...headers } = route.request().headers(); // (whole, never a 304)
+    const res = await route.fetch({ headers });
+    const body = await res.json();
+    body.time_ms.charging_dc = 28 * 60000;
+    await route.fulfill({ response: res, json: body });
+  });
+  await open('/cars/c1/trip?preset=30d', 'trip');
+  const row = await page.locator('.trip-split-legend li', { hasText: 'Charging DC (fast)' }).innerText();
+  assert.match(row, /28\smin/); // (a no-break space)
+  assert.match(row, /<1%/);
+}));
+
+test('Drives: a speed driven for a moment is under 1%, never 0%', OPTS, () => withPage(COMPUTER, async ({ page, open }) => {
+  await page.route((u) => u.pathname === '/api/v1/cars/c1/drive-stats', async (route) => {
+    const { 'if-none-match': _, ...headers } = route.request().headers(); // (whole, never a 304)
+    const res = await route.fetch({ headers });
+    const body = await res.json();
+    body.speed_bands = [[40, 72000, 99.96], [60, 22, 0.03], [70, 2, 0]].map(([from, seconds, share_pct]) => ({ from_kph: from, to_kph: from + 10, seconds, share_pct }));
+    await route.fulfill({ response: res, json: body });
+  });
+  await open('/cars/c1/drives?preset=30d', 'drives');
+  const list = page.locator('.pattern-lists > div', { hasText: 'Time at each speed' }).locator('.hbar-val');
+  await list.nth(2).waitFor();
+  const said = (await list.allInnerTexts()).map((x) => x.split('·')[0].trim());
+  assert.deepEqual(said, ['100%', '<1%', '<1%']);
+}));
+
+test('Timeline on a phone: the CSV button is on the line of the title', OPTS, () => withPage(PHONE, async ({ page, open }) => {
+  await open('/cars/c1/timeline', 'timeline');
+  await page.locator('.tl-rows .csv-btn').waitFor({ timeout: 15000 });
+  for (const width of [360, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.waitForTimeout(150); // (the whole-pixel run after a change)
+    const [bar, title, csv] = [await one(page, '.tl-rows .tbl-bar'), await one(page, '.tl-rows .panel-title'), await one(page, '.tl-rows .csv-btn')];
+    assert.ok(csv.top < title.bottom && title.top < csv.bottom, `${width}: ${JSON.stringify([title, csv])}`);
+    assert.ok(csv.left >= title.right && near(csv.right, bar.right - 16, 6), `${width}: at the right edge: ${JSON.stringify([bar, csv])}`);
+  }
+}));
+
 test('Timeline on a phone: the facts of an entry use the whole width, and press areas keep apart', OPTS, () => withPage(PHONE, async ({ page, open }) => {
   await open('/cars/c1/timeline', 'timeline');
   assert.equal(await page.locator('.tl-filters .seg.seg--grid > .seg-btn').count(), 9);
@@ -353,14 +394,27 @@ test('Statistics: a second line in the table says only what the first does not',
     rows.forEach((r, i) => { r.distance_logged_km = i ? r.distance_odometer_km : r.distance_odometer_km / 2; });
     await route.fulfill({ response: res, json: body });
   });
+  // 2 km of thousands were driven without a log
+  await page.route((u) => u.pathname === '/api/v1/cars/c1/mileage', async (route) => {
+    const { 'if-none-match': _, ...headers } = route.request().headers();
+    const res = await route.fetch({ headers });
+    const body = await res.json();
+    body.items.forEach((r, i) => Object.assign(r, { distance_km: 1000, logged_km: i ? 1000 : 998, not_logged_km: i ? 0 : 2 }));
+    await route.fulfill({ response: res, json: body });
+  });
   await open('/cars/c1/statistics?preset=year', 'statistics');
-  const subs = await page.locator('.st-table .cell-num .sub').allTextContents();
+  const subs =await page.locator('.st-table .cell-num .sub').allTextContents();
   assert.ok(subs.length > 0);
   assert.deepEqual(subs.filter((x) => /while driving|parked on top/.test(x)), []);
   assert.equal(subs.filter((x) => /^logged \d/.test(x)).length, 1, subs.join(' | '));
   const titles = (await page.locator('.st-table thead [title]').evaluateAll((l) => l.map((e) => e.title))).join(' | ');
   assert.match(titles, /while driving/);
   assert.match(titles, /parked use added on top/);
+  // a car with distance that was not logged is never "100%" logged
+  const cars = await page.locator('.st-percar tbody tr').evaluateAll((l) => l.map((r) => ['Logged', 'Not logged'].map((x) => r.querySelector(`td[data-label="${x}"]`).textContent)));
+  assert.equal(cars.length, 1);
+  assert.match(cars[0][1], /driven in gaps/);
+  assert.match(cars[0][0], /99\.\d% of it/);
 }));
 
 test('Efficiency: the source under the kind, short names, one size for the three temperatures', OPTS, () => withPage(COMPUTER, async ({ page, open }) => {
@@ -381,6 +435,27 @@ test('Efficiency: the source under the kind, short names, one size for the three
   const [figs, hint] = [await one(page, '.tp-chg .tp-figs'), await one(page, '.tp-chg .ef-readout')];
   assert.ok(hint.top >= figs.bottom, 'the hint has the next line');
   assert.equal(await page.locator('.tp-chg .ef-readout').innerText(), 'Point at a dot; click it to open the charge.');
+  assert.match(await page.locator('main').innerText(), /\(America\/Los Angeles\)/, 'the zone as the other pages write it');
+}));
+
+test('Efficiency on a wide screen: the cars to compare begin with the other filters, their menu inside the card', OPTS, () => withPage(COMPUTER, async ({ page, open }) => {
+  await open('/cars/c1/efficiency', 'efficiency');
+  await page.locator('.ef-cars-pop > summary').waitFor({ timeout: 15000 });
+  for (const width of [768, 1024, 1180, 1440, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    // the page follows a resize with its next frame (768 is the phone's layout, 1024 not): measured only once it has, and
+    // once the frames after it have set the boxes on whole pixels
+    await page.waitForFunction((w) => innerWidth === w && (document.documentElement.dataset.phone === 'tall') === (w <= 768), width);
+    await page.evaluate(() => new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(() => r())); }));
+    const row = await one(page, '.ef-filter-row'), card = await one(page, '.ef-filters'), segs = await boxes(page, '.ef-filter-row > .filter'), cars = await one(page, '.ef-cars > .filter');
+    const beside = segs.filter((s) => s.top < cars.bottom && s.bottom > cars.top);
+    if (beside.length) assert.ok(cars.left - Math.max(...beside.map((s) => s.right)) <= 30, `${width}: right after the filter before it`);
+    else assert.ok(near(cars.left, row.left), `${width}: a row of its own begins at the left`);
+    await page.locator('.ef-cars-pop > summary').click();
+    const menu = await one(page, '.ef-cars-menu');
+    assert.ok(menu.left >= card.left && menu.right <= card.right && menu.width >= 180 && menu.top >= cars.bottom, `${width}: ${JSON.stringify([menu, card])}`);
+    await page.keyboard.press('Escape');
+  }
 }));
 
 test('Efficiency on a phone: each filter\'s name stands over buttons as wide as the card, and touch has its own words', OPTS, () => withPage(PHONE, async ({ page, open }) => {
@@ -421,6 +496,27 @@ test('Battery on a computer: Now and Range stand over each other beside Capacity
   const gaps = await page.locator('.pr-label').evaluateAll((l) => l.map((e) => e.parentElement.querySelector('.chart').getBoundingClientRect().top - e.querySelector('.name').getBoundingClientRect().top));
   assert.ok(Math.max(...gaps) - Math.min(...gaps) <= 1, gaps.join());
 }));
+
+test('Battery: the warranty line says which capacity it is of, on the basis health is told on', OPTS, async () => {
+  for (const full of [false, true]) {
+    await withPage(COMPUTER, async ({ page, open }) => {
+      await page.route((u) => ['/api/v1/cars/c1/battery', '/api/v1/cars/c1/battery/capacity'].includes(u.pathname), async (route) => {
+        const { 'if-none-match': _, ...headers } = route.request().headers(); // (whole, never a 304)
+        const res = await route.fetch({ headers });
+        const body = await res.json();
+        // a value when new that is a whole pack: 80 kWh, 3 of them the buffer
+        if (full && body.capacity) Object.assign(body.capacity, { new_basis: 'full_pack', new_kwh: 80, new_usable_kwh: 77 });
+        if (body.trend) body.trend = { slope_kwh_per_10000_km: -0.5, projection: { warranty_pct: 70, full_pack_kwh_at_warranty: full ? 56 : 53.9, usable_kwh_at_warranty: full ? 53 : 53.9, odometer_km: 300000, t_ms: Date.UTC(2040, 0, 15), method: 'linear' } };
+        await route.fulfill({ response: res, json: body });
+      });
+      await open('/cars/c1/battery', 'battery');
+      await page.waitForFunction(() => /At this rate the pack reaches/.test(document.querySelector('main').textContent), null, { timeout: 20000 });
+      const text = (await page.locator('main').innerText()).replace(/\s+/g, ' ');
+      assert.match(text, full ? /warranty line \(53(\.0)? kWh usable, 56(\.0)? kWh with the buffer\)/ : /warranty line \(53\.9 kWh\)/);
+      assert.match(text, full ? /Health is the full pack now as a share of the full pack when new/ : /Health is usable now as a share of usable when new/);
+    });
+  }
+});
 
 test('Battery on a phone: the capacity figures stand two by two, and a share beside its name', OPTS, () => withPage(PHONE, async ({ page, open }) => {
   await open('/cars/c1/battery', 'battery');

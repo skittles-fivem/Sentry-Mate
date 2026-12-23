@@ -79,7 +79,7 @@ export async function mount(ctx) {
   /* ---------- head and filters */
   const head = cover(pageHead({
     eyebrow: car.name, title: 'Efficiency and temperatures',
-    sub: [period.label, `Times and days in ${zoneOwner()} (${tz})`],
+    sub: [period.label, `Times and days in ${zoneOwner()} (${tz.replace(/_/g, ' ')})`],
     purpose: 'How much energy driving takes, how the weather changes it, and the temperatures the car saw. Energy is measured by the pack; the drives it was not read on are marked as estimated.',
     actions: [h('button', { class: 'btn head-car', type: 'button', onclick: openCarSwitcher, cover: 'tp.filter.car', title: 'Show another car on this page' }, icon('car'), 'Switch car')],
   }), ['ef.filter.time_range', 'tp.filter.time_range']); // the period is the top bar's picker

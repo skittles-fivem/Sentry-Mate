@@ -1321,6 +1321,68 @@ fn fixes_far_away_at_the_same_latitude_are_never_drawn_or_counted() {
     });
 }
 
+/// One stale fix of the Tesla API as the car parks (8 km off, a few seconds after the drive) takes no later drive's
+/// place: also with all of the car's data built as one window, as a rebuild does. A drive an older server stored so gets
+/// its place after the update, and nothing else of it changes; not while its history waits for a full rebuild.
+#[test]
+fn a_stale_fix_leaves_the_drives_after_it_their_places() {
+    rt().block_on(async {
+        let k = kit();
+        let car = api_car(&k);
+        let first = Trip { a: 600, b: 1800 };
+        let mut v = api_readings(0, 2400, 30, first);
+        let last = v.last().unwrap().clone();
+        v.push(Sample { t_ms: last.t_ms + 10_000, lat: Some(LAT + 0.072), ..last });
+        k.engine.api_points(car, v, vec![online(0, 2400)]);
+        // the next morning, from where the car parked: a short drive, fewer fixes than the one before
+        let on = 10 * 3600;
+        let mut second = api_readings(0, 900, 30, Trip { a: 120, b: 720 });
+        for s in &mut second {
+            s.t_ms += on * 1000;
+            s.lon = s.lon.map(|l| l + 12.0 / 110.0);
+            s.odometer_km = s.odometer_km.map(|o| o + 12.0);
+        }
+        k.engine.api_points(car, second, vec![online(on, on + 900)]);
+        k.engine.idle().await;
+        k.engine.rebuild(engine::Scope::car(car)).unwrap();
+        k.engine.idle().await;
+        assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+        let ends = |k: &Kit| {
+            let of = |d: &query::drives::DriveView| (d.start_ms, d.start.lat, d.start.lon, d.end.lat, d.end.lon);
+            drives(k, car).iter().map(of).collect::<Vec<_>>()
+        };
+        let built = ends(&k);
+        assert_eq!(built.len(), 2, "{built:?}");
+        for d in &built {
+            assert_eq!((d.1, d.3), (Some(LAT), Some(LAT)), "both ends of each, never the stale fix: {built:?}");
+        }
+
+        // as an older server stored the later drive, the car looked through for bad records alone
+        let q = db::Query::between(T0 + on * 1000, u64::MAX);
+        let mut rows = k.db.list::<model::Drive>(car, &q).unwrap().items;
+        assert_eq!(rows.len(), 1);
+        // (its energy as only the stored row has it: the samples would make another)
+        (rows[0].start, rows[0].end, rows[0].energy_used_kwh) = (None, None, Some(4.321));
+        k.db.upsert::<model::Drive>(car, &rows).unwrap();
+        k.db.kv().delete("engine", &format!("car/{car}/stream_checked")).unwrap();
+        assert!(ends(&k).iter().any(|d| d.1.is_none()), "stored without a place");
+        let stored = |k: &Kit| k.db.list::<model::Drive>(car, &q).unwrap().items;
+        k.engine.set_car_version(car, "of an older server").unwrap();
+        let k = restarted(k);
+        k.engine.idle().await;
+        assert_eq!(stored(&k), rows, "left alone while a full rebuild of the car is owed");
+        k.engine.set_car_version(car, &engine::full::derived_version()).unwrap();
+        let k = restarted(k);
+        k.engine.idle().await;
+        assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+        assert_eq!(ends(&k), built, "its place is back by itself");
+        let got = stored(&k);
+        assert_eq!(got.len(), 1);
+        let (start, end) = (got[0].start.clone(), got[0].end.clone());
+        assert_eq!(got, [model::Drive { start, end, ..rows[0].clone() }], "and nothing else of it changed");
+    });
+}
+
 /// SMO's longitude shifted west by one bit of the field (made-up positions) while the Tesla API reports where the car
 /// is: SMO's fixes are not used, the drive's track and ends are the API's, and Data health names it.
 #[test]

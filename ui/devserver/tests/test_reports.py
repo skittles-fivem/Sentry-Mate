@@ -142,7 +142,9 @@ class Statistics(ServerCase):
         self.assertGreater(tm["drives"], 0)
         self.assertGreater(can["drives"], 0)
         g = self.walk("/api/v1/cars/c1/gaps", limit=100)
-        self.assertTrue({"no_log", "not_recorded", "chain_gap", "unknown"} <= {x["cause"] for x in g})
+        self.assertTrue({"no_log", "not_recorded", "unknown"} <= {x["cause"] for x in g})
+        self.assertTrue(all(x["duration_ms"] >= 600_000 for x in g))  # ten minutes or more, as the real server
+        self.assertIn("dropped_frames", {x["gap_reason"] for x in g})
         moved = [x for x in g if x["odometer_jump_km"] > 1]
         self.assertTrue(moved)
         open_gap = self.c.get("/api/v1/cars/c3/gaps?limit=1")["items"][0]

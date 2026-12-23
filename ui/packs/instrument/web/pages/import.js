@@ -286,7 +286,7 @@ export async function mount(ctx) {
     h('span', { 'aria-current': 'page' }, 'Import'));
   const head = pageHead({
     eyebrow: trail, title: 'Import history',
-    sub: ['Admins only', 'TeslaMate backup (plain, gzip or xz), TeslaFi data download (CSV months, several at once, or a .zip) or Sentry Six Manager CAN export (.zip)', 'times in ' + tz],
+    sub: ['Admins only', 'TeslaMate backup (plain, gzip or xz), TeslaFi data download (CSV months, several at once, or a .zip) or Sentry Six Manager CAN export (.zip)', `times in ${tz.replace(/_/g, ' ')}`],
     purpose: 'Brings in the history TeslaMate or TeslaFi recorded before the CAN Bridge, from TeslaMate\'s own backup file or TeslaFi\'s data download, or the CAN Bridge logs Sentry Six Manager already has, from its CAN export bundle. The whole file is checked before anything is stored, and running it again stores nothing twice.',
   });
 
@@ -1606,7 +1606,7 @@ export async function mount(ctx) {
       h('b', { class: ['im-name', g.import && 'mono'] }, jobName(g.import) || off),
       // every line in one order: name, dates, lots, rows, odometer
       h('span', { class: 'im-grp-sub' }, [what, g.first_ms != null ? `${date(g.first_ms, tz)} to ${date(g.last_ms, tz)}` : null, nOf(n, 'lot', num), `${num(g.rows)} rows`,
-        odoWords(g.odometer_km), g.ignored ? `${num(g.ignored)} left aside` : null].filter(Boolean).join(' · '))));
+        odoWords(g.odometer_km), g.ignored ? `${num(g.ignored)} left aside` : null].filter(Boolean).join('\u00a0· '))));
     if (open) { const t = lotTable(g.key); t.setRows(g.lots); body.append(t.el); }
     return h('li', { class: ['im-grp', g.run && 'im-grp--run', open && 'is-open'], 'data-key': g.key },
       h('div', { class: 'im-grp-head' }, toggle,

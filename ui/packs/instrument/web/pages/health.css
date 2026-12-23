@@ -94,6 +94,7 @@
 .hl-srv-cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: round(1.75rem, var(--e)); }
 .hl-mem { margin-bottom: round(1rem, var(--e)); }
 .hl-mem-row { display: flex; justify-content: space-between; gap: round(0.75rem, var(--e)); margin-bottom: round(0.375rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); }
+.hl-mem > .bar { display: block; }
 .hl-mem .explain { display: block; margin-top: round(0.375rem, var(--e)); }
 /* the server's memory and the work holding cars, under the figures of their column */
 .hl-sub-next { margin-top: round(1.25rem, var(--e)); }
@@ -127,6 +128,7 @@
 /* the Tesla API rows of a car (pages/tesla-account.js teslaCarStatus) */
 .hl-tesla { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); margin-top: round(1.25rem, var(--e)); padding-top: round(1rem, var(--e)); border-top: 1px solid var(--line); }
 .hl-tesla .hl-sub, .hl-tesla p { margin: 0; }
+.hl-health-cols .hl-tesla .kv { margin-top: 0; }
 .hl-tesla > .link { align-self: flex-start; display: inline-flex; align-items: center; gap: round(0.25rem, var(--e)); }
 
 /* phone (<html data-phone>): cards read left to right, what a desktop shows

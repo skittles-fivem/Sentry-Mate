@@ -3024,6 +3024,9 @@ impl Engine {
         // what only a look of no job does: asked for again, never lost)
         let mut owed = false;
         let r = self.look_at_car(car, job, &mut owed);
+        if r.is_ok() {
+            lock(&self.inner.look_failed).remove(&car);
+        }
         // (the older logs a stop left, waiting since the start handed the car's new ones to its lane, wait no more:
         // the look worked on them, as it does on every log with no record, or it failed and asks for another)
         self.start_waits_done(car);
@@ -3122,6 +3125,9 @@ impl Engine {
             // updates stored before an install's fingerprint changes were one update are found again
             self.fw_regroup(car)?;
         }
+        // (the rebuild this look finishes: the one whose clearing was done before the logs are listed below. Another's
+        // mark put meanwhile, a rebuild asked for while this look carries an older one on, is not its to take away)
+        let finishes = records::rebuild_mark(db, car)?.filter(|m| m.cleared).map(|m| m.started_ms);
         let mut todo: Vec<(u64, String, String, ingest::judge::Record)> = Vec::new();
         for key in &c.vehicle_keys {
             let book = self.inner.judge.book_here(key);
@@ -3487,11 +3493,13 @@ impl Engine {
             let free = self.try_clear_gate(car, &gate);
             let mut rebuilt = None;
             if free.is_some() {
-                rebuilt = records::rebuild_mark(db, car)?;
+                // (only the one it finished: with another's gone, the rows that one has still to make would keep new
+                // ids, and a restart would not know of it)
+                rebuilt = records::rebuild_mark(db, car)?.filter(|m| finishes == Some(m.started_ms));
                 if rebuilt.is_some() {
                     self.give_ids_back(car)?;
+                    records::put_rebuild_mark(db, car, None)?;
                 }
-                records::put_rebuild_mark(db, car, None)?;
             }
             drop(free);
             // (a rebuild a restart cut off, finished by this look: a repair of the drives table it makes the rows of is
@@ -3505,6 +3513,7 @@ impl Engine {
             // now that it is done)
             if rebuilt.is_some() {
                 self.place_costs_in(car, 0, u64::MAX);
+                self.stream_check_after_rebuild(car)?;
             }
         }
         // a narrow rebuild asked for and not done (a restart came before its job, or its job was cancelled)

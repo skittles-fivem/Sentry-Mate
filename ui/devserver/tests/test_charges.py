@@ -250,6 +250,7 @@ class Charges(ServerCase):
         self.assertTrue(dc["sessions"])
         socs = [p["soc_pct"] for p in dc["median"]]
         self.assertEqual(socs, sorted(socs))
+        self.assertTrue(all(p["power_kw"] > 0.05 for x in [dc["median"]] + [s["points"] for s in dc["sessions"]] for p in x))
         # no edges: all of the car's history, oldest first, with how many and since when
         self.assertEqual(dc["total"], len(dc["sessions"]))
         self.assertEqual(dc["since_ms"], dc["sessions"][0]["start_ms"])

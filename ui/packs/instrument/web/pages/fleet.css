@@ -84,7 +84,8 @@ a.attn-car:hover { color: var(--live-ink); }
 }
 
 /* sold cars: hidden until "Sold cars (n)" shows them, then muted */
-.fleet-table.hide-sold tr.is-sold { display: none; }
+/* (as strong as the rule that makes each row a card on a phone) */
+:root .fleet-table.hide-sold .tbl > tbody > tr.is-sold { display: none; }
 .fleet-table tr.is-sold td { color: var(--text-3); }
 .fleet-table tr.is-sold .car-name { color: var(--text-2); }
 .car-name-row { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); min-width: 0; max-width: 100%; }

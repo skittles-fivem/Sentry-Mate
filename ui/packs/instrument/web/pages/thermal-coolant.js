@@ -40,7 +40,7 @@ const WIDE = {
 };
 
 /* ---- tall: P and R above the valve, B and C below it; p1, r0 and r1 are not over their neighbours b1, c0 and c1 */
-const T = { p0: 58, p1: 189, r0: 266, r1: 318, b1: 136, c0: 211, c1: 289, top: 362, bottom: 488 };
+const T = { p0: 58, p1: 180, r0: 266, r1: 318, b1: 136, c0: 211, c1: 289, top: 362, bottom: 488 };
 const step = (from, to) => [[from, T.top + 61, 12], [to, T.top + 61, 12]];
 const TALL = {
   size: [350, 820], scale: 0.36,

@@ -99,6 +99,21 @@ const cards = (page, list, folded, lead) => page.locator(`${list} ${ROWS}`).eval
 
 /* ------------------------------------------------------------------ cards on a phone */
 
+for (const [size, view] of [['a phone', PHONE], ['a computer', DESKTOP]]) {
+  test(`All cars on ${size}: a sold car is listed only while "Sold cars" is pressed`, RUN, () => withPage(view, async (page) => {
+    await open(page, '/', 'fleet');
+    const sold = page.locator('.fleet-table tbody tr.is-sold').first(), button = page.locator('.sold-toggle');
+    await sold.waitFor({ state: 'attached' });
+    assert.equal(await button.getAttribute('aria-pressed'), 'false');
+    assert.equal(await sold.isVisible(), false);
+    assert.equal(await page.locator('.fleet-table tbody tr:not(.is-sold)').first().isVisible(), true);
+    await button.click();
+    await sold.waitFor({ state: 'visible' });
+    await button.click();
+    await sold.waitFor({ state: 'hidden' });
+  }));
+}
+
 test('Drives on a phone: the route heads the card, the start and the end share a line, and every value is there', RUN, () => withPage(PHONE, async (page) => {
   await open(page, '/cars/c1/drives?preset=30d', 'drives');
   await page.locator(`.drives-table ${ROWS}`).nth(3).waitFor();
@@ -200,6 +215,23 @@ test('Places on a phone: a short card, the circle beside the price, and the sear
   await fold.tap();
   for (let i = 0; i < 3; i++) assert.equal(await help.nth(i).isVisible(), true);
   assert.equal(await page.locator('.places-page .filter-bar .seg.seg--grid').count(), 1);
+}));
+
+test('Places on a phone: the stops stand beside the charges, never on a line of their own under the drives', RUN, () => withPage(PHONE, async (page) => {
+  await open(page, '/places', 'places');
+  const cell = page.locator('.pl-saved td.col-hist .pl-hist').first();
+  await cell.waitFor();
+  for (const width of [360, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    // (one car's drives: a plain link with its name, too long for the first line)
+    const at = await cell.evaluate((box) => {
+      const el = (tag, cls, text) => Object.assign(document.createElement(tag), { className: cls, textContent: text });
+      box.replaceChildren(el('a', 'link', '100 charges'), el('a', 'link', '3,000 drives (A car with a name)'), el('span', 'sub', '2,000 stops'));
+      const mid = (e) => { const b = e.getBoundingClientRect(); return (b.top + b.bottom) / 2; };
+      return [...box.children].map(mid);
+    });
+    assert.ok(Math.abs(at[0] - at[2]) <= 3 && at[1] > at[0] + 10, `${width}: ${at}`);
+  }
 }));
 
 test('Places on a computer: what places do stands open', RUN, () => withPage(DESKTOP, async (page) => {
@@ -336,6 +368,28 @@ test('Travel on a phone: the days in a city have a bar of two rows, and a row of
   assert.ok(lines.length > 3 && lines.every((n) => n === 1), `every label is one line: ${lines}`);
 }));
 
+/* ------------------------------------------------------------------ filters on a computer */
+
+for (const [what, address, id] of [['Charges', '/charges?cars=all', 'charges'], ['Drives', '/cars/c1/drives', 'drives']]) {
+  test(`${what} on a computer: the last row of filters never holds one alone`, RUN, async () => {
+    // (at 1440 on a big screen too, where the page is drawn bigger)
+    for (const view of [DESKTOP, { ...DESKTOP, screen: { width: 3072, height: 1728 }, deviceScaleFactor: 1.25 }]) {
+      await withPage(view, async (page) => {
+        await open(page, address, id);
+        for (const width of view === DESKTOP ? [800, 1024, 1280, 1440, 1920] : [1440]) {
+          await page.setViewportSize({ width, height: 900 });
+          const got = await page.locator('.filter-bar').first().evaluate((bar) => {
+            const parts = [...bar.children].flatMap((e) => (e.matches('.filter-tail') ? [...e.children] : [e])).filter((e) => !e.matches('.filters-hint') && e.getClientRects().length).map((e) => e.getBoundingClientRect());
+            const last = Math.max(...parts.map((b) => b.bottom)), room = bar.getBoundingClientRect();
+            return { all: parts.length, last: parts.filter((b) => b.bottom > last - 12).length, over: Math.max(...parts.map((b) => b.right)) - room.right };
+          });
+          assert.ok(got.all > 5 && got.last >= 2 && got.over <= 1, `${width}: ${JSON.stringify(got)}`);
+        }
+      });
+    }
+  });
+}
+
 /* ------------------------------------------------------------------ Logbook */
 
 test('Logbook on a phone: the purposes are even buttons, a rule keeps its button on its first line, the held column is narrow', RUN, () => withPage(PHONE, async (page) => {
@@ -356,6 +410,9 @@ test('Logbook on a phone: the purposes are even buttons, a rule keeps its button
   assert.ok(at.level && at.under && Math.abs(at.right) <= 1, JSON.stringify(at));
   const cell = await page.locator('.lb-table tbody tr[data-vl-row]:not(.tbl-skel) td:first-child').first().evaluate((e) => { const s = getComputedStyle(e); return [parseFloat(s.paddingLeft), parseFloat(s.paddingRight)]; });
   assert.deepEqual(cell, [4, 8]);
+  // the third figure of the continuity check has its row to itself, over the whole width
+  const cont = await page.locator('.lb-cont .figures').first().evaluate((g) => ({ all: g.getBoundingClientRect().width, last: g.lastElementChild.getBoundingClientRect().width, n: g.children.length }));
+  assert.ok(cont.n === 3 && Math.abs(cont.all - cont.last) <= 1, JSON.stringify(cont));
 }));
 
 test('Logbook on a computer: the three figures of the continuity check share a row in a narrow panel too', RUN, () => withPage(DESKTOP, async (page) => {

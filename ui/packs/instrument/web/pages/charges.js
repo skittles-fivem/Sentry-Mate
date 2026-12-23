@@ -302,17 +302,20 @@ export async function mount(ctx) {
   const moreBody = h('div', { class: 'chg-more-body' });
   const moreBox = h('details', { class: 'chg-more' }, h('summary', { class: 'btn chg-more-sum' }, 'More filters', moreCount, icon('chev-d', 'ico--sm chg-more-chev')), moreBody);
   const filters = h('div', { class: 'filter-bar' });
+  const tail = h('span', { class: 'filter-tail' });
   let folded = null;
   const layoutFilters = () => {
     const phone = !!document.documentElement.dataset.phone;
     if (phone === folded) return;
     folded = phone;
     if (phone) {
+      tail.remove();
       moreBody.append(kindSel, costBox, durBox, sourceSel, flagSel);
       filters.append(carBtn, placeBtn, kindSeg, textBox, moreBox, clearBtn);
     } else {
       moreBox.remove();
-      filters.append(carBtn, placeBtn, kindSel, kindSeg, textBox, costBox, durBox, sourceSel, flagSel, clearBtn);
+      tail.append(sourceSel, flagSel, clearBtn);
+      filters.append(carBtn, placeBtn, kindSel, kindSeg, textBox, costBox, durBox, tail);
     }
   };
   // how many of the folded filters are on, shown on the closed "More filters"

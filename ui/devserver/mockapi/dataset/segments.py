@@ -63,7 +63,8 @@ def battery_values(car, t, soc, battery_c):
         "soc_bms_pct": round(min(100.0, soc + 0.8), 2),
         "range_km": round(rng_km, 2),
         "ideal_range_km": round(rng_km * car.ideal_factor, 2),
-        "energy_remaining_kwh": round(usable * soc / 100, 3),
+        # (the reading holds the buffer the car keeps back too: 0 % still leaves it in the pack)
+        "energy_remaining_kwh": round(car.buffer_kwh + usable * soc / 100, 3),
     }
 
 

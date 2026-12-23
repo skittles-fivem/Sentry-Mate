@@ -171,7 +171,7 @@ so only when `nearNow(el)` (`shared/lazy.js`) says it is near; ready never waits
 
 | Helper | Use |
 |---|---|
-| `pageHead({ eyebrow, title, titleExtra, sub, purpose, actions, back, cls })` | The page head. `sub` is text, an element or a list (dots between). `back: { href, label }`. |
+| `pageHead({ eyebrow, title, titleExtra, sub, purpose, actions, back, cls })` | The page head. Its `actions` stand at the right in a window over 50rem, on every page, and the text wraps in the room they leave; in a narrower one they go under the text where they do not fit. `sub` is text, an element or a list (dots between). `back: { href, label }`. |
 | `panel({ title, icon, side, pad, cls, cover, id }, ...children)` | A frosted panel with a head. `side`: elements at the right of the head. |
 | `panelLink(href, text)` | A small "Timeline ›" link for a panel head. |
 | `metric(label, value, kind, { explain, size: 'sm' \| 'lg', why, digits, sign, cover })` | A figure with its unit and a line that says how it was worked out. A null value shows a dash and `why`. `kind` null: `value` is text or an element. |
@@ -348,7 +348,7 @@ page's CSS or JS, read the token (`cssVar('--live')` in JS).
 Classes to use: `.panel .panel-pad .panel-head .panel-title .panel-link` (panels), `.page-head .page-title .page-sub
 .eyebrow .page-actions .back` (head; `.page-steps` round its previous and next arrows), `.metric .metric-label .metric-value .explain .figures` (figures), `.btn
 .btn--primary .btn--ghost .btn--sm .btn--icon .btn--danger` (buttons), `.seg .seg-btn[aria-pressed]` (segmented
-choices; `.seg--grid` with it where they take several rows on a phone), `.input .select .field .field--search .toolbar .filter-bar` (inputs), `.pill .tag .key-chip .age` (labels),
+choices; `.seg--grid` with it where they take several rows on a phone), `.input .select .field .field--search .toolbar .filter-bar` (inputs; `.filter-tail` round the last filters of a long bar, so none stands alone on a row), `.pill .tag .key-chip .age` (labels),
 `.tbl` (via `dataTable`), `.kv` (key-value), `.bar > i` with `--w` (a bar), `.hbars` (a bar list), `.legend-chip`
 (chart legend), `.tl-*` (timeline rows, `timelineRow()` from `pages/timeline.js`), `.map-panel .map .map-overlay
 .glass-card .place-card` (maps), `.empty .state-panel` (states), `.note .muted .faint .nowrap .mono .warn .ok`.

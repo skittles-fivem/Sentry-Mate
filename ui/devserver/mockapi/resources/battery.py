@@ -310,14 +310,15 @@ def _trend(req, h, rows):
     km_per_ms = (max(os_) - min(os_)) / max(1, max(ts) - min(ts))
     new_kwh, _src = _new_capacity(req, h)
     warranty = (req.store.car_settings.get(h.car.id) or {}).get("warranty_threshold_pct", 70)
-    target = (new_kwh + h.car.buffer_kwh) * warranty / 100  # on the full-pack basis of the points
+    usable_at = new_kwh * warranty / 100  # (the value when new is usable, and so is the health it gives)
+    target = usable_at + h.car.buffer_kwh  # on the full-pack basis of the points
     proj = None
     if slope < -1e-9:
         at_km = mx + (target - my) / slope
         last_km = max(os_)
         t_at = max(ts) + (at_km - last_km) / km_per_ms if km_per_ms > 0 else None
-        proj = {"warranty_pct": warranty, "full_pack_kwh_at_warranty": r(target, 2),
-                "usable_kwh_at_warranty": r(target - h.car.buffer_kwh, 2), "odometer_km": r(at_km, 0),
+        proj = {"warranty_pct": warranty, "full_pack_kwh_at_warranty": r(usable_at, 2),
+                "usable_kwh_at_warranty": r(usable_at, 2), "odometer_km": r(at_km, 0),
                 "t_ms": int(t_at) if t_at is not None and t_at < 4_102_444_800_000 else None, "method": "linear"}
     return {"slope_kwh_per_10000_km": r(slope * 10_000, 3), "projection": proj}
 
@@ -434,7 +435,8 @@ def _pr_values(s, t):
     rng = v.get("range_km")
     e = v.get("energy_remaining_kwh")
     out["full_range_km"] = round(rng / soc * 100, 1) if rng is not None and soc else None
-    out["full_range_from_energy_km"] = round(e / soc * 100 * 1000 / car.rated_wh_per_km, 1) \
+    # (the usable energy: the reading less the buffer)
+    out["full_range_from_energy_km"] = round((e - car.buffer_kwh) / soc * 100 * 1000 / car.rated_wh_per_km, 1) \
         if e is not None and soc else None
     # the full-charge range the usable % points to (higher than the plain one while part of a cold pack is locked)
     out["full_range_usable_km"] = round(rng / usable_soc * 100, 1) if rng is not None and usable_soc else None
