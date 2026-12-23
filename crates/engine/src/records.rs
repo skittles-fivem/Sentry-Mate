@@ -399,6 +399,10 @@ pub struct CostEntry {
     /// they were typed, and the rate where it was typed per kWh ([`crate::costs::set_manual_billed`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billed: Option<Billed>,
+    /// Where a place's price took the charge to be by a position from before it (latitude, longitude): the cost goes
+    /// once the charge is not there ([`crate::costs::elsewhere`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stood: Option<(f64, f64)>,
 }
 
 /// What a charge's invoices billed: the kWh billed (by energy or by the minute, where the invoice gives them; 0 when

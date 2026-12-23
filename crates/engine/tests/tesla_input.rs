@@ -1166,6 +1166,43 @@ fn charging_samples(start_ms: u64, to_s: u64) -> Vec<Sample> {
         .collect()
 }
 
+/// A charge no input gives a position for has the car's once the next data says it never moved, with no restart, and
+/// keeps it when the charge is worked out again.
+#[test]
+fn a_charge_without_a_position_gets_the_cars_once_the_next_one_is_logged() {
+    const H: u64 = 3_600_000;
+    rt().block_on(async {
+        let k = kit();
+        let car = api_car(&k);
+        let feed = |start_ms: u64, to_s: u64, placed: bool| {
+            let points = charging_samples(start_ms, to_s).into_iter().map(|s| match placed {
+                true => Sample { odometer_km: Some(12_345.0), ..s },
+                false => Sample { lat: None, lon: None, ..s },
+            });
+            k.engine.feed_points(Input::TeslaApi, car, points.collect(), Vec::new());
+        };
+        let charges = || {
+            let l = query::charges::car_charges(&k.engine, car, &Default::default(), &Paging::default()).unwrap();
+            let mut l: Vec<_> =
+                l.items.into_iter().map(|c| (c.start_ms, c.position.is_some(), c.odometer_km)).collect();
+            l.sort_by_key(|c| c.0);
+            l.into_iter().map(|c| (c.1, c.2)).collect::<Vec<_>>()
+        };
+        feed(T0, 1800, true);
+        feed(T0 + 6 * H, 1800, false);
+        k.engine.idle().await;
+        assert_eq!(charges(), [(true, Some(12_345.0)), (false, None)]);
+        feed(T0 + 12 * H, 1800, true);
+        k.engine.idle().await;
+        assert_eq!(charges(), [(true, Some(12_345.0)); 3]);
+        // (more of the charge itself, come late)
+        feed(T0 + 6 * H + 1_800_000, 600, false);
+        k.engine.idle().await;
+        assert_eq!(charges(), [(true, Some(12_345.0)); 3]);
+        assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+    });
+}
+
 #[test]
 fn local_teslamates_energy_added_and_range_are_its_own_and_the_tesla_api_wins() {
     rt().block_on(async {

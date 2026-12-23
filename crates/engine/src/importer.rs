@@ -244,6 +244,7 @@ fn own_cost(source: Source, amount: f64, currency: &str) -> records::CostEntry {
         cycle: None,
         of: None,
         billed: None,
+        stood: None,
     }
 }
 

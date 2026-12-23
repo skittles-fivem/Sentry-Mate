@@ -2485,6 +2485,7 @@ impl Engine {
         if let Some((a, b)) = unpriced {
             self.place_costs_in(car, a, b);
         }
+        self.stayed_soon(car, from, to)?;
         // (worked out only for someone listening: nobody listens to a full rebuild's engine over its shadow, and the
         // view reads the car's last 30 days of drives, imported ones included, for its range estimate; during a
         // rebuild at most once a second, and the rebuild's end sends the last)

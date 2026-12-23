@@ -683,6 +683,202 @@ async fn a_changed_charge_no_price_covers_any_more_keeps_its_cost() {
     assert_eq!(shown(&e, &ch), cost(6.6, "tariff"));
 }
 
+/// A logged drive from home, 20 km, over half an hour.
+fn drive(car: CarId, start: u64, odometer_km: f64) -> model::Drive {
+    model::Drive {
+        id: timeline::drive_id(car, start),
+        car,
+        start_ms: start,
+        end_ms: start + 30 * MIN,
+        start: None,
+        end: None,
+        start_place: None,
+        end_place: None,
+        start_address: None,
+        end_address: None,
+        start_odometer_km: Some(odometer_km),
+        end_odometer_km: Some(odometer_km + 20.0),
+        distance_km: Some(20.0),
+        speed_max_kmh: None,
+        power_max_kw: None,
+        power_min_kw: None,
+        energy_used_kwh: None,
+        start_soc: None,
+        end_soc: None,
+        start_range_km: None,
+        end_range_km: None,
+        outside_temp_avg_c: None,
+        inside_temp_avg_c: None,
+        ascent_m: None,
+        descent_m: None,
+        source: Source::Live,
+        inputs: model::Inputs::SMO,
+        rules_version: timeline::RULES_VERSION,
+    }
+}
+
+/// Logged charges no input had a position for get the place the car stood at before and after them, and its price: only
+/// where the odometer says it never moved and no drive is between. A drive that comes later takes it off again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_charge_without_a_position_is_where_the_car_stood_before_and_after_it() {
+    let d = data();
+    let older = d.start().await;
+    home(&older, d.car, Some(flat(0.30)));
+    older.idle().await;
+    assert!(older.stop_writers(Duration::from_secs(30)));
+    drop(older);
+    let at = |day: u64, odometer_km: Option<f64>| {
+        let mut ch = d.charge(Source::Live, 0, T0 + day * DAY);
+        if let Some(p) = &mut ch.position {
+            p.odometer_km = odometer_km;
+        }
+        ch
+    };
+    let blind = |day: u64| Charge { position: None, ..at(day, None) };
+    // (two in a row it stood through; one it was driven away around, unseen; one with a drive beside it; one whose
+    // odometer nothing says after; one nothing comes after)
+    let (stood, too) = (blind(2), blind(3));
+    let (moved, driven, unknown, last) = (blind(5), blind(7), blind(9), blind(11));
+    d.put(&[
+        at(1, Some(1000.0)),
+        stood.clone(),
+        too.clone(),
+        at(4, Some(1000.1)),
+        moved.clone(),
+        at(6, Some(1040.0)),
+        driven.clone(),
+        at(8, Some(1040.0)),
+        unknown.clone(),
+        at(10, None),
+        last.clone(),
+    ]);
+    d.db.upsert(d.car, &[drive(d.car, T0 + 7 * DAY + 5 * H, 1040.0)]).unwrap();
+    let e = d.start().await;
+    for ch in [&stood, &too] {
+        assert_eq!(shown(&e, ch), cost(6.6, "tariff"), "22 kWh at 0.30");
+        let v = query::charges::charge(&e, d.car, ch.id).unwrap().charge;
+        assert_eq!(v.place.unwrap().name, "Home");
+        assert_eq!(v.odometer_km, Some(1000.0));
+    }
+    for ch in [&moved, &driven, &unknown, &last] {
+        assert_eq!(shown(&e, ch), None, "day {}", (ch.start_ms - T0) / DAY);
+        assert!(query::charges::charge(&e, d.car, ch.id).unwrap().charge.position.is_none());
+    }
+    assert!(e.stop_writers(Duration::from_secs(30)));
+    drop(e);
+
+    // a drive between the two that came late, off at the reading the car stood at: the first was before it all the
+    // same, the second is where that drive went
+    d.db.upsert(d.car, &[drive(d.car, T0 + 2 * DAY + 5 * H, 1000.0)]).unwrap();
+    let e = d.start().await;
+    assert_eq!(shown(&e, &stood), cost(6.6, "tariff"));
+    assert_eq!((shown(&e, &too), d.kept(&too)), (None, None));
+    assert!(query::charges::charge(&e, d.car, too.id).unwrap().charge.position.is_none());
+}
+
+/// A drive that comes late right before a charge takes its place and its cost off, though the charge itself is worked
+/// out again with it; and the place removed leaves the cost as it is, as any charge's, when the charge is again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_drive_takes_the_place_and_the_cost_off_a_charge_worked_out_with_it() {
+    for driven in [true, false] {
+        let d = data();
+        let e = d.start().await;
+        let place = home(&e, d.car, Some(flat(0.30)));
+        let feed = |points: Vec<model::Sample>| e.feed_points(model::Input::TeslaApi, d.car, points, Vec::new());
+        let charge = |from: u64, to: u64, placed: bool| {
+            let at = |t_ms: u64| model::Sample {
+                t_ms,
+                gear: Some(model::Gear::P),
+                speed_kmh: Some(0.0),
+                soc: Some(50.0),
+                charging: Some(true),
+                charge_kind: Some(ChargeKind::Ac),
+                charge_power_kw: Some(11.0),
+                lat: placed.then_some(HOME.0),
+                lon: placed.then_some(HOME.1),
+                odometer_km: placed.then_some(1000.0),
+                ..Default::default()
+            };
+            (from..to).step_by(MIN as usize).map(at).collect::<Vec<_>>()
+        };
+        let of = |start: u64| {
+            let l = query::charges::charges(&e, &[d.car], &ChargesQuery::default(), &Paging::default()).unwrap();
+            l.items.into_iter().find(|c| c.start_ms.abs_diff(start) < 10 * MIN).unwrap()
+        };
+        let blind = T0 + 6 * H;
+        feed(charge(T0, T0 + 30 * MIN, true));
+        feed(charge(blind, blind + 30 * MIN, false));
+        feed(charge(T0 + 12 * H, T0 + 12 * H + 30 * MIN, true));
+        e.idle().await;
+        let c = of(blind);
+        assert_eq!(c.place.map(|p| p.name).as_deref(), Some("Home"));
+        let paid = c.cost.unwrap();
+        assert!(paid.amount > 0.0 && paid.source == "tariff", "{paid:?}");
+        if driven {
+            // (18 km off to the north, up to ten minutes before the charge)
+            let off = (0..=180u64).map(|i| model::Sample {
+                t_ms: blind - 40 * MIN + i * 10_000,
+                gear: Some(model::Gear::D),
+                speed_kmh: Some(36.0),
+                lat: Some(HOME.0 + i as f64 * 0.0009),
+                lon: Some(HOME.1),
+                ..Default::default()
+            });
+            feed(off.collect());
+            e.idle().await;
+            let c = of(blind);
+            assert!(c.place.is_none() && c.position.is_none(), "{c:?}");
+            assert!(c.cost.is_none(), "{:?}", c.cost);
+        } else {
+            query::places::delete(&e, &Asker::admin(vec![d.car]), place, None).unwrap();
+            e.idle().await;
+            // (more of the charge before it: both are worked out again)
+            feed(charge(blind - 5 * MIN, blind, false));
+            e.idle().await;
+            let c = of(blind);
+            assert!(c.place.is_none() && c.position.is_some(), "{c:?}");
+            let kept = c.cost.unwrap();
+            assert!(kept.amount > 0.0 && kept.source == "tariff", "{kept:?}");
+            // (and through a rebuild, which makes the charges around it again one after the other)
+            e.rebuild(engine::Scope::car(d.car)).unwrap();
+            e.idle().await;
+            let c = of(blind);
+            assert!(c.position.is_some(), "{c:?}");
+            assert_eq!(c.cost.map(|k| k.amount), Some(kept.amount));
+        }
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    }
+}
+
+/// A drive's last fix long before its end (a tunnel, a garage) does not say where the car stood after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fix_lost_before_the_drives_end_places_no_charge() {
+    let d = data();
+    let older = d.start().await;
+    home(&older, d.car, Some(flat(0.30)));
+    older.idle().await;
+    assert!(older.stop_writers(Duration::from_secs(30)));
+    drop(older);
+    let fix = |t_ms: u64, odometer_km: f64| {
+        Some(Position { t_ms, lat: HOME.0, lon: HOME.1, odometer_km: Some(odometer_km), ..Position::default() })
+    };
+    let mut there = drive(d.car, T0 + DAY, 980.0);
+    there.end = fix(there.end_ms - 3 * MIN, 998.0);
+    let mut back = drive(d.car, T0 + 3 * DAY, 1000.0);
+    back.start = fix(back.start_ms + 3 * MIN, 1002.0);
+    let below = Charge { position: None, ..d.charge(Source::Live, 0, T0 + 2 * DAY) };
+    // (the same with fixes right where it parked, and months between)
+    let mut parked = drive(d.car, T0 + 5 * DAY, 1100.0);
+    parked.end = fix(parked.end_ms, 1120.0);
+    let mut off = drive(d.car, T0 + 90 * DAY, 1120.0);
+    off.start = fix(off.start_ms, 1120.0);
+    let stood = Charge { position: None, ..d.charge(Source::Live, 0, T0 + 45 * DAY) };
+    d.put(&[below.clone(), stood.clone()]);
+    d.db.upsert(d.car, &[there, back, parked, off]).unwrap();
+    let e = d.start().await;
+    assert_eq!((shown(&e, &below), shown(&e, &stood)), (None, cost(6.6, "tariff")));
+}
+
 /// A server started again in the middle of a charge keeps the cost of the part stored so far: the rest, once it is
 /// stored, is in the cost at once, though the car's data does not go on past the charge yet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

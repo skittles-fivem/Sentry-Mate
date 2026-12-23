@@ -21,6 +21,8 @@
 //! - **Energy left free**: servers before charged the kWh of a rate without a price per kWh nothing, where its place
 //!   has a standard price. A place's cost that is that and nothing else ([`crate::costs::rate_left_free`]) is worked out
 //!   again, once: the first run over every car that finds a place with rates notes it is done ([`FREE_RATES`]).
+//! - **Logged charges without a position** first get the place the car stood at before and after them
+//!   ([`crate::stayed`]).
 //! - **A price per minute an import did not get to store** (the server killed between its writes): the place is
 //!   finished and its charges, at 0 until then, priced at it ([`crate::importer::finish_cut_places`]).
 //! - **One charge that can't be read** (a damaged day of its curve) is passed over, the others are priced.
@@ -220,6 +222,12 @@ impl CarJob<'_> {
                 }
                 tracing::warn!("car {car}: the purposes of its drives could not be looked at: {x}");
             }
+        }
+        // (a charge without a position that stood where the car was before and after it: its place, then its price)
+        let (mut from, mut to) = (from, to);
+        if let Some((from_ms, to_ms)) = crate::stayed::settle(e, car, from, to)? {
+            e.emit(crate::Event::Rows { car, kinds: vec!["charges"], from_ms, to_ms });
+            (from, to) = (from.min(from_ms), to.max(to_ms));
         }
         self.sweep(from, to)?;
         let c = crate::query::car_of(e, car)?;

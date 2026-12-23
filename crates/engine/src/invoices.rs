@@ -793,6 +793,7 @@ pub fn cost_of(sessions: &[Session]) -> Option<CostEntry> {
         cycle: None,
         of: None,
         billed,
+        stood: None,
         at_ms: mine.iter().map(|s| s.updated_ms).max().unwrap_or(0),
     })
 }

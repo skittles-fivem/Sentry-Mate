@@ -82,6 +82,7 @@ pub mod repair;
 pub mod rezone;
 pub mod set_up;
 mod speed;
+mod stayed;
 mod stream_out;
 pub mod tesla_in;
 pub mod tmlocal_catchup;

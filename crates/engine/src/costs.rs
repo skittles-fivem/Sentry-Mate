@@ -396,6 +396,7 @@ fn free_supercharging(e: &Engine, places: &crate::placing::Places, ch: &Charge, 
         cycle: None,
         of: None,
         billed: None,
+        stood: None,
     })
 }
 
@@ -481,6 +482,7 @@ pub(crate) fn price_with(
         }),
         of: Some(priced_of(ch)),
         billed: None,
+        stood: Some(pos).filter(|p| p.t_ms < ch.start_ms).map(|p| (p.lat, p.lon)),
     })
 }
 
@@ -591,6 +593,38 @@ pub(crate) fn drop_free_behind(e: &Engine, places: &crate::placing::Places, ch: 
         put_replaced(e, ch.car, ch.id, None)?;
     }
     Ok(())
+}
+
+/// Whether a place's price of a charge is by a position from before it ([`CostEntry::stood`]) that is not where the
+/// charge is now.
+fn is_elsewhere(k: &CostEntry, ch: &Charge) -> bool {
+    let far = |(lat, lon): (f64, f64)| {
+        let near = |p: &model::Position| places::distance_m(lat, lon, p.lat, p.lon) <= crate::stayed::SAME_M;
+        !ch.position.as_ref().is_some_and(near)
+    };
+    k.source == "tariff" && k.stood.is_some_and(far)
+}
+
+/// Whether the cost `k` kept of a charge, or the place's price put aside when `k` was typed, is of a position from
+/// before the charge that is not where the charge is now.
+pub(crate) fn elsewhere(e: &Engine, k: &CostEntry, ch: &Charge) -> Result<bool> {
+    if k.source != "manual" {
+        return Ok(is_elsewhere(k, ch));
+    }
+    Ok(replaced(e, ch.car, ch.id)?.is_some_and(|k| is_elsewhere(&k, ch)))
+}
+
+/// Takes off what [`elsewhere`] tells of. Answers whether the charge's own kept cost went.
+pub(crate) fn drop_elsewhere(e: &Engine, ch: &Charge) -> Result<bool> {
+    if replaced(e, ch.car, ch.id)?.is_some_and(|k| is_elsewhere(&k, ch)) {
+        put_replaced(e, ch.car, ch.id, None)?;
+    }
+    let mut gone = false;
+    records::change_costs(&e.inner.db, ch.car, ch.start_ms, |all| {
+        gone = all.get(&ch.id).is_some_and(|k| is_elsewhere(k, ch));
+        gone && all.remove(&ch.id).is_some()
+    })?;
+    Ok(gone)
 }
 
 /// Takes off the place's prices kept behind the typed costs of a car that are of `place`: a typed cost taken off, its
@@ -1075,6 +1109,7 @@ pub fn set_manual_billed(
         at_ms: now_ms(),
         cycle: None,
         of: None,
+        stood: None,
         billed: kwh_billed.map(|kwh| records::Billed {
             kwh,
             rate: (mode == Mode::PerKwh).then_some(amount),
