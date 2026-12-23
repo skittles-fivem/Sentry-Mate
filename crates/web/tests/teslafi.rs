@@ -746,6 +746,66 @@ async fn two_follow_ups_at_once_write_one_entry() {
     assert_eq!(redated(&audit_actions(&mut admin).await).len(), 1);
 }
 
+/// The start's own look at live TeslaFi data ([`web::resources::teslafi::repair_live_times`]): polls read as UTC until
+/// the zone was set right are dated again with no one asking, once, with an audit entry in the server's name and the
+/// charge costs read again; a car no account reads is not looked at.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_data_read_as_utc_is_dated_again_at_the_start_with_no_one_asking() {
+    let w = world().await;
+    let a = seed(&w);
+    let mut admin = w.s.admin().await;
+    w._engine.start().unwrap();
+    // 2025-02-10: the car drives 24 km at noon and again at nine in the evening (UTC); its TeslaMate has it all day
+    let (t0, h, min) = (1_739_145_600_000u64, 3_600_000u64, 60_000u64);
+    let km = |t: u64| -> f64 {
+        [12, 21].iter().map(|d| (t.clamp(t0 + d * h, t0 + d * h + 12 * min) - t0 - d * h) as f64 / 30_000.0).sum()
+    };
+    let polls = |a: u64, b: u64, early: u64| -> Vec<model::Sample> {
+        (a..b)
+            .step_by(60_000)
+            .map(|t| model::Sample { t_ms: t - early, odometer_km: Some(4_200.0 + km(t)), ..Default::default() })
+            .collect()
+    };
+    w._engine.feed_points(model::Input::TeslamateLocal, w.car, polls(t0, t0 + 24 * h, 0), Vec::new());
+    // TeslaFi's of the noon drive six hours early, those of the evening right
+    let noon = (t0 + 11 * h + 50 * min, t0 + 14 * h);
+    w._engine.feed_points(model::Input::TeslafiApi, w.car, polls(noon.0, noon.1, 6 * h), Vec::new());
+    w._engine.feed_points(model::Input::TeslafiApi, w.car, polls(t0 + 19 * h, t0 + 20 * h, 0), Vec::new());
+    w._engine.idle().await;
+    let times = || -> Vec<u64> {
+        let s = w._engine.db().read_points::<model::Sample>(w.car, model::Stream::TeslafiApi, t0, t0 + 24 * h).unwrap();
+        s.iter().map(|s| s.t_ms).collect()
+    };
+    let look = || {
+        let app = w.s.app.clone();
+        tokio::task::spawn_blocking(move || {
+            web::resources::teslafi::repair_live_times(&app).map_err(|e| e.message).unwrap()
+        })
+    };
+    // no account reads the car yet: nothing is known of its zone
+    let before = times();
+    look().await.unwrap();
+    assert_eq!(times(), before);
+    let one = format!("/api/v1/integrations/teslafi/accounts/{}", a.id);
+    let items = json!([{ "vehicle": "fv1", "match": format!("c{}", w.car) }]);
+    let r = admin.put(&format!("{one}/cars"), json!({ "version": a.version, "items": items })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let mut p = w.svc.store().pacing(&a.id).unwrap();
+    (p.costs.backfill_before, p.costs.backfill_done) = (Some(19_000), true);
+    w.svc.store().set_pacing_exact(&a.id, &p).unwrap();
+    for _ in 0..2 {
+        look().await.unwrap();
+        w._engine.idle().await;
+        let want: Vec<u64> =
+            polls(noon.0, noon.1, 0).iter().chain(&polls(t0 + 19 * h, t0 + 20 * h, 0)).map(|s| s.t_ms).collect();
+        assert_eq!(times(), want);
+        let entries = redated(&audit_actions(&mut admin).await);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].contains("read in America/Chicago, not UTC (130 samples"), "{}", entries[0]);
+    }
+    assert!(!w.svc.store().pacing(&a.id).unwrap().costs.backfill_done, "the charge costs read again");
+}
+
 /// An account added with a zone, then set to another: the re-dating starts from the zone it was read in (not the
 /// server's default, though the log has no change before).
 #[tokio::test(flavor = "multi_thread")]

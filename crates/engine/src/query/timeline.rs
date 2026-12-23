@@ -59,7 +59,8 @@ pub struct Row {
     /// The fields an import filled where the car's own inputs had nothing ([`super::gapfill`]): field -> the imports
     /// that gave it. Empty on every row but a drive or charge that was filled.
     pub value_sources: super::gapfill::ValueSources,
-    /// A drive's or charge's flags (`in_progress`, ...); null on the other rows.
+    /// A drive's or charge's flags (`in_progress`, ...), a test's segments, or an update's `between_ms` where only two
+    /// readings are known (the last of the old version, the first of the new one); null on the other rows.
     pub flags: Option<serde_json::Value>,
     pub version: Option<String>,
     pub version_source: Option<&'static str>,
@@ -449,6 +450,25 @@ pub(crate) fn imported_history_end(e: &Engine, car: CarId) -> QResult<Option<u64
     Ok(db.entry(car)?.and_then(|x| x.summary.last_activity_ms))
 }
 
+/// Where the car's last stop and parked spell end, though no drive follows: where the history of a car that an import
+/// alone knows ends ([`imported_history_end`]), else, for a car marked sold, at the end of the day it was sold (its
+/// newest data where no day was typed); never before its newest drive or charge ended, nor after now. None for any other
+/// car, which may be standing there still.
+pub(crate) fn history_end(e: &Engine, car: CarId) -> QResult<Option<u64>> {
+    if let Some(t) = imported_history_end(e, car)? {
+        return Ok(Some(t));
+    }
+    let Some(sold) = super::fleet::sold_until(e, car) else { return Ok(None) };
+    let end = match sold {
+        Some(t) => Some(t),
+        None => known_until(e, car)?,
+    };
+    let newest = db::Query::default().limit(1);
+    let drive = e.db().list::<Drive>(car, &newest)?.items.first().map(|d| d.end_ms);
+    let charge = e.db().list::<Charge>(car, &newest)?.items.first().map(|c| c.end_ms);
+    Ok(end.max(drive).max(charge).map(|t| t.min(crate::now_ms())))
+}
+
 /// Where the car's data ends (what follows it up to now is unknown): its newest state's end, of its own inputs or of an
 /// import that goes on after them, or its newest drive's or charge's where that is later. None when nothing says.
 fn data_end(e: &Engine, car: CarId) -> QResult<Option<u64>> {
@@ -758,23 +778,28 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
     }
     out.extend(pieces.into_iter().map(|p| p.2));
     // the updates as the updates list shows them (one install, one row) and named as it names them: the same rows,
-    // versions and sources ([`super::software::Naming`])
+    // versions, sources and times ([`super::software::Naming`]). One known only between two readings is the moment of
+    // the first one of the new version, with both in its flags: how long it took is not known.
     let naming = super::software::Naming::new(e, car)?;
-    let listed: std::collections::HashSet<u64> = naming.shown(None)?.iter().map(|u| u.id).collect();
-    for u in all_rows::<UpdateRow>(db, car, a, b, None)?.into_iter().filter(|u| listed.contains(&u.id)) {
+    for u in naming.shown(None)? {
         let up = &u.update;
+        let at = super::software::changed_ms(up);
+        if !(a..b).contains(&at) {
+            continue;
+        }
+        let between = super::software::between_readings(up) && up.start_ms < at;
         let ev = naming.event(u.id);
         let named = naming.named(&u)?;
         out.push(Row {
-            id: format!("update:{}", up.start_ms),
+            id: format!("update:{at}"),
             kind: "update",
-            start_ms: up.start_ms,
+            start_ms: at,
             end_ms: up.end_ms,
             start: None,
             end: None,
             odometer_km: None,
             distance_km: None,
-            duration_ms: up.end_ms.unwrap_or(up.start_ms).saturating_sub(up.start_ms),
+            duration_ms: up.end_ms.unwrap_or(at).saturating_sub(at),
             soc_end_pct: None,
             soc_delta_pct: None,
             range_end_km: None,
@@ -789,7 +814,7 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             gap_reason: None,
             from: super::Sources::of(up.source, up.inputs),
             value_sources: Default::default(),
-            flags: None,
+            flags: between.then(|| serde_json::json!({ "between_ms": [up.start_ms, at] })),
             version: named.version,
             version_source: named.source,
             detected_by: ev.map(|_| "fingerprint"),
@@ -947,8 +972,19 @@ fn health_test_rows(e: &Engine, car: CarId, now: u64, out: &mut Vec<Row>) -> QRe
 /// `/parked` measures a spell. At an end a gap or a health test cut, the values are those of the row's own sample
 /// nearest to it: never one from across the cut, whose loss is not this row's. With no sample in the row they are
 /// not known there.
+/// A stay the car drove in with no log of it has no energy lost, as on `/parked`; one a gap cut has the loss of its own
+/// side of the gap.
 fn fill_energy(e: &Engine, c: &Car, rows: &mut [Row]) -> QResult<()> {
     let (car, now) = (c.id, crate::now_ms());
+    let whole = |r: &Row| r.kind == "parked" && !r.ends.start.cut && !r.ends.end.cut;
+    let span = rows.iter().filter(|r| whole(r)).fold(None, |s: Option<(u64, u64)>, r| {
+        let (x, y) = (r.start_ms, r.end_ms.unwrap_or(now));
+        Some(s.map_or((x, y), |(a, b)| (a.min(x), b.max(y))))
+    });
+    let moved = match span {
+        Some((a, b)) => super::parked::moved_stays(e, c, a, b)?,
+        None => Vec::new(),
+    };
     let mut rated = super::parked::Rated::new(e, c);
     let mut sampler: Option<super::parked::Sampler<'_>> = None;
     for row in rows.iter_mut().filter(|r| r.kind == "parked") {
@@ -972,6 +1008,9 @@ fn fill_energy(e: &Engine, c: &Car, rows: &mut [Row]) -> QResult<()> {
         row.range_end_km = end.range_km;
         row.range_delta_km = r(end.range_km.zip(start.range_km).map(|(b, a)| b - a), 1);
         let (k, method) = rated.energy(Some(&first), Some(&last), start.range_km, end.range_km)?;
+        // (driving with no log of it is no energy lost while parked)
+        let drove = !start.cut && !end.cut && moved.iter().any(|&(a, b)| a < y && x < b);
+        let k = k.filter(|_| !drove);
         row.energy_delta_kwh = r(k.map(|k| -k), 3);
         row.energy_basis = k.map(|_| if method == "range" { "estimated" } else { "measured" });
     }
@@ -1014,7 +1053,8 @@ pub fn timeline(e: &Engine, car: CarId, q: &TimelineQuery, paging: &Paging) -> Q
         None => None,
     };
     let needle = q.q.as_deref().map(str::to_lowercase).filter(|s| !s.is_empty());
-    let sig = format!("timeline|{car}|{}|{:?}|{:?}|{:?}", q.period.sig(), q.kinds, q.place, q.q);
+    // (`-2`: a cursor from when updates known between two readings went by the first one is refused)
+    let sig = format!("timeline-2|{car}|{}|{:?}|{:?}|{:?}", q.period.sig(), q.kinds, q.place, q.q);
     let limit = paging.limit()?;
     let after = super::read_after(paging, &sig)?;
     let key = |r: &Row| (r.start_ms as f64, r.id.clone());
@@ -1351,7 +1391,8 @@ pub fn activity(e: &Engine, car: CarId, period: &Period) -> QResult<Scoped<Activ
     let listed: std::collections::HashSet<u64> = naming.shown(None)?.iter().map(|u| u.id).collect();
     let mut updates: Vec<Segment> = Vec::new();
     for u in all_rows::<UpdateRow>(e.db(), car, a.saturating_sub(86_400_000), b, None)? {
-        if !listed.contains(&u.id) {
+        // (one known only between two readings has no time it was installing in: nothing is drawn of it)
+        if !listed.contains(&u.id) || super::software::between_readings(&u.update) {
             continue;
         }
         let (start, end) = (u.update.start_ms.max(a), u.update.end_ms.unwrap_or(b).min(b));

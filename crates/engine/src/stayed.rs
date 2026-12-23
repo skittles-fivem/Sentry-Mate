@@ -13,6 +13,10 @@
 //!   charge since. A cost typed in is the owner's and stays.
 //! - **Imported charges** ([`settle_imported`]) that came without a position get theirs the same way, by the rows shown
 //!   around them; nothing an import brought is ever taken off.
+//! - **The odometer** of a logged charge that has a position but no reading with it (none came in that one second) is
+//!   filled the same way ([`odometers`]): the last reading before it, when the first one after it is the same
+//!   ([`SAME_KM`]). Nothing else of the charge changes, and nothing marks it: an odometer never runs back, so the
+//!   reading holds whatever drive a late log brings between the two.
 //! - **Run** ([`settle`]) with the background pricing of charges ([`crate::place_costs`]), which then prices them: over
 //!   every charge at the server's start, so those logged before are put right too, and over those a window just written
 //!   tells of ([`Engine::stayed_soon`]). While a rebuild makes the car's rows again nothing is given or taken off: the
@@ -26,7 +30,7 @@ use crate::records::{self, CostEntry};
 use crate::{Engine, Error, Result, costs};
 use db::Query;
 use model::{CarId, Charge, Drive, Position, Source};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Two positions this close (m) are one place: a fix in a garage is off by a good deal.
 pub(crate) const SAME_M: f64 = 150.0;
@@ -56,6 +60,70 @@ fn own(c: &Charge) -> bool {
     c.position.as_ref().is_some_and(|p| p.t_ms >= c.start_ms)
 }
 
+/// Whether no other row can say more of where the car was at a charge: [`own`], with the odometer.
+fn whole(c: &Charge) -> bool {
+    own(c) && c.position.as_ref().is_some_and(|p| p.odometer_km.is_some())
+}
+
+/// The odometer as a drive or a charge began and as it ended.
+struct Reading {
+    start_ms: u64,
+    began: Option<f64>,
+    ended: Option<f64>,
+    /// The charge without a reading (its index) that is to get one.
+    asked: Option<usize>,
+}
+
+/// Gives the charges that have a position without the odometer the last reading before them, when the first one after
+/// them is the same. A drive's readings are those it began and ended with, so none lies between; one without them, or
+/// only one side, says nothing. Answers the ids of the charges given one.
+fn odometers(charges: &mut [Charge], drives: &[Drive]) -> HashSet<u64> {
+    // (a position a drive left behind is none of the charge's any more)
+    let holds = |c: &Charge| c.position.as_ref().filter(|p| !left_since(p, c, drives)).map(|p| p.odometer_km);
+    if !charges.iter().any(|c| holds(c) == Some(None)) {
+        return HashSet::new();
+    }
+    let mut rows: Vec<Reading> = drives
+        .iter()
+        .map(|d| Reading { start_ms: d.start_ms, began: d.start_odometer_km, ended: d.end_odometer_km, asked: None })
+        .collect();
+    for (i, c) in charges.iter().enumerate() {
+        match holds(c) {
+            Some(Some(km)) => {
+                rows.push(Reading { start_ms: c.start_ms, began: Some(km), ended: Some(km), asked: None });
+            }
+            Some(None) => rows.push(Reading { start_ms: c.start_ms, began: None, ended: None, asked: Some(i) }),
+            None => {}
+        }
+    }
+    rows.sort_by_key(|x| x.start_ms);
+    let mut before: HashMap<usize, f64> = HashMap::new();
+    let mut last: Option<f64> = None;
+    for &Reading { ended, asked, .. } in &rows {
+        match asked {
+            Some(i) => before.extend(last.map(|km| (i, km))),
+            None => last = ended,
+        }
+    }
+    let mut given = HashSet::new();
+    let mut next: Option<f64> = None;
+    for &Reading { began, asked, .. } in rows.iter().rev() {
+        let Some(i) = asked else {
+            next = began;
+            continue;
+        };
+        let same = |a: &f64| next.is_some_and(|b| (b - a).abs() <= SAME_KM);
+        let Some(km) = before.get(&i).copied().filter(same) else { continue };
+        if let Some(c) = charges.get_mut(i)
+            && let Some(p) = &mut c.position
+        {
+            p.odometer_km = Some(km);
+            given.insert(c.id);
+        }
+    }
+    given
+}
+
 /// The position of the car at the charge `rows[i]`, one without its own (see the module's notes).
 fn stood_at(rows: &[Seen], i: usize) -> Option<Position> {
     let a = rows.get(..i)?.iter().rev().find(|x| !x.blind)?.at.1?;
@@ -77,8 +145,8 @@ fn between(a: &Position, b: &Position) -> Option<Position> {
     })
 }
 
-/// The span of the rows that `[from, to)` may tell of: back to the last drive before it, or charge with a position of
-/// its own, and on to the first after it. However long the car stood, every run finds the same rows.
+/// The span of the rows that `[from, to)` may tell of: back to the last drive before it, or charge with a position and
+/// odometer of its own, and on to the first after it. However long the car stood, every run finds the same rows.
 fn reach(e: &Engine, car: CarId, from: u64, to: u64) -> Result<(u64, u64)> {
     let db = e.db();
     let live = |q: Query, limit: usize| Query { source: Some(Source::Live), ..q.limit(limit) };
@@ -90,7 +158,7 @@ fn reach(e: &Engine, car: CarId, from: u64, to: u64) -> Result<(u64, u64)> {
         'pages: loop {
             let page = db.list::<Charge>(car, &q)?;
             for c in &page.items {
-                if c.start_ms <= a || (c.start_ms < from && own(c)) {
+                if c.start_ms <= a || (c.start_ms < from && whole(c)) {
                     a = a.max(c.start_ms);
                     break 'pages;
                 }
@@ -116,7 +184,7 @@ fn reach(e: &Engine, car: CarId, from: u64, to: u64) -> Result<(u64, u64)> {
         'pages: loop {
             let page = db.list::<Charge>(car, &q)?;
             for c in &page.items {
-                if c.start_ms >= b || (c.start_ms >= to && own(c)) {
+                if c.start_ms >= b || (c.start_ms >= to && whole(c)) {
                     b = b.min(c.start_ms);
                     break 'pages;
                 }
@@ -128,19 +196,28 @@ fn reach(e: &Engine, car: CarId, from: u64, to: u64) -> Result<(u64, u64)> {
     Ok((a, b.saturating_add(1)))
 }
 
-/// The logged charges that `[from, to)` tells of and that change: with the position they get, or none any more; or as
-/// they are, a cost kept of them being that of another position.
-fn due(e: &Engine, car: CarId, from: u64, to: u64) -> Result<Vec<Charge>> {
+/// A logged charge to be stored again.
+struct Due {
+    charge: Charge,
+    /// Its position is another, or its cost is that of another one: not the odometer alone.
+    moved: bool,
+}
+
+/// The logged charges that `[from, to)` tells of and that change: with the position they get, or none any more, or the
+/// odometer theirs lacks; or as they are, a cost kept of them being that of another position.
+fn due(e: &Engine, car: CarId, from: u64, to: u64) -> Result<Vec<Due>> {
     // (while a rebuild makes the car's rows again, a drive or charge that is not there may only not be made yet: its end
     // asks for a run over the whole car)
     if records::rebuild_mark(e.db(), car)?.is_some() {
         return Ok(Vec::new());
     }
     let (from, to) = reach(e, car, from, to)?;
-    let charges: Vec<Charge> = all_rows(e.db(), car, from, to, Some(Source::Live))?;
+    let mut charges: Vec<Charge> = all_rows(e.db(), car, from, to, Some(Source::Live))?;
     // (most cars have none to look at: no drive is read then)
     let drives: Vec<Drive> =
-        if charges.iter().all(own) { Vec::new() } else { all_rows(e.db(), car, from, to, Some(Source::Live))? };
+        if charges.iter().all(whole) { Vec::new() } else { all_rows(e.db(), car, from, to, Some(Source::Live))? };
+    // (first: a reading filled in lets the charge beside it be placed)
+    let read = odometers(&mut charges, &drives);
     let mut rows: Vec<(Seen, Option<&Charge>)> = Vec::with_capacity(drives.len() + charges.len());
     for d in &drives {
         rows.push((Seen { start_ms: d.start_ms, at: (d.start.as_ref(), d.end.as_ref()), blind: false }, None));
@@ -163,15 +240,17 @@ fn due(e: &Engine, car: CarId, from: u64, to: u64) -> Result<Vec<Charge>> {
         if kept.0 != month {
             kept = (month, records::costs(e.db(), car, c.start_ms)?);
         }
-        if changed || kept.1.get(&c.id).map_or(Ok(false), |k| costs::elsewhere(e, k, &now))? {
-            out.push(now);
+        let moved = changed || kept.1.get(&c.id).map_or(Ok(false), |k| costs::elsewhere(e, k, &now))?;
+        if moved || read.contains(&c.id) {
+            out.push(Due { charge: now, moved });
         }
     }
     Ok(out)
 }
 
-/// Gives the logged charges that `[from, to)` tells of and that have no position the one the car stood at, and takes one
-/// off that no longer holds, with its cost. Answers the span of the charges changed. The car must not be held.
+/// Gives the logged charges that `[from, to)` tells of and that have no position the one the car stood at, or theirs
+/// the odometer it lacks, and takes a position off that no longer holds, with its cost. Answers the span of the charges
+/// changed. The car must not be held.
 pub(crate) fn settle(e: &Engine, car: CarId, from: u64, to: u64) -> Result<Option<(u64, u64)>> {
     if due(e, car, from, to)?.is_empty() {
         return Ok(None);
@@ -181,18 +260,22 @@ pub(crate) fn settle(e: &Engine, car: CarId, from: u64, to: u64) -> Result<Optio
         return Err(Error::Other(crate::STOPPED_HERE.into()));
     };
     // (looked at again now that nothing else writes the car's rows)
-    let mut changed = due(e, car, from, to)?;
+    let changed = due(e, car, from, to)?;
     let places = e.places();
     let mut span: Option<(u64, u64)> = None;
-    for c in &mut changed {
-        c.place = c.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.id);
-        if costs::drop_elsewhere(e, c)? {
-            c.cost = None;
+    let mut rows = Vec::with_capacity(changed.len());
+    for Due { charge: mut c, moved } in changed {
+        if moved {
+            c.place = c.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.id);
+            if costs::drop_elsewhere(e, &c)? {
+                c.cost = None;
+            }
         }
         let (a, b) = span.unwrap_or((u64::MAX, 0));
         span = Some((a.min(c.start_ms), b.max(c.end_ms.max(c.start_ms) + 1)));
+        rows.push(c);
     }
-    e.db().upsert(car, &changed)?;
+    e.db().upsert(car, &rows)?;
     Ok(span)
 }
 
@@ -287,9 +370,9 @@ pub(crate) fn settle_imported(e: &Engine, car: CarId, from: u64, to: u64) -> QRe
 
 impl Engine {
     /// Queues [`settle`], and the pricing after it, where the window `[from, to)` just written lets a charge have a
-    /// position, or takes it off.
+    /// position or its odometer, or takes a position off.
     pub(crate) fn stayed_soon(&self, car: CarId, from: u64, to: u64) -> Result<()> {
-        for c in due(self, car, from, to)? {
+        for Due { charge: c, .. } in due(self, car, from, to)? {
             self.place_costs_in(car, c.start_ms, c.start_ms + 1);
         }
         Ok(())

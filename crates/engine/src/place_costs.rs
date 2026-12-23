@@ -13,10 +13,13 @@
 //!   while an import reads the row's stretch again: it comes back, [`crate::importer::reading_again`]).
 //! - **Imported charges whose energy was another's**: one whose row holds the counter of the charge before it (or none)
 //!   is priced over the energy worked out for it ([`crate::query::charge_mend`]), once.
+//! - **Imported charges whose grid energy is worked out**: priced over it, as their page shows it. One a server before
+//!   priced over the energy added is put right once, at the prices it was kept at ([`crate::costs::at_its_prices`]).
 //! - **Logged charges that changed**: a place's cost kept of a charge that has grown since, or that a late log split
 //!   in two, is worked out again ([`crate::costs::stale`]; a rebuild does so itself, this mends what a server before
-//!   left). A cost, and a drive's purpose, kept by another month than the charge or drive starts in now, or under an
-//!   id that a rebuild of before its ids were kept took from it, goes to that one ([`crate::costs::mend_months`], in a
+//!   left; so is one over a fraction of the charge's energy). A cost, and a drive's purpose, kept by another month than
+//!   the charge or drive starts in now, or under an id that a rebuild of before its ids were kept took from it, goes to
+//!   that one ([`crate::costs::mend_months`], in a
 //!   run over all of a car): a typed cost over a place's price the charge was given since.
 //! - **Energy left free**: servers before charged the kWh of a rate without a price per kWh nothing, where its place
 //!   has a standard price. A place's cost that is that and nothing else ([`crate::costs::rate_left_free`]) is worked out
@@ -257,8 +260,10 @@ impl CarJob<'_> {
                 Vec::new()
             };
             // (with no price for it any more, a charge keeps the cost it has)
-            let cost = match t.had.as_ref().filter(|_| !t.free).and_then(|k| costs::part_of(k, &t.ch, &curve)) {
-                Some(part) => Some(part),
+            let had = t.had.as_ref().filter(|_| !t.free);
+            let kept = |k| costs::part_of(k, &t.ch, &curve).or_else(|| costs::at_its_prices(e, k, &t.ch));
+            let cost = match had.and_then(kept) {
+                Some(cost) => Some(cost),
                 None => costs::place_cost(e, self.places, &t.ch, &curve, &c.time_zone, self.cycles),
             };
             if let Some(cost) = cost {

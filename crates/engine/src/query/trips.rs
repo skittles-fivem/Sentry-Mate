@@ -168,7 +168,7 @@ pub fn trip(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Sco
             // the stop between the drive before and this one
             let stop_from = p.end_ms.unwrap_or(p.start_ms);
             let home = p.end.place.as_ref().and_then(|x| super::parse_place(&x.id)).and_then(|id| dx.places.get(id));
-            let at_home = home.is_some_and(|pl| dx.places.kind_word(pl) == "home");
+            let at_home = home.is_some_and(|pl| dx.places.homes().iter().any(|h| h.id == pl.id));
             if d.start_ms.saturating_sub(stop_from) > OVERNIGHT_MS
                 && crate::tz::date(stop_from, tz) != crate::tz::date(d.start_ms, tz)
                 && !at_home

@@ -158,6 +158,17 @@ impl Places {
             model::PlaceKind::Other => "other",
         }
     }
+
+    /// The places that are a home: those of that kind; with none, the one place named "Home" (a new place is of kind
+    /// `other` until its kind is picked). Several of that name and none of the kind: which is meant is not known.
+    pub fn homes(&self) -> Vec<&Place> {
+        let marked: Vec<&Place> = self.all().iter().filter(|p| self.kind_word(p) == "home").collect();
+        if !marked.is_empty() {
+            return marked;
+        }
+        let named: Vec<&Place> = self.all().iter().filter(|p| p.name.trim().eq_ignore_ascii_case("home")).collect();
+        if named.len() == 1 { named } else { Vec::new() }
+    }
 }
 
 /// A place's dated prices as kept, oldest first; a place saved before prices had dates has its one price, from the

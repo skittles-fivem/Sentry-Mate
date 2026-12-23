@@ -43,7 +43,7 @@ const placeCell = (p, cover) => {
 };
 
 /** One end of a drive: its place, with the address behind the name when it says something more. */
-const endLine = (p, arrow = null) => h('span', { class: 'route' }, arrow ? h('span', { class: 'tl-arrow' }, arrow) : null, placeCell(p),
+const endLine = (p, arrow = null) => h('span', { class: 'route two-lines' }, arrow ? h('span', { class: 'tl-arrow' }, arrow) : null, placeCell(p),
   placeDetail(p) ? h('span', { class: 'faint' }, ` · ${placeDetail(p)}`) : null);
 /** Both ends in full, for the cell's title. */
 const routeTitle = (d) => ['From', 'To'].map((w, i) => { const p = i ? d.end : d.start; return p && (!i || d.end_ms != null) ? `${w} ${[placeLabel(p), placeDetail(p)].filter(Boolean).join(', ')}` : null; }).filter(Boolean).join('\n');
@@ -473,7 +473,7 @@ export async function mount(ctx) {
         h('div', { class: 'metric', cover: 'ds.stat.distance_total' }, h('span', { class: 'metric-label' }, 'Distance'), h('span', { class: 'metric-value' }, s.count ? quantity(s.distance_km, 'distance') : '—'), spark('distance_km'), h('span', { class: 'explain' }, sparkWhat('distance'))),
         h('div', { class: 'metric', cover: 'ds.stat.energy_total' }, h('span', { class: 'metric-label' }, 'Energy'), h('span', { class: 'metric-value' }, s.count && !noEnergy ? quantity(s.energy_kwh, 'energy') : '—'), spark('energy_kwh'), h('span', { class: 'explain' }, noEnergy ? energyWhat : `${sparkWhat('energy at the pack')}${energyWhat}`)),
         metric('Typical drive', s.median_distance_km, 'distance', { cover: 'ds.stat.median_distance', explain: 'median: half are shorter', why: 'No drive' }),
-        metric('Per day', s.count ? (s.distance_km || 0) / nDays : null, 'distance', { cover: 'ds.stat.distance_per_day', explain: days.length ? `over ${formatNumber(nDays)} ${nDays === 1 ? 'day' : 'days'} (from the period start or the first data); days without driving count as 0` : 'no recorded days in the period', why: 'No drive' }),
+        metric('Per day', s.count ? (s.distance_km || 0) / nDays : null, 'distance', { cover: 'ds.stat.distance_per_day', explain: days.length ? `over ${formatNumber(nDays)} ${nDays === 1 ? 'day' : 'days'} (from the period start or the first data, up to the last data); days without driving count as 0` : 'no recorded days in the period', why: 'No drive' }),
         metric('Energy per day', s.count && !noEnergy ? (s.energy_kwh || 0) / nDays : null, 'energy', { cover: 'ds.stat.energy_per_day', explain: 'driving energy over the same days', why: whyEnergy }),
         metric('Top speed', top(s.max_speed?.period), null, { cover: 'ds.stat.max_speed_period', explain: 'in the period; opens that drive', why: 'No drive' }),
         metric('Top speed, 30 days', top(s.max_speed?.last_30d), null, { cover: 'ds.stat.max_speed_30d', explain: `in the 30 days to ${endDay}, whatever the period; every drive counts`, why: 'No drive in those days' }),
@@ -493,7 +493,7 @@ export async function mount(ctx) {
           csvSmall('drive-destinations', () => now.dests, [column('Destination', 'label'), column('Place id', 'place'), column('Drives', 'count')])),
           dests.length ? h('ul', { class: 'hbars' }, dests.map((d) => {
             const bar = h('i'); setVars(bar, { '--w': `${(d.count / maxDest) * 100}%` });
-            return h('li', null, d.place ? h('a', { class: 'hbar-label link', href: state.buildUrl('drives', { car: cid, period: state.current().period, query: { places: d.place, place_side: 'end' } }), title: 'Show the drives to this place' }, d.label) : h('span', { class: 'hbar-label' }, d.label),
+            return h('li', null, d.place ? h('a', { class: 'hbar-label link', href: state.buildUrl('drives', { car: cid, period: state.current().period, query: { places: d.place, place_side: 'end' } }), title: `${d.label}: show the drives to this place` }, h('span', { class: 'two-lines' }, d.label)) : h('span', { class: 'hbar-label', title: d.label }, h('span', { class: 'two-lines' }, d.label)),
               h('span', { class: 'hbar' }, bar), h('span', { class: 'hbar-val' }, `${formatNumber(d.count)} ${d.count === 1 ? 'drive' : 'drives'}`));
           })) : h('p', { class: 'note' }, s.count > 0 ? 'No drive of the period ended at a place with a name.' : 'No destination in the period.'),
           h('p', { class: 'note' }, 'Where each drive ended. A saved place opens its drives; an address is not a place yet.')))]);

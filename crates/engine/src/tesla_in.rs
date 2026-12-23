@@ -1503,7 +1503,9 @@ impl Engine {
         });
         rows.sort_by_key(|u| (u.update.start_ms, u.id));
         db.replace_window::<UpdateRow>(car, a, b, &rows)?;
-        self.emit(Event::Rows { car, kinds: vec!["updates"], from_ms: a, to_ms: b });
+        // (the lists date the row by its end, the first reading of the new version)
+        let to_ms = end_ms.map_or(b, |e| b.max(e.saturating_add(1)));
+        self.emit(Event::Rows { car, kinds: vec!["updates"], from_ms: a, to_ms });
         Ok(())
     }
 

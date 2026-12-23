@@ -236,6 +236,7 @@ def _stat_rows(req, h, kind, a, b):
         gross = (g["kwh"] + g["stand"]) / g["km_e"] * 1000 if g["km_e"] > 0.1 else None
         rows.append({
             "car": car.id, "time_zone": tz, "period_start_ms": ps_, "period_end_ms": pe_, "label": lab,
+            "days": r((pe_ - ps_) / DAY, 4),
             "time_driven_ms": g["ms"], "drives": g["drives"],
             "distance_odometer_km": r(max(0.0, o1 - o0), 3) if o0 is not None and o1 is not None else None,
             "distance_logged_km": r(g["km"], 3), "distance_with_energy_km": r(g["km_e"], 3),

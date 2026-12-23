@@ -157,6 +157,20 @@ function merge(into, delta) {
 
 const copy = (x) => JSON.parse(JSON.stringify(x));
 
+/**
+ * A car only an import knows has no newest values (`at_ms` null): what its newest imported drive and charge say
+ * (`last_known`) is shown in their place, each value with that time, the whole as old values and the state unknown as
+ * it is. Changes `n` and answers it.
+ */
+function fromHistory(n) {
+  const k = n?.last_known;
+  if (n?.at_ms != null || !k) return n;
+  return Object.assign(n, { at_ms: k.at_ms, stale: true, soc_pct: k.soc_pct, range_km: k.range_km, odometer_km: k.odometer_km, location: k.location }, copy({ last_known: k }));
+}
+const historyOnly = (n) => !!n?.last_known && n.at_ms === n.last_known.at_ms;
+// "Last known: Parked since May 2, 14:05"; of a car only an import knows, when its history ends
+const stateSince = (n, old, tz) => (historyOnly(n) ? `Last known: ${when(n.at_ms, tz)}` : `${old ? 'Last known: ' : ''}${stateLabel(n.state)} since ${n.since_ms ? when(n.since_ms, tz) : '—'}`);
+
 const at = (x) => (x && typeof x === 'object' && 'at_ms' in x ? x.at_ms : null);
 // where a value came from is not shown beside it (the main view stays clean): its source is the value's hover title,
 // the pill says whether the car's live stream is on, and the Live inputs line names the inputs
@@ -268,7 +282,8 @@ export async function mount(ctx) {
   // asked for now as well (with no warm answer the first read joins this one: one request), and what was heard goes over
   // its answer (catchUp), in the order it came.
   let heard = [], freshNow = null, freshDone = false, takeLive = null;
-  const catchUp = (n) => { if (freshNow) merge(n, copy(freshNow)); for (const d of heard) merge(n, copy(d)); return n; };
+  const mergeNow = (n, d) => fromHistory(merge(n, copy(d)));
+  const catchUp = (n) => { if (freshNow) mergeNow(n, freshNow); for (const d of heard) mergeNow(n, d); return fromHistory(n); };
   ctx.events('now', (ev) => {
     if (ev.data?.car !== cid || !ev.data.now) return;
     if (!takeLive || !freshDone) heard.push(ev.data.now);
@@ -351,7 +366,9 @@ export async function mount(ctx) {
         h('span', { cover: 'summary.header.model', title: 'Model and year come from the VIN prefix.' }, [car.model, car.year].filter(Boolean).join(' · ') || 'Model not known yet'),
         trim?.value ? h('span', { cover: 'summary.header.trim', title: `Trim: ${trim.value}, from ${trim.source === 'can' ? "the car's own configuration message" : trim.source === 'owner' ? 'the owner' : trim.source === 'vin' ? 'the VIN prefix' : trim.source === 'tesla_api' ? 'the Tesla API' : 'the TeslaMate import'}` }, trim.value, h('span', { class: 'trim-src' }, { can: 'from SMO', vin: 'from the VIN', owner: 'typed by the owner', teslamate: 'imported from TeslaMate', tesla_api: 'from the Tesla API' }[trim.source] || 'source not known')) : h('span', { cover: 'summary.header.trim' }, 'Trim not known yet'),
         vin ? h('span', null, 'VIN ', h('span', { class: 'key-chip', title: 'Only the VIN prefix is stored; the serial number never is.' }, vin)) : null,
-        h('span', { cover: 'summary.stat.status' }, `${sold || lastKnown(n, ctx.api.now()) ? 'Last known: ' : ''}${stateLabel(n.state)} since ${n.since_ms ? when(n.since_ms, tz) : '—'}`, n.since_ms ? h('span', { class: 'faint' }, ` (${dur(Math.max(0, ctx.api.now() - n.since_ms))})`) : null),
+        h('span', { cover: 'summary.stat.status' }, stateSince(n, sold || lastKnown(n, ctx.api.now()), tz),
+          historyOnly(n) ? h('span', { class: 'faint' }, ` (${ago(n.at_ms)}) · ${n.last_known.sources?.[0]?.label || 'Imported'}`)
+            : n.since_ms ? h('span', { class: 'faint' }, ` (${dur(Math.max(0, ctx.api.now() - n.since_ms))})`) : null),
       ],
       actions: [
         h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: 'overview.filter.car', title: 'Show another car on this page' }, icon('car'), 'Switch car'),
@@ -568,7 +585,7 @@ export async function mount(ctx) {
       'aria-label': cold.estimated ? 'Battery cold (estimated)' : 'Battery cold' }, icon(`snow-${snowV}`, 'ico--sm')) : null;
     redraw(gaugeSlot,
       h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('battery'), 'Battery'),
-        h('span', { class: 'faint' }, n.state === 'driving' ? `Driving since ${formatTime(n.since_ms, tz)}` : `${lastKnown(n, ctx.api.now()) ? 'Last known: ' : ''}${stateLabel(n.state)} since ${when(n.since_ms, tz)}`)),
+        h('span', { class: 'faint' }, n.state === 'driving' ? `Driving since ${formatTime(n.since_ms, tz)}` : stateSince(n, lastKnown(n, ctx.api.now()), tz))),
       h('div', { class: 'gauge-main' },
         h('div', {
           class: ['gauge-wrap', `gauge--${tone}`], role: 'img', cover: ['overview.stat.battery_level', 'nr.dash.battery-level', 'nr.dash.battery-level.bands', 'summary.stat.soc'],
@@ -1574,7 +1591,7 @@ export async function mount(ctx) {
   takeLive = (d) => {
     // (the fields whose values changed, not only their times: each live Now restamps every value the stream carries)
     const keys = changedKeys(now, d);
-    takeNow(() => merge(now, copy(d)), keys);
+    takeNow(() => mergeNow(now, d), keys);
   };
   // what came while the page was loading: drawn when it changed anything, and once more should the read asked for as
   // the page opened come only now
@@ -1596,7 +1613,7 @@ export async function mount(ctx) {
   follow(ctx.api, {
     type: 'now', match: (d) => d?.car === cid && !!d.now, load: () => ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }), initial: now, pollMs: () => livePollMs(now?.live), settle: 'nows',
     settleRead: () => now.state === 'charging' || !!val(now.charge?.plugged),
-    onValue: (v, how) => { if (how === 'load' && v && ctx.alive()) takeNow(() => merge(now, copy(v))); },
+    onValue: (v, how) => { if (how === 'load' && v && ctx.alive()) takeNow(() => mergeNow(now, v)); },
   });
   // the Wall Connector's block is in /now only, so nothing on the stream ever changes it: it is read by itself while the
   // car is plugged in or charging and the page is in view (wallReadMs), at once when that begins or the page is looked
@@ -1736,7 +1753,7 @@ export async function mount(ctx) {
     const t = performance.now();
     if (!document.hidden && liveOverdue(now.live, ctx.api.now()) && t - overdueRead > 10_000) {
       overdueRead = t;
-      ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }).then((v) => { if (v && ctx.alive() && liveOverdue(now.live, ctx.api.now())) takeNow(() => merge(now, copy(v))); }).catch(() => {});
+      ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }).then((v) => { if (v && ctx.alive() && liveOverdue(now.live, ctx.api.now())) takeNow(() => mergeNow(now, v)); }).catch(() => {});
     }
   });
   ctx.onCleanup(onUnitsChange(() => { for (const p of ['gauge', 'place', 'live']) paint(p); drawWindow(); }));

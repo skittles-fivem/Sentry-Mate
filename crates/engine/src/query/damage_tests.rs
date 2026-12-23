@@ -138,6 +138,40 @@ fn a_drive_over_midnight_gets_what_the_imports_other_day_fills() {
     assert!(at_start(first_km()), "{:?}", first_km());
 }
 
+/// What an import fills of a drive's odometer is read once: a live write after it reads no import day again (a day
+/// damaged meanwhile is not met).
+#[test]
+fn a_live_write_reads_no_import_day_again_for_a_drive_filled_before() {
+    let (dir, e) = engine();
+    let car = a_car(&e);
+    let first = drive(car, 1, Source::Live, D0 + H, D0 + 2 * H);
+    e.db().upsert(car, std::slice::from_ref(&first)).unwrap();
+    // (20 km an hour)
+    put(&e, car, Source::Teslamate, (D0, D0 + 3 * H), MIN, |t_ms| Sample {
+        t_ms,
+        odometer_km: Some(1000.0 + ((t_ms - D0) / MIN) as f64 / 3.0),
+        ..Sample::default()
+    });
+    let day = DayFile::of(dir.path(), &e, car, Source::Teslamate, "2023-11-14");
+    let ends = || {
+        let o = odometer::of(&e, car, None).unwrap();
+        (o.first().map(f64::round), o.last().map(|x| x.0.round()))
+    };
+    assert_eq!(ends(), (Some(1020.0), Some(1040.0)));
+    let met = e.db().damage_met(car);
+    day.damage();
+    let mut next = drive(car, 2, Source::Live, D0 + 4 * H, D0 + 5 * H);
+    (next.start_odometer_km, next.end_odometer_km) = (Some(1040.0), Some(1060.0));
+    e.db().upsert(car, &[next]).unwrap();
+    assert_eq!(ends(), (Some(1020.0), Some(1060.0)), "the series is made again, with what was filled");
+    assert_eq!(e.db().damage_met(car), met, "the import's day was not read");
+    // (one that does read the day meets it)
+    let mut d = first;
+    gapfill::Gaps::new(&e, car, None).unwrap().drive(&mut d).unwrap();
+    assert_eq!(d.start_odometer_km, None);
+    assert!(e.db().damage_met(car) > met);
+}
+
 #[test]
 fn a_parked_spell_read_whole_goes_past_a_damaged_day() {
     let (dir, e) = engine();

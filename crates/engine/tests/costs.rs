@@ -161,6 +161,32 @@ fn a_charge_whose_curve_has_no_usable_stretch_costs_its_energy_at_the_price() {
 }
 
 #[test]
+fn a_logged_curve_with_a_hole_does_not_price_a_fraction_of_the_charge() {
+    // 30 kWh added; the curve has the first half hour (5 kWh) and the last moment
+    let k = kit();
+    let ch = charge(&k, 180, ChargeKind::Dc, Some(30.0), None, true);
+    put(&k, &ch);
+    let mut holed = curve(&ch, MIN, 10.0);
+    holed.retain(|p| p.t_ms <= ch.start_ms + 30 * MIN || p.t_ms == ch.end_ms);
+    let c = costs::settle(&k.engine, k.car, &ch, &holed, "UTC", true).unwrap().unwrap();
+    assert_eq!((c.amount, c.gap_ms), (9.0, 150 * MIN));
+    assert!((c.parts[0].kwh - 30.0).abs() < 1e-9);
+    // a curve without one is what the charge took, though its counter says more
+    let k = kit();
+    let ch = charge(&k, 60, ChargeKind::Dc, Some(12.0), None, true);
+    put(&k, &ch);
+    let c = costs::settle(&k.engine, k.car, &ch, &curve(&ch, MIN, 10.0), "UTC", true).unwrap().unwrap();
+    assert_eq!((c.amount, c.gap_ms), (3.0, 0));
+    // nor does an API's counter, which can be the charge before's, stand in for a curve with one
+    let k = kit();
+    let mut ch = charge(&k, 180, ChargeKind::Dc, Some(30.0), None, true);
+    ch.inputs = [model::Input::TeslaApi].into_iter().collect();
+    put(&k, &ch);
+    let c = costs::settle(&k.engine, k.car, &ch, &holed, "UTC", true).unwrap().unwrap();
+    assert_eq!((c.amount, c.gap_ms), (1.5, 150 * MIN));
+}
+
+#[test]
 fn a_rate_typed_per_kwh_follows_the_charge() {
     let k = kit();
     // typed at 0.30 per kWh while the charge is going on, 5 kWh in

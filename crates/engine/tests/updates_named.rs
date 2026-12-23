@@ -788,6 +788,49 @@ fn the_firmware_history_keeps_an_imports_row_begun_before_the_typed_change() {
     });
 }
 
+/// TeslaMate wrote the install the fingerprints found again on the days after it, and a live input said the version
+/// days after TeslaMate's row of it: one install, one row, whatever an owner types on it.
+#[test]
+fn a_version_said_again_days_later_is_the_same_install() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car(&k, 30).await;
+        install(&k.engine, car);
+        let rows: Vec<db::UpdateRow> = [(0u64, 29u64), (30, 0), (55, 0)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (h, m))| teslamate_row(car, 5 + i as u64, at(h, m), at(h, m + 9), "2026.44.1"))
+            .collect();
+        k.db.upsert::<db::UpdateRow>(car, &rows).unwrap();
+        k.engine.idle().await;
+        let u = updates(&k.engine, car);
+        assert_eq!(u.items.len(), 1, "{:#?}", u.items);
+        assert_eq!((u.items[0].detected_by, u.items[0].version.as_deref()), ("fingerprint", Some("2026.44.1")));
+        assert_eq!(u.summary.current_version_since_ms, Some(at(0, 38)));
+        let id: u64 = u.items[0].id.parse().unwrap();
+        tokio::task::block_in_place(|| query::software::set_version(&k.engine, car, id, Some("2026.44.2"))).unwrap();
+        let u = updates(&k.engine, car);
+        assert_eq!(u.items.len(), 1, "{:#?}", u.items);
+        assert_eq!((u.items[0].version.as_deref(), u.items[0].version_source), (Some("2026.44.2"), Some("owner")));
+
+        // no fingerprints: TeslaFi first polled the car again three days after TeslaMate's install
+        let car = self::car(&k, 31).await;
+        version(&k.engine, Input::TeslafiApi, car, at(0, 5), "2026.40.2");
+        version(&k.engine, Input::TeslafiApi, car, at(72, 0), "2026.44.1");
+        k.engine.idle().await;
+        let u = updates(&k.engine, car);
+        let r = &u.items[0];
+        assert_eq!((r.changed_ms, r.duration_ms), (at(72, 0), None), "dated by the first reading of the new one");
+        assert_eq!(r.between_ms, Some([at(0, 5) + 1000, at(72, 0)]));
+        k.db.upsert::<db::UpdateRow>(car, &[teslamate_row(car, 9, at(0, 29), at(0, 38), "2026.44.1")]).unwrap();
+        k.engine.idle().await;
+        let u = updates(&k.engine, car);
+        assert_eq!(u.items.len(), 1, "{:#?}", u.items);
+        assert_eq!((u.items[0].detected_by, u.items[0].changed_ms), ("teslamate", at(0, 29)));
+        assert_eq!(stored(&k, car).len(), 2, "both are still stored");
+    });
+}
+
 /// Versions typed before the car's record of them all was kept: one record per update (`<car>/<update id>`) and none
 /// of the car's together. The first read gathers them into that record (leaving out what is not an update's: a first
 /// segment's name, another car's), and the updates are named as before; a later change keeps the gathered ones.

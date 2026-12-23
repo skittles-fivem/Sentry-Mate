@@ -165,7 +165,11 @@ fn charges(e: &Engine, cars: &[CarId], place: Option<&model::Place>, from: u64, 
     let mut out = Vec::new();
     for c in cars {
         let shown = engine::query::charges::shown_charges(e, *c, a, b).unwrap_or_default();
-        for ch in shown.into_iter().filter(|ch| ch.kind != Some(ChargeKind::Dc)) {
+        for mut ch in shown.into_iter().filter(|ch| ch.kind != Some(ChargeKind::Dc)) {
+            // (an import's grid energy that cannot be right would say the car is not the session's)
+            if ch.source.is_imported() {
+                ch.energy_used_kwh = engine::query::charges::energy_from_grid(e, &ch);
+            }
             let where_ = at(place, ch.position.as_ref().map(|p| (p.lat, p.lon)));
             out.push((ch, where_));
         }
@@ -451,13 +455,7 @@ fn prior_wait(case: Option<&Case>) -> u64 {
 /// end of the day it was sold, in the car's time zone). `None` while the car is not sold; `Some(0)` when no day was
 /// typed (nothing says which sessions it charged: none), or one that is not a date.
 fn sold_from(e: &Engine, car: CarId) -> Option<u64> {
-    let day = engine::query::fleet::sold_on(e, car)?;
-    let zone = e.db().car(car).ok().flatten().map(|c| c.time_zone).unwrap_or_else(|| "UTC".into());
-    let end = day
-        .and_then(|d| chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
-        .and_then(|d| d.succ_opt())
-        .map(|d| engine::tz::start_of(d, engine::tz::zone(&zone)));
-    Some(end.unwrap_or(0))
+    engine::query::fleet::sold_until(e, car).map(|end| end.unwrap_or(0))
 }
 
 /// Whether the connector's reading of `open` (its open session, as the poller has it) is current at `now_ms`: its last

@@ -1010,6 +1010,35 @@ fn charges_stored_before_the_update_get_the_invoice_grid_energy_when_read_and_no
     assert_eq!(grid_of(&k, 181), (json!(31.5), json!("invoice"), json!(95.2)));
 }
 
+/// An import's grid energy that cannot be right gives way to what its invoice billed, whatever its curve says.
+#[test]
+fn the_kwh_billed_win_over_an_imported_grid_energy_that_cannot_be_right() {
+    let rt = rt();
+    let _in = rt.enter();
+    let k = kit();
+    let h = 3_600_000;
+    let at = |i: u64, id: u64| Charge {
+        source: Source::Teslamate,
+        energy_used_kwh: Some(210.0),
+        ..charge(k.car, id, T0 + i * h, T0 + i * h + 30 * MIN, ChargeKind::Dc, 45.0)
+    };
+    let rows = [at(0, 201), at(1, 202), at(2, 203)];
+    k.db.replace_window::<Charge>(k.car, T0 - h, T0 + 86_400_000, &rows).unwrap();
+    // 66 kW for half an hour are 33 kWh, for the first two; the last has no curve
+    for ch in &rows[..2] {
+        let p: Vec<model::ChargePoint> = (ch.start_ms..=ch.end_ms)
+            .step_by(60_000)
+            .map(|t_ms| model::ChargePoint { t_ms, power_kw: Some(66.0), ..Default::default() })
+            .collect();
+        k.db.write_points(k.car, ch.source, ch.start_ms, ch.end_ms + 1, &p).unwrap();
+    }
+    let billed = |i: u64, key: &str| session(key, Some(k.car), T0 + i * h, T0 + i * h + 30 * MIN, 14.6);
+    k.engine.invoice_upsert(&[billed(0, "tesla-201"), billed(2, "tesla-203")]).unwrap();
+    assert_eq!(grid_of(&k, 201), (json!(31.5), json!("invoice"), json!(95.2)));
+    assert_eq!(grid_of(&k, 202), (json!(33.0), json!("estimated"), json!(90.9)));
+    assert_eq!(grid_of(&k, 203), (json!(31.5), json!("invoice"), json!(95.2)));
+}
+
 #[test]
 fn a_dc_charges_efficiency_is_over_the_kwh_measured_at_the_charger_or_billed_when_they_fit() {
     let rt = rt();

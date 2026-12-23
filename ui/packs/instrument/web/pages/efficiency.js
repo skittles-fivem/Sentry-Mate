@@ -215,7 +215,9 @@ export async function mount(ctx) {
 
   function paintFactor(d) {
     const f = d.factor || {};
-    const owner = f.source === 'owner';
+    // the rated value itself: typed by the owner, brought by an import, or worked out from the car's readings. For the
+    // first two there are no readings behind it, and the ideal one is it times the car's own ratio of the two ranges
+    const owner = f.source === 'owner', imported = f.source === 'imported', given = owner || imported;
     // a car that gives one figure for rated and ideal range (an API input's for a Model 3 or Y): one row (the CSV too),
     // not two equal ones
     const same = f.ideal_same_as_rated === true;
@@ -229,8 +231,8 @@ export async function mount(ctx) {
     const noIdealFactor = !same && !noIdeal && rangeWord === 'ideal' && !f.ideal_wh_per_km && f.rated_wh_per_km != null;
     const word = noIdeal || noIdealFactor ? 'rated' : rangeWord;
     const mine = word === 'ideal' ? f.ideal_wh_per_km : f.rated_wh_per_km;
-    const rated = { kind: 'Rated', value: f.rated_wh_per_km, readings: owner ? null : f.readings, source: owner ? 'typed by the owner' : 'energy and rated range read in the same second', cover: ['ef.table.derived_rated'], vc: 'ef.rated.col.efficiency', cc: 'ef.rated.col.count' };
-    const ideal = { kind: 'Ideal', value: f.ideal_wh_per_km, readings: f.readings, source: 'energy and ideal range read in the same second', cover: ['ef.table.derived_ideal'], vc: 'ef.ideal.col.efficiency', cc: 'ef.ideal.col.count' };
+    const rated = { kind: 'Rated', value: f.rated_wh_per_km, readings: given ? null : f.readings, source: owner ? 'typed by the owner' : imported ? 'an import' : 'energy and rated range read in the same second', cover: ['ef.table.derived_rated'], vc: 'ef.rated.col.efficiency', cc: 'ef.rated.col.count' };
+    const ideal = { kind: 'Ideal', value: f.ideal_wh_per_km, readings: given ? null : f.readings, source: given ? 'the rated value and the car’s own ratio of the two ranges' : 'energy and ideal range read in the same second', cover: ['ef.table.derived_ideal'], vc: 'ef.ideal.col.efficiency', cc: 'ef.ideal.col.count' };
     const rows = same
       ? [{ ...rated, kind: 'Rated (this car gives the same figure for ideal)', mine: true, same: true }]
       : noIdeal
@@ -240,7 +242,7 @@ export async function mount(ctx) {
       [column('Range kind', 'range'), column('Energy per distance of range', 'wh_per_km', 'efficiency', { digits: 1 }), column('Readings', 'readings'), column('Source', 'source')]) }));
     replace(factorSlot,
       metric(`Energy per ${unitLabel('range')} of ${word} range`, mine, 'efficiency', { cover: 'ef.stat.current_factor', why: 'Not worked out yet: needs a drive or charge with energy and range readings',
-        explain: owner ? 'Typed by the owner in Car settings; it replaces the worked-out value.' : `What one ${unitLabel('range')} of ${word} range on the car’s display stands for. Your preference is ${rangeWord} range${noIdeal && word !== rangeWord ? '; this car gives no ideal range, so the rated figure is shown' : noIdealFactor ? '; no reading gives an ideal factor a car can have (150 to 450 Wh/mi), so the rated figure is shown' : ''}.` }),
+        explain: owner ? 'Typed by the owner in Car settings; it replaces the worked-out value.' : `${imported ? 'From an import. ' : ''}What one ${unitLabel('range')} of ${word} range on the car’s display stands for. Your preference is ${rangeWord} range${noIdeal && word !== rangeWord ? '; this car gives no ideal range, so the rated figure is shown' : noIdealFactor ? '; no reading gives an ideal factor a car can have (150 to 450 Wh/mi), so the rated figure is shown' : ''}.` }),
       h('div', { class: 'tbl-scroll' }, h('table', { class: 'tbl ef-factor-tbl', 'aria-label': 'Energy factor by range kind' },
         h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Range kind'), h('th', { scope: 'col', class: 'is-num' }, `Energy per ${unitLabel('range')}`), h('th', { scope: 'col', class: 'is-num' }, 'Readings behind it'), h('th', { scope: 'col' }, 'Worked out from'))),
         h('tbody', null, rows.map((r) => h('tr', { cover: r.cover, class: r.mine ? 'is-mine' : null },
@@ -248,7 +250,7 @@ export async function mount(ctx) {
           h('td', { class: 'is-num', cover: r.vc, title: r.value == null ? 'Not shown: no reading gives a factor a car can have (150 to 450 Wh/mi). A range read in the wrong unit, or a signal that is not the range it is named for, is left out.' : null }, format(r.value, 'efficiency', { digits: 1 })),
           h('td', { class: 'is-num', cover: r.cc }, r.readings == null ? '—' : n0(r.readings)),
           h('td', { class: 'card-wide' }, r.source)))))),
-      note(`A cross-check only: the car uses this to turn energy into the range it shows. Consumption above is measured, so it never depends on it. Each reading is one second where the pack energy and the range were both read${f.as_of_ms ? `; last reading ${formatDateTime(f.as_of_ms, tz, { now: now() })}` : ''}.`),
+      note(`A cross-check only: the car uses this to turn energy into the range it shows. Consumption above is measured, so it never depends on it.${given ? '' : ' Each reading is one second where the pack energy and the range were both read'}${given ? '' : `${f.as_of_ms ? `; last reading ${formatDateTime(f.as_of_ms, tz, { now: now() })}` : ''}.`}`),
       h('a', { class: 'panel-link', href: state.buildUrl('settings-cars', { car: cid }) }, 'Type a value in Car settings', icon('chev-r', 'ico--sm')));
     factorSlot.querySelectorAll('table.tbl').forEach(cardLabels);
   }

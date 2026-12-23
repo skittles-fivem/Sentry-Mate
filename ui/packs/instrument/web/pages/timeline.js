@@ -130,6 +130,9 @@ export function timelineRow(r, { car, tz, compact = false }) {
         : r.version && r.named_by !== 'owner' && FP_NAMED[r.version_source] ? FP_NAMED[r.version_source] : !r.version ? 'the car does not send the version name; it can be named on Software' : null);
   } else {
     title = [h('span', null, 'Software update'), r.version ? h('span', { class: 'tl-place' }, ` · ${r.version}`) : null];
+    // (only the readings around it are known: the row is the first one of the new version)
+    const b = r.flags?.between_ms;
+    if (b) bits.push(`first seen then, installed some time between ${dateTime(b[0], tz)} and ${dateTime(b[1], tz)}`);
   }
   if (r.soc_end_pct != null && r.kind !== 'gap' && r.kind !== 'update' && r.kind !== 'health_test') {
     // (a row cut by a gap, or imported, may have no battery % at its start: its end alone, never the end shown as both)
@@ -143,8 +146,9 @@ export function timelineRow(r, { car, tz, compact = false }) {
   }
   detail = joinParts(bits);
   const awake = r.kind === 'parked' && r.awake_reasons?.length ? r.awake_reasons.map((x) => AWAKE_WORD[x] || x.replace(/_/g, ' ')) : null;
-  // an update offered or gone is seen at a moment, or between two: a moment has one time and no length
-  const moment = (r.kind === 'update_offered' || r.kind === 'update_gone') && end === r.start_ms;
+  // an update offered or gone is seen at a moment, or between two, and one installed between two readings is shown at
+  // the second: a moment has one time and no length
+  const moment = ['update', 'update_offered', 'update_gone'].includes(r.kind) && end === r.start_ms;
   const t0 = formatTime(r.start_ms, tz), t1 = moment ? null : end ? formatTime(end, tz) : 'now';
   // where the entry's data came from is its hover title, not a line of its own
   return h('div', { class: ['tl-item', isImported(r) && !hasKind(r, 'smo') && !hasKind(r, 'tesla_api') && 'is-imported'], dataset: { state: k.state, kind: r.kind }, title: srcTitle(r) || null },

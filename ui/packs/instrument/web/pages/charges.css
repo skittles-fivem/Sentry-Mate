@@ -173,6 +173,7 @@ a.charger-tag:hover { color: var(--live-ink); }
 .places-tables { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
 .places-table .tbl td { height: calc(round(2.875rem, var(--e)) - 2 * round(0.375rem, var(--e))); }
 .places-table .cell-text { max-width: round(18rem, var(--e)); }
+.places-table .tbl td:first-child > .cell-text { min-width: round(8rem, var(--e)); } /* (a name wraps: without this its column could be one word wide) */
 .places-table { container: charging-places / inline-size; }
 /* (By energy over By cost: the place takes the spare room, so the other columns of both stand under each other) */
 :root:not([data-phone]) .places-table .tbl :is(th, td):first-child { width: 100%; }

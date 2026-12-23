@@ -189,7 +189,7 @@ export async function mount(ctx) {
     const worst = c.worst || [];
     replace(contSlot,
       figures([
-        metric('Odometer span', span, 'distance', { digits: 1, explain: `From ${qt(c.first_start_odometer_km, 'distance', { digits: 1 })} at the start of drive 1 to ${qt(c.last_end_odometer_km, 'distance', { digits: 1 })} at the end of drive ${formatNumber(c.last_seq)}.` }),
+        metric('Odometer span', span, 'distance', { digits: 1, explain: `From ${qt(c.first_start_odometer_km, 'distance', { digits: 1 })} at the first reading to ${qt(c.last_end_odometer_km, 'distance', { digits: 1 })} at the last.` }),
         metric('In the logbook', c.logged_km, 'distance', { digits: 1, explain: 'The sum of the drives’ distances (each end odometer minus its start).' }),
         metric('Not logged', c.missing_km, 'distance', {
           digits: 1, cls: c.gaps ? 'is-warn' : 'is-ok',
@@ -205,8 +205,8 @@ export async function mount(ctx) {
 
   /* ---------- the logbook table */
   const placeCell = (name, address, pid) => h('span', { class: 'cell-text lb-where' },
-    pid ? h('a', { class: 'main link', href: state.buildUrl('places', { query: { place: pid } }), title: 'This place in Places' }, name)
-      : h('span', { class: 'main', title: address || null }, address || 'Address not known'),
+    pid ? h('a', { class: 'main link', href: state.buildUrl('places', { query: { place: pid } }), title: `${name}: this place in Places` }, h('span', { class: 'two-lines' }, name))
+      : h('span', { class: 'main', title: address || null }, h('span', { class: 'two-lines' }, address || 'Address not known')),
     pid && address && address !== name ? h('span', { class: 'sub', title: address }, address) : !pid ? h('span', { class: 'sub' }, 'not a saved place') : null);
 
   function purposeCell(r) {

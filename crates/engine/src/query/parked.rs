@@ -11,8 +11,12 @@
 //! changed. `/statistics` takes the spells without reading any whole ([`spells`]), and shares each out over the periods
 //! it lies in ([`shared_out`]). The summary counts the time of the spells whose energy is known. Their energy is
 //! measured from end to end, so unknown time between the two counts; the silent time after the car's newest data does
-//! not, as nothing was measured in it. The last spell of a car an import alone knows ends with the imported history.
+//! not, as nothing was measured in it. The last spell of a car an import alone knows ends with the imported history, and
+//! a sold car's with the day it was sold ([`super::timeline::history_end`]). A spell over which the odometer moved
+//! ([`moved`]) holds driving with no log: what it lost is not known, so it has no energy, range lost or power, and the
+//! summary leaves it out as it does every spell whose energy is not known.
 
+use super::odometer::{self, Odometer};
 use super::system::Shown;
 use super::workers::Ended;
 use super::{Paging, Period, PlaceBrief, QResult, Scoped, car_of, paginate, place_ref, r, scoped};
@@ -32,6 +36,9 @@ const KEEP_DAYS: usize = 4;
 pub(crate) const EDGE_MS: u64 = DAY;
 /// A battery colder than this at its coldest makes the spell `cold` (the pack locks part of its energy).
 pub const COLD_C: f64 = 2.0;
+/// The odometer moved more than this over a spell: the car drove with no log of it. Less is rounding, or a move about
+/// the driveway.
+const MOVED_KM: f64 = 2.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Spell {
@@ -59,6 +66,9 @@ pub struct Spell {
     pub energy_kwh: Option<f64>,
     /// `counter`, `bms_energy` or `range`.
     pub energy_method: &'static str,
+    /// The car drove during it with no log of it (the odometer moved): how much it lost while parked is not known.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub moved_unlogged: bool,
     pub avg_power_w: Option<f64>,
     pub awake_avg_power_w: Option<f64>,
     pub battery_min_c: Option<f64>,
@@ -88,7 +98,7 @@ pub struct Summary {
     pub hours: Option<f64>,
     pub kwh_per_day: Option<f64>,
     pub cost: Option<Cost>,
-    /// Why there is no cost: `energy_unknown`, `no_home_price` or `several_currencies`; null with one.
+    /// Why there is no cost: `energy_unknown`, `no_home_place`, `no_home_price` or `several_currencies`; null with one.
     pub cost_missing: Option<&'static str>,
 }
 
@@ -112,6 +122,10 @@ pub(crate) struct Busy {
     pub address: Option<String>,
     /// The charge's id (none for a drive): a Supercharger's invoice may name where it was.
     pub charge: Option<u64>,
+    /// The drive's id (none for a charge): its odometer is the one of the car's clean series.
+    pub drive: Option<u64>,
+    /// The odometer a charge was read at.
+    pub odometer_km: Option<f64>,
     pub source: Source,
     /// Still going (the car's current drive or charge).
     pub live: bool,
@@ -128,6 +142,8 @@ fn of_drive(d: &Drive, live: Option<u64>) -> Busy {
         at: d.end.clone(),
         address: d.end_address.clone(),
         charge: None,
+        drive: Some(d.id),
+        odometer_km: None,
         source: d.source,
         live: live == Some(d.id),
     }
@@ -144,9 +160,69 @@ fn of_charge(ch: &Charge, live: Option<u64>) -> Busy {
         at: ch.position.clone(),
         address: ch.address.clone(),
         charge: Some(ch.id),
+        drive: None,
+        odometer_km: ch.position.as_ref().and_then(|p| p.odometer_km),
         source: ch.source,
         live: live == Some(ch.id),
     }
+}
+
+/// For each of `busy`, whether the car drove with no log of it between that drive or charge and the one after it (`next`
+/// after the last): the odometer moved more than [`MOVED_KM`] between two readings of it. A charge with no odometer
+/// that can be true lies somewhere in between, so all the stays between the two readings count as moved. After the
+/// last one of all, `now` is the odometer of the car's newest values and when it was read. Where a drive says nothing of
+/// its odometer, nothing is known to have moved.
+fn moved(odo: &Odometer, busy: &[Busy], next: Option<&Busy>, now: Option<(u64, f64)>) -> Vec<bool> {
+    let mut out = vec![false; busy.len()];
+    let all: Vec<&Busy> = busy.iter().chain(next).collect();
+    let (Some(first), Some(end)) = (all.first(), all.last()) else { return out };
+    // the last reading: after which of `all` the car stood at it, and its km (a charge first: the drive before it)
+    let mut last: Option<(usize, f64)> = odo.drives_beside(first.start).0.map(|km| (0, km));
+    for (j, b) in all.iter().enumerate() {
+        let (came, left) = match b.drive {
+            Some(id) => odo.ends_of(b.start, id),
+            None => {
+                let km = b.odometer_km.and_then(|km| odo.fitting(b.start, km));
+                // (one a little under the reading before it is that one, rounded)
+                let km = km.map(|km| last.map_or(km, |l| l.1.max(km)));
+                (km, km)
+            }
+        };
+        if let (Some((i, km)), Some(to)) = (last, came)
+            && to - km > MOVED_KM
+        {
+            out[i..j].fill(true);
+        }
+        last = match left {
+            Some(km) => Some((j, km)),
+            None if b.drive.is_none() => last,
+            None => None,
+        };
+    }
+    // (a charge last: the drive after it)
+    let after = odo.drives_beside(end.start.saturating_add(1)).1;
+    let after = after.or_else(|| now.filter(|_| next.is_none()).and_then(|(t, km)| odo.fitting(t, km)));
+    if let (Some((i, km)), Some(to)) = (last, after)
+        && to - km > MOVED_KM
+    {
+        out[i..].fill(true);
+    }
+    out
+}
+
+/// The stays (from, to) in `[a, b)` the car drove in with no log of it, as [`spells`] marks them `moved_unlogged`; one
+/// still going has no end (`u64::MAX`).
+pub(crate) fn moved_stays(e: &Engine, c: &Car, a: u64, b: u64) -> QResult<Vec<(u64, u64)>> {
+    let (busy, next) = busy_around(e, c, a, b.min(crate::now_ms()))?;
+    if busy.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = e.db().entry(c.id)?.and_then(super::possible::now_of).map(|n| n.sample);
+    let read = now.and_then(|s| Some((s.t_ms, s.odometer_km?)));
+    let odo = odometer::of(e, c.id, None)?;
+    let marks = moved(&odo, &busy, next.as_ref(), read);
+    let ends = busy.iter().skip(1).chain(next.as_ref()).map(|n| n.start).chain(std::iter::once(u64::MAX));
+    Ok(busy.iter().zip(ends).zip(marks).filter(|(_, m)| *m).map(|((p, to), _)| (p.end, to)).collect())
 }
 
 /// The first shown row of `car` in `[a, b)`, newest or oldest.
@@ -449,8 +525,7 @@ struct HomePrices<'a> {
 
 impl<'a> HomePrices<'a> {
     fn new(places: &'a Places, car_tz: &'a str, busy: &[Busy]) -> HomePrices<'a> {
-        let mut homes: Vec<(&model::Place, usize)> =
-            places.all().iter().filter(|p| places.kind_word(p) == "home").map(|p| (p, 0)).collect();
+        let mut homes: Vec<(&model::Place, usize)> = places.homes().into_iter().map(|p| (p, 0)).collect();
         if homes.len() > 1 {
             for at in busy.iter().filter_map(|b| b.at.as_ref()) {
                 let here = places.place_at(at.lat, at.lon).map(|p| p.id);
@@ -562,8 +637,8 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
     let b = b.min(now);
     let (busy, next) = busy_around(e, c, a, b)?;
     let states = super::timeline::states_once(e, car, a, b, &Shown::new(e, car, None)?)?;
-    // where the last spell ends: now, or where the history of a car that an import alone knows ends
-    let history_end = super::timeline::imported_history_end(e, car)?;
+    // where the last spell ends: now, or where the history of a car that an import alone knows, or a sold one's, ends
+    let history_end = super::timeline::history_end(e, car)?;
     let last_end = history_end.map_or(now, |t| t.min(now));
     let now_soc = e.db().entry(car)?.and_then(super::possible::now_of).map(|n| n.sample);
     let now_reasons = super::now::parked_reasons_now(e, car)?;
@@ -591,8 +666,16 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
         }
         found.push((i, s0, s1, x, y));
     }
+    // the spells the car drove in with no log of it (the odometer is worked out only where there is a spell)
+    let moved = if found.is_empty() {
+        Vec::new()
+    } else {
+        let read = now_soc.as_ref().and_then(|s| Some((s.t_ms, s.odometer_km?)));
+        let odo = odometer::of(e, car, None)?;
+        moved(&odo, &busy, next.as_ref(), read)
+    };
     // the samples nearest to the live spells' ends, all looked up at once: (time, from, to)
-    let hi_of = |i: usize| busy.get(i + 1).or(next.as_ref()).map_or(now, |n| n.end);
+    let hi_of = |i: usize| busy.get(i + 1).or(next.as_ref()).map_or(last_end, |n| n.end);
     let asks: Vec<(u64, u64, u64)> = found
         .iter()
         .filter(|f| busy[f.0].source == Source::Live)
@@ -633,7 +716,10 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
             _ => (edge(&last, 2), edge(&last, 3)),
         };
         let (energy, method) = rated.energy(first.as_ref(), last.as_ref(), range0, range1)?;
-        let lost = range0.zip(range1).map(|(r0, r1)| r0 - r1);
+        // (driving with no log of it is no energy lost while parked)
+        let moved_unlogged = moved[i];
+        let energy = energy.filter(|_| !moved_unlogged);
+        let lost = range0.zip(range1).map(|(r0, r1)| r0 - r1).filter(|_| !moved_unlogged);
         // the time its figures were measured over: up to the drive or charge after it, else to the car's newest data
         let measured = match (n, heard) {
             (None, Some(t)) => y.min(t).saturating_sub(x),
@@ -683,6 +769,7 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
             range_lost_per_hour_km: r(lost.filter(|_| measured > 60_000).map(|l| l / hours), 2),
             energy_kwh: r(energy, 3),
             energy_method: method,
+            moved_unlogged,
             avg_power_w: r(energy.filter(|_| measured > 60_000).map(|k| k * 1000.0 / hours), 0),
             awake_avg_power_w: None,
             battery_min_c: None,
@@ -702,6 +789,7 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
         (false, _, _) => Some("energy_unknown"),
         (true, false, 1) => None,
         (true, false, n) if n > 1 => Some("several_currencies"),
+        _ if home.homes.is_empty() => Some("no_home_place"),
         _ => Some("no_home_price"),
     };
     let cost = match costs.pop() {
@@ -892,7 +980,8 @@ fn read_all_whole(e: &Engine, car: CarId, spells: &mut [Spell]) -> QResult<()> {
         s.battery_min_c = r(bmin, 1);
         s.outside_avg_c = r(outside, 1);
         s.cold = bmin.map(|t| t < COLD_C);
-        s.awake_avg_power_w = r(kw.map(|k| k * 1000.0), 0);
+        // (the samples of a car that also drove are not all of its stay)
+        s.awake_avg_power_w = r(kw.filter(|_| !s.moved_unlogged).map(|k| k * 1000.0), 0);
     }
     Ok(())
 }

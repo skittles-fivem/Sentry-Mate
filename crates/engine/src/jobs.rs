@@ -822,8 +822,9 @@ impl Engine {
     /// killed before their job began, or it failed before it did. After a look at the car ([`Engine::reconcile_car`]).
     /// Not while a full rebuild comes first ([`Engine::full_comes_first`]): it decodes every log beside the history in
     /// use, and one in place would empty that for hours to the same end. Its switch takes the notes it settled away
-    /// ([`Engine::asked_switched`]) and asks for a look, as its end without a switch does.
-    pub(crate) fn ask_again(&self, car: CarId) -> Result<()> {
+    /// ([`Engine::asked_switched`]) and asks for a look, as its end without a switch does. What waits for such a rebuild
+    /// asks too, so it never waits for one nobody does.
+    pub fn ask_again(&self, car: CarId) -> Result<()> {
         if self.is_stopping() || self.handle().is_err() || self.full_comes_first(car) {
             return Ok(());
         }
@@ -882,6 +883,22 @@ impl Engine {
             return Ok(false);
         }
         Ok(records::rebuild_mark(db, car)?.is_none_or(|m| m.to_ms <= since_ms))
+    }
+
+    /// Whether the car's history is being made again in place, or is about to be: its logged drives and charges may be
+    /// away meanwhile. So may those of a drives table repaired and not whole yet. One left to a full rebuild is not
+    /// (as in [`Engine::history_settled`]).
+    pub(crate) fn remade_in_place(&self, car: CarId) -> Result<bool> {
+        let db = &self.inner.db;
+        if self.repair_running(car) || self.repair_report(car)?.is_some_and(|r| r.running() || r.cut_off()) {
+            return Ok(true);
+        }
+        // (the notes before the mark: a job puts its mark before it takes its note away)
+        let asked = records::rebuild_asked(db, car)?;
+        if asked.into_iter().any(|a| self.job_there_for(car, a, true) || !self.full_comes_first(car)) {
+            return Ok(true);
+        }
+        Ok(records::rebuild_mark(db, car)?.is_some())
     }
 
     /// A server before kept a rebuild asked for in memory alone: killed before it began, a preferred key was stored and

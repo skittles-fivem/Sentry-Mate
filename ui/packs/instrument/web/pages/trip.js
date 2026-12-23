@@ -30,6 +30,7 @@ import { rpx } from '../core/display.js';
 import { srcText, srcTitle } from '../core/source.js';
 import { activityCsv } from './timeline.js';
 import { tooShort, noConsumptionWhy } from './consumption.js';
+import { peakWord } from './charge-efficiency.js';
 
 export const id = 'trip';
 export const css = true;
@@ -391,12 +392,12 @@ export async function mount(ctx) {
       { key: 'grid', label: 'From grid', num: true, cover: 'trip.charges.energy_used', title: 'Energy drawn, losses included (AC); on a fast charge, the kWh its Supercharger invoice billed or entered with its cost, or the energy used its import kept', csv: column('Energy from grid', 'energy_grid_kwh', 'energy'),
         render: (c) => (c.energy_grid_source === 'invoice' ? h('span', { class: 'cell-text cell-num', title: 'Billed kWh, from the Supercharger invoice (a fast charger’s grid side is not measured)' }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'invoice'))
           : c.energy_grid_source === 'typed' ? h('span', { class: 'cell-text cell-num', title: 'Billed kWh, as entered with the cost (the car did not measure the grid side)' }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'entered'))
-          : c.energy_grid_source === 'estimated' ? h('span', { class: 'cell-text cell-num', title: 'Estimated from the charging power the car reported each minute; not the fast charger’s grid side' }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'estimated'))
+          : c.energy_grid_source === 'estimated' ? h('span', { class: 'cell-text cell-num', title: c.kind === 'dc' ? 'Estimated from the charging power the car reported each minute; not the fast charger’s grid side' : 'Estimated from the volts and amps, or the charging power, the car reported each minute' }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'estimated'))
           : c.energy_grid_source === 'imported' ? h('span', { class: 'cell-text cell-num', title: 'Energy used as its import kept it: the car’s own reading at the inlet, not the fast charger’s grid side' }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'imported'))
-          : c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy') : h('span', { class: 'cell-text cell-num', title: c.kind === 'dc' ? 'A fast charger’s grid side is not measured.' : 'No meter reading for this charge.' },
-          h('span', { class: 'main faint' }, '—'), h('span', { class: 'sub' }, c.kind === 'dc' ? 'DC: not metered' : 'no reading'))) },
+          : c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy') : h('span', { class: 'cell-text cell-num', title: c.energy_grid_note || (c.kind === 'dc' ? 'A fast charger’s grid side is not measured.' : 'No meter reading for this charge.') },
+          h('span', { class: 'main faint' }, '—'), h('span', { class: 'sub' }, c.energy_grid_note ? 'not known' : c.kind === 'dc' ? 'DC: not metered' : 'no reading'))) },
       { key: 'power', label: 'Avg power', num: true, cover: 'trip.charges.power_avg', title: 'While charging, waiting time left out; the peak in each value’s title', csv: column('Average power', 'power_avg_kw', 'power'),
-        render: (c) => h('span', { class: 'nowrap', title: c.power_max_kw != null ? `Peak ${format(c.power_max_kw, 'power')}` : null }, format(c.power_avg_kw, 'power')) },
+        render: (c) => h('span', { class: 'nowrap', title: peakWord(c, format) }, format(c.power_avg_kw, 'power')) },
       { key: 'soc', label: 'Battery', num: true, sort: 'end_soc', cover: ['trip.charges.soc_start', 'trip.charges.soc_end'], title: 'Battery at the start → at the end, with the range as the car shows it (rated) below (sorts by the end)',
         render: (c) => socCell(c.start_soc_pct, c.end_soc_pct, c.start_range_km, c.end_range_km) },
     ],
@@ -611,8 +612,8 @@ function placeCell(p, lat, lon) {
   const name = placeLabel(p);
   const saved = !!p?.place?.id;
   return h('span', { class: 'cell-text' },
-    href ? h('a', { class: 'main place-link', href, title: saved ? `Edit the place ${name}` : `${name}: save this spot as a place` }, chargePlace(name, p)) : h('span', { class: 'main' }, chargePlace(name, p)),
-    saved && p.address?.short && p.address.short !== name ? h('span', { class: 'sub' }, p.address.short) : null);
+    href ? h('a', { class: 'main place-link', href, title: saved ? `Edit the place ${name}` : `${name}: save this spot as a place` }, h('span', { class: 'two-lines' }, chargePlace(name, p))) : h('span', { class: 'main', title: name }, h('span', { class: 'two-lines' }, chargePlace(name, p))),
+    saved && p.address?.short && p.address.short !== name ? h('span', { class: 'sub', title: p.address.short }, p.address.short) : null);
 }
 
 // the battery at the start and the end in one cell: "63% → 61%" over "322 → 315 km"

@@ -238,6 +238,51 @@ fn an_api_level_shows_once_the_screen_has_been_silent_ten_minutes_and_the_screen
     });
 }
 
+/// A raw value that says "no reading" (named by the DBC, or read so by Sentry Mate) is not shown as one in the list
+/// of signals nor charted; any other value is shown as sent.
+#[test]
+fn a_signal_the_car_has_no_reading_of_is_not_available() {
+    rt().block_on(async {
+        let k = kit();
+        let t0 = wall_ms() - 20 * 60_000;
+        let mut log = String::from("# canbridge v1 app=test\n");
+        for s in 0..60u64 {
+            let t = t0 + 10 + s * 1000;
+            log += &frame(t, &[("BattVoltage132", 390.0), ("SmoothBattCurrent132", 0.0)]);
+            log += &frame(t + 1, &[("VCSEC_TPMSTemperature0", 215.0)]);
+            log += &frame(t + 2, &[("VCSEC_TPMSTemperature1", 18.0)]);
+            log += &frame(t + 3, &[("CP_pinTemperature1", -55.0), ("CP_pinTemperature2", 255.0 * 0.803_922 - 55.0)]);
+            log += &frame(t + 4, &[("v12vBattTemp261", -327.68)]);
+        }
+        put_up(&k, packed(log, t0, 0)).await;
+        k.engine.idle().await;
+        let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
+        tokio::task::block_in_place(|| {
+            let page = query::Paging::first(5000);
+            let rows = query::signals::latest(&k.engine, car, None, &page).unwrap().body.items;
+            let row = |series: &str| {
+                let x = rows.iter().find(|x| x.series == series).unwrap_or_else(|| panic!("{series}"));
+                (x.available, x.value)
+            };
+            assert_eq!(row("VCSEC_TPMSTemperature0"), (false, None));
+            assert_eq!(row("VCSEC_TPMSTemperature1"), (true, Some(18.0)));
+            assert_eq!((row("CP_pinTemperature1"), row("CP_pinTemperature2")), ((false, None), (false, None)));
+            // nothing says what this one's lowest value means: as sent
+            assert_eq!(row("v12vBattTemp261"), (true, Some(-327.68)));
+            let q = query::signals::SignalsQuery {
+                series: ["CP_pinTemperature1", "VCSEC_TPMSTemperature1"].map(String::from).to_vec(),
+                from_ms: Some(t0),
+                to_ms: Some(t0 + 60_000),
+                max_points: Some(100),
+            };
+            let got = query::signals::signals(&k.engine, car, &q, wall_ms()).unwrap().body;
+            assert!(got.values["CP_pinTemperature1"].iter().all(Option::is_none), "{got:?}");
+            assert!(got.values["VCSEC_TPMSTemperature1"].iter().flatten().all(|v| *v == 18.0), "{got:?}");
+            assert!(got.values["VCSEC_TPMSTemperature1"].iter().any(Option::is_some), "{got:?}");
+        });
+    });
+}
+
 #[test]
 fn with_no_screen_figure_and_no_api_the_battery_percent_is_none_and_the_line_empty() {
     rt().block_on(async {

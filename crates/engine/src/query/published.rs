@@ -46,14 +46,17 @@ pub fn drive_charge_events(e: &Engine, car: CarId, from_ms: u64, to_ms: u64, lim
     let mut out: Vec<Published> = Vec::new();
 
     let live = super::drives::ctx(e, &c)?.live;
+    let mut rated = super::drives::RatedWhenNeeded::default();
     let mut n = 0usize;
     each::<Drive>(e, car, reach, to_ms, None, &shown, true, |d| {
         let (sp, ep) = (name_at(d.start.as_ref()), name_at(d.end.as_ref()));
         if live != Some(d.id) && within(d.end_ms) && settled(d.end_ms) {
+            // (with the energy its page shows)
+            let drive = Box::new(rated.as_ended(e, &c, &d)?);
             out.push(Published {
                 key: format!("drive_ended:{}", d.id),
                 at_ms: d.end_ms,
-                event: mqtt::Event::DriveEnded { drive: Box::new(d.clone()), start_place: sp.clone(), end_place: ep },
+                event: mqtt::Event::DriveEnded { drive, start_place: sp.clone(), end_place: ep },
             });
             n += 1;
         }
@@ -76,10 +79,12 @@ pub fn drive_charge_events(e: &Engine, car: CarId, from_ms: u64, to_ms: u64, lim
         // (as the lists show it: an import's amount of unknown currency is no cost)
         ch.cost = super::charges::cost_of(e, &c, &ch)?.map(|k| k.amount);
         if cx.live != Some(ch.id) && within(ch.end_ms) && settled(ch.end_ms) {
+            // (with the energies and the kind its page shows)
+            let charge = Box::new(super::charges::as_ended(e, &ch, &cx)?);
             out.push(Published {
                 key: format!("charge_ended:{}", ch.id),
                 at_ms: ch.end_ms,
-                event: mqtt::Event::ChargeEnded { charge: Box::new(ch.clone()), place: place.clone() },
+                event: mqtt::Event::ChargeEnded { charge, place: place.clone() },
             });
             n += 1;
         }
@@ -87,7 +92,7 @@ pub fn drive_charge_events(e: &Engine, car: CarId, from_ms: u64, to_ms: u64, lim
             out.push(Published {
                 key: format!("charge_started:{}", ch.id),
                 at_ms: ch.start_ms,
-                event: mqtt::Event::ChargeStarted { charge: Box::new(ch.clone()), place },
+                event: mqtt::Event::ChargeStarted { charge: Box::new(super::charges::as_started(e, &ch, &cx)?), place },
             });
             n += 1;
         }

@@ -67,7 +67,13 @@ pub(crate) struct Odometer {
     /// km of the drives in between that have no kept reading: none where that is not known (the car's first drive, or a
     /// drive with no kept reading at its start).
     before: Vec<(u64, u64, Option<f64>)>,
+    /// Every shown drive's start and id, oldest first, with the odometer at its start and at its end: the kept reading,
+    /// else worked out from the drive's other one and its distance ([`Odometer::ends_of`]).
+    ends: Vec<(u64, u64, Ends)>,
 }
+
+/// The odometer at a drive's start and at its end, each where it is known.
+pub(crate) type Ends = (Option<f64>, Option<f64>);
 
 /// A shown drive as the steps between drives are worked out from ([`Odometer::with_drives`]).
 #[derive(Debug, Clone, Copy)]
@@ -160,14 +166,14 @@ impl Odometer {
             }
         }
         dropped.sort_unstable();
-        Odometer { kept, dropped, logged: Vec::new(), before: Vec::new() }
+        Odometer { kept, dropped, logged: Vec::new(), before: Vec::new(), ends: Vec::new() }
     }
 
     /// The series with the shown drives, oldest first and numbered as their readings are ([`Reading::drive`]): what
     /// they logged, and what the odometer moved between them.
     fn with_drives(mut self, drives: &[Step]) -> Odometer {
         // each drive's kept readings, at its start and at its end
-        let mut ends: Vec<(Option<f64>, Option<f64>)> = vec![(None, None); drives.len()];
+        let mut ends: Vec<Ends> = vec![(None, None); drives.len()];
         for x in &self.kept {
             match ends.get_mut(x.drive) {
                 Some(at) if x.end => at.1 = Some(x.km),
@@ -183,6 +189,11 @@ impl Odometer {
             self.logged.push((d.start_ms, sum));
             let gap = last.zip(start).map(|((km, since), s)| (s - km - since).max(0.0));
             self.before.push((d.start_ms, d.id, gap));
+            // (the most the odometer may have moved over the drive, so that a missing reading never makes a move)
+            let most = d.distance_km.map(|k| k.max(0.0) * LOGGED_OVER);
+            let at_start = start.or(end.zip(most).map(|(km, k)| km - k));
+            let at_end = end.or(start.zip(most).map(|(km, k)| km + k));
+            self.ends.push((d.start_ms, d.id, (at_start, at_end)));
             last = match end {
                 Some(km) => Some((km, 0.0)),
                 // a drive with no reading at its end and no distance: nothing says what lies after it
@@ -197,6 +208,32 @@ impl Odometer {
     pub(crate) fn gap_before(&self, start_ms: u64, id: u64) -> Option<f64> {
         let i = self.before.partition_point(|x| x.0 < start_ms);
         self.before[i..].iter().take_while(|x| x.0 == start_ms).find(|x| x.1 == id)?.2
+    }
+
+    /// The odometer at the start and at the end of the shown drive `id` that started at `start_ms`: its kept readings;
+    /// for a missing one, the other and the most its distance may have moved the odometer.
+    pub(crate) fn ends_of(&self, start_ms: u64, id: u64) -> Ends {
+        let i = self.ends.partition_point(|x| x.0 < start_ms);
+        let at = self.ends[i..].iter().take_while(|x| x.0 == start_ms).find(|x| x.1 == id);
+        at.map_or((None, None), |x| x.2)
+    }
+
+    /// The odometer at the end of the last shown drive that started before `t`, and at the start of the first one that
+    /// started at or after it: what a reading taken at `t`, on no drive, lies between.
+    pub(crate) fn drives_beside(&self, t: u64) -> Ends {
+        let i = self.ends.partition_point(|x| x.0 < t);
+        let before = i.checked_sub(1).and_then(|i| self.ends[i].2.1);
+        (before, self.ends.get(i).and_then(|x| x.2.0))
+    }
+
+    /// `km`, read at `t` on no drive (a charge's, or the car's newest), where it can be true beside the drives either
+    /// side ([`Odometer::drives_beside`]).
+    pub(crate) fn fitting(&self, t: u64, km: f64) -> Option<f64> {
+        let (before, after) = self.drives_beside(t);
+        let fits = (0.0..=MAX_KM).contains(&km)
+            && before.is_none_or(|b| km >= b - SLACK_KM)
+            && after.is_none_or(|a| km <= a + SLACK_KM);
+        fits.then_some(km)
     }
 
     /// What the odometer moved between drives, with no log of it, over the drives that started in `[a, b)` (each such
@@ -310,9 +347,7 @@ pub(crate) fn of(e: &Engine, car: CarId, source: Option<SourceFilter>) -> QResul
         let (mut all, mut drives) = (Vec::new(), Vec::new());
         let (mut n, mut logged, mut unlogged) = (0usize, 0.0f64, 0usize);
         each::<Drive>(e, car, 0, u64::MAX, source, &shown, false, |mut d| {
-            if d.start_odometer_km.is_none() || d.end_odometer_km.is_none() {
-                gaps.drive(&mut d)?;
-            }
+            gaps.odometers(&mut d)?;
             drives.push(Step { start_ms: d.start_ms, id: d.id, distance_km: d.distance_km });
             let start = (d.start_ms, d.start_odometer_km, logged, unlogged);
             match d.distance_km {
@@ -462,6 +497,14 @@ mod tests {
         assert_eq!((o.between_drives(0, DAY), o.between_drives(DAY, 2 * DAY)), (0.0, 4.0));
         assert_eq!(o.between_drives(0, u64::MAX), 7.0);
         assert!(!o.dropped_at(0) && !o.dropped_at(5));
+        // each drive's ends: a missing one no nearer than the drive's distance may have moved the odometer
+        assert_eq!(o.ends_of(0, 0), (Some(100.0), Some(110.0)));
+        assert_eq!(o.ends_of(DAY, 1), (Some(114.0), Some(114.0 + 5.0 * LOGGED_OVER)));
+        assert_eq!((o.ends_of(2 * DAY, 2), o.ends_of(0, 9)), ((None, None), (None, None)));
+        assert_eq!(o.drives_beside(DAY), (Some(110.0), Some(114.0)));
+        // a reading between the two drives, and ones that cannot be true there
+        let fitting = |km: f64| o.fitting(DAY / 2, km);
+        assert_eq!((fitting(112.0), fitting(90.0), fitting(130.0)), (Some(112.0), None, None));
     }
 
     #[test]

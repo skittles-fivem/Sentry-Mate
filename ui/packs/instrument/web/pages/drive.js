@@ -175,7 +175,8 @@ export async function mount(ctx) {
       metric('Climb', d.climb_m, 'length', { cover: 'dd.stat.elevation_up', explain: isImported(d) ? "the car's own elevation" : `the car's own elevation; changes under ${format(ELEV_STEP_M, 'length')} are left out`, sign: true }),
       metric('Descent', d.descent_m != null ? -d.descent_m : null, 'length', { cover: 'dd.stat.elevation_down' }),
       metric('Peak power', d.power_max_kw, 'power', { explain: d.power_min_kw != null ? `regen up to ${format(Math.abs(d.power_min_kw), 'power')}` : null }),
-      metric('Climate', d.hvac_kwh, 'energy', { explain: 'heating and cooling', why: 'Not worked out yet' }));
+      // (no server works it out yet: nothing to show, not a dash)
+      d.hvac_kwh == null ? null : metric('Climate', d.hvac_kwh, 'energy', { explain: 'heating and cooling' }));
   };
   paintFigures();
   paintLive = () => { paintFigures(); repaintSel?.(); };

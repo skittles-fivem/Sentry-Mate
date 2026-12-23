@@ -56,7 +56,8 @@ class Statistics(ServerCase):
                 for k, v in tot.items():
                     self.assertAlmostEqual(v, cost.get(k, 0) + est.get(k, 0), delta=0.011, msg=(car, x["label"], k))
                 self.assertEqual(bool(est), x["charges_estimated"] > 0)
-                days = max(1.0, (x["period_end_ms"] - x["period_start_ms"]) / DAY)
+                self.assertAlmostEqual(x["days"], (x["period_end_ms"] - x["period_start_ms"]) / DAY, delta=0.0001)
+                days = max(1.0, x["days"])
                 self.assertEqual(set(per(x["cost_total_per_day"])), set(tot))
                 for k, v in per(x["cost_total_per_day"]).items():
                     self.assertAlmostEqual(v, tot[k] / days, delta=0.011)
@@ -385,7 +386,8 @@ class SoftwareFromInputs(ServerCase):
         self.assertEqual((u["items"], u["summary"]["count"]), ([], 0))
         top = every["items"][0]
         self.assertEqual(u["summary"]["last_update"], {k: top[k] for k in
-                                                       ("id", "start_ms", "end_ms", "version", "version_source")})
+                                                       ("id", "start_ms", "end_ms", "changed_ms", "version",
+                                                        "version_source")})
         self.assertEqual(u["summary"]["last_update"]["version"], "2025.45.8")
         self.assertEqual(u["summary"]["current_version"], "2025.45.8")  # whatever the period
 

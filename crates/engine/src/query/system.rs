@@ -76,6 +76,13 @@ impl Sites {
     pub(crate) fn keeps(&self, source: Source, t: u64) -> bool {
         source.site().is_none_or(|site| self.shows(site, t))
     }
+
+    /// Whether `source` is shown at `a`, at `b`, or in a span both imports cover anywhere between them.
+    pub(crate) fn keeps_within(&self, source: Source, a: u64, b: u64) -> bool {
+        source.site().is_none_or(|site| {
+            self.shows(site, a) || self.shows(site, b) || self.0.iter().any(|s| s.2 == site && s.0 <= b && s.1 > a)
+        })
+    }
 }
 
 /// Whether a row is shown: with `source=all` an imported row inside CAN history is hidden (CAN wins), unless that

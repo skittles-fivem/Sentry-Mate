@@ -121,12 +121,14 @@ def signals_latest(req):
                 v = n["odometer_km"]["value"]
             rows.append({"series": name, "message_id": mid, "bus": bus, "value": v, "unit": unit, "value_name": None,
                          "comment": comment, "at_ms": ts if v is not None else None, "has_series": True,
+                         "available": True,
                          "kind": "number"})
         for name, mid, bus, unit, comment, names in ENUM_SIGNALS:
             v = _enum_value(name, n, seg)
             rows.append({"series": name, "message_id": mid, "bus": bus, "value": v, "unit": unit,
                          "value_name": names.get(v) if v is not None else None, "comment": comment,
-                         "at_ms": ts if v is not None else None, "has_series": True, "kind": "named"})
+                         "at_ms": ts if v is not None else None, "has_series": True, "available": True,
+                         "kind": "named"})
         if search:
             rows = [x for x in rows if search in x["series"] or search in x["comment"].lower()
                     or search in x["message_id"].lower()]

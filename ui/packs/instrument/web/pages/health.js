@@ -190,6 +190,7 @@ const CACHE_FROM = {
 const COORD = new Set(['gps_latitude', 'gps_longitude']);
 
 function signalText(s) {
+  if (s.available === false) return 'Not available';
   if (s.value_name) return s.value_name;
   if (s.value == null) return DASH;
   if (COORD.has(s.series)) return `${formatNumber(s.value, { minimumFractionDigits: 5, maximumFractionDigits: 5 })}°`;
@@ -767,15 +768,15 @@ async function mountCar(ctx) {
       csv: { label: 'Signal', value: (s) => s.series } },
     // (beside the name: on a phone the table is wider than the screen, and the value is what it is read for)
     { key: 'value', label: 'Value', num: true, sort: true, cover: 'nr.dash.state-table.value', firstDir: 'desc',
-      value: (s) => (s.value_name ? s.value_name : s.value == null ? null : (signalKind(s) ? convert(s.value, signalKind(s)) : s.value)),
-      render: (s) => h('span', { class: 'cell-text' }, h('span', { class: 'hl-sig-val' }, signalText(s)), s.value_name ? h('span', { class: 'sub' }, `code ${s.value}`) : null),
+      value: (s) => (s.available === false ? null : s.value_name ? s.value_name : s.value == null ? null : (signalKind(s) ? convert(s.value, signalKind(s)) : s.value)),
+      render: (s) => h('span', { class: 'cell-text' }, h('span', { class: 'hl-sig-val' }, signalText(s)), s.available === false ? h('span', { class: 'sub' }, s.value_name ? `sent as ${s.value_name}` : 'the car sent no reading') : s.value_name ? h('span', { class: 'sub' }, `code ${s.value}`) : null),
       csv: { label: 'Value (shown)', value: (s) => signalText(s) } },
     { key: 'message', label: 'Message', sort: true, value: (s) => `${s.bus} ${s.message_id}`,
       render: (s) => h('span', { class: 'cell-text' }, h('span', { class: 'mono' }, s.message_id), h('span', { class: 'sub' }, s.bus === 'chassis' ? 'Chassis bus' : s.bus === 'vehicle' ? 'Vehicle bus' : s.bus)),
       csv: { label: 'Message', value: (s) => `${s.bus} ${s.message_id}` } },
     { key: 'raw', label: 'As sent', num: true, title: 'The value in the unit the car sends', render: (s) => h('span', { class: 'faint' }, s.value == null ? DASH : formatNumber(s.value, { maximumFractionDigits: 6 })),
       csv: { label: 'Value (as sent)', value: (s) => s.value } },
-    { key: 'unit', label: 'Unit', csv: { label: 'Unit (as sent)', value: (s) => s.unit || '' }, render: (s) => h('span', { class: 'faint' }, s.unit || (s.value_name ? 'named values' : DASH)) },
+    { key: 'unit', label: 'Unit', csv: { label: 'Unit (as sent)', value: (s) => s.unit || '' }, render: (s) => h('span', { class: 'faint' }, s.unit || (s.value_name && s.available !== false ? 'named values' : DASH)) },
     { key: 'at', label: 'Read', num: true, sort: true, value: (s) => s.at_ms, render: (s) => (s.at_ms != null ? agoEl(s.at_ms, tz) : DASH), csv: { label: 'Read (UTC)', value: (s) => iso(s.at_ms) } },
     { key: 'plot', label: '', csv: false,
       render: (s) => h('button', { class: ['btn', 'btn--sm', chosen.includes(s.series) ? 'btn--primary' : 'btn--ghost'], type: 'button', dataset: { plot: s.series }, onclick: () => plot(s), 'aria-pressed': chosen.includes(s.series) ? 'true' : 'false', title: chosen.includes(s.series) ? 'Take this signal off the chart' : 'Show this signal on the chart below, over time' }, icon('stats', 'ico--sm'), 'Plot') },

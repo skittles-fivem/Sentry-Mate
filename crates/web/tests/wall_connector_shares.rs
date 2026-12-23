@@ -540,3 +540,30 @@ async fn a_session_over_the_edge_of_two_periods_is_in_the_first_alone() {
     assert_eq!(days(&rep[2]), [first, second]);
     w.svc.stop();
 }
+
+/// An imported charge whose grid energy cannot be right is still the session's: it is known by what went into the
+/// battery, not by that figure, and its 0 kW say nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_imported_grid_energy_that_cannot_be_right_does_not_undo_the_match() {
+    let w = world().await;
+    let start = MIDNIGHT - 5 * 24 * H;
+    w.session(start, 2, 10.0);
+    w.charge_of(model::Source::Teslamate, start + 1, start, 2, 9.0, true);
+    let mut ch = w.db.get::<Charge>(w.car, start + 1).unwrap().unwrap();
+    // (15 % for 9 kWh; 200 kWh in two hours is more than any heating)
+    (ch.start_soc, ch.end_soc, ch.energy_used_kwh) = (Some(40.0), Some(55.0), Some(200.0));
+    ch.power_max_kw = Some(0.0);
+    w.db.upsert(w.car, &[ch]).unwrap();
+    let mut admin = w.s.admin().await;
+    let r =
+        admin.get(&format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", start - 24 * H, start + 24 * H)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let rep = r.json();
+    let x = &rep["items"][0];
+    assert_eq!(
+        (x["car"].clone(), x["pack_kwh"].clone(), x["efficiency"].clone()),
+        (json!(format!("c{}", w.car)), json!(9.0), json!(0.9)),
+        "{rep}"
+    );
+    w.svc.stop();
+}

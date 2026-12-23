@@ -229,6 +229,31 @@ pub(crate) fn energy_of(d: &Drive, rated: Option<f64>) -> Option<f64> {
     Some(used_km * rated? / 1000.0).filter(|k| k.is_finite() && *k > 0.0)
 }
 
+/// [`energy_of`] for an answer that may meet no drive that needs the rated consumption: `read` gives it, once, only
+/// when an imported drive without an energy of its own, whose range fell, comes up (it may read days of samples).
+#[derive(Debug, Default)]
+pub(crate) struct RatedWhenNeeded(Option<Option<f64>>);
+
+impl RatedWhenNeeded {
+    pub(crate) fn energy_of(&mut self, d: &Drive, read: impl FnOnce() -> QResult<Option<f64>>) -> QResult<Option<f64>> {
+        let fell = d.start_range_km.zip(d.end_range_km).is_some_and(|(a, b)| a > b);
+        if d.energy_used_kwh.is_some() || !d.source.is_imported() || !fell {
+            return Ok(d.energy_used_kwh);
+        }
+        let rated = match self.0 {
+            Some(rated) => rated,
+            None => *self.0.insert(read()?),
+        };
+        Ok(energy_of(d, rated))
+    }
+
+    /// `d` as its `drive_ended` event tells it (MQTT's and the events list's): with the energy its page shows.
+    pub(crate) fn as_ended(&mut self, e: &Engine, c: &Car, d: &Drive) -> QResult<Drive> {
+        let energy_used_kwh = self.energy_of(d, || Ok(super::battery::rated_for_drives(e, c)?.0))?;
+        Ok(Drive { energy_used_kwh, ..d.clone() })
+    }
+}
+
 /// A drive's energy (kWh, [`energy_of`]) and distance (km) as its row shows them: what every page adds up, so a total
 /// of the same drives is the same figure on each, however many there are.
 pub(crate) fn listed(d: &Drive, rated: Option<f64>) -> (Option<f64>, Option<f64>) {
@@ -1873,10 +1898,13 @@ pub(super) fn stats(
     let shown = Shown::new(e, car, None)?;
     let first_drive = first::<Drive>(e, car, 0, u64::MAX, &shown, false, |_| true)?.map(|d| d.start_ms);
     let first_data = [first_drive, crate::records::meta(e.db(), car)?.first_ms].into_iter().flatten().min();
+    // the days up to where the car's data stopped, if it has: the ones after it are unknown, not days without driving
+    let still = super::reports::still_unknown(e, car)?;
+    let until = super::reports::days_until(e, car, &shown, still)?.map_or(end, |t| end.min(t));
     let mut per: std::collections::BTreeMap<String, DayCount> = Default::default();
-    if let Some(f) = first_data.map(|f| f.max(a)).filter(|f| *f < end) {
+    if let Some(f) = first_data.map(|f| f.max(a)).filter(|f| *f < until) {
         let mut day = crate::tz::date(f, tz);
-        let last = crate::tz::date(end - 1, tz);
+        let last = crate::tz::date(until - 1, tz);
         while day <= last && per.len() < MAX_DAYS {
             let k = day.format("%Y-%m-%d").to_string();
             per.insert(k.clone(), DayCount { date: k, count: 0, distance_km: 0.0, energy_kwh: 0.0 });
@@ -1890,12 +1918,17 @@ pub(super) fn stats(
     let mut dest: std::collections::BTreeMap<String, Destination> = Default::default();
     // every shown drive, and whether it counts
     let mut rows: Vec<(Drive, bool)> = Vec::new();
+    // (a start an import fills is one of a place left out too, as in the list; every figure stays the row's own)
+    let gaps = super::gapfill::Gaps::new(e, car, None)?;
+    let left_out =
+        |p: &model::Position| x.places.place_at(p.lat, p.lon).is_some_and(|place| exclude.contains(&place.id));
     each::<Drive>(e, car, a, b, None, &shown, false, |d| {
         // (a drive at a time: a cancelled query ends here)
         super::decoding::go_on()?;
         let v = view(&c, &d, &x);
         let at = |w: &Where| w.place.as_ref().and_then(|p| parse_place(&p.id)).is_some_and(|id| exclude.contains(&id));
-        if at(&v.start) || at(&v.end) {
+        let filled = !exclude.is_empty() && d.start.is_none() && gaps.start_of(&d)?.as_deref().is_some_and(left_out);
+        if filled || at(&v.start) || at(&v.end) {
             rows.push((d, false));
             return Ok(true);
         }

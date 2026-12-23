@@ -83,7 +83,7 @@ function readingLabel(it) {
 }
 /** Where the two figures health compares come from. */
 function healthSources(cap) {
-  const now = cap.basis === 'charges' ? 'Usable now is worked out per charge from the last charges' : 'Usable now comes from the battery management system (BMS), which reports the pack’s capacity every awake minute';
+  const now = cap.basis == null ? 'Usable now is not known' : cap.basis === 'charges' ? 'Usable now is worked out per charge from the last charges' : 'Usable now comes from the battery management system (BMS), which reports the pack’s capacity every awake minute';
   const src = cap.new_source;
   const when = src === 'imported_charges' ? 'usable when new is worked out per charge from the earliest imported charges, on the same basis (energy stored, pack side, not energy added)'
     : src === 'imported_charges_energy_added' ? 'usable when new is the earliest imported charges’ energy added over the % added, which reads a few % high'
@@ -102,6 +102,7 @@ const NOTES = {
   cold_battery_locks_part: 'The pack is cold: part of the energy is locked until it warms up, so the battery % the car shows is below what is stored.',
   lfp_charge_to_100_weekly: 'LFP pack: charge to 100% about once a week so the car can recalibrate its battery %.',
   imported_history_estimated: 'Part of the history is imported; figures from it are estimated.',
+  too_few_readings: 'There is not enough data for a health figure yet: it takes the pack’s own readings, or three charges of at least 10% whose energy goes with the % and range they added.',
   no_history: 'There is no history for this car yet.',
   pack_replaced: 'The pack was replaced: capacity, health and the trend cover the new pack only.',
   reading_above_new: 'The capacity now reads above the value when new, so no loss is shown. If that value was typed, it is probably too low: check it under Reference values.',
@@ -113,8 +114,11 @@ const REASONS = {
   charging: 'Charging', keep_warm: 'Keeping the pack warm', door_open: 'A door open', accessory_power: 'Keep accessory power',
   service_mode: 'Service mode', service_mode_plus: 'Service Mode Plus', software_update: 'Software update',
 };
+// where the energy per distance of range comes from (`factor.source` of GET .../efficiency)
+const factorFrom = (f) => (f.source === 'owner' ? 'typed in Car settings' : f.source === 'imported' ? 'from an import' : `from ${n0(f.readings)} pack ${f.readings === 1 ? 'reading' : 'readings'}`);
 // why the parked energy has no cost (`cost_missing` of GET .../parked)
 const NO_COST = {
+  no_home_place: { why: 'No place is marked as home', explain: () => ['Open your home in ', h('a', { class: 'link', href: state.buildUrl('places', {}) }, 'Places'), ' and set its kind to Home to see this.'] },
   no_home_price: { why: 'No home price', explain: () => ['Set a home price in ', h('a', { class: 'link', href: state.buildUrl('places', {}) }, 'Places'), ' to see this.'] },
   energy_unknown: { why: 'Energy not known', explain: () => 'The energy lost in these spells is not known.' },
   several_currencies: { why: 'Several currencies', explain: () => 'The home prices of this period are in more than one currency.' },
@@ -287,6 +291,7 @@ export async function mount(ctx) {
 
     /* ---------- Capacity and health */
     const health = cap.health_pct, warranty = cap.warranty_pct;
+    const tooFew = (bat.notes || []).includes('too_few_readings');
     const factor = eff?.factor ? (toIdeal ? fr.ideal_wh_per_km : fr.rated_wh_per_km) : null;
     const ring = healthRing(health, warranty);
     const pk = bat.pack || {};
@@ -301,12 +306,12 @@ export async function mount(ctx) {
           h('div', { class: 'cap-ring-text' },
             h('span', { class: 'cap-ring-val' }, health == null ? '—' : formatNumber(health, { maximumFractionDigits: 1 }), health == null ? null : h('small', null, '%')),
             h('span', { class: 'metric-label' }, 'Health'),
-            h('span', { class: 'cap-ring-sub' }, cap.degradation_pct == null ? 'Lost: not known' : `${formatNumber(cap.degradation_pct, { maximumFractionDigits: 1 })}% lost`))),
+            h('span', { class: 'cap-ring-sub' }, cap.degradation_pct == null ? (tooFew ? 'Not enough data' : 'Lost: not known') : `${formatNumber(cap.degradation_pct, { maximumFractionDigits: 1 })}% lost`))),
         h('div', { class: 'cap-figs' },
-          metric('Usable now', cap.usable_kwh, 'energy', { cover: 'bh.capacity.usable_now', explain: cap.usable_kwh == null ? null : cap.basis === 'charges' ? `Per charge: the median of the last charges${readingsWord}, ${CHARGE_BASIS[cap.usable_basis] || 'energy over the % added'}.` : cap.full_pack_kwh != null && cap.buffer_kwh != null ? `From the BMS: full pack ${format(cap.full_pack_kwh, 'energy')} minus the ${format(cap.buffer_kwh, 'energy')} buffer the car keeps back${readingsWord}.` : `From the BMS${readingsWord}.`, why: 'The pack has not reported it' }),
+          metric('Usable now', cap.usable_kwh, 'energy', { cover: 'bh.capacity.usable_now', explain: cap.usable_kwh == null ? null : cap.basis === 'charges' ? `Per charge: the median of the last charges${readingsWord}, ${CHARGE_BASIS[cap.usable_basis] || 'energy over the % added'}.` : cap.full_pack_kwh != null && cap.buffer_kwh != null ? `From the BMS: full pack ${format(cap.full_pack_kwh, 'energy')} minus the ${format(cap.buffer_kwh, 'energy')} buffer the car keeps back${readingsWord}.` : `From the BMS${readingsWord}.`, why: tooFew ? 'Not enough data' : 'The pack has not reported it' }),
           metric('Usable when new', cap.new_usable_kwh ?? cap.new_kwh, 'energy', { cover: 'bh.capacity.usable_new', explain: cap.new_source ? `Source: ${NEW_SOURCE[cap.new_source] || cap.new_source}.` : null, why: 'Not known: type it under Reference values' }),
-          metric('Difference', cap.difference_kwh == null ? null : -cap.difference_kwh, 'energy', { cover: 'bh.capacity.difference', sign: true, explain: 'Usable now minus usable when new.', why: 'Needs a “when new” value' }),
-          metric('Energy per distance of range', factor, 'efficiency', { cover: 'bh.stat.efficiency', explain: eff?.factor ? `How much energy one ${unitLabel('range')} of ${rangeWord} range stands for, from ${n0(eff.factor.readings)} pack readings. Used to turn energy into range.` : null, why: effErr ? 'Could not be loaded' : 'Not worked out yet' }),
+          metric('Difference', cap.difference_kwh == null ? null : -cap.difference_kwh, 'energy', { cover: 'bh.capacity.difference', sign: true, explain: 'Usable now minus usable when new.', why: tooFew ? 'Not enough data' : 'Needs a “when new” value' }),
+          metric('Energy per distance of range', factor, 'efficiency', { cover: 'bh.stat.efficiency', explain: factor != null ? `How much energy one ${unitLabel('range')} of ${rangeWord} range stands for, ${factorFrom(eff.factor)}. Used to turn energy into range.` : null, why: effErr ? 'Could not be loaded' : 'Not worked out yet' }),
           metric('Brick voltage spread', bat.brick_spread_v == null ? null : h('span', { class: 'q' }, h('span', { class: 'q-v' }, formatNumber(bat.brick_spread_v * 1000, { maximumFractionDigits: 0 })), '\u00a0', h('span', { class: 'q-u' }, 'mV')), null, { explain: 'Highest minus lowest cell group in the newest log: the pack’s balance. Under 30 mV is well balanced.', why: 'Not reported' }),
         )),
       h('div', { class: 'cap-explain', cover: ['bh.capacity.help', 'bh.gauge.degradation_help'] },
@@ -460,7 +465,7 @@ export async function mount(ctx) {
           kv([
             ['Charging sessions', `${n0(t.charges)}  (AC ${n0(t.ac?.charges)}, DC ${n0(t.dc?.charges)}${t.unknown_kind?.charges ? `, ${n0(t.unknown_kind.charges)} of no known kind` : ''})`, { cover: 'bh.charging.count' }],
             ['Energy added to the pack (pack side)', format(t.energy_added_kwh, 'energy'), { cover: 'bh.charging.energy_added', title: 'What went into the pack, as the car counts it: more than the pack stores, since charging loses some in the cells' }],
-            ['Energy from the grid (wall side)', h('span', null, format(t.energy_grid_kwh, 'energy'), t.grid_coverage_pct != null && t.grid_coverage_pct < 100 ? h('span', { class: 'faint' }, ` (known for ${pct(t.grid_coverage_pct)} of charges; fast charging billed by invoice is not in it)`) : null), { cover: 'bh.charging.energy_used' }],
+            ['Energy from the grid', h('span', null, format(t.energy_grid_kwh, 'energy'), t.grid_coverage_pct != null && t.grid_coverage_pct < 100 ? h('span', { class: 'faint' }, ` (known for ${pct(t.grid_coverage_pct)} of charges: measured, billed, entered, imported or estimated)`) : null), { cover: 'bh.charging.energy_used' }],
             ['Charging efficiency', t.charging_efficiency_pct == null ? '— not measured' : pct(t.charging_efficiency_pct, 1), { cover: 'bh.charging.efficiency' }],
             ['Equivalent full cycles', life.equivalent_cycles == null ? '—' : formatNumber(life.equivalent_cycles, { maximumFractionDigits: 1 }), { cover: 'bh.charging.cycles', title: counters ? 'Energy taken out of the pack, by its own counter, divided by the usable capacity' : 'Energy of the logged charges divided by the usable capacity' }],
           ]),
@@ -872,7 +877,7 @@ export async function mount(ctx) {
       { key: 'length', label: 'Length', num: true, cover: 'vd.col.period', render: (r) => h('span', { class: ['nowrap', r.duration_ms >= 12 * 3600000 && 'is-long'] }, formatDuration(r.duration_ms)), csv: column('Length (h)', (r) => (r.duration_ms == null ? null : Math.round(r.duration_ms / 36000) / 100)) },
       { key: 'standby', label: 'Asleep · awake', title: 'Time asleep (blue), awake and unknown (grey, no log)', cover: 'vd.col.standby', render: standbyCell,
         csv: column('Asleep (%)', (r) => (r.duration_ms ? Math.round(((r.asleep_ms || 0) / r.duration_ms) * 1000) / 10 : null)) },
-      { key: 'energy', label: 'Energy lost', num: true, cover: 'vd.col.energy', render: (r) => h('span', { class: 'cell-text cell-num' }, format(r.energy_kwh, 'energy'), r.energy_method && r.energy_method !== 'counter' ? h('span', { class: 'sub' }, ENERGY_METHOD[r.energy_method] || r.energy_method) : null), csv: column('Energy lost', 'energy_kwh', 'energy') },
+      { key: 'energy', label: 'Energy lost', num: true, cover: 'vd.col.energy', render: (r) => h('span', { class: 'cell-text cell-num' }, format(r.energy_kwh, 'energy'), r.moved_unlogged ? h('span', { class: 'sub', title: 'The odometer moved during this stay with no drive logged, so what the car lost while parked is not known' }, 'drove without a log') : r.energy_method && r.energy_method !== 'counter' ? h('span', { class: 'sub' }, ENERGY_METHOD[r.energy_method] || r.energy_method) : null), csv: column('Energy lost', 'energy_kwh', 'energy') },
       { key: 'power', label: 'Average power', num: true, cover: 'vd.col.avg_power', render: (r) => h('span', { class: 'cell-text cell-num' }, format(r.avg_power_w, 'power_w'), r.awake_avg_power_w != null ? h('span', { class: 'sub' }, `awake ${format(r.awake_avg_power_w, 'power_w')}`) : null, ratesUntilLast(r) ? h('span', { class: 'sub vd-measured' }, measuredText(r)) : null), csv: column('Average power (W)', 'avg_power_w') },
       { key: 'soc', label: 'Battery', num: true, cover: 'vd.col.soc_diff', render: (r) => h('span', { class: 'cell-text cell-num' }, signedPct(r.soc_start_pct, r.soc_end_pct), h('span', { class: 'sub' }, `${pct(r.soc_start_pct)} → ${pct(r.soc_end_pct)}`)), csv: column('Battery lost', (r) => (r.soc_start_pct == null || r.soc_end_pct == null ? null : Math.max(0, r.soc_start_pct - r.soc_end_pct)), 'percent', { digits: 2 }) },
       { key: 'range', label: 'Range lost', title: 'Range lost, and below it range lost per hour parked', num: true, cover: 'vd.col.range_loss', render: (r) => h('span', { class: 'cell-text cell-num' }, format(r.range_lost_km, 'range', { digits: 1 }),
@@ -895,7 +900,7 @@ export async function mount(ctx) {
             column('Unknown, no log (h)', (r) => (r.unknown_ms == null ? null : Math.round(r.unknown_ms / 36000) / 100)), ...cols.slice(4)]);
         } }))],
       cover: ['vd.table', 'shots.vampire-drain'],
-      note: 'Each stay parked off a charger at one spot. Energy is measured at the pack, so it shows small losses that whole battery % steps hide. Unknown time is never counted as asleep.',
+      note: 'Each stay parked off a charger at one spot. Energy is measured at the pack, so it shows small losses that whole battery % steps hide. Unknown time is never counted as asleep. A stay in which the car drove without a log shows no loss, and the totals leave it out.',
       columns,
       empty: () => emptyState({ icon: 'park', title: 'No parked spells in this period', text: opt.minH ? `None was at least ${opt.minH} h long. Choose Any length, or a longer period.` : 'The car did not stay parked off a charger in this period. Choose a longer period.' }),
       onPage: (pg) => { if (pg.summary) paintSummary(pg.summary); },

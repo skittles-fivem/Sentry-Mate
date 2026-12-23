@@ -651,8 +651,18 @@ fn cost_at(tariff: &places::Tariff, ch: &Charge, curve: &[ChargePoint], before: 
     }
     // (an import's curve has whole kW: it tells when the energy was taken, the charge itself how much)
     let total = if ch.source == Source::Live { grid_kwh } else { known };
-    let opts = places::CostOptions { grid_kwh: total, ..places::CostOptions::default() };
-    let by_curve = tariff.charge_cost_after(curve, &opts, before);
+    let over = |grid_kwh: Option<f64>| {
+        let opts = places::CostOptions { grid_kwh, ..places::CostOptions::default() };
+        tariff.charge_cost_after(curve, &opts, before)
+    };
+    let mut by_curve = over(total);
+    // (a logged curve with holes can have a fraction of the energy under it: the charge itself says how much then)
+    if total.is_none()
+        && by_curve.kwh > 0.0
+        && let Some(whole) = far_over(by_curve.kwh, by_curve.gap_ms, ch)
+    {
+        by_curve = over(Some(whole));
+    }
     Some(match known.filter(|k| k.is_finite() && *k > 0.0) {
         // a curve with no energy under it (its points too far apart, or all at 0 kW as an API's whole kW say
         // of a slow charge) prices nothing: the charge's own energy then, as for a charge without a curve
@@ -660,6 +670,70 @@ fn cost_at(tariff: &places::Tariff, ch: &Charge, curve: &[ChargePoint], before: 
             places::ChargeCost { gap_ms: by_curve.gap_ms, ..tariff.energy_cost(kwh, ch.start_ms, before) }
         }
         _ => by_curve,
+    })
+}
+
+/// The energy a logged charge added, where the `kwh` under its curve, `gap_ms` of which is holes, are far less. Only
+/// where the car's CAN data is part of it: an API's counter can be the charge before's, or the power at the wall.
+fn far_over(kwh: f64, gap_ms: u64, ch: &Charge) -> Option<f64> {
+    let added = crate::query::charges::energy_added_of(ch).0.filter(|a| gap_ms > 0 && kwh < a * 0.9 - 0.05);
+    added.filter(|_| crate::query::charge_mend::has_can(ch))
+}
+
+/// The kWh a place's price was worked out over, by its parts; `None` where they say none.
+fn kwh_of(k: &CostEntry) -> Option<f64> {
+    let kwh: f64 = k.parts.iter().map(|p| p.kwh).sum();
+    (k.source == "tariff" && kwh.is_finite() && kwh > 0.0).then_some(kwh)
+}
+
+/// The energy of a logged charge whose kept place's price is over only a part of it, as servers before could leave
+/// one: priced while the charge was under way without a note of what it was worked out from ([`records::PricedOf`]),
+/// so that nothing told it had grown, or by a curve with holes alone.
+fn fell_short(k: &CostEntry, ch: &Charge) -> Option<f64> {
+    let kwh = kwh_of(k).filter(|_| ch.source == Source::Live)?;
+    match grid_of(ch).filter(|g| g.is_finite()) {
+        Some(grid) => (kwh + (grid * 0.01).max(0.05) < grid).then_some(grid),
+        None => far_over(kwh, k.gap_ms, ch),
+    }
+}
+
+/// A place's price kept of a charge, over the energy the charge has now, at the prices it was kept at (the place's may
+/// have changed since): an import's whose grid energy is worked out since, every part grown alike, and a logged one's
+/// that fell short of it ([`fell_short`]) at one price per kWh. `None` where that is not all there is to it: the
+/// charge changed otherwise, or steps or hours priced it.
+pub(crate) fn at_its_prices(e: &Engine, k: &CostEntry, ch: &Charge) -> Option<CostEntry> {
+    let steps = k.cycle.is_some() || k.parts.iter().any(|p| p.from_kwh.is_some());
+    let was = kwh_of(k).filter(|_| !steps)?;
+    let (as_priced, at_wall) = priced_over(e, ch);
+    let ch = as_priced.as_ref();
+    let fee = k.session_fee.unwrap_or(0.0);
+    // (what the minutes cost, but for the rounding of the amount)
+    let rest = k.amount - fee - k.parts.iter().map(|p| p.cost).sum::<f64>();
+    let rest = if rest.abs() < 0.0051 { 0.0 } else { rest };
+    let kwh = if ch.source == Source::Live {
+        let one_price = matches!(k.parts.as_slice(), [p] if p.rate.is_none());
+        if !one_price || rest != 0.0 || k.of.is_some_and(|of| grew(&of, ch)) || by_the_hour(&e.places(), ch) {
+            return None;
+        }
+        fell_short(k, ch)?
+    } else {
+        let of = k.of.filter(|_| at_wall)?;
+        if of.end_ms != ch.end_ms || of.start_ms.is_some_and(|s| s != ch.start_ms) {
+            return None;
+        }
+        grid_of(ch)?
+    };
+    let by = kwh / was;
+    let parts: Vec<CostPart> =
+        k.parts.iter().map(|p| CostPart { kwh: p.kwh * by, cost: p.cost * by, ..p.clone() }).collect();
+    let amount = parts.iter().map(|p| p.cost).sum::<f64>() + fee + rest;
+    amount.is_finite().then(|| CostEntry {
+        amount: round2(amount),
+        parts,
+        energy_basis: Some(if grid_of(ch).is_some() { "grid" } else { "pack" }.into()),
+        at_ms: now_ms(),
+        of: Some(priced_of(ch)),
+        ..k.clone()
     })
 }
 
@@ -772,28 +846,64 @@ pub(crate) fn imports_own(ch: &Charge, k: &CostEntry) -> bool {
 }
 
 /// A charge with the energies it is priced over: an imported one's put right where its row holds another charge's, or
-/// none ([`crate::query::charge_mend::mended`]).
+/// none ([`crate::query::charge_mend::mended`]), and over the grid energy its page works out for it
+/// ([`crate::query::charge_mend::at_the_wall`]).
 pub(crate) fn priced_as<'a>(e: &Engine, ch: &'a Charge) -> std::borrow::Cow<'a, Charge> {
-    if ch.source == Source::Live {
-        return std::borrow::Cow::Borrowed(ch);
-    }
-    crate::query::charge_mend::mended(e, ch.car, ch).map_or(std::borrow::Cow::Borrowed(ch), |m| m.0)
+    priced_over(e, ch).0
 }
 
-/// Whether a place's cost was worked out from the charge as it was before it changed (its end or energy). An energy
-/// worked out may differ a little as more charges tell the car's figures: that alone is no change.
+/// [`priced_as`], and whether its grid energy was worked out from its volts and amps.
+fn priced_over<'a>(e: &Engine, ch: &'a Charge) -> (std::borrow::Cow<'a, Charge>, bool) {
+    use crate::query::charge_mend;
+    use std::borrow::Cow;
+    if ch.source == Source::Live {
+        return (Cow::Borrowed(ch), false);
+    }
+    let Ok((own, worked)) = charge_mend::mended(e, ch.car, ch) else { return (Cow::Borrowed(ch), false) };
+    // (its page shows none where its curve gives no better one)
+    if worked.grid_gone.is_some() {
+        return (own, false);
+    }
+    // (nor does its page put another over one worked out from the curve already)
+    if worked.grid {
+        return (own, true);
+    }
+    match charge_mend::at_the_wall(e, ch.car, &own) {
+        Ok(Some(c)) => (Cow::Owned(c), true),
+        _ => (own, false),
+    }
+}
+
+/// Whether an imported charge's curve can't be read, or is of a stretch a TeslaFi import took away to read it again
+/// ([`crate::importer::reading_again`]).
+fn curve_away(e: &Engine, ch: &Charge) -> bool {
+    let again = || crate::importer::reading_again(&e.inner.db, ch.car).unwrap_or(true);
+    ch.source == Source::Teslafi && again() || curve_of(e, ch.car, ch).is_err()
+}
+
+/// Whether a place's cost was worked out from the charge as it was before it changed (its end or energy, or over the
+/// energy added where its grid energy is known now). An energy added that is worked out may differ a little as more
+/// charges tell the car's figures: that alone is no change.
 pub(crate) fn outdated(e: &Engine, k: &CostEntry, ch: &Charge) -> bool {
+    let Some(of) = k.of.filter(|_| k.source == "tariff") else { return false };
     let as_priced = priced_as(e, ch);
     let now = priced_of(&as_priced);
-    let worked = matches!(as_priced, std::borrow::Cow::Owned(_));
-    k.source == "tariff"
-        && k.of.is_some_and(|of| {
-            of.end_ms != now.end_ms
-                || match (of.kwh, now.kwh) {
-                    (Some(a), Some(b)) => (a - b).abs() > if worked { 0.05 + b * 0.05 } else { 0.01 },
-                    (a, b) => a.is_some() != b.is_some(),
-                }
-        })
+    let grid = grid_of(&as_priced).is_some();
+    let worked = matches!(as_priced, std::borrow::Cow::Owned(_)) && !grid;
+    let differs = match (of.kwh, now.kwh) {
+        (Some(a), Some(b)) => (a - b).abs() > if worked { 0.05 + b * 0.05 } else { 0.01 },
+        (a, b) => a.is_some() != b.is_some(),
+    };
+    let other_basis = match k.energy_basis.as_deref() {
+        // (its volts and amps can't be read now, or an import has yet to store them again: no word that it has none,
+        // nor that the row's own grid energy, which they had put right, is the charge's)
+        Some("grid") if (!grid || differs) && of.end_ms == now.end_ms && curve_away(e, ch) => return false,
+        // (over an energy added that is worked out, and moved a little past its volts times amps: no change)
+        Some("grid") => !grid && !worked,
+        Some("pack") => grid,
+        _ => false,
+    };
+    other_basis || of.end_ms != now.end_ms || differs
 }
 
 /// Whether two readings of a charge are priced the same.
@@ -870,9 +980,14 @@ fn out_of_date(k: &CostEntry, ch: &Charge, another: &dyn Fn(u64, u64) -> Result<
     }
 }
 
-/// [`out_of_date`] of a charge as it is stored, or left so by a server before ([`last_part_left`]).
+/// [`out_of_date`] of a charge as it is stored, or left so by a server before ([`last_part_left`], [`fell_short`]).
 pub(crate) fn stale(e: &Engine, car: CarId, k: &CostEntry, ch: &Charge) -> Result<bool> {
-    Ok(out_of_date(k, ch, &|a, b| starts_in(e, car, a, b))? || last_part_left(e, car, k, ch)?)
+    if out_of_date(k, ch, &|a, b| starts_in(e, car, a, b))? || last_part_left(e, car, k, ch)? {
+        return Ok(true);
+    }
+    // (a grid energy its page does not show, as it cannot be the charge's, is no word against a cost)
+    Ok(fell_short(k, ch).is_some()
+        && (grid_of(ch).is_none() || crate::query::charges::energy_from_grid(e, ch).is_some()))
 }
 
 /// The energy a charge was priced over and the less it has now (kWh), where it ends when it did then.

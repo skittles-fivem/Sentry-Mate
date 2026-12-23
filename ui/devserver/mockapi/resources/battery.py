@@ -492,8 +492,8 @@ def get_parked(req):
     said = bool(known) or not rows
     cost, missing = None, "energy_unknown"
     if known:
-        missing = "no_home_price"
         home = place_obj(req.app, h.car.home)
+        missing = "no_home_price" if home else "no_home_place"
         price = (home or {}).get("price")
         if price and price.get("per_kwh") is not None:
             missing = None

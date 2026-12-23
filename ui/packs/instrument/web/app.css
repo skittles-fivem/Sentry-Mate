@@ -1376,6 +1376,11 @@ a.tl-kind:hover { color: var(--live-ink); }
 .tbl tbody tr:focus-within { background: var(--live-soft); }
 .tbl .sub { display: block; font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tbl .main { display: block; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* a place's name or an address in a list: up to two lines, then an ellipsis (its title has all of it); on a phone's cards
+   and bar lists all of it. Inside a link, not the link itself: a clamped box paints its next line in its own padding */
+.two-lines, .cell-text > .two-lines { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; min-width: 0; white-space: normal; overflow: hidden; overflow-wrap: anywhere; }
+:root[data-phone] .two-lines { display: block; overflow: visible; }
+:root[data-phone] .vl-table .two-lines { display: -webkit-box; overflow: hidden; } /* (its rows are all of one height) */
 .tbl .cell-clip { max-width: round(22rem, var(--e)); }
 /* a column of long names or addresses (col-grow on its cells; the route of Drives, the place of Charges and Trip, the name
    of Places): it takes the room the other columns leave, and asks for no more than --min, so a long address cannot make the
@@ -2117,6 +2122,7 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
   .tbl :is(th, td) svg { max-width: 1rem !important; }
   .tbl-panel, .tbl-scroll { max-width: 100%; }
   .tbl .main, .vl-table .main, .vl-table .sub { white-space: normal; overflow: visible; text-overflow: clip; }
+  .two-lines { display: block !important; overflow: visible !important; }
   .scroll-box .tbl thead th { position: static; }
   .panel, .tbl tr { break-inside: avoid; }
   a { color: inherit; text-decoration: none; }

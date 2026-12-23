@@ -300,6 +300,36 @@ test('Battery: with no health, trend or chemistry known, none is drawn or explai
   assert.ok(csv.x >= count.x + count.width, `CSV at ${csv.x}, the count ends at ${count.x + count.width}`);
 }));
 
+for (const [source, readings, words, not] of [
+  ['owner', 0, /range stands for, typed in Car settings\./, /pack readings\. Used/],
+  ['imported', 0, /range stands for, from an import\./, /pack readings\. Used/],
+  ['energy_and_range', 120, /range stands for, from 120 pack readings\./, /typed in Car settings|from an import\./],
+]) {
+  test(`Battery: the range factor says where it is from (${source}), and a car with no place marked as home how to mark one`, skipPage, () => withBattery({
+    '/cars/c1/efficiency': (b) => { Object.assign(b.factor, { source, readings }); },
+    '/cars/c1/parked': (b) => { Object.assign(b.summary, { cost: null, cost_missing: 'no_home_place' }); },
+  }, async (page) => {
+    const factor = await page.locator('.bat-cap .metric', { hasText: 'Energy per distance of range' }).innerText();
+    assert.match(factor, words);
+    assert.doesNotMatch(factor, not);
+    const cost = page.locator('.vd-summary .metric', { hasText: 'What it cost' });
+    assert.match(await cost.innerText(), /No place is marked as home/i);
+    assert.match(await cost.innerText(), /set its kind to Home/);
+    assert.equal(await cost.getByRole('link', { name: 'Places' }).getAttribute('href'), '/places');
+  }));
+}
+
+test('Battery: too few believable readings are said so, with no health figure', skipPage, () => withBattery({
+  '/cars/c1/battery': (b) => {
+    Object.assign(b.capacity, { basis: null, usable_basis: null, full_pack_kwh: null, usable_kwh: null, readings: 0, difference_kwh: null, degradation_pct: null, health_pct: null });
+    b.notes = [...(b.notes || []), 'too_few_readings'];
+  },
+}, async (page) => {
+  assert.equal((await page.locator('.cap-ring-val').innerText()).trim(), '—');
+  assert.equal((await page.locator('.cap-ring-sub').innerText()).trim(), 'Not enough data');
+  assert.match(await page.locator('.bat-cap').textContent(), /not enough data for a health figure yet/);
+}));
+
 test('Battery: the lifetime totals and the parked spells say what is known', skipPage, () => withBattery({
   '/cars/c1/battery': (b) => { Object.assign(b.lifetime, { basis: 'logged charges and drives', regen_kwh: null, standing_kwh: null, discharged_kwh: null }); },
   '/totals': (b) => { b.grid_coverage_pct = 50; },
@@ -309,7 +339,7 @@ test('Battery: the lifetime totals and the parked spells say what is known', ski
     spell(0, { awake_vehicle_bus_only_ms: 600000 });
     spell(1, { unknown_ms: b.items[1].duration_ms });
     spell(2, { asleep_ms: b.items[2].duration_ms });
-    spell(3, { asleep_ms: 1000, unknown_ms: b.items[3].duration_ms - 1000 });
+    spell(3, { asleep_ms: 1000, unknown_ms: b.items[3].duration_ms - 1000, moved_unlogged: true, energy_kwh: null, energy_method: null });
     Object.assign(b.summary, { hours: 41, cost: null, cost_missing: 'energy_unknown' });
   },
 }, async (page) => {
@@ -320,6 +350,9 @@ test('Battery: the lifetime totals and the parked spells say what is known', ski
   assert.doesNotMatch(life, /% of energy/);
   const why = await page.locator('.vd-table tbody .why-cell').allInnerTexts();
   assert.deepEqual(why.slice(0, 4).map((t) => t.trim()), ['No reason sent', 'No log', 'Slept throughout', 'Slept, part of it with no log']);
+  // (one the car drove in with no log says so, and only that one)
+  const lost = await page.locator('.vd-table tbody tr').allInnerTexts();
+  assert.deepEqual(lost.slice(0, 4).map((t) => /drove without a log/.test(t)), [false, false, false, true]);
   // (the hours are those the energy was measured over, not all the time parked)
   const spells = await page.locator('.vd-summary .metric', { hasText: 'Parked spells' }).innerHTML();
   assert.match(spells, /the energy is known for 41 h/);

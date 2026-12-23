@@ -771,8 +771,10 @@ pub struct Continuity {
     /// Rows (drives) in the period.
     pub rows: u64,
     pub first_seq: Option<u64>,
+    /// The first reading at a drive's start (of the first drive that has one).
     pub first_start_odometer_km: Option<f64>,
     pub last_seq: Option<u64>,
+    /// The last reading at a drive's end (of the last drive that has one).
     pub last_end_odometer_km: Option<f64>,
     /// The sum of the drives' distances.
     pub logged_km: f64,
@@ -865,13 +867,15 @@ fn make_book(
         }
         seq += 1;
         let before = std::mem::replace(&mut prev_end_ms, v.end_ms);
+        // (a reading the car's odometer series leaves out, a wrong value, is not the row's either, as on Trip)
+        let reads = |t: u64, km: Option<f64>| km.filter(|_| !odo.dropped_at(t));
         rows.push(LogRow {
             seq,
             drive: v.id.clone(),
             start_ms: v.start_ms,
             end_ms: v.end_ms,
-            start_odometer_km: v.start_odometer_km,
-            end_odometer_km: v.end_odometer_km,
+            start_odometer_km: reads(d.start_ms, v.start_odometer_km),
+            end_odometer_km: reads(d.end_ms.max(d.start_ms), v.end_odometer_km),
             distance_km: v.distance_km,
             start_address: v.start.address.short.clone(),
             end_address: v.end.address.short.clone(),
@@ -911,12 +915,16 @@ fn continuity_of(rows: &[LogRow]) -> Continuity {
     let mut worst = gaps.clone();
     worst.sort_by(|a, b| b.continuity_gap_km.partial_cmp(&a.continuity_gap_km).unwrap_or(std::cmp::Ordering::Equal));
     worst.truncate(4);
-    let (first, last) = (rows.first(), rows.last());
+    // (a drive may have no reading: the span is from the first there is to the last, none where that is of a drive
+    // before it)
+    let first = rows.iter().find(|x| x.start_odometer_km.is_some());
+    let last = rows.iter().rfind(|x| x.end_odometer_km.is_some());
+    let last = last.filter(|x| first.is_none_or(|f| f.seq <= x.seq));
     Continuity {
         rows: rows.len() as u64,
-        first_seq: first.map(|x| x.seq),
+        first_seq: rows.first().map(|x| x.seq),
         first_start_odometer_km: first.and_then(|x| x.start_odometer_km),
-        last_seq: last.map(|x| x.seq),
+        last_seq: rows.last().map(|x| x.seq),
         last_end_odometer_km: last.and_then(|x| x.end_odometer_km),
         // (`+ 0.0` turns an empty sum's -0 into 0)
         logged_km: r(Some(rows.iter().map(|x| x.distance_km.unwrap_or(0.0)).sum::<f64>() + 0.0), 3).unwrap_or(0.0),
@@ -1528,6 +1536,19 @@ mod tests {
         assert_eq!(c.last_end_odometer_km, Some(1051.0));
         assert_eq!(c.worst.iter().map(|x| x.seq).collect::<Vec<_>>(), vec![5, 3]);
         assert_eq!(continuity_of(&[]), Continuity::default());
+        // drives without a reading at the edges: the span is from the first there is to the last, the rows stay
+        let mut rows = sample();
+        rows[0].start_odometer_km = None;
+        rows[4].end_odometer_km = None;
+        let c = continuity_of(&rows);
+        assert_eq!((c.first_seq, c.last_seq, c.rows), (Some(1), Some(5), 5));
+        assert_eq!((c.first_start_odometer_km, c.last_end_odometer_km), (Some(1020.0), Some(1070.0)));
+        // the only reading at an end is of a drive before the first one at a start: no span
+        rows.iter_mut().for_each(|x| (x.start_odometer_km, x.end_odometer_km) = (None, None));
+        rows[1].end_odometer_km = Some(1032.0);
+        rows[3].start_odometer_km = Some(1040.0);
+        let c = continuity_of(&rows);
+        assert_eq!((c.first_start_odometer_km, c.last_end_odometer_km), (Some(1040.0), None));
     }
 
     #[test]

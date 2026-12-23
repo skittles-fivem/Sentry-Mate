@@ -50,9 +50,19 @@ export function effWords(c) {
   const fast = isFast(c);
   const text = c.kind === 'dc' ? 'unknown (DC)' : fast ? 'unknown' : '—';
   const title = c.efficiency_note
+    || c.energy_grid_note
     || (c.energy_grid_kwh != null ? (c.energy_added_kwh == null ? ADDED_UNKNOWN : NOT_COMPARED)
       : fast ? DC_UNKNOWN : 'No grid meter reading for this charge.');
   return { pct: null, text, title };
+}
+
+/**
+ * A charge's top power as the lists' titles say it (`format`: the units' own), or null: one worked out from an imported
+ * charge's volts and amps is the power at the wall, and says so.
+ */
+export function peakWord(c, format) {
+  if (c?.power_max_kw == null) return null;
+  return `Peak ${format(c.power_max_kw, 'power')}${c.power_max_source === 'estimated' ? ' at the wall, estimated from its volts and amps' : ''}`;
 }
 
 /**

@@ -95,3 +95,14 @@ test('an efficiency worked out or typical says so, and one too short to tell say
   const short = effWords({ kind: 'ac', energy_added_kwh: 0, energy_grid_kwh: 0.01, efficiency_pct: null, efficiency_basis: 'too_short', efficiency_note: null });
   assert.deepEqual([short.pct, short.text], [null, 'too short']);
 });
+
+test('a grid energy left out says why, and a top power worked out says it is at the wall', async () => {
+  const { effWords, peakWord } = await load();
+  const gone = { kind: 'dc', energy_added_kwh: 21, energy_grid_kwh: null, energy_grid_source: null, energy_grid_note: 'Far more than it can have taken.', efficiency_pct: null, efficiency_note: null };
+  assert.equal(effWords(gone).title, 'Far more than it can have taken.');
+  assert.match(effWords({ ...gone, energy_grid_note: null }).title, /not measured/);
+  const kw = (v) => `${v} kW`;
+  assert.equal(peakWord({ power_max_kw: 7, power_max_source: 'reported' }, kw), 'Peak 7 kW');
+  assert.equal(peakWord({ power_max_kw: 7, power_max_source: 'estimated' }, kw), 'Peak 7 kW at the wall, estimated from its volts and amps');
+  assert.equal(peakWord({ power_max_kw: null, power_max_source: null }, kw), null);
+});

@@ -897,6 +897,15 @@ pub fn sold_on(e: &Engine, car: CarId) -> Option<Option<String>> {
     o.sold.then_some(o.sold_date)
 }
 
+/// Until when a car marked sold was the owner's: the end of the day typed, in the car's time zone; itself `None` when no
+/// day was typed (or one that is not a date). `None` while the car is not sold.
+pub fn sold_until(e: &Engine, car: CarId) -> Option<Option<u64>> {
+    let day = sold_on(e, car)?;
+    let zone = e.db().car(car).ok().flatten().map(|c| c.time_zone).unwrap_or_else(|| "UTC".into());
+    let next = day.and_then(|d| date(&d)).and_then(|d| d.succ_opt());
+    Some(next.map(|d| crate::tz::start_of(d, crate::tz::zone(&zone))))
+}
+
 fn owner(e: &Engine, car: CarId) -> QResult<Owner> {
     Ok(records::get(e.db(), NS, &owner_key(car))?.unwrap_or_default())
 }

@@ -310,7 +310,7 @@ def _now_object(app, car_id, t):
     received = (cur.start if silent else t - (t // 1000 % 12) * 1000) if cur is not None else None
     if vals is None:
         return {"car": car_id, "time_zone": meta["time_zone"], "state": "unknown", "since_ms": None, "at_ms": None,
-                "here_since_ms": None, "received_ms": received, "smo_received_ms": received, "delay_s": None,
+                "here_since_ms": None, "last_known": None, "received_ms": received, "smo_received_ms": received, "delay_s": None,
                 "stale": True, "buses": [], "driving": False}
     # state and since
     if silent and seg is not None and seg.kind == "parked":
@@ -429,7 +429,7 @@ def _now_object(app, car_id, t):
                  "energy_kwh": r(f["energy"], 3), "provisional": bool(app.cfg.provisional)}
     obj = {
         "car": car_id, "time_zone": meta["time_zone"],
-        "state": state, "since_ms": since, "here_since_ms": here, "at_ms": ts, "received_ms": received,
+        "state": state, "since_ms": since, "here_since_ms": here, "at_ms": ts, "last_known": None, "received_ms": received,
         "smo_received_ms": received, "delay_s": dl if not silent else None,
         "stale": (t - received) > HOUR if received else True,
         "buses": buses, "driving": driving,

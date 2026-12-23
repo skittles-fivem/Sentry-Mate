@@ -298,10 +298,10 @@ fn drives_with_next(
 }
 
 /// Until when a stop with no drive after it lasts: now, as on Travel, but where the history of a car that an import
-/// alone knows ends (the server does not know where that car is after it).
+/// alone knows ends, or a car's was sold (the server does not know where that car is after it).
 fn stays_until(e: &Engine, car: CarId) -> QResult<u64> {
     let now = now_ms();
-    Ok(super::timeline::imported_history_end(e, car)?.map_or(now, |t| t.min(now)))
+    Ok(super::timeline::history_end(e, car)?.map_or(now, |t| t.min(now)))
 }
 
 /// The id of the drive going on now.
@@ -317,12 +317,15 @@ type ByPlace = BTreeMap<PlaceId, (Counts, Option<u64>)>;
 struct CarCounts {
     places: Arc<Places>,
     live: Option<u64>,
+    /// What the filled positions rest on ([`super::gapfill::Gaps::key`]).
+    fills: u64,
     by: ByPlace,
     open: Option<(PlaceId, u64)>,
 }
 
 /// The counts worked out, per engine and car, kept until the places change (another [`Places`]), the drive going on
-/// changes, or the car's rows do (an `Event::Rows` or `Event::Fleet` for it; every car when events were missed).
+/// or what an import fills changes (its switch, the import chosen), or the car's rows do (an `Event::Rows` or
+/// `Event::Fleet` for it; every car when events were missed).
 struct CountsCache {
     engine: Weak<crate::Inner>,
     events: broadcast::Receiver<crate::Event>,
@@ -334,7 +337,13 @@ struct CountsCache {
 static COUNTS: Mutex<Vec<CountsCache>> = Mutex::new(Vec::new());
 
 /// The cached counts of `car` if still good (`Err`: the generation to keep newly worked-out ones under).
-fn cached(e: &Engine, car: CarId, places: &Arc<Places>, live: Option<u64>) -> std::result::Result<Arc<CarCounts>, u64> {
+fn cached(
+    e: &Engine,
+    car: CarId,
+    places: &Arc<Places>,
+    live: Option<u64>,
+    fills: u64,
+) -> std::result::Result<Arc<CarCounts>, u64> {
     let mut all = crate::lock(&COUNTS);
     all.retain(|c| c.engine.strong_count() > 0);
     let at = match all.iter().position(|c| std::ptr::eq(c.engine.as_ptr(), Arc::as_ptr(&e.inner))) {
@@ -368,7 +377,7 @@ fn cached(e: &Engine, car: CarId, places: &Arc<Places>, live: Option<u64>) -> st
     }
     let generation = c.generation.get(&car).copied().unwrap_or(0);
     match c.cars.get(&car) {
-        Some(x) if Arc::ptr_eq(&x.places, places) && x.live == live => Ok(x.clone()),
+        Some(x) if Arc::ptr_eq(&x.places, places) && x.live == live && x.fills == fills => Ok(x.clone()),
         _ => Err(generation),
     }
 }
@@ -382,10 +391,13 @@ fn keep_counts(e: &Engine, car: CarId, generation: u64, counts: Arc<CarCounts>) 
     }
 }
 
-/// One car's counts, from the cache or worked out over its whole history (a page of rows at a time).
+/// One car's counts, from the cache or worked out over its whole history (a page of rows at a time). A position the
+/// chosen import fills counts, as the lists match it.
 fn car_counts(e: &Engine, car: CarId, places: &Arc<Places>) -> QResult<Arc<CarCounts>> {
     let live = live_drive(e, car)?;
-    let generation = match cached(e, car, places, live) {
+    let gaps = super::gapfill::Gaps::new(e, car, None)?;
+    let fills = gaps.key();
+    let generation = match cached(e, car, places, live, fills) {
         Ok(x) => return Ok(x),
         Err(g) => g,
     };
@@ -394,7 +406,7 @@ fn car_counts(e: &Engine, car: CarId, places: &Arc<Places>) -> QResult<Arc<CarCo
     let at = |p: Option<&model::Position>| p.and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.id);
     let shown = Shown::new(e, car, None)?;
     drives_with_next(e, car, &shown, |d, next| {
-        let s = at(d.start.as_ref());
+        let s = at(gaps.start_of(d)?.as_deref());
         let en = if live == Some(d.id) { None } else { at(d.end.as_ref()) };
         for id in [s, en.filter(|x| Some(*x) != s)].into_iter().flatten() {
             by.entry(id).or_default().0.drives += 1;
@@ -410,12 +422,17 @@ fn car_counts(e: &Engine, car: CarId, places: &Arc<Places>) -> QResult<Arc<CarCo
         Ok(())
     })?;
     each::<Charge>(e, car, 0, u64::MAX, None, &shown, false, |ch| {
-        if let Some(id) = at(ch.position.as_ref()) {
+        let id = match &ch.position {
+            // (only a charge without a position reads the import)
+            None if gaps.is_on() => at(super::charges::filled_charge(e, car, &ch, &gaps)?.0.position.as_ref()),
+            p => at(p.as_ref()),
+        };
+        if let Some(id) = id {
             by.entry(id).or_default().0.charges += 1;
         }
         Ok(true)
     })?;
-    let counts = Arc::new(CarCounts { places: places.clone(), live, by, open });
+    let counts = Arc::new(CarCounts { places: places.clone(), live, fills, by, open });
     keep_counts(e, car, generation, counts.clone());
     Ok(counts)
 }

@@ -9,6 +9,9 @@
 //   (admin: type or forget a version), GET /fleet/versions (every car, searched and paged by cursor).
 // - A period with no update says when the last one was (summary.last_update, any period) with a "Show all
 //   time" button that switches the page's period.
+// - An update known only between two readings (TeslaFi's history, a live input's version change: between_ms on a row
+//   not found from fingerprints) is dated by the first reading of the new version (changed_ms) and says "between X
+//   and Y"; how long it took is not known. Every date on the page goes by changed_ms, as the list's order does.
 // - Live: an update that starts or ends ("rows" events with kind "updates") loads the lists again.
 // - Tesla updates installed: an update found from the modules' firmware fingerprints (detected_by
 //   "fingerprint") has its own card (#fingerprint-updates): which fields changed (old hex -> new hex), between
@@ -93,6 +96,10 @@ const NAMED = {
   owner: 'Named by an admin.',
   auto: 'Named from an earlier update with the same fingerprints.',
 };
+// when an update came: what the list is ordered and picked for the period by
+const whenOf = (u) => u.changed_ms ?? u.start_ms;
+// known only between two readings of a version (not of fingerprints): the last of the old one, the first of the new one
+const readBetween = (r) => (r.detected_by !== 'fingerprint' && r.between_ms ? r.between_ms : null);
 const moduleNames = (list) => (list || []).map((m) => MODULES[m] || m);
 const iso = (ms) => (ms == null ? '' : new Date(ms).toISOString());
 
@@ -139,7 +146,7 @@ export async function mount(ctx) {
         ' Want a message when the software changes? Sentry Mate publishes a “software changed” event (MQTT and the events list) as soon as an update ends. ',
         h('a', { class: 'link', href: state.buildUrl('settings-integrations') }, 'Settings: Integrations'),
         ' connects it to your chat or home automation. A pending update is not on the CAN bus: the Overview and MQTT show one when the Tesla API or TeslaFi reports it.'),
-      h('p', { class: 'note sw-reload-note' }, icon('live', 'ico--sm'), ' The lists reload by themselves when an update starts or ends; Reload is only for impatience. The version now does not depend on the period. An update belongs to the period when it started in it.')));
+      h('p', { class: 'note sw-reload-note' }, icon('live', 'ico--sm'), ' The lists reload by themselves when an update starts or ends; Reload is only for impatience. The version now does not depend on the period. An update belongs to the period it started in, or, when only two readings around it are known, the one the new version was first seen in.')));
 
   function paintSummary(sm, rows) {
     sm = sm || {};
@@ -171,25 +178,25 @@ export async function mount(ctx) {
     replace(figSlot, figures([
       metric('Updates', sm.count ?? null, 'count', {
         cover: 'updates.stat.count', size: 'lg',
-        explain: 'Updates that started in the period: seen by the car (update status or changed module builds) or imported.',
+        explain: 'Updates in the period: seen by the car (update status or changed module builds), read by a live input or imported. A version recorded again with no other in between is one update.',
       }),
       metric('Typical time between updates', median != null ? formatDuration(median) : null, null, {
         cover: 'updates.stat.median_gap', size: 'lg',
         why: 'Needs an update in the period with one before it.',
-        explain: 'The median gap before each update that started in the period, measured from the end of the update before it (which may be earlier than the period).',
+        explain: 'The median gap before each update in the period, measured from the end of the update before it (which may be earlier than the period).',
       }),
     ]),
     // a narrow period with nothing in it still says when the last update was
-    !sm.count && !rows.length && sm.last_update?.start_ms != null && period.preset !== 'all'
+    !sm.count && !rows.length && sm.last_update && period.preset !== 'all'
       ? h('p', { class: 'note sw-last' }, icon('clock', 'ico--sm'), ` ${lastWords(sm.last_update)}, before this period.`) : null);
   }
-  const lastWords = (u) => `The last update was ${formatDate(u.start_ms, tz, { now: ctx.api.now(), year: true })}${u.version ? ` (${u.version})` : ''}`;
+  const lastWords = (u) => `The last update was ${formatDate(whenOf(u), tz, { now: ctx.api.now(), year: true })}${u.version ? ` (${u.version})` : ''}`;
   const allTimeBtn = () => h('button', { class: 'btn', type: 'button', title: 'Switch the period of this page to all time',
     onclick: () => state.setPeriod({ preset: 'all' }, { push: true }) }, icon('calendar', 'ico--sm'), 'Show all time');
   const kvRow = (label, value, ic) => h('div', { class: 'kv-row' }, h('dt', null, icon(ic, 'ico--sm'), label), h('dd', null, value));
 
   /* ---------- update history */
-  const timelineHref = (r) => state.buildUrl('timeline', { car: cid, period: { from: r.start_ms - HOUR, to: (r.end_ms ?? ctx.api.now()) + HOUR } });
+  const timelineHref = (r) => state.buildUrl('timeline', { car: cid, period: { from: whenOf(r) - HOUR, to: (r.end_ms ?? ctx.api.now()) + HOUR } });
   const onVersion = (r) => ({ from: r.end_ms ?? r.start_ms, to: r.until_ms ?? ctx.api.now() });
   const notesHref = (v) => `https://www.notateslaapp.com/software-updates/version/${enc(v)}/release-notes`;
   /** "Release notes" beside a version: only while an admin allows these links, and for a version written as Tesla's. */
@@ -222,25 +229,39 @@ export async function mount(ctx) {
         icon('settings', 'ico--sm'), r.version ? 'Override the version' : 'Type the version') : null);
   }
 
+  // "between 3 Feb 2031 and 9 Mar 2031", when the two readings are not of one day
+  const betweenDays = (r) => {
+    const b = readBetween(r);
+    if (!b) return null;
+    const [from, to] = b.map((ms) => formatDate(ms, tz, { weekday: false, year: true }));
+    return from === to ? null : `between ${from} and ${to}`;
+  };
+  const betweenTitle = (r) => {
+    const [from, to] = readBetween(r).map((ms) => formatDateTime(ms, tz, { year: true }));
+    return `${OTHER_WHO[r.detected_by] || 'The source'} last had the old version ${from} and first had this one ${to}: when in between it was installed, and how long it took, is not known`;
+  };
   const columns = [
     {
-      key: 'start', label: 'Started', cover: 'updates.table.date', title: `When the update started (${zoneOwner()}). Opens the timeline around it.`,
+      key: 'start', label: 'Started', cover: 'updates.table.date', title: `When the update started (${zoneOwner()}), or, when only the readings around it are known, when the new version was first seen. Opens the timeline around it.`,
       render: (r) => h('span', { class: 'cell-text' },
-        h('a', { class: 'main', href: timelineHref(r), title: 'Open the timeline around this update' }, formatDate(r.start_ms, tz, { now: ctx.api.now(), year: true })),
-        h('span', { class: 'sub' }, formatTime(r.start_ms, tz))),
-      csv: { label: 'Started (UTC)', value: (r) => iso(r.start_ms) },
+        h('a', { class: 'main', href: timelineHref(r), title: 'Open the timeline around this update' }, formatDate(whenOf(r), tz, { now: ctx.api.now(), year: true })),
+        betweenDays(r) ? h('span', { class: 'sub sw-between', title: betweenTitle(r) }, betweenDays(r)) : h('span', { class: 'sub' }, formatTime(whenOf(r), tz))),
+      csv: { label: 'Started (UTC)', value: (r) => iso(whenOf(r)) },
     },
+    { key: 'after', label: 'Old version last seen', hidden: true, csv: { label: 'Old version last seen (UTC)', value: (r) => iso(r.between_ms?.[0]) } },
     {
-      key: 'duration', label: 'Took', num: true, cover: 'updates.table.duration', title: 'From the start of the update to its end, from the car’s own update status when recorded.',
+      key: 'duration', label: 'Took', num: true, cover: 'updates.table.duration', title: 'From the start of the update to its end, from the car’s own update status when recorded. Not known where only the readings around it are.',
       render: (r) => (r.end_ms == null
         ? h('span', { class: 'cell-text' }, pill('Installing', { tone: 'warm' }), h('span', { class: 'sub' }, `${formatDuration(r.duration_ms)} so far`))
         // (found from fingerprints: the row runs from the last look at the old ones to the first at the new, no install time)
         : r.readings_gap || r.detected_by === 'fingerprint' ? h('span', { class: 'cell-text', title: r.readings_gap ? 'No fingerprint readings for a day or more before the new ones: when it was installed in there is not known' : 'Found from the firmware fingerprints: it was installed some time between the last reading of the old ones and the first of the new ones' }, h('span', { class: 'faint' }, 'not known'), h('span', { class: 'sub' }, `seen ${formatTime(r.end_ms, tz)}`))
-          : h('span', { class: 'cell-text' }, formatDuration(r.duration_ms), h('span', { class: 'sub' }, `ended ${formatTime(r.end_ms, tz)}`))),
+          // (known from what a source said the version was: when it was installed between two readings is not said)
+          : r.duration_ms == null ? h('span', { class: 'cell-text', title: readBetween(r) ? betweenTitle(r) : 'Only the first reading of this version is known, not the install' }, h('span', { class: 'faint' }, 'not known'), h('span', { class: 'sub' }, `seen ${formatTime(r.end_ms, tz)}`))
+            : h('span', { class: 'cell-text' }, formatDuration(r.duration_ms), h('span', { class: 'sub' }, `ended ${formatTime(r.end_ms, tz)}`))),
       csv: { label: 'Took (minutes)', value: (r) => (r.duration_ms == null || r.detected_by === 'fingerprint' ? '' : Math.round(r.duration_ms / 6000) / 10) },
     },
     {
-      key: 'since', label: 'After the previous', num: true, cover: 'updates.table.since_previous', title: 'From the end of the update before to the start of this one, to the minute.',
+      key: 'since', label: 'After the previous', num: true, cover: 'updates.table.since_previous', title: 'From the end of the update before to when this one came (the date it is listed by), to the minute.',
       render: (r) => (r.since_previous_ms == null ? h('span', { class: 'cell-text' }, DASH, h('span', { class: 'sub' }, 'first one recorded'))
         : h('span', { class: 'cell-text' }, formatDuration(r.since_previous_ms))),
       csv: { label: 'After the previous (days)', value: (r) => (r.since_previous_ms == null ? '' : Math.round(r.since_previous_ms / 864000) / 100) },
@@ -291,13 +312,13 @@ export async function mount(ctx) {
     rowTitle: (r) => srcTitle(r) || 'Data from the car',
     note: 'Newest first. Charges and range are what the car did while on each version: from the end of the update to the start of the next one (or now).',
     side: notesNote,
-    empty: (pg) => (pg?.summary?.last_update?.start_ms != null && period.preset !== 'all' ? emptyState({
-      icon: 'chip', title: `No updates in this period; the last one was ${formatDate(pg.summary.last_update.start_ms, tz, { now: ctx.api.now(), year: true })}${pg.summary.last_update.version ? ` (${pg.summary.last_update.version})` : ''}`,
+    empty: (pg) => (pg?.summary?.last_update && period.preset !== 'all' ? emptyState({
+      icon: 'chip', title: `No updates in this period; the last one was ${formatDate(whenOf(pg.summary.last_update), tz, { now: ctx.api.now(), year: true })}${pg.summary.last_update.version ? ` (${pg.summary.last_update.version})` : ''}`,
       text: 'All time shows it with every other update.', action: allTimeBtn(),
     }) : emptyState({
       icon: 'chip', title: 'No updates in this period',
       text: period.preset === 'all' ? `Nothing has been recorded for ${car.name} yet: an update shows once the car installs one while recording, or with an imported TeslaMate history.`
-        : 'No update started in this period. Choose a longer period (All time shows every update).',
+        : 'No update came in this period. Choose a longer period (All time shows every update).',
     })),
     onPage: (pg) => {
       if (!ctx.alive()) return;
@@ -714,7 +735,7 @@ export async function mount(ctx) {
       },
     });
     await openDialog({
-      title: `Update of ${formatDate(r.start_ms, tz, { year: true })}`,
+      title: `Update of ${formatDate(whenOf(r), tz, { year: true })}`,
       body: [h('p', { class: 'note' }, r.changed_modules?.length ? `Modules that changed: ${moduleNames(r.changed_modules).join(', ')}.` : 'No module list for this update.'), f.el],
       actions: [],
     });

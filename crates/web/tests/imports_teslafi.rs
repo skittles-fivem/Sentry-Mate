@@ -1292,3 +1292,138 @@ async fn a_sleep_that_ran_over_a_forgotten_month_ends_where_that_month_begins() 
         assert_eq!(kept(&k), want, "asleep at the start of May: {asleep}");
     }
 }
+
+/// A made-up charge of another car on the kit's, two months before the files' first day, that reads far above them.
+fn another_cars_charge(k: &Kit) -> model::Charge {
+    let start_ms = 1_672_920_000_000;
+    let c = model::Charge {
+        id: engine::importer::imported_id_of(model::Source::Teslafi, k.car, 1_672_920_000),
+        car: k.car,
+        start_ms,
+        end_ms: start_ms + 2 * 3_600_000,
+        position: Some(model::Position {
+            t_ms: start_ms,
+            lat: 10.0,
+            lon: -30.0,
+            odometer_km: Some(64_000.0),
+            ..Default::default()
+        }),
+        place: None,
+        address: None,
+        kind: Some(model::ChargeKind::Ac),
+        charger_phases_max: None,
+        charger_voltage_max_v: None,
+        energy_added_kwh: Some(15.0),
+        energy_used_kwh: None,
+        energy_spans: None,
+        start_soc: Some(50.0),
+        end_soc: Some(70.0),
+        start_range_km: None,
+        end_range_km: None,
+        power_max_kw: Some(7.0),
+        outside_temp_avg_c: None,
+        battery_temp_avg_c: None,
+        cost: None,
+        source: model::Source::Teslafi,
+        inputs: Default::default(),
+        rules_version: 0,
+    };
+    k.engine.db().upsert(k.car, std::slice::from_ref(&c)).unwrap();
+    c
+}
+
+/// A single charge that the car's own later odometer shows to be another car's is set aside at the end of the import
+/// that brings what tells it, and at the start for what an older version left: seen in the waiting lots and the audit
+/// log, given back it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_cars_charge_is_set_aside_after_an_import_and_at_the_start() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let db = k.engine.db();
+    let done = || engine::rehome::done_once(db, engine::foreign::FOREIGN_ROWS).unwrap();
+    let charges = || {
+        let q = db::Query::default().oldest_first().limit(500);
+        db.list::<model::Charge>(k.car, &q).unwrap().items
+    };
+    // nothing of the car's own to tell it by yet: it stays
+    let theirs = another_cars_charge(&k);
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    assert!(done());
+    assert_eq!(charges().len(), 1);
+
+    let id = upload(&mut admin, "teslafi.zip", &months()).await;
+    wait_for(&mut admin, &id, "ready").await;
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    wait_for(&mut admin, &id, "done").await;
+    let own = charges();
+    assert!(own.len() > 100 && own.iter().all(|c| c.id != theirs.id), "{}", own.len());
+    assert!(done(), "every car is looked at again");
+    let moved = moved_entries(&mut admin).await;
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert!(moved[0]["summary"].as_str().unwrap().contains("their odometer reads above"), "{}", moved[0]);
+    let lots = admin.get("/api/v1/import-holds").await.json();
+    let lots = lots["items"].as_array().unwrap();
+    assert_eq!(lots.len(), 1, "{lots:?}");
+    assert_eq!((lots[0]["status"].clone(), lots[0]["why"].clone()), (json!("waiting"), json!("odometer")));
+
+    // left on the car by an older version, which had not looked: the start sets it aside, in the lot it is in already
+    another_cars_charge(&k);
+    db.kv().delete("engine", &format!("rehome/{}", engine::foreign::FOREIGN_ROWS)).unwrap();
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    assert!(done());
+    assert!(charges().iter().map(|c| c.id).eq(own.iter().map(|c| c.id)));
+    assert_eq!(engine::rehome::held_all(db).unwrap().len(), 1);
+
+    // given back to the car, it stays there
+    let lot = lots[0]["hold"].as_str().unwrap();
+    engine::rehome::assign(&k.engine, lot, k.car).unwrap();
+    db.kv().delete("engine", &format!("rehome/{}", engine::foreign::FOREIGN_ROWS)).unwrap();
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    assert!(done());
+    assert_eq!(charges().len(), own.len() + 1);
+}
+
+/// At the start, a car whose rebuild is under way is left as it is, the pass not noted done and no import held back;
+/// once the rebuild is done the same start looks at it. A rebuild asked for that no job is there for (the server was
+/// killed before it began) is done, not waited for for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_start_looks_at_a_car_being_rebuilt_once_that_is_done() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let id = upload(&mut admin, "teslafi.zip", &months()).await;
+    wait_for(&mut admin, &id, "ready").await;
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    wait_for(&mut admin, &id, "done").await;
+    // (what the first admin and the import started, and the look at the car, are over)
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    k.engine.idle().await;
+    let db = k.engine.db();
+    let pass = format!("rehome/{}", engine::foreign::FOREIGN_ROWS);
+    let done = || engine::rehome::done_once(db, engine::foreign::FOREIGN_ROWS).unwrap();
+    assert!(done());
+
+    let theirs = another_cars_charge(&k);
+    let there = || db.get::<model::Charge>(k.car, theirs.id).unwrap().is_some();
+    db.kv().delete("engine", &pass).unwrap();
+    let mark = format!("car/{}/rebuild", k.car);
+    let m = json!({ "from_ms": 0, "to_ms": u64::MAX, "started_ms": 1, "cleared": true });
+    db.kv().put("engine", &mark, m.to_string().as_bytes()).unwrap();
+    let start = web::resources::imports::spawn_rehome(&k.s.app);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(there() && !done() && !start.is_finished());
+    assert!(!k.imports.repairing(), "imports are let in while it waits");
+    assert!(engine::rehome::held_all(db).unwrap().is_empty());
+    db.kv().delete("engine", &mark).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(60), start).await.expect("it ends").unwrap();
+    assert!(!there() && done());
+    assert_eq!(engine::rehome::held_all(db).unwrap().len(), 1);
+
+    k.engine.idle().await;
+    db.kv().delete("engine", &pass).unwrap();
+    db.kv().put("engine", &format!("car/{}/rebuild_asked", k.car), format!("[[0,{}]]", u64::MAX).as_bytes()).unwrap();
+    let start = web::resources::imports::spawn_rehome(&k.s.app);
+    tokio::time::timeout(std::time::Duration::from_secs(60), start).await.expect("it ends").unwrap();
+    assert!(done(), "the rebuild asked for was done, then the car looked at");
+}

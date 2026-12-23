@@ -1536,6 +1536,139 @@ fn a_trip_starting_on_a_wrong_odometer_reading_is_measured_from_the_next() {
     assert_eq!(t.distance.odometer_km, Some(30.0), "{:?}", t.distance);
 }
 
+#[test]
+fn the_logbook_shows_no_odometer_reading_the_cars_series_leaves_out() {
+    let k = kit();
+    let mut drives: Vec<Drive> = (0..5u64)
+        .map(|i| {
+            let o = 10_000.0 + 30.0 * i as f64;
+            with_odo(live_drive(&k, D - (5 - i) * 24 * H + 8 * H, 60, 30.0, None), Some(o), Some(o + 30.0))
+        })
+        .collect();
+    drives.push(with_odo(live_drive(&k, D + 8 * H, 60, 30.0, None), Some(1.0), Some(10_180.0)));
+    drives.push(with_odo(live_drive(&k, D + 12 * H, 60, 30.0, None), Some(10_180.0), Some(10_210.0)));
+    put_drives(&k, &drives);
+    let rows = query::logbook::logbook(&k.engine, k.car, &day()).unwrap().body.rows;
+    let read: Vec<_> = rows.iter().map(|x| (x.start_odometer_km, x.end_odometer_km, x.distance_km)).collect();
+    assert_eq!(read, [(None, Some(10_180.0), Some(30.0)), (Some(10_180.0), Some(10_210.0), Some(30.0))]);
+    let c = continuity(&k);
+    assert_eq!((c.first_start_odometer_km, c.last_end_odometer_km), (Some(10_180.0), Some(10_210.0)), "{c:?}");
+    assert_eq!((c.first_seq, c.last_seq), (Some(1), Some(2)));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The energy a page works out for an imported drive is in its event and in the estimated range too.
+
+#[test]
+fn a_drives_end_event_has_the_energy_its_page_works_out() {
+    let k = kit();
+    factor(&k, 150.0);
+    let worked = imported_drive(&k, 1, D + 4 * H, Some((300.0, 200.0)));
+    // nothing to work it out from: a range that did not fall, or a drive of the car's own logs
+    let flat = imported_drive(&k, 2, D + 8 * H, Some((200.0, 200.0)));
+    let mut own = live_drive(&k, D + 12 * H, 60, 80.0, None);
+    (own.start_range_km, own.end_range_km) = (Some(300.0), Some(200.0));
+    let had = live_drive(&k, D + 16 * H, 60, 80.0, Some(12.0));
+    put_drives(&k, &[worked.clone(), flat.clone(), own.clone(), had.clone()]);
+    k.db.set_now(Now { car: k.car, at_ms: D + 24 * H, state: Some(State::Online), ..Now::default() }).unwrap();
+    let (mut started, mut ended) = (Vec::new(), Vec::new());
+    for p in query::published::drive_charge_events(&k.engine, k.car, D, D + 24 * H, 100).unwrap() {
+        match p.event {
+            mqtt::Event::DriveStarted { drive, .. } => started.push((drive.id, drive.energy_used_kwh)),
+            mqtt::Event::DriveEnded { drive, .. } => ended.push((drive.id, drive.energy_used_kwh)),
+            _ => {}
+        }
+    }
+    assert_eq!(started, [(worked.id, None), (flat.id, None), (own.id, None), (had.id, Some(12.0))]);
+    assert_eq!(ended, [(worked.id, Some(15.0)), (flat.id, None), (own.id, None), (had.id, Some(12.0))]);
+    // the events list tells the same
+    let (page, settings) = (Paging::first(10), mqtt::Settings::default());
+    let listed = query::software::events(&k.engine, k.car, &["drive_ended"], &day(), &page, &settings).unwrap().body;
+    let kwh: Vec<_> = listed.items.iter().map(|x| x.payload["energy_used_kwh"].as_f64()).collect();
+    assert_eq!(kwh, [Some(12.0), None, None, Some(15.0)], "newest first");
+}
+
+#[test]
+fn the_estimated_range_counts_the_energy_worked_out_for_imported_drives() {
+    let k = kit();
+    let left = Sample { energy_remaining_kwh: Some(37.5), ..Sample::default() };
+    let range = || query::now::estimated_range_km(&k.engine, k.car, &left, D + 24 * H).unwrap();
+    // 80 km each: one whose range says nothing, one that used 100 km of it
+    put_drives(&k, &[imported_drive(&k, 1, D + 4 * H, None)]);
+    assert_eq!(range(), None);
+    put_drives(&k, &[imported_drive(&k, 2, D + 8 * H, Some((300.0, 200.0)))]);
+    assert_eq!(range(), None, "no rated consumption known yet");
+    factor(&k, 150.0);
+    assert_eq!(range(), Some(200.0), "15 kWh over 80 km: 187.5 Wh/km");
+    // beside a drive with an energy of its own, both count
+    put_drives(&k, &[live_drive(&k, D + 12 * H, 60, 80.0, Some(5.0))]);
+    assert_eq!(range(), Some(300.0), "20 kWh over 160 km: 125 Wh/km");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A position an import fills is at its place for the place's counts and the drive statistics, as in the lists.
+
+#[test]
+fn a_position_an_import_fills_counts_for_its_place() {
+    let k = kit();
+    let who = query::places::Asker::admin(vec![k.car]);
+    let draft = query::places::Draft {
+        name: "Made-up home".into(),
+        kind: "home".into(),
+        lat: HOME.0,
+        lon: HOME.1,
+        radius_m: 100.0,
+        time_zone: Some("UTC".into()),
+        prices: Vec::new(),
+        price_at: None,
+    };
+    let home = query::places::create(&k.engine, &who, draft).unwrap().place.id;
+    let (drove, charged) = (D + 8 * H, D + 12 * H);
+    // one drive and one charge whose position nobody logged, and a drive that starts elsewhere
+    let mut away = live_drive(&k, D + 16 * H, 20, 10.0, Some(1.6));
+    away.start = Some(Position { t_ms: away.start_ms, lat: HOME.0 - 1.0, lon: HOME.1, ..Position::default() });
+    put_drives(&k, &[live_drive(&k, drove, 20, 10.0, Some(1.6)), away]);
+    k.db.upsert(k.car, &[Charge { position: None, ..charge(&k, charged, None) }]).unwrap();
+    let seen = || {
+        let id = home.trim_start_matches('p').parse().unwrap();
+        let n = query::places::place(&k.engine, &who, id).unwrap().counts;
+        let left = query::drives::drive_stats(&k.engine, k.car, &day(), Some(&home), now_after_day()).unwrap().body;
+        let all = query::drives::drive_stats(&k.engine, k.car, &day(), None, now_after_day()).unwrap().body;
+        ((n.drives, n.charges, n.visits), left.count, (all.count, all.distance_km))
+    };
+    assert_eq!(seen(), ((0, 0, 0), 2, (2, 20.0)), "nothing says where they were");
+    for (from, minutes) in [(drove, 20), (charged, 30)] {
+        let import: Vec<Sample> = (0..(minutes + 2) * 6u64)
+            .map(|i| Sample {
+                t_ms: from - MIN + i * 10_000,
+                lat: Some(HOME.0),
+                lon: Some(HOME.1),
+                ..Sample::default()
+            })
+            .collect();
+        let to = from + (minutes + 1) * MIN + 1;
+        k.db.write_points(k.car, Source::Teslamate, from - MIN, to, &import).unwrap();
+    }
+    assert_eq!(seen(), ((1, 1, 0), 1, (2, 20.0)), "filled: at home, the figures as they were");
+    // the import's own data changed: the drive started elsewhere by it, not where it was found before
+    let left =
+        || query::drives::drive_stats(&k.engine, k.car, &day(), Some(&home), now_after_day()).unwrap().body.count;
+    let import_at = |lat: f64| {
+        let pts: Vec<Sample> = (0..132u64)
+            .map(|i| Sample { t_ms: drove - MIN + i * 10_000, lat: Some(lat), lon: Some(HOME.1), ..Sample::default() })
+            .collect();
+        k.db.write_points(k.car, Source::Teslamate, drove - MIN, drove + 21 * MIN + 1, &pts).unwrap();
+    };
+    import_at(HOME.0 - 2.0);
+    assert_eq!(left(), 2);
+    import_at(HOME.0);
+    assert_eq!(left(), 1);
+    let version = query::fleet::car_settings(&k.engine, k.car).unwrap().body.version;
+    let body = serde_json::json!({ "version": version, "import_gap_fill": false });
+    query::fleet::patch_settings(&k.engine, k.car, body.as_object().unwrap()).unwrap();
+    assert_eq!(seen(), ((0, 0, 0), 2, (2, 20.0)), "off");
+}
+
 /// Two drives at 01:00 and 20:00 of the day, the rated range 8 km lower at the second one's start.
 fn a_stay_that_lost_range(k: &Kit) -> [Drive; 2] {
     factor(k, 150.0);
@@ -1602,11 +1735,11 @@ fn what_parked_drain_costs_is_the_home_price_or_says_why_there_is_none() {
         let s = parked_in(&k, D + H, D + 20 * H).summary;
         (s.cost.map(|c| (c.amount, c.currency)), s.cost_missing)
     };
-    assert_eq!(cost(), (None, Some("no_home_price")));
-    let add_home = |name: &str, (lat, lon): (f64, f64), per_kwh: f64| {
+    assert_eq!(cost(), (None, Some("no_home_place")));
+    let add = |name: &str, kind: &str, (lat, lon): (f64, f64), per_kwh: Option<f64>| {
         let home = query::places::Draft {
             name: name.into(),
-            kind: "home".into(),
+            kind: kind.into(),
             lat,
             lon,
             radius_m: 100.0,
@@ -1616,14 +1749,26 @@ fn what_parked_drain_costs_is_the_home_price_or_says_why_there_is_none() {
         }
         .with_price(Some(query::places::Price {
             currency: "EUR".into(),
-            per_kwh: Some(per_kwh),
+            per_kwh,
             per_minute: None,
             rates: Vec::new(),
-            session_fee: None,
+            session_fee: Some(1.0),
             tiers: None,
         }));
         query::places::create(&k.engine, &query::places::Asker::admin(vec![k.car]), home).unwrap();
     };
+    // no place is of the kind home: a priced place of another name is none, the one place named so is
+    add("Office", "other", (HOME.0 + 8.0, HOME.1), Some(3.0));
+    assert_eq!(cost(), (None, Some("no_home_place")));
+    add(" HOME ", "other", (HOME.0 + 6.0, HOME.1), Some(1.0));
+    assert_eq!(cost(), (Some((1.2, "EUR".to_string())), None));
+    // two of that name: which is meant is not known
+    add("home", "other", (HOME.0 + 7.0, HOME.1), Some(4.0));
+    assert_eq!(cost(), (None, Some("no_home_place")));
+    // a home without a price per kWh; and once one is marked, the names say nothing
+    add("Cabin", "home", (HOME.0 + 9.0, HOME.1), None);
+    assert_eq!(cost(), (None, Some("no_home_price")));
+    let add_home = |name: &str, at: (f64, f64), per_kwh: f64| add(name, "home", at, Some(per_kwh));
     // (another household's home, saved first: this car was never there)
     add_home("Other home", (HOME.0 + 5.0, HOME.1), 2.0);
     add_home("Home", HOME, 0.5);
@@ -1813,4 +1958,227 @@ fn the_last_change_is_the_charges_start_and_does_not_move_with_a_new_log() {
     k.db.upsert(k.car, &[piece(model::Inputs::TESLA_API, D + 5 * H, D + 6 * H, &["can0"])]).unwrap();
     set_now(D + 6 * H);
     assert_eq!(since(6), Some(D));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Driving with no log of it is no energy lost while parked: the odometer says where the car drove.
+
+/// [`a_stay_that_lost_range`], the first drive ending at 1,010 km and the second one starting at `next`.
+fn a_stay_from_1010_km(k: &Kit, next: f64) -> [Drive; 2] {
+    let [before, after] = a_stay_that_lost_range(k);
+    [with_odo(before, Some(1000.0), Some(1010.0)), with_odo(after, Some(next), Some(next + 10.0))]
+}
+
+#[test]
+fn a_stay_the_car_drove_in_without_a_log_has_no_parked_energy() {
+    let k = kit();
+    // the Timeline's row of the same stay
+    let on_timeline = || {
+        let q = query::timeline::TimelineQuery { period: day(), kinds: Some("parked".into()), place: None, q: None };
+        let t = query::timeline::timeline(&k.engine, k.car, &q, &Paging::first(20)).unwrap();
+        let row = t.body.items.iter().find(|r| r.start_ms >= D + H && r.energy_delta_kwh.is_some());
+        row.and_then(|r| r.energy_delta_kwh)
+    };
+    let standing = || {
+        let s = query::reports::statistics(&k.engine, &[k.car], "day", &day(), &Paging::first(10)).unwrap();
+        (s.items[0].energy_standing_kwh, s.items[0].gross_wh_per_km)
+    };
+    // 40 km between the drives that no drive logged
+    put_drives(&k, &a_stay_from_1010_km(&k, 1050.0));
+    let p = parked_in(&k, D + H, D + 20 * H);
+    let s = &p.items[0];
+    assert!(s.moved_unlogged, "{s:?}");
+    assert_eq!((s.energy_kwh, s.range_lost_km, s.range_lost_per_hour_km, s.avg_power_w), (None, None, None, None));
+    assert_eq!((s.range_start_km, s.range_end_km), (Some(320.0), Some(312.0)), "what the car read stays");
+    assert_eq!((p.summary.spells, p.summary.energy_kwh, p.summary.hours), (1, None, None));
+    assert_eq!(p.summary.cost_missing, Some("energy_unknown"));
+    assert_eq!(standing(), (None, None));
+    assert_eq!(on_timeline(), None);
+    // a period that holds only a part of the stay does not know which part the car drove in
+    assert!(parked_in(&k, D + 2 * H, D + 4 * H).items[0].moved_unlogged);
+    // half a km is a move about the driveway or rounding: 1.2 kWh lost as before, and the row says nothing of it
+    put_drives(&k, &a_stay_from_1010_km(&k, 1010.5));
+    let p = parked_in(&k, D + H, D + 20 * H);
+    assert_eq!((p.items[0].moved_unlogged, p.summary.energy_kwh), (false, Some(1.2)), "{:?}", p.items[0]);
+    assert!(serde_json::to_value(&p.items[0]).unwrap().get("moved_unlogged").is_none());
+    assert_eq!(standing().0, Some(1.2));
+    assert_eq!(on_timeline(), Some(-1.2));
+}
+
+#[test]
+fn a_charge_in_a_hole_of_the_log_says_on_which_side_of_it_the_car_drove_or_both_count() {
+    let k = kit();
+    put_drives(&k, &a_stay_from_1010_km(&k, 1050.0));
+    let at = |odometer_km: Option<f64>| {
+        let mut ch = charge(&k, D + 5 * H, None);
+        ch.position.as_mut().unwrap().odometer_km = odometer_km;
+        k.db.upsert(k.car, &[ch]).unwrap();
+    };
+    // (oldest first: the stay before the charge, then the one after it)
+    let moved = |from: u64, to: u64| {
+        let p = parked_in(&k, from, to);
+        p.items.iter().rev().map(|s| s.moved_unlogged).collect::<Vec<_>>()
+    };
+    at(Some(1010.0));
+    assert_eq!(moved(D + H, D + 20 * H), [false, true], "it charged where it had parked");
+    at(Some(1050.0));
+    assert_eq!(moved(D + H, D + 20 * H), [true, false], "it charged where it left from");
+    // no odometer, or one that cannot be true between the two drives
+    for odometer_km in [None, Some(9000.0)] {
+        at(odometer_km);
+        assert_eq!(moved(D + H, D + 20 * H), [true, true], "{odometer_km:?}");
+        // the same in a period that starts after the charge, or ends with it before the next drive
+        assert_eq!(moved(D + 6 * H, D + 20 * H), [true], "{odometer_km:?}");
+        assert_eq!(moved(D + H, D + 5 * H), [true], "{odometer_km:?}");
+    }
+    // nothing driven unlogged: a charge with no odometer moves nothing
+    put_drives(&k, &a_stay_from_1010_km(&k, 1010.0));
+    at(None);
+    assert_eq!(moved(D + H, D + 20 * H), [false, false]);
+}
+
+#[test]
+fn the_stay_still_going_is_moved_once_the_cars_newest_odometer_says_so() {
+    let k = kit();
+    put_drives(&k, &a_stay_from_1010_km(&k, 1010.0));
+    let going = |odometer_km: f64| {
+        let at_ms = D + 23 * H;
+        let sample = Sample { t_ms: at_ms, odometer_km: Some(odometer_km), ..Sample::default() };
+        k.db.set_now(Now { car: k.car, at_ms, state: Some(State::Online), sample, ..Now::default() }).unwrap();
+        let p = parked_in(&k, D, u64::MAX);
+        assert_eq!((p.items[0].start_ms, p.items[0].end_ms), (D + 21 * H, None), "{:?}", p.items);
+        p.items[0].moved_unlogged
+    };
+    assert!(!going(1020.0), "where its last drive ended");
+    assert!(going(1060.0), "40 km on, with no drive");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A sold car's last stop and parked spell end when it was sold, not today.
+
+#[test]
+fn a_sold_cars_last_stop_ends_the_day_it_was_sold() {
+    let k = kit();
+    put_drives(&k, &[D, D + 20 * H].map(|t| ending_at_home(live_drive(&k, t, 60, 10.0, Some(2.0)))));
+    let last = D + 21 * H;
+    k.db.upsert(k.car, &[state(&k, Source::Live, State::Online, last, last + 11 * MIN)]).unwrap();
+    let e = &k.engine;
+    let sell = |mut body: serde_json::Value| {
+        body["version"] = serde_json::json!(query::fleet::car(e, k.car).unwrap().version);
+        query::fleet::patch_car(e, k.car, body.as_object().unwrap()).unwrap();
+    };
+    // the end of the newest parked spell and of the last stop, and the time and the last visit at that spot
+    let seen = || {
+        let spell = parked_in(&k, D, u64::MAX).items.remove(0);
+        let q = query::travel::VisitsQuery::default();
+        let stop = query::travel::visits(e, &[k.car], &q, &Paging::first(5)).unwrap().items.remove(0);
+        assert_eq!((stop.arrived_ms, stop.left_ms), (last, None));
+        let spot = query::places::suggestions(e, &[k.car], None).unwrap().items.remove(0);
+        (spell, stop.open_until_ms, spot.dwell_ms, spot.last_visit_ms)
+    };
+    // not sold: it may be standing there still
+    let (spell, until, dwell, _) = seen();
+    assert_eq!((spell.start_ms, spell.end_ms, until), (last, None, None));
+    assert!(dwell > 19 * H + 48 * H, "{dwell}");
+    // sold on 3 January, the day after its last drive
+    sell(serde_json::json!({ "sold": true, "sold_date": "2026-01-03" }));
+    let end = D + 48 * H;
+    let (spell, until, dwell, last_visit) = seen();
+    assert_eq!((spell.end_ms, spell.duration_ms, spell.measured_ms), (Some(end), 27 * H, Some(11 * MIN)), "{spell:?}");
+    assert!(spell.awake_reasons.is_empty() && !spell.clipped, "{spell:?}");
+    assert_eq!((until, dwell, last_visit), (Some(end), 19 * H + 27 * H, end));
+    // no day typed: its newest data
+    sell(serde_json::json!({ "sold_date": null }));
+    let (spell, until, _, last_visit) = seen();
+    assert_eq!((spell.end_ms, until, last_visit), (Some(last + 11 * MIN), Some(last + 11 * MIN), last + 11 * MIN));
+    // a day before its last drive: never before that ended, so no parked spell follows it
+    sell(serde_json::json!({ "sold_date": "2026-01-01" }));
+    let (spell, until, _, _) = seen();
+    assert_eq!((spell.start_ms, spell.end_ms, until), (D + H, Some(D + 20 * H), Some(last)));
+    // not sold after all
+    sell(serde_json::json!({ "sold": false }));
+    assert_eq!((seen().0.end_ms, seen().1), (None, None));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Figures per day count the days up to where the car's data stopped: the ones after it are unknown.
+
+#[test]
+fn the_drives_pages_days_end_where_the_cars_data_stopped() {
+    let k = kit();
+    put_drives(&k, &[D + 8 * H, D + 32 * H].map(|t| live_drive(&k, t, 60, 10.0, Some(2.0))));
+    let stats = |from: u64, to: u64| {
+        let p = Period::new(Some(from), Some(to));
+        let s = query::drives::drive_stats(&k.engine, k.car, &p, None, D + 30 * 24 * H).unwrap().body;
+        assert_eq!((s.days as usize, s.projection.basis_days), (s.per_day.len(), s.days));
+        (s.days, s.projection.per_month_km)
+    };
+    let states = |b: u64| k.db.upsert(k.car, &[state(&k, Source::Live, State::Online, D, b)]).unwrap();
+    // awake for a day after the second drive, then nothing: three days, whatever the period
+    states(D + 60 * H);
+    assert_eq!(stats(D, D + 20 * 24 * H), (3, Some(202.9)));
+    assert_eq!(stats(D, u64::MAX).0, 3);
+    assert_eq!(stats(D, D + 24 * H).0, 1, "a period that ends before that is whole");
+    assert_eq!(stats(D + 5 * 24 * H, D + 20 * 24 * H), (0, None), "nothing is known of these days");
+    // a car heard of just now: every day of the period, those without driving too
+    let now = engine::now_ms();
+    k.db.upsert(k.car, &[state(&k, Source::Live, State::Online, now - H, now)]).unwrap();
+    assert_eq!(stats(D, D + 20 * 24 * H).0, 20);
+}
+
+#[test]
+fn an_import_that_goes_on_after_the_cars_own_logs_keeps_its_days() {
+    let k = kit();
+    let unknown = state(&k, Source::Live, State::Unknown, D + 6 * H, D + 7 * H);
+    k.db.upsert(k.car, &[state(&k, Source::Live, State::Asleep, D, D + 6 * H), unknown]).unwrap();
+    put_drives(&k, &[imported_trip(&k, 1, D + 32 * H, 60), imported_trip(&k, 2, D + 80 * H, 60)]);
+    let s = query::drives::drive_stats(&k.engine, k.car, &Period::new(Some(D), None), None, D + 30 * 24 * H);
+    let s = s.unwrap().body;
+    let days: Vec<(&str, u64)> = s.per_day.iter().map(|d| (d.date.as_str(), d.count)).collect();
+    assert_eq!(days, [("2026-01-03", 1), ("2026-01-04", 0), ("2026-01-05", 1)]);
+}
+
+#[test]
+fn the_cost_per_day_ends_where_the_cars_data_stopped() {
+    let k = kit();
+    let ch = charge(&k, D + 8 * H, None);
+    k.db.upsert(k.car, std::slice::from_ref(&ch)).unwrap();
+    engine::costs::set_manual(&k.engine, k.car, ch.id, engine::costs::Mode::Total, 30.0, "EUR", false).unwrap();
+    let ten = D + 10 * 24 * H;
+    k.db.upsert(k.car, &[state(&k, Source::Live, State::Online, D, ten)]).unwrap();
+    let rows = |kind: &str, to: u64| {
+        let p = Period::new(Some(D), Some(to));
+        let s = query::reports::statistics(&k.engine, &[k.car], kind, &p, &Paging::first(10)).unwrap();
+        let per_day = |r: &query::reports::StatRow| r.cost_total_per_day.first().map(|m| m.amount);
+        s.items.iter().map(|r| (r.days, per_day(r))).collect::<Vec<_>>()
+    };
+    // 30 over the ten days with data, however long ago that was
+    assert_eq!(rows("all", D + 40 * 24 * H), [(10.0, Some(3.0))]);
+    assert_eq!(rows("month", D + 40 * 24 * H), [(0.0, None), (10.0, Some(3.0))], "February, then January");
+    // a period that ends before the data did is over its own days, and never over less than one
+    assert_eq!(rows("all", D + 5 * 24 * H), [(5.0, Some(6.0))]);
+    assert_eq!(rows("all", D + 12 * H), [(0.5, Some(30.0))]);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A price per kWh is over the charges whose energy is known: what one without any cost does not raise it.
+
+#[test]
+fn a_cost_with_no_known_energy_is_in_the_cost_and_not_in_the_price() {
+    let k = kit();
+    let mut unknown = charge(&k, D + 8 * H, None);
+    unknown.energy_added_kwh = None;
+    let known = charge(&k, D + 12 * H, None);
+    k.db.upsert(k.car, &[unknown.clone(), known.clone()]).unwrap();
+    let price = |id: u64, amount: f64| {
+        engine::costs::set_manual(&k.engine, k.car, id, engine::costs::Mode::Total, amount, "EUR", false).unwrap();
+        let s = query::reports::statistics(&k.engine, &[k.car], "day", &day(), &Paging::first(10)).unwrap();
+        let row = &s.items[0];
+        (row.cost_by_currency[0].amount, row.price_per_kwh.first().map(|p| p.value))
+    };
+    assert_eq!(price(unknown.id, 10.0), (10.0, None), "money over no energy is no price");
+    // 3.30 for 11 kWh
+    assert_eq!(price(known.id, 3.3), (13.3, Some(0.3)));
+    // a free charge of known energy is a price of its own
+    assert_eq!(price(known.id, 0.0), (10.0, Some(0.0)));
 }

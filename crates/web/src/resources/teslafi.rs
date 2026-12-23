@@ -256,6 +256,81 @@ pub fn redate_follow_up(
     Ok(true)
 }
 
+/// How long the start's look at live TeslaFi data waits before it tries again a car a rebuild held off.
+const SHIFT_LATER: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The cars the accounts read, each with the zone its times are read in now (a car two accounts read in zones that
+/// differ is left out: which of them stored its data is not known).
+fn read_zones(s: &TeslafiService) -> Vec<(model::CarId, String)> {
+    let mut out: std::collections::BTreeMap<model::CarId, Option<String>> = std::collections::BTreeMap::new();
+    for a in s.accounts() {
+        let zone = zone_now(s, &a);
+        for c in &a.cars {
+            let Some(Match::Car { car }) = c.matched else { continue };
+            let z = out.entry(car).or_insert_with(|| Some(zone.clone()));
+            if z.as_deref() != Some(zone.as_str()) {
+                *z = None;
+            }
+        }
+    }
+    out.into_iter().filter_map(|(car, z)| Some((car, z?))).collect()
+}
+
+/// Live TeslaFi data stored hours early (read as UTC until the account's zone was set right), dated again at the
+/// start, once, by itself: the car's other data shows which part of it is early ([`engine::live_shift`]); where it
+/// does not, nothing is changed and the next start looks again. What follows is what follows an admin's re-dating (the
+/// audit entry, in the server's name, and the charge costs read again). A car a rebuild holds is tried again every
+/// 5 minutes while the server runs. Without an account nothing is looked at or written.
+pub fn repair_live_times(app: &AppState) -> ApiResult<()> {
+    use engine::live_shift::LiveShift;
+    let (Ok(s), Ok(e)) = (svc(app), app.service::<Engine>()) else { return Ok(()) };
+    // (after the first look, only the cars a rebuild held: the others are looked at again at the next start)
+    let mut held: Option<Vec<model::CarId>> = None;
+    loop {
+        let mut waits = Vec::new();
+        for (car, zone) in read_zones(&s) {
+            if e.is_stopping() {
+                return Ok(());
+            }
+            if held.as_ref().is_some_and(|h| !h.contains(&car)) {
+                continue;
+            }
+            match e.teslafi_live_shift(car, &zone) {
+                Ok(LiveShift::Settled) => {}
+                Ok(LiveShift::Right) => tracing::info!(car, "live TeslaFi data: its times are right"),
+                Ok(LiveShift::Moved(r)) => tracing::info!(
+                    car,
+                    samples = r.samples,
+                    drives = r.drives,
+                    charges = r.charges,
+                    "live TeslaFi data read as UTC was dated again in {zone}"
+                ),
+                Ok(LiveShift::Unsettled(why)) => {
+                    tracing::debug!(car, "live TeslaFi data: its times are left as they are: {why}")
+                }
+                Ok(LiveShift::Waits) => waits.push(car),
+                Err(_) if e.is_stopping() => return Ok(()),
+                // (what it began stays stored: carried on at the next start)
+                Err(x) => tracing::warn!(car, error = %x, "looking at the times of live TeslaFi data"),
+            }
+            if let Err(x) = redate_follow_up(&e, &s, app.accounts.audit(), car, None) {
+                tracing::warn!(car, "what follows a re-dating of TeslaFi's data could not be done: {}", x.message);
+            }
+        }
+        if waits.is_empty() {
+            return Ok(());
+        }
+        held = Some(waits);
+        let until = std::time::Instant::now() + SHIFT_LATER;
+        while std::time::Instant::now() < until {
+            if e.is_stopping() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+}
+
 /// What is done when TeslaFi starts limiting an account's requests (a 429 after none): an audit entry in the server's
 /// name (counted among the web side's writes, `writes`) and a notice for the admins' pages, as for the Tesla API
 /// (`tesla-rate-limited`).

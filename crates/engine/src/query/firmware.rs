@@ -407,7 +407,8 @@ enum Verdict {
 /// What imports and inputs said about versions, for naming a module's first segment (no update came with it).
 struct Known {
     said: Vec<Said>,
-    /// Every update row that is not from fingerprints: its start and its version (empty: none).
+    /// Every update row that is not from fingerprints: when it came ([`super::software::changed_ms`]) and its version
+    /// (empty: none).
     rows: Vec<(u64, String)>,
     /// When the modules' builds changed.
     builds: Vec<u64>,
@@ -422,7 +423,7 @@ impl Known {
         let mut rows: Vec<(u64, String)> = Vec::new();
         for u in all.iter().filter(|u| !crate::firmware::is_fingerprint(u.id)) {
             let (version, _) = hist.version(u)?;
-            rows.push((u.update.start_ms, version.unwrap_or_default()));
+            rows.push((super::software::changed_ms(&u.update), version.unwrap_or_default()));
         }
         let cover = super::fleet::imports_of(e, car)?;
         let mut said = Vec::new();
@@ -433,7 +434,7 @@ impl Known {
             else {
                 continue;
             };
-            let start = u.update.start_ms;
+            let start = super::software::changed_ms(&u.update);
             let next = rows.iter().map(|r| r.0).filter(|&t| t > start).min().unwrap_or(u64::MAX);
             let covered = cover.iter().find(|c| c.site == site.word()).map(|c| c.to_ms).filter(|&t| t >= start);
             let end = match covered {
@@ -488,7 +489,8 @@ impl Known {
 /// The versions the car was said to run (no module fingerprints): imported updates (TeslaMate, TeslaFi), and the
 /// versions the live inputs read (the Tesla API, TeslaFi, local TeslaMate; a stretch of one version, the inputs
 /// together, from when one first said it). Each lasts until the next one starts, or until an update found from
-/// fingerprints (the build changed), whichever comes first.
+/// fingerprints (the build changed), whichever comes first. A version an import says again with neither between is
+/// the same stretch, unless an owner typed it.
 fn version_rows(e: &Engine, car: CarId, h: &History) -> QResult<Vec<HistoryRow>> {
     struct V {
         id: String,
@@ -503,7 +505,7 @@ fn version_rows(e: &Engine, car: CarId, h: &History) -> QResult<Vec<HistoryRow>>
     let hist = super::software::history_updates(e, car)?;
     for u in hist.rows.iter().filter(|u| u.update.source.site().is_some()) {
         let (version, version_source) = hist.version(u)?;
-        let start = u.update.start_ms;
+        let start = super::software::changed_ms(&u.update);
         vs.push(V {
             id: format!("version:{}", u.id),
             start,
@@ -529,13 +531,14 @@ fn version_rows(e: &Engine, car: CarId, h: &History) -> QResult<Vec<HistoryRow>>
         });
     }
     vs.sort_by(|a, b| (a.start, &a.id).cmp(&(b.start, &b.id)));
-    // an input saying the version the row before says, with no build change between: the same stretch
+    // an input saying the version the row before says, or an import saying again what an import said, with no build
+    // change between: the same stretch
     let builds: Vec<u64> = h.events.iter().map(|ev| ev.to_ms).collect();
     let mut kept: Vec<V> = Vec::with_capacity(vs.len());
     for v in vs {
         match kept.last_mut() {
             Some(l)
-                if v.update.is_none()
+                if (v.update.is_none() || l.update.is_some() && v.version_source != Some("owner"))
                     && l.version.is_some()
                     && l.version == v.version
                     && !builds.iter().any(|&b| b > l.start && b <= v.start) =>
@@ -607,7 +610,8 @@ pub fn history(
         ),
     };
     let limit = paging.limit()?;
-    let sig = format!("firmware-history|{car}|{}", module.unwrap_or(""));
+    // (`-2`: a cursor from when TeslaFi's versions were dated by their windows' starts is refused)
+    let sig = format!("firmware-history-2|{car}|{}", module.unwrap_or(""));
     let after = super::read_after(paging, &sig)?;
     let h = crate::firmware::history(e.db(), car)?;
     let modules_rows = module_rows(e, car, &h)?;

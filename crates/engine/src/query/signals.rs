@@ -26,7 +26,12 @@ pub struct SignalRow {
     pub message_id: String,
     /// `vehicle`, `chassis`, or the DBC's own bus name.
     pub bus: String,
+    /// `None` when the car sent that it has no reading (`available` is false then).
     pub value: Option<f64>,
+    /// Whether the last value sent is a reading: false where the DBC, or Sentry Mate's own reading of the signal,
+    /// says that raw value means "not available" ([`timeline::NoReading`]). Always true for a `named` signal, whose
+    /// value name says it.
+    pub available: bool,
     pub unit: Option<String>,
     /// The value's name, for a signal with named values.
     pub value_name: Option<String>,
@@ -343,11 +348,13 @@ pub fn latest(e: &Engine, car: CarId, search: Option<&str>, paging: &Paging) -> 
         .into_values()
         .map(|(sig, v, t)| {
             let named = sig.values.as_ref();
+            let available = enumerated(sig) || !timeline::NoReading::of(profile, sig).is(v);
             SignalRow {
                 series: sig.series.clone(),
                 message_id: format!("0x{:03X}", sig.message_id),
                 bus: bus_word(&sig.bus),
-                value: r(Some(v), 6),
+                value: r(available.then_some(v), 6),
+                available,
                 unit: Some(sig.unit.clone()).filter(|u| !u.is_empty()),
                 value_name: named.and_then(|m| m.get(&raw_of(sig, v)).cloned()),
                 comment: sig.comment.clone().filter(|c| !c.is_empty()),
@@ -614,6 +621,7 @@ pub fn signals(e: &Engine, car: CarId, q: &SignalsQuery, now_ms: u64) -> QResult
             }
         })
         .collect();
+    let no_reading: Vec<timeline::NoReading> = sigs.iter().map(|sig| timeline::NoReading::of(profile, sig)).collect();
     let logs = decoded_logs(e, car, a, b)?;
     let chosen: Vec<&(String, (u64, u64))> = if logs.len() <= MAX_LOGS {
         logs.iter().collect()
@@ -630,7 +638,7 @@ pub fn signals(e: &Engine, car: CarId, q: &SignalsQuery, now_ms: u64) -> QResult
             }
             let Some(&k) = wanted.get(sig.series.as_str()) else { return };
             let numeric = matches!(accs[k], Acc::Number(_));
-            if numeric && sentinel(sig, v) {
+            if numeric && (sentinel(sig, v) || no_reading[k].is(v)) {
                 return;
             }
             let Some(i) = t.checked_sub(first).and_then(|d| usize::try_from(d / w).ok()).filter(|&i| i < n) else {

@@ -62,7 +62,7 @@ pub struct InputNow {
     pub received_ms: Option<u64>,
 }
 
-fn vf(x: Option<f64>, d: i32, at: At) -> Option<V<f64>> {
+pub(super) fn vf(x: Option<f64>, d: i32, at: At) -> Option<V<f64>> {
     v(r(x, d), at)
 }
 
@@ -257,6 +257,9 @@ pub struct NowView {
     pub here_since_ms: Option<u64>,
     /// The newest sample.
     pub at_ms: Option<u64>,
+    /// With no sample at all: what the newest imported drive and charge say ([`super::last_known`]). None of it is in
+    /// the values below.
+    pub last_known: Option<super::last_known::LastKnown>,
     /// When the log it came in was worked on.
     pub received_ms: Option<u64>,
     /// When the car's newest log arrived ([`smo_received_of`]): `received_ms` is an API input's newest reading too.
@@ -1069,9 +1072,10 @@ fn limit_source_word(w: &str) -> Option<&'static str> {
 }
 
 /// The car's consumption over the last 30 days of drives before `at`, Wh/km (`None` under 10 km of drives with
-/// energy, or an implausible figure). As the Now reads the car's store ([`Engine::live_read`]): while long work holds
-/// it, the figure last read stands in for any moment, however long the hold (30 days' consumption barely moves in an
-/// hour, and the range estimate MQTT publishes from it must not go blank meanwhile).
+/// energy, or an implausible figure); an imported drive without an energy of its own counts with the one its page
+/// works out ([`super::drives::energy_of`]). As the Now reads the car's store ([`Engine::live_read`]): while long
+/// work holds it, the figure last read stands in for any moment, however long the hold (30 days' consumption barely
+/// moves in an hour, and the range estimate MQTT publishes from it must not go blank meanwhile).
 fn recent_wh_km(e: &Engine, car: CarId, at: u64) -> QResult<Option<f64>> {
     e.live_read(car, "recent consumption", crate::live::ReadFor::default(), || recent_wh_km_read(e, car, at))
 }
@@ -1080,8 +1084,10 @@ fn recent_wh_km_read(e: &Engine, car: CarId, at: u64) -> QResult<Option<f64>> {
     let from = at.saturating_sub(30 * 86_400_000);
     let mut kwh = 0.0;
     let mut km = 0.0;
+    let mut rated = super::drives::RatedWhenNeeded::default();
     for d in super::drives::rows(e, car, &super::Period::new(Some(from), Some(at.saturating_add(1))), None)? {
-        if let (Some(k), Some(x)) = (d.energy_used_kwh, d.distance_km)
+        let energy = rated.energy_of(&d, || Ok(rated_now(e, car, at)))?;
+        if let (Some(k), Some(x)) = (energy, d.distance_km)
             && k > 0.0
             && x > 0.0
         {
@@ -1091,6 +1097,21 @@ fn recent_wh_km_read(e: &Engine, car: CarId, at: u64) -> QResult<Option<f64>> {
     }
     Ok((km >= 10.0).then(|| kwh * 1000.0 / km).filter(|w| *w > 50.0))
 }
+
+/// The rated consumption the car's page weighs its drives against ([`super::battery::rated_for_drives`]), for a Now:
+/// kept for [`RATED_KEPT_MS`] while no charge or setting of the car changes, as it may rest on days of samples and
+/// every Now asks; never decoding a log for it. One that cannot be read now is none: the Now goes on without it.
+fn rated_now(e: &Engine, car: CarId, at: u64) -> Option<f64> {
+    let kept = e.memo(car, "rated-of-now", crate::memo::On::Charges, at / RATED_KEPT_MS, || {
+        let (rated, _) =
+            super::pack_logs::light(|| car_of(e, car).and_then(|c| super::battery::rated_for_drives(e, &c)));
+        Ok::<_, QueryError>(rated?.0)
+    });
+    kept.ok().and_then(|rated| *rated)
+}
+
+/// How long a Now goes on with the rated consumption it read ([`rated_now`]): it is a median over two weeks of days.
+const RATED_KEPT_MS: u64 = 3_600_000;
 
 /// Sentry Mate's own range estimate, km: the energy left in `s` at the consumption of the last 30 days of drives
 /// before `at` (`est_range_km` of the Now, `range_estimated` on MQTT).
@@ -1406,16 +1427,17 @@ fn newest_update(
     Ok(Some(Some(NewestUpdate { update: row.update, source, fingerprint, live_held, fallback })))
 }
 
-/// The version an API input reads, when it is the one the car runs: it read it after the newest update started and
-/// was not still saying the version from before it, or the newest update names none and the car itself did not say
-/// it changed then (an update without fingerprints). A version an admin typed for the newest update is the one shown,
-/// as on the Software page: no input's goes over it.
+/// The version an API input reads, when it is the one the car runs: it read it after the newest update came
+/// ([`super::software::changed_ms`]) and was not still saying the version from before it, or the newest update names
+/// none and the car itself did not say it changed then (an update without fingerprints). A version an admin typed for
+/// the newest update is the one shown, as on the Software page: no input's goes over it.
 fn api_version<'a>(off_can: &'a model::OffCanNow, newest: Option<&NewestUpdate>) -> Option<&'a model::Sourced<String>> {
     off_can.version.as_ref().filter(|v| {
         newest.is_none_or(|n| {
             let unnamed = n.update.version.is_empty();
             let typed = !unnamed && n.source == Some("owner");
-            (unnamed && !n.fingerprint) || (!typed && v.at_ms >= n.update.start_ms && !n.live_held)
+            let after = v.at_ms >= super::software::changed_ms(&n.update);
+            (unnamed && !n.fingerprint) || (!typed && after && !n.live_held)
         })
     })
 }
@@ -2589,6 +2611,12 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
             display_on: can(x.display_on, "display_on"),
         }
     };
+    let last_known = if n.is_none() {
+        let any = crate::live::ReadFor::default();
+        e.live_read_or_blank(car, "last known", any, || super::last_known::last_known(e, car))?.flatten()
+    } else {
+        None
+    };
     Ok(NowView {
         car: CarRef(car),
         time_zone: c.time_zone.clone(),
@@ -2596,6 +2624,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         since_ms,
         here_since_ms,
         at_ms: n.as_ref().map(|n| n.at_ms),
+        last_known,
         received_ms,
         smo_received_ms: smo_received_of(e, &c, &meta),
         delay_s: received_ms.zip(n.as_ref().map(|n| n.at_ms)).map(|(rcv, a)| rcv.saturating_sub(a) as f64 / 1000.0),

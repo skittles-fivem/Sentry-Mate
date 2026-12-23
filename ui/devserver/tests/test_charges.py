@@ -5,9 +5,9 @@ from __future__ import annotations
 from .helpers import NOW, ServerCase
 
 CHARGE = {"id", "car", "start_ms", "end_ms", "charging_ms", "plugged_ms", "kind", "fast_charger", "place", "address",
-          "position", "odometer_km", "energy_added_kwh", "energy_grid_kwh", "energy_grid_source", "dc_inlet_kwh", "losses_kwh",
+          "position", "odometer_km", "energy_added_kwh", "energy_grid_kwh", "energy_grid_source", "energy_grid_note", "dc_inlet_kwh", "losses_kwh",
           "charger_type", "charger_type_set", "efficiency_pct", "efficiency_basis", "efficiency_note", "cost", "price_per_kwh", "start_soc_pct", "end_soc_pct", "start_range_km", "end_range_km",
-          "range_added_km", "range_per_hour_km", "power_max_kw", "power_avg_kw", "outside_avg_c", "battery_avg_c",
+          "range_added_km", "range_per_hour_km", "power_max_kw", "power_max_source", "power_avg_kw", "outside_avg_c", "battery_avg_c",
           "source", "has_gaps"}
 
 

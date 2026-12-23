@@ -10,10 +10,12 @@
 //! the other source's update of the same install that is folded into it (an override too), else an imported update
 //! of the same install, else a live input's version right after it, else an earlier update to the same fingerprint
 //! set (`build_match`). Versions are matched by their version part ([`version_part`]): TeslaMate's text carries
-//! the build hash after it (`2026.44.25 0123456789ab`), kept as imported, never shown. The update another source gave for the same install is then not listed
-//! again ([`shown_updates`]): one install, one row. Typing is never needed; the version the car's settings hold
-//! (`software_version_typed`) is used only while the newest update has no name, when no update was ever named or
-//! it is newer than the last named one ([`before_unnamed`]).
+//! the build hash after it (`2026.44.25 0123456789ab`), kept as imported, never shown. The update another source
+//! gave for the same install is then not listed again ([`shown_updates`]): one install, one row, and a version said
+//! again with no other between is the same install. A row known only between two readings (TeslaFi's, a live input's)
+//! is dated by the first one of the new version ([`changed_ms`]). Typing is never needed; the version the car's
+//! settings hold (`software_version_typed`) is used only while the newest update has no name, when no update was ever
+//! named or it is newer than the last named one ([`before_unnamed`]).
 //!
 //! Bounds: a car has a few dozen updates a year, so its update rows (start, end, version) are read whole; the charges
 //! of an update's stretch are only counted, a db page at a time. Naming them reads what it needs once per request
@@ -167,10 +169,13 @@ pub struct UpdateView {
     pub start_ms: u64,
     /// Null while the update goes on.
     pub end_ms: Option<u64>,
-    /// When the next update came; null for the current one.
+    /// When the version changed ([`changed_ms`]): what the list is ordered, paged and picked for a period by.
+    pub changed_ms: u64,
+    /// When the next update came (its `changed_ms`); null for the current one.
     pub until_ms: Option<u64>,
+    /// Null where how long it took is not known: a row known only between two readings, or across `readings_gap`.
     pub duration_ms: Option<u64>,
-    /// From the end of the update before.
+    /// From the end of the update before to `changed_ms`.
     pub since_previous_ms: Option<u64>,
     pub version: Option<String>,
     /// `teslamate`, `teslafi`, `tesla_api`, `teslafi_api`, `teslamate_local` (a live input's version, named on a
@@ -190,6 +195,8 @@ pub struct UpdateView {
     /// set (`auto`); null without a version and on the other updates.
     pub named_by: Option<&'static str>,
     /// A fingerprint update: the last time the old fingerprints were seen and the first time the new ones were.
+    /// TeslaFi's and a live input's row: its last reading of the old version and its first of the new one. Null on
+    /// the others.
     pub between_ms: Option<[u64; 2]>,
     /// A fingerprint update with no readings at all for a whole day or more inside `between_ms`: it came somewhere
     /// in there, when is not known (its `start_ms` and `end_ms` are where the new set was first seen, and
@@ -240,6 +247,8 @@ pub struct LastUpdate {
     pub id: String,
     pub start_ms: u64,
     pub end_ms: Option<u64>,
+    /// As the row's.
+    pub changed_ms: u64,
     pub version: Option<String>,
     pub version_source: Option<&'static str>,
 }
@@ -251,7 +260,8 @@ pub struct Updates {
     pub summary: UpdatesSummary,
 }
 
-/// A car's update rows, oldest first (small: see the module's notes).
+/// A car's update rows by their stored start, oldest first (small: see the module's notes). The lists order them by
+/// when the version changed ([`changed_ms`]).
 pub(crate) fn all_updates(e: &Engine, car: CarId) -> QResult<Vec<UpdateRow>> {
     let mut out = Vec::new();
     super::reports::overlapping::<UpdateRow>(e, car, 0, u64::MAX, None, false, |u| {
@@ -279,6 +289,7 @@ pub(crate) struct Naming<'a> {
     seen: std::cell::OnceCell<Vec<crate::records::VersionSeen>>,
     names: std::cell::OnceCell<crate::firmware::Names>,
     typed: std::cell::OnceCell<TypedAll>,
+    order: std::cell::OnceCell<model::SourceOrder>,
     memo: std::cell::RefCell<std::collections::HashMap<(u64, bool), Named>>,
 }
 
@@ -298,17 +309,86 @@ impl<'a> Naming<'a> {
             seen: std::cell::OnceCell::new(),
             names: std::cell::OnceCell::new(),
             typed: std::cell::OnceCell::new(),
+            order: std::cell::OnceCell::new(),
             memo: std::cell::RefCell::new(std::collections::HashMap::new()),
         })
     }
 
-    /// A car's update rows as the lists show them ([`shown_updates`]).
+    /// A car's update rows as the lists show them ([`shown_updates`]), oldest first by when the version changed
+    /// ([`changed_ms`]).
     pub(crate) fn shown(&self, filter: Option<super::SourceFilter>) -> QResult<Vec<UpdateRow>> {
-        let rows = listed_from(self.e, self.car, self.typed()?, self.rows.clone(), filter, None)?;
-        if filter.is_some() {
+        let none = TypedAll::new();
+        let typed = if settles(filter) { self.typed()? } else { &none };
+        let mut rows = listed_from(self.e, self.car, typed, self.rows.clone(), filter, None)?;
+        if filter.is_none() {
+            rows = joined(&self.events, rows, true);
+        }
+        if settles(filter) {
+            rows = self.without_repeats(rows)?;
+        }
+        rows.sort_by_key(by_change);
+        Ok(rows)
+    }
+
+    /// `rows` (some of the car's) without the ones that only say again the version the car already ran: TeslaMate
+    /// writes a row for each try at an install, and one import may see a version weeks after another did. Rows of one
+    /// version with nothing else between them are one install and the first of them that is shown stays. What ends
+    /// such a run is judged on every stored row, shown or not: another version, or an update nobody named. Only an
+    /// import's or a live input's row is ever left out, never one an owner typed a version on, one the car itself
+    /// told of or one the fingerprints found, and only while another row of its run is shown.
+    fn without_repeats(&self, rows: Vec<UpdateRow>) -> QResult<Vec<UpdateRow>> {
+        let typed = self.typed()?;
+        let may_go = |u: &UpdateRow| other_source(u) && !typed.contains_key(&u.id);
+        if rows.len() < 2 || !rows.iter().any(may_go) {
             return Ok(rows);
         }
-        Ok(joined(&self.events, rows, true))
+        let ids: std::collections::HashSet<u64> = rows.iter().map(|u| u.id).collect();
+        let mut order: Vec<&UpdateRow> = self.rows.iter().collect();
+        order.sort_by_key(|u| by_change(u));
+        // each run's rows that are shown, oldest first
+        let mut runs: Vec<Vec<&UpdateRow>> = Vec::new();
+        let mut said: Option<String> = None;
+        for u in order {
+            let v = self.run_version(u)?;
+            if v.is_none() || v != said {
+                runs.push(Vec::new());
+                said = v;
+            }
+            if ids.contains(&u.id)
+                && let Some(run) = runs.last_mut()
+            {
+                run.push(u);
+            }
+        }
+        let mut gone: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for run in &runs {
+            // (a try before the one the fingerprints found, inside the time they changed in, is that install too)
+            let found: Vec<&crate::firmware::FwEvent> = run.iter().filter_map(|u| self.event(u.id)).collect();
+            for (i, u) in run.iter().enumerate() {
+                let again = i > 0 || found.iter().any(|ev| same_install(&u.update, ev.from_ms, ev.to_ms));
+                if again && may_go(u) {
+                    gone.insert(u.id);
+                }
+            }
+        }
+        Ok(rows.into_iter().filter(|u| !gone.contains(&u.id)).collect())
+    }
+
+    /// The version a row says the car ran from then on, for [`Naming::without_repeats`]: a fingerprint update's is
+    /// that of the other source's row folded into it (its repeats say that one, whatever an owner typed on the
+    /// update), else its name. `None` for no version, or a text that is none.
+    fn run_version(&self, u: &UpdateRow) -> QResult<Option<String>> {
+        let part = |v: Option<String>| v.map(|v| version_part(&v).to_string()).filter(|v| valid_version(v));
+        if !crate::firmware::is_fingerprint(u.id) {
+            return Ok(part(row_named(self.typed()?, u).version));
+        }
+        let Some(ev) = self.event(u.id) else { return Ok(None) };
+        for x in folded(&self.rows, ev.from_ms, ev.to_ms, true) {
+            if let Some(v) = part(row_named(self.typed()?, x).version) {
+                return Ok(Some(v));
+            }
+        }
+        Ok(part(self.fw_named(ev, true)?.version))
     }
 
     /// The fingerprint update `id`, if it is one.
@@ -325,6 +405,11 @@ impl<'a> Naming<'a> {
         }
         let s = crate::records::input_versions(self.e.db(), self.car)?;
         Ok(self.seen.get_or_init(|| s))
+    }
+
+    /// The order the car's inputs win in, read once ([`Engine::source_order`]).
+    fn order(&self) -> model::SourceOrder {
+        *self.order.get_or_init(|| self.e.source_order(self.car))
     }
 
     /// The versions typed on the car's updates, read once ([`typed_all`]).
@@ -403,7 +488,7 @@ impl<'a> Naming<'a> {
         }
         cands.extend(import_named(&self.rows, ev.from_ms, ev.to_ms));
         let before = if deep { self.before_named(ev.from_ms, ev.to_ms)? } else { None };
-        for (v, input) in input_named(self.e, self.car, self.seen()?, ev, before.as_deref()) {
+        for (v, input) in input_named(self.order(), self.seen()?, ev, before.as_deref()) {
             cands.push((v, model::Origin::from(input).kind()));
         }
         if let Some((v, by)) = name
@@ -440,16 +525,14 @@ impl<'a> Naming<'a> {
     }
 }
 
-/// A car's update rows as the lists show them, oldest first: [`listed_updates`], and with every source an update
+/// A car's update rows as the lists show them, oldest first: [`listed_from`], and with every source an update
 /// another source gave for the same install as a fingerprint update the list shows ([`same_install`]: an import's,
 /// or a live input's version change) is left out: one install is one row, the fingerprint update's, which takes that
-/// version ([`Naming::fw_named`]), or the version an owner typed on the row left out. One source alone
-/// (`import:teslamate`, `tesla_api`, ...) still shows its own rows.
+/// version ([`Naming::fw_named`]), or the version an owner typed on the row left out. Then a version said again with
+/// no other between is left out too ([`Naming::without_repeats`]). One source alone (`import:teslamate`, `tesla_api`,
+/// ...) still shows its own rows.
 pub(crate) fn shown_updates(e: &Engine, car: CarId, filter: Option<super::SourceFilter>) -> QResult<Vec<UpdateRow>> {
-    if filter.is_some() {
-        return listed_updates(e, car, filter);
-    }
-    Naming::new(e, car)?.shown(None)
+    Naming::new(e, car)?.shown(filter)
 }
 
 /// The car's update rows the module firmware history goes by ([`history_updates`]), and how each is named there.
@@ -475,16 +558,18 @@ impl HistoryUpdates<'_> {
     }
 }
 
-/// The car's update rows the module firmware history goes by, oldest first: [`listed_updates`] with every source,
+/// The car's update rows the module firmware history goes by, oldest first: [`listed_from`] with every source,
 /// without a live input's version change that is the same install as a fingerprint update (the update itself); the
 /// imported ones stay, each a version that history shows, read from the stored rows whatever the lists leave out:
 /// one the lists leave out for a live input's change an owner typed a version on stays, with that version
-/// ([`HistoryUpdates::version`]), and that change goes.
+/// ([`HistoryUpdates::version`]), and that change goes. A version an import says again stays here (the history names a
+/// module's first stretch by it), only TeslaFi's window around TeslaMate's install goes, as in the lists.
 pub(crate) fn history_updates(e: &Engine, car: CarId) -> QResult<HistoryUpdates<'_>> {
     let naming = Naming::new(e, car)?;
     let mut stand_in = std::collections::HashMap::new();
     let rows = listed_from(e, car, naming.typed()?, naming.rows.clone(), None, Some(&mut stand_in))?;
-    let rows = joined(&naming.events, rows, false);
+    let mut rows = joined(&naming.events, rows, false);
+    rows.sort_by_key(by_change);
     Ok(HistoryUpdates { naming, rows, stand_in })
 }
 
@@ -629,21 +714,70 @@ fn settle(cands: Vec<(String, &'static str)>) -> Named {
     Named { version: Some(v), source: Some(s), others }
 }
 
-/// A car's update rows as the lists show them before installs are joined ([`shown_updates`]), oldest first: with
-/// every source, or every import, an update both imports have is one row, the site's that the span shows where both
-/// cover the time ([`Sites`]), else the earlier one of two of the same version within [`TWIN_MS`]. One source alone
-/// (`import:teslamate`, `smo`, ...) shows its own rows whatever was chosen.
-pub(crate) fn listed_updates(e: &Engine, car: CarId, filter: Option<super::SourceFilter>) -> QResult<Vec<UpdateRow>> {
-    let typed = if settles(filter) { typed_all(e, car)? } else { TypedAll::new() };
-    listed_from(e, car, &typed, all_updates(e, car)?, filter, None)
+/// Whether an update row's start and end are two readings, the last one of the old version and the first one of the
+/// new, not when an install began and ended: TeslaFi's history (worked out from the polls around a change) and a live
+/// input's version change. It was installed somewhere between them, how long it took is not known.
+pub(crate) fn between_readings(u: &model::Update) -> bool {
+    u.source == model::Source::Teslafi || input_update(u)
 }
 
-/// Whether the list with `filter` makes one row of the rows of one install ([`listed_updates`]).
+/// When an update row says the version changed: where only two readings are known ([`between_readings`]) the first one
+/// of the new version (the start may be weeks before it), else the row's own start. The one time the updates are
+/// ordered, paged, picked for a period and compared by, on every page.
+pub(crate) fn changed_ms(u: &model::Update) -> u64 {
+    if between_readings(u) { end_of(u) } else { u.start_ms }
+}
+
+/// The order of the lists, oldest first: by when the version changed ([`changed_ms`]), then by id.
+fn by_change(u: &UpdateRow) -> (u64, u64) {
+    (changed_ms(&u.update), u.id)
+}
+
+/// Whether the list with `filter` makes one row of the rows of one install ([`listed_from`]).
 fn settles(filter: Option<super::SourceFilter>) -> bool {
     matches!(filter, None | Some(super::SourceFilter::Import(None)))
 }
 
-/// [`listed_updates`] of the car's rows `all` (oldest first; `typed`: the versions typed on them, [`typed_all`]).
+/// Of the car's rows `all`, those left out because TeslaFi's window (the polls around a change, days or weeks apart)
+/// and TeslaMate's own install of that version inside it are one install: TeslaFi's row goes for TeslaMate's exact
+/// times. TeslaMate's go instead when an owner typed a version on TeslaFi's row and none on them. Only rows that are
+/// `visible` stand for another, so no install is left out for a row nobody sees.
+fn windows_told(
+    all: &[UpdateRow],
+    typed: &TypedAll,
+    visible: impl Fn(&UpdateRow) -> bool,
+) -> std::collections::HashSet<u64> {
+    let mut gone = std::collections::HashSet::new();
+    for f in all.iter().filter(|u| u.update.source == model::Source::Teslafi && visible(u)) {
+        let v = version_part(&f.update.version);
+        if v.is_empty() {
+            continue;
+        }
+        let from = f.update.start_ms.saturating_sub(SAME_INSTALL_SLACK_MS);
+        let to = end_of(&f.update).saturating_add(SAME_INSTALL_SLACK_MS);
+        let exact: Vec<u64> = all
+            .iter()
+            .filter(|u| u.update.source == model::Source::Teslamate && version_part(&u.update.version) == v)
+            .filter(|u| (from..=to).contains(&end_of(&u.update)) && visible(u))
+            .map(|u| u.id)
+            .collect();
+        if exact.is_empty() {
+            continue;
+        }
+        if typed.contains_key(&f.id) {
+            gone.extend(exact.into_iter().filter(|id| !typed.contains_key(id)));
+        } else {
+            gone.insert(f.id);
+        }
+    }
+    gone
+}
+
+/// The car's update rows `all` (oldest start first; `typed`: the versions typed on them, [`typed_all`]) as the lists
+/// show them before installs are joined ([`Naming::shown`]): with every source, or every import, an update both
+/// imports have is one row, the site's that the span shows where both cover the time ([`Sites`]), else TeslaMate's
+/// when it lies in TeslaFi's window ([`windows_told`]), else the earlier one of two of the same version within
+/// [`TWIN_MS`]. One source alone (`import:teslamate`, `smo`, ...) shows its own rows whatever was chosen.
 /// Versions match by [`version_part`] (TeslaMate's text has the build hash, TeslaFi's and the inputs' not). Of two
 /// rows of one install, the one an owner typed a version on is kept, never the one without it: an owner's override
 /// is never folded away. With `stand_in` (the module firmware history, [`history_updates`]), an import's row is kept
@@ -664,12 +798,20 @@ fn listed_from(
     let sites = if two_sites { super::system::Sites::new(e, car)? } else { super::system::Sites::default() };
     let typed_on = |id: u64| typed.contains_key(&id);
     let live = |k: &UpdateRow| input_update(&k.update) && !crate::firmware::is_fingerprint(k.id);
+    // (a window between two readings is shown when its site is the one shown anywhere in it: the other site's span at
+    // its ends does not say what came between them, and an install of the other site hidden in there is told by it)
+    let visible = |u: &UpdateRow| {
+        let up = &u.update;
+        filter.is_none_or(|f| f.keeps(up.source, up.inputs))
+            && sites.keeps_within(up.source, up.start_ms, changed_ms(up))
+    };
+    let told = windows_told(&all, typed, visible);
     let mut out: Vec<UpdateRow> = Vec::with_capacity(all.len());
     for u in all {
-        let up = &u.update;
-        if !filter.is_none_or(|f| f.keeps(up.source, up.inputs)) || !sites.keeps(up.source, up.start_ms) {
+        if told.contains(&u.id) || !visible(&u) {
             continue;
         }
+        let up = &u.update;
         let v = version_part(&up.version);
         if v.is_empty() {
             out.push(u);
@@ -797,14 +939,13 @@ const RULES: [Rule; 3] = [Rule::After, Rule::During, Rule::Holding];
 
 /// The versions the live inputs said the car ran after the fingerprint update `ev` (its old set last seen at
 /// `from_ms`, the new one first at `to_ms`): each [`Rule`] in turn across every input, the inputs in the car's order
-/// (its `source_order`, [`Engine::source_order`]), so one input's version begun right after the update wins over
+/// (`order`: its `source_order`), so one input's version begun right after the update wins over
 /// another's held from before; that one first, then each other input's by its first rule that names one (shown
 /// beside when it disagrees). The version the update replaced, never: one an input said before the new set appeared
 /// and changed away from in or right after the window, or `before` (what the update before it shows). `seen`: the
 /// car's input versions.
 fn input_named(
-    e: &Engine,
-    car: CarId,
+    order: model::SourceOrder,
     seen: &[crate::records::VersionSeen],
     ev: &crate::firmware::FwEvent,
     before: Option<&str>,
@@ -814,7 +955,6 @@ fn input_named(
     if inputs.is_empty() {
         return Vec::new();
     }
-    let order = e.source_order(car);
     inputs.sort_by_key(|&i| order.rank(i));
     inputs.dedup();
     let per: Vec<(model::Input, Vec<&crate::records::VersionSeen>)> =
@@ -911,8 +1051,10 @@ fn view(n: &Naming, c: &Car, all: &[UpdateRow], i: usize, shown: &Shown, days: &
     let u = &all[i];
     let up = &u.update;
     let now = crate::now_ms();
-    let until = all.get(i + 1).map(|n| n.update.start_ms);
-    let prev_end = i.checked_sub(1).map(|j| all[j].update.end_ms.unwrap_or(all[j].update.start_ms));
+    let changed = changed_ms(up);
+    let readings = between_readings(up);
+    let until = all.get(i + 1).map(|n| changed_ms(&n.update));
+    let prev_end = i.checked_sub(1).map(|j| end_of(&all[j].update));
     let Named { version, source: version_source, others: version_others } = n.named(u)?;
     let from = up.end_ms.unwrap_or(up.start_ms);
     let (mut charges, mut ranges) = (0u64, Vec::new());
@@ -944,11 +1086,12 @@ fn view(n: &Naming, c: &Car, all: &[UpdateRow], i: usize, shown: &Shown, days: &
         car: CarRef(c.id),
         start_ms: up.start_ms,
         end_ms: up.end_ms,
+        changed_ms: changed,
         until_ms: until,
-        // across a gap in the readings, how long it took is not known
-        duration_ms: (!fw.as_ref().is_some_and(|f| f.gap))
+        // between two readings, or across a gap in them, how long it took is not known
+        duration_ms: (!readings && !fw.as_ref().is_some_and(|f| f.gap))
             .then_some(up.end_ms.unwrap_or(now).saturating_sub(up.start_ms)),
-        since_previous_ms: prev_end.map(|p| up.start_ms.saturating_sub(p)),
+        since_previous_ms: prev_end.map(|p| changed.saturating_sub(p)),
         version,
         version_source,
         version_others,
@@ -965,7 +1108,10 @@ fn view(n: &Naming, c: &Car, all: &[UpdateRow], i: usize, shown: &Shown, days: &
         changed_modules: fw.as_ref().map(super::firmware::modules_of).unwrap_or_default(),
         changes: fw.as_ref().map(super::firmware::changes_of).unwrap_or_default(),
         named_by,
-        between_ms: fw.as_ref().map(|f| [f.from_ms, f.to_ms]),
+        between_ms: match &fw {
+            Some(f) => Some([f.from_ms, f.to_ms]),
+            None => (readings && changed > up.start_ms).then_some([up.start_ms, changed]),
+        },
         readings_gap: fw.as_ref().is_some_and(|f| f.gap),
         charges,
         full_range_km: r(full_range, 1),
@@ -984,8 +1130,8 @@ pub(crate) type Current = (Option<String>, Option<&'static str>, Option<u64>, bo
 ///
 /// 1. a version an admin typed on the newest update;
 /// 2. else the version a live input reads (the inputs in their order) when it read it after the newest update
-///    started, unless it is one it began saying before that update started while the update names another, or
-///    names none and the car's fingerprints found it (the input still says the version from before);
+///    came ([`changed_ms`]), unless it is one it began saying before that update started while the update names
+///    another, or names none and the car's fingerprints found it (the input still says the version from before);
 /// 3. else the newest update's version, however it was named ([`named_of`]: from the other sources by itself);
 /// 4. else [`before_unnamed`].
 fn current(n: &Naming, c: &Car, all: &[UpdateRow]) -> QResult<Current> {
@@ -1001,7 +1147,7 @@ fn current(n: &Naming, c: &Car, all: &[UpdateRow]) -> QResult<Current> {
     let live = match live {
         Some(l) => match &newest {
             Some((u, (v, _))) => {
-                let after = l.at_ms >= u.update.start_ms;
+                let after = l.at_ms >= changed_ms(&u.update);
                 // (an input that read again after the update, still saying the version from before it)
                 let held = match v {
                     Some(v) if agree(v, &l.value) => false,
@@ -1064,27 +1210,28 @@ pub(crate) fn before_unnamed(n: &Naming, all: &[UpdateRow]) -> QResult<Current> 
     })
 }
 
-/// `/cars/{car}/updates`: the updates that started in the period, newest first, and a summary of them (the current
-/// version is the car's, whatever the period).
+/// `/cars/{car}/updates`: the updates that came in the period ([`changed_ms`]), newest first, and a summary of them
+/// (the current version is the car's, whatever the period).
 pub fn updates(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QResult<Scoped<Updates>> {
     let c = car_of(e, car)?;
     let (a, b) = period.bounds()?;
     let limit = paging.limit()?;
-    let sig = format!("updates|{car}|{}", period.sig());
+    // (`updates-2`: a cursor from when the list went by the rows' starts is refused, never read as another place in it)
+    let sig = format!("updates-2|{car}|{}", period.sig());
     let after = read_after(paging, &sig)?;
     let naming = Naming::new(e, car)?;
     let all = naming.shown(None)?;
     let shown = Shown::new(e, car, None)?;
-    let sel: Vec<usize> = (0..all.len()).filter(|&i| (a..b).contains(&all[i].update.start_ms)).collect();
+    let sel: Vec<usize> = (0..all.len()).filter(|&i| (a..b).contains(&changed_ms(&all[i].update))).collect();
     let mut gaps: Vec<u64> = sel
         .iter()
         .filter_map(|&i| {
             let p = i.checked_sub(1)?;
-            Some(all[i].update.start_ms.saturating_sub(all[p].update.end_ms.unwrap_or(all[p].update.start_ms)))
+            Some(changed_ms(&all[i].update).saturating_sub(end_of(&all[p].update)))
         })
         .collect();
     gaps.sort_unstable();
-    let key = |i: usize| (all[i].update.start_ms as f64, all[i].id.to_string());
+    let key = |i: usize| (changed_ms(&all[i].update) as f64, all[i].id.to_string());
     let page: Vec<usize> = sel
         .iter()
         .rev()
@@ -1130,6 +1277,7 @@ pub fn updates(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QRes
                     id: u.id.to_string(),
                     start_ms: u.update.start_ms,
                     end_ms: u.update.end_ms,
+                    changed_ms: changed_ms(&u.update),
                     version,
                     version_source,
                 })
@@ -1190,7 +1338,12 @@ pub fn set_version(e: &Engine, car: CarId, id: u64, version: Option<&str>) -> QR
     let listed = naming.shown(None)?;
     let (all, i) = match listed.iter().position(|u| u.id == id) {
         Some(k) => (listed, k),
-        None => (all, i),
+        None => {
+            let mut all = all;
+            all.sort_by_key(by_change);
+            let i = all.iter().position(|u| u.id == id).unwrap_or(i);
+            (all, i)
+        }
     };
     let days = crate::records::meta(e.db(), car)?.days;
     Ok(UpdateOne { update: view(&naming, &c, &all, i, &shown, &days)?, time_zone: c.time_zone.clone() })
@@ -1353,6 +1506,7 @@ pub fn events(
     let reach = a.saturating_sub(super::reports::LONGEST_DRIVE_MS);
     if has("drive_started") || has("drive_ended") {
         let live = super::drives::ctx(e, &c)?.live;
+        let mut rated = super::drives::RatedWhenNeeded::default();
         let mut n = 0usize;
         each::<Drive>(e, car, reach, top, None, &shown, true, |d| {
             let (sp, ep) = (name_at(d.start.as_ref()), name_at(d.end.as_ref()));
@@ -1360,10 +1514,10 @@ pub fn events(
             if has("drive_ended") && live != Some(d.id) && (a..b).contains(&d.end_ms) {
                 let k = (d.end_ms as f64, format!("drive_ended:{id}"));
                 if past(&k) {
-                    let (t, p) = message(
-                        &layout,
-                        &mqtt::Event::DriveEnded { drive: Box::new(d.clone()), start_place: sp.clone(), end_place: ep },
-                    );
+                    // (with the energy its page shows)
+                    let drive = Box::new(rated.as_ended(e, &c, &d)?);
+                    let (t, p) =
+                        message(&layout, &mqtt::Event::DriveEnded { drive, start_place: sp.clone(), end_place: ep });
                     best.offer(k, row("drive_ended", &id, d.end_ms, t, p));
                     n += 1;
                 }
@@ -1392,10 +1546,9 @@ pub fn events(
             if has("charge_ended") && cx.live != Some(ch.id) && (a..b).contains(&ch.end_ms) {
                 let k = (ch.end_ms as f64, format!("charge_ended:{id}"));
                 if past(&k) {
-                    let (t, p) = message(
-                        &layout,
-                        &mqtt::Event::ChargeEnded { charge: Box::new(ch.clone()), place: place.clone() },
-                    );
+                    // (with the energies and the kind its page shows)
+                    let charge = Box::new(super::charges::as_ended(e, &ch, &cx)?);
+                    let (t, p) = message(&layout, &mqtt::Event::ChargeEnded { charge, place: place.clone() });
                     best.offer(k, row("charge_ended", &id, ch.end_ms, t, p));
                     n += 1;
                 }
@@ -1403,7 +1556,13 @@ pub fn events(
             if has("charge_started") && (a..b).contains(&ch.start_ms) {
                 let k = (ch.start_ms as f64, format!("charge_started:{id}"));
                 if past(&k) {
-                    let (t, p) = message(&layout, &mqtt::Event::ChargeStarted { charge: Box::new(ch.clone()), place });
+                    let (t, p) = message(
+                        &layout,
+                        &mqtt::Event::ChargeStarted {
+                            charge: Box::new(super::charges::as_started(e, &ch, &cx)?),
+                            place,
+                        },
+                    );
                     best.offer(k, row("charge_started", &id, ch.start_ms, t, p));
                     n += 1;
                 }

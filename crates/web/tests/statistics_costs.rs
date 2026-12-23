@@ -251,7 +251,10 @@ async fn another_cars_odometer_is_left_out_and_the_total_cost_shows_its_estimate
         "never added across currencies"
     );
     let km = f(&row["distance_logged_km"]);
-    let days = (f(&row["period_end_ms"]) - f(&row["period_start_ms"])) / DAY as f64;
+    // (up to the last drive, the import's newest data: 15 hours before the period ends)
+    let days = f(&row["days"]);
+    let whole = (f(&row["period_end_ms"]) - f(&row["period_start_ms"])) / DAY as f64;
+    assert!((whole - days - 15.0 / 24.0).abs() < 0.001, "{row}");
     let usd = |k: &str| row[k].as_array().unwrap().iter().find(|m| m["currency"] == "USD").map(|m| f(&m["amount"]));
     assert_eq!(usd("cost_total_per_100km"), Some((6.2 / km * 100.0 * 100.0).round() / 100.0), "{row}");
     assert_eq!(usd("cost_total_per_day"), Some((6.2 / days.max(1.0) * 100.0).round() / 100.0), "{row}");

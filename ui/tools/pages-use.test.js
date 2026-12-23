@@ -770,6 +770,7 @@ test('Drive: addresses once, no blame on the car, and Try again unless the drive
   const [a, b] = await page.locator('.route-end').allTextContents();
   assert.deepEqual([times(a, 'Testville, XA'), times(b, 'Sampletown, XA')], [1, 1]);
   assert.doesNotMatch(await page.locator('.drive-figures').innerText(), /Not sent by this car/);
+  assert.equal(await page.locator('.drive-figures .metric-label', { hasText: 'Climate' }).count(), 0, 'no climate energy: no figure for it');
   assert.match(await page.locator('.drive-odo').innerText(), /frames were lost/);
   assert.deepEqual((await page.locator('.drive-charts .chart-note').allTextContents()).filter((t) => /does not send (its set points|the climate|battery heating)/.test(t)), []);
   assert.equal(await page.locator('.drive-charts .chart-block:is([data-series="hvac"], [data-series="heat"])').count(), 0, 'no chart without a value');

@@ -11,10 +11,12 @@
 use super::system::Sites;
 use super::{QResult, SourceFilter, SourceRef, Sources};
 use crate::Engine;
-use model::{CarId, Charge, Drive, ImportSite, Origin, Sample, Source, Stream};
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use model::{CarId, Charge, Drive, ImportSite, Origin, Position, Sample, Source, Stream};
+use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 const DAY: u64 = 86_400_000;
 
@@ -24,6 +26,18 @@ const KEPT_DAYS: usize = 6;
 
 /// A site's day of samples, kept read.
 type Kept = ((ImportSite, u64), Rc<Vec<Sample>>);
+
+/// Where live drives without a start position started, as the import has it (by a key of the drive as stored; `None`:
+/// it has none either): kept in memory while the car's imported data and [`Gaps::key`] stay the same, as finding one
+/// reads a day or two of import samples and the counts of the places go through every drive.
+type Starts = Mutex<HashMap<u64, Option<Position>>>;
+
+/// The start and end odometer of live drives without one of them, as the import fills them, kept as [`Starts`]: the
+/// car's odometer series is made again after every live write.
+type Odometers = Mutex<HashMap<u64, (Option<f64>, Option<f64>)>>;
+
+/// Starts (and odometers) kept per car at most; past it they are all found again.
+const STARTS_KEPT: usize = 20_000;
 
 /// Which values of an answer came from an import: field → the imports that gave it (`value_sources`).
 pub type ValueSources = BTreeMap<String, Vec<SourceRef>>;
@@ -42,6 +56,10 @@ pub(crate) struct Gaps<'e> {
     keep: usize,
     /// Only the asked part of a day is read, and none kept here ([`Gaps::for_kept_windows`]).
     asked_only: bool,
+    /// The kept starts ([`Gaps::start_of`]), once asked for.
+    starts: OnceCell<Arc<Starts>>,
+    /// The kept odometers ([`Gaps::odometers`]), once asked for.
+    odometers: OnceCell<Arc<Odometers>>,
 }
 
 impl<'e> Gaps<'e> {
@@ -57,6 +75,8 @@ impl<'e> Gaps<'e> {
             kept: RefCell::default(),
             keep: KEPT_DAYS,
             asked_only: false,
+            starts: OnceCell::new(),
+            odometers: OnceCell::new(),
         };
         if filter.is_some() {
             return Ok(g);
@@ -107,6 +127,8 @@ impl<'e> Gaps<'e> {
     pub(crate) fn renew(&mut self, filter: Option<SourceFilter>) -> QResult<()> {
         let now = Gaps::new(self.e, self.car, filter)?;
         (self.on, self.sites, self.days) = (now.on, now.sites, now.days);
+        self.starts = OnceCell::new();
+        self.odometers = OnceCell::new();
         Ok(())
     }
 
@@ -197,6 +219,82 @@ impl<'e> Gaps<'e> {
             }
         }
         Ok(out)
+    }
+
+    /// Where a drive started: its own position, else the one [`Self::drive`] fills (the import is read only for a
+    /// drive that has none).
+    pub(crate) fn start_of<'a>(&self, d: &'a Drive) -> QResult<Option<Cow<'a, Position>>> {
+        if d.start.is_some() || !self.on || d.source != Source::Live {
+            return Ok(d.start.as_ref().map(Cow::Borrowed));
+        }
+        let starts = self.starts()?;
+        let key = crate::memo::key(d);
+        if let Some(p) = starts.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+            return Ok(p.clone().map(Cow::Owned));
+        }
+        let met = self.e.db().damage_met(self.car);
+        let mut filled = d.clone();
+        self.drive(&mut filled)?;
+        // (one looked for past a damaged import day is not kept)
+        if self.e.db().damage_met(self.car) == met {
+            let mut m = starts.lock().unwrap_or_else(PoisonError::into_inner);
+            if m.len() >= STARTS_KEPT {
+                m.clear();
+            }
+            m.insert(key, filled.start.clone());
+        }
+        Ok(filled.start.map(Cow::Owned))
+    }
+
+    fn starts(&self) -> QResult<Arc<Starts>> {
+        if let Some(s) = self.starts.get() {
+            return Ok(s.clone());
+        }
+        let s = self.e.memo(self.car, "drive-starts-filled", crate::memo::On::Imported, self.key(), || {
+            Ok::<_, super::QueryError>(Starts::default())
+        })?;
+        Ok(self.starts.get_or_init(|| s).clone())
+    }
+
+    /// Gives a live drive without its start or end odometer the ones [`Self::drive`] fills, and nothing else: the
+    /// import is read once for a drive, not again after every live write.
+    pub(crate) fn odometers(&self, d: &mut Drive) -> QResult<()> {
+        let whole = d.start_odometer_km.is_some() && d.end_odometer_km.is_some();
+        if whole || !self.on || d.source != Source::Live {
+            return Ok(());
+        }
+        let kept = self.odometers_kept()?;
+        let key = crate::memo::key(d);
+        let had = kept.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied();
+        let found = if let Some(k) = had {
+            k
+        } else {
+            let met = self.e.db().damage_met(self.car);
+            let mut filled = d.clone();
+            self.drive(&mut filled)?;
+            let k = (filled.start_odometer_km, filled.end_odometer_km);
+            // (nor one looked for past a damaged import day)
+            if self.e.db().damage_met(self.car) == met {
+                let mut m = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                if m.len() >= STARTS_KEPT {
+                    m.clear();
+                }
+                m.insert(key, k);
+            }
+            k
+        };
+        (d.start_odometer_km, d.end_odometer_km) = found;
+        Ok(())
+    }
+
+    fn odometers_kept(&self) -> QResult<Arc<Odometers>> {
+        if let Some(s) = self.odometers.get() {
+            return Ok(s.clone());
+        }
+        let s = self.e.memo(self.car, "drive-odometers-filled", crate::memo::On::Imported, self.key(), || {
+            Ok::<_, super::QueryError>(Odometers::default())
+        })?;
+        Ok(self.odometers.get_or_init(|| s).clone())
     }
 
     /// Fills a live charge's null values, as [`Self::drive`].

@@ -96,8 +96,9 @@ class Series(ServerCase):
         names = {x["series"] for x in d["items"]}
         self.assertIn("vehicle_speed", names)
         for x in d["items"]:
-            self.assertEqual(set(x), {"series", "message_id", "bus", "value", "unit", "value_name", "comment", "at_ms", "has_series", "kind"})
+            self.assertEqual(set(x), {"series", "message_id", "bus", "value", "unit", "value_name", "comment", "at_ms", "has_series", "available", "kind"})
             self.assertTrue(x["has_series"])
+            self.assertIs(x["available"], True)
             self.assertEqual(x["kind"], "named" if x["series"] in NAMED else "number", x["series"])
             self.assertTrue(x["message_id"].startswith("0x"))
         gear = next(x for x in d["items"] if x["series"] == "gear")

@@ -95,7 +95,7 @@ for (const pack of BUILTIN_PACKS) {
       assert.match(text, /marked “energy added” had no BMS energy readings/);
       assert.doesNotMatch(text, /energy added over the % it added, plus the buffer/i, 'the old wording is gone');
       assert.match(text, /Energy added to the pack \(pack side\)/);
-      assert.match(text, /Energy from the grid \(wall side\)/);
+      assert.match(text, /Energy from the grid(?! \(wall side\))/);
       await context.close();
     } finally {
       await server.stop();

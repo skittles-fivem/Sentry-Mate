@@ -373,11 +373,211 @@ fn an_update_both_imports_have_is_one_update() {
         &[update(&k, tm, 1, t, t + 25 * MIN, "2025.20.1"), update(&k, tf, 1, t + 3 * MIN, t + 27 * MIN, "2025.20.1")],
     )
     .unwrap();
-    // (and the same version months later is another install)
+    // (and so is the same version said again weeks later, with no other between)
     k.db.upsert(k.car, &[update(&k, tf, 2, t + 40 * DAY, t + 40 * DAY + 20 * MIN, "2025.20.1")]).unwrap();
-    let u = j(&query::software::updates(&k.engine, k.car, &Period::all(), &Paging::default()).unwrap());
-    assert_eq!(u["summary"]["count"], 2, "{}", u["items"]);
-    assert_eq!(j(&query::reports::totals(&k.engine, k.car, None).unwrap())["updates"], 2);
+    let u = listed(&k);
+    assert_eq!(u["summary"]["count"], 1, "{}", u["items"]);
+    assert_eq!(u["items"][0]["start_ms"], json!(t), "TeslaMate's own times");
+    assert_eq!(total(&k, None), 1);
+    // with another version between, it was installed again
+    k.db.upsert(k.car, &[update(&k, tm, 2, t + 20 * DAY, t + 20 * DAY + 25 * MIN, "2025.24.1")]).unwrap();
+    assert_eq!(versions(&listed(&k)), ["2025.20.1", "2025.24.1", "2025.20.1"]);
+    assert_eq!(total(&k, None), 3);
+}
+
+fn listed(k: &Kit) -> Value {
+    j(&query::software::updates(&k.engine, k.car, &Period::all(), &Paging::default()).unwrap())
+}
+
+/// The versions of a list's rows, newest first (a row without one: "").
+fn versions(u: &Value) -> Vec<String> {
+    let items = u["items"].as_array().unwrap();
+    items.iter().map(|i| i["version"].as_str().unwrap_or_default().to_string()).collect()
+}
+
+/// `/totals`' updates of one `source`.
+fn total(k: &Kit, source: Option<&str>) -> Value {
+    j(&query::reports::totals(&k.engine, k.car, source).unwrap())["updates"].clone()
+}
+
+fn timeline_updates(k: &Kit) -> Vec<Value> {
+    let q =
+        query::timeline::TimelineQuery { period: Period::all(), kinds: Some("update".into()), place: None, q: None };
+    let v = j(&query::timeline::timeline(&k.engine, k.car, &q, &Paging::first(50)).unwrap());
+    v["items"].as_array().unwrap().clone()
+}
+
+/// TeslaMate wrote one install eight times over days: one update, its first row, wherever updates are counted; the
+/// import alone still shows its rows.
+#[test]
+fn a_version_an_import_says_again_is_one_update() {
+    let k = kit();
+    let tm = Source::Teslamate;
+    let t = T0 - 60 * DAY;
+    let mut rows = vec![update(&k, tm, 1, t - 30 * DAY, t - 30 * DAY + 20 * MIN, "2025.30.1 0123456789ab")];
+    for i in 0..8u64 {
+        let a = t + i * 23 * H;
+        let took = if i == 0 { 31 * MIN } else { 2 * MIN };
+        rows.push(update(&k, tm, i as i64 + 2, a, a + took, "2025.34.2 ba9876543210"));
+    }
+    rows.push(update(&k, tm, 20, t + 40 * DAY, t + 40 * DAY + 25 * MIN, "2025.38.6"));
+    k.db.upsert(k.car, &rows).unwrap();
+    let u = listed(&k);
+    assert_eq!(versions(&u), ["2025.38.6", "2025.34.2", "2025.30.1"], "{}", u["items"]);
+    assert_eq!((u["items"][1]["start_ms"].clone(), u["items"][1]["duration_ms"].clone()), (json!(t), json!(31 * MIN)));
+    assert_eq!(u["items"][1]["until_ms"], json!(t + 40 * DAY));
+    assert_eq!(u["summary"]["count"], 3);
+    assert_eq!((total(&k, None), total(&k, Some("import"))), (json!(3), json!(3)));
+    assert_eq!(total(&k, Some("import:teslamate")), 10, "one source alone: its own rows");
+    assert_eq!(timeline_updates(&k).len(), 3);
+    // the module firmware history has the version once too
+    let h = j(&query::firmware::history(&k.engine, k.car, None, &Paging::first(100)).unwrap());
+    assert_eq!(versions(&h), ["2025.38.6", "2025.34.2", "2025.30.1"], "{h}");
+    // nothing stored went
+    assert_eq!(k.db.list::<db::UpdateRow>(k.car, &db::Query::default()).unwrap().items.len(), 10);
+
+    // an owner's version typed on one of them brings it back, with that version
+    query::software::set_version(&k.engine, k.car, rows[4].id, Some("2025.34.2.1")).unwrap();
+    let u = listed(&k);
+    let typed = rows[4].id.to_string();
+    let row = u["items"].as_array().unwrap().iter().find(|r| r["id"] == json!(typed)).expect("the typed row");
+    assert_eq!((row["version"].clone(), row["version_source"].clone()), (json!("2025.34.2.1"), json!("owner")));
+    // the same version typed: still a row of its own
+    query::software::set_version(&k.engine, k.car, rows[4].id, Some("2025.34.2")).unwrap();
+    let u = listed(&k);
+    assert_eq!(versions(&u), ["2025.38.6", "2025.34.2", "2025.34.2", "2025.30.1"], "{}", u["items"]);
+    assert_eq!(u["items"][1]["id"], json!(typed));
+}
+
+/// What ends a run of one version: another version, or an update nobody named. No row is left out across either.
+#[test]
+fn a_version_said_again_after_another_or_an_unnamed_update_stays() {
+    let tm = Source::Teslamate;
+    let t = T0 - 60 * DAY;
+    for between in ["2025.34.9", "", "unknown"] {
+        let k = kit();
+        let rows = [
+            update(&k, tm, 1, t, t + 20 * MIN, "2025.34.2"),
+            update(&k, tm, 2, t + 3 * DAY, t + 3 * DAY + 20 * MIN, between),
+            update(&k, tm, 3, t + 6 * DAY, t + 6 * DAY + 20 * MIN, "2025.34.2"),
+        ];
+        k.db.upsert(k.car, &rows).unwrap();
+        let u = listed(&k);
+        assert_eq!(versions(&u), ["2025.34.2", between, "2025.34.2"], "{}", u["items"]);
+    }
+}
+
+/// TeslaFi saw nothing for seven weeks: its row says the version changed between two polls. TeslaMate's own install
+/// of that version lies inside, with another version installed before it: one row, TeslaMate's, in its place.
+#[test]
+fn a_teslafi_window_around_teslamates_install_is_that_install() {
+    let (tm, tf) = (Source::Teslamate, Source::Teslafi);
+    let t = T0 - 100 * DAY;
+    let rows = |k: &Kit| {
+        vec![
+            update(k, tf, 1, t, t + 50 * DAY, "2025.32.7"),
+            update(k, tm, 1, t + 18 * DAY, t + 18 * DAY + 20 * MIN, "2025.28.3"),
+            update(k, tm, 2, t + 43 * DAY, t + 43 * DAY + 27 * MIN, "2025.32.7 0123456789ab"),
+        ]
+    };
+    let k = kit();
+    k.db.upsert(k.car, &rows(&k)).unwrap();
+    let u = listed(&k);
+    assert_eq!(versions(&u), ["2025.32.7", "2025.28.3"], "{}", u["items"]);
+    let it = &u["items"][0];
+    assert_eq!((it["detected_by"].clone(), it["start_ms"].clone()), (json!("teslamate"), json!(t + 43 * DAY)));
+    assert_eq!((it["duration_ms"].clone(), it["between_ms"].clone()), (json!(27 * MIN), Value::Null));
+    assert_eq!(u["items"][1]["until_ms"], json!(t + 43 * DAY));
+    assert_eq!(total(&k, Some("import:teslafi")), 1, "TeslaFi alone still has its row");
+
+    // an owner's version typed on TeslaFi's row: that row stays, TeslaMate's untyped one goes
+    let k = kit();
+    let all = rows(&k);
+    k.db.upsert(k.car, &all).unwrap();
+    query::software::set_version(&k.engine, k.car, all[0].id, Some("2025.32.7.1")).unwrap();
+    let u = listed(&k);
+    assert_eq!(versions(&u), ["2025.32.7.1", "2025.28.3"], "{}", u["items"]);
+    assert_eq!(u["items"][0]["version_source"], "owner");
+}
+
+/// A TeslaFi row alone: dated by its end, the first poll with the new version, with no length; the order, the gaps,
+/// the period, the pages, the newest update, the timeline and the firmware history all go by that time.
+#[test]
+fn a_teslafi_row_is_dated_by_the_first_poll_with_the_new_version() {
+    let k = kit();
+    let (tm, tf) = (Source::Teslamate, Source::Teslafi);
+    let t = T0 - 100 * DAY;
+    let seen = t + 50 * DAY;
+    k.db.upsert(
+        k.car,
+        &[
+            update(&k, tf, 1, t, seen, "2025.32.7"),
+            update(&k, tm, 1, t + 18 * DAY, t + 18 * DAY + 20 * MIN, "2025.28.3"),
+        ],
+    )
+    .unwrap();
+    let u = listed(&k);
+    assert_eq!(versions(&u), ["2025.32.7", "2025.28.3"], "{}", u["items"]);
+    let it = &u["items"][0];
+    assert_eq!((it["start_ms"].clone(), it["end_ms"].clone()), (json!(t), json!(seen)), "stored as it was");
+    assert_eq!((it["changed_ms"].clone(), it["between_ms"].clone()), (json!(seen), json!([t, seen])));
+    assert_eq!((it["duration_ms"].clone(), it["readings_gap"].clone()), (Value::Null, json!(false)));
+    let gap = 32 * DAY - 20 * MIN;
+    assert_eq!((it["since_previous_ms"].clone(), u["items"][1]["until_ms"].clone()), (json!(gap), json!(seen)));
+    let sm = &u["summary"];
+    assert_eq!((sm["median_gap_ms"].clone(), sm["current_version"].clone()), (json!(gap), json!("2025.32.7")));
+    let last = &sm["last_update"];
+    assert_eq!((last["id"].clone(), last["changed_ms"].clone()), (it["id"].clone(), json!(seen)));
+
+    // the period it was seen in has it, the one its window began in has not
+    let count = |a: u64, b: u64| {
+        let p = Period::new(Some(a), Some(b));
+        j(&query::software::updates(&k.engine, k.car, &p, &Paging::default()).unwrap())["summary"]["count"].clone()
+    };
+    assert_eq!((count(t - DAY, t + DAY), count(seen - DAY, seen + DAY)), (json!(0), json!(1)));
+
+    // a page at a time: each row once, in the same order
+    let first = query::software::updates(&k.engine, k.car, &Period::all(), &Paging::first(1)).unwrap().body;
+    let next = Paging { after: first.next.clone(), ..Paging::first(1) };
+    let second = query::software::updates(&k.engine, k.car, &Period::all(), &next).unwrap().body;
+    let ids: Vec<Value> = [&first, &second].iter().flat_map(|p| p.items.iter()).map(|i| json!(i.id)).collect();
+    assert_eq!(ids, [it["id"].clone(), u["items"][1]["id"].clone()]);
+    assert_eq!(second.next, None);
+
+    // the timeline: a moment, no weeks of installing; nor on the strip
+    let rows = timeline_updates(&k);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((rows[0]["start_ms"].clone(), rows[0]["duration_ms"].clone()), (json!(seen), json!(0)));
+    assert_eq!(rows[0]["flags"], json!({ "between_ms": [t, seen] }));
+    assert_eq!((rows[1]["duration_ms"].clone(), rows[1]["flags"].clone()), (json!(20 * MIN), Value::Null));
+    let p = Period::new(Some(t), Some(seen + DAY));
+    let act = query::timeline::activity(&k.engine, k.car, &p).unwrap().body.items;
+    let updating: Vec<u64> = act.iter().filter(|s| s.kind == "updating").map(|s| s.start_ms).collect();
+    assert_eq!(updating, [t + 18 * DAY], "{act:?}");
+
+    // the firmware history: the older version ran until the new one was first seen
+    let h = j(&query::firmware::history(&k.engine, k.car, None, &Paging::first(100)).unwrap());
+    assert_eq!(versions(&h), ["2025.32.7", "2025.28.3"], "{h}");
+    assert_eq!((h["items"][0]["first_seen_ms"].clone(), h["items"][1]["until_ms"].clone()), (json!(seen), json!(seen)));
+}
+
+/// TeslaFi saw the version two weeks before TeslaMate's row of it, nothing between: one update, the first seen.
+#[test]
+fn the_import_that_saw_a_version_first_keeps_it() {
+    let k = kit();
+    let t = T0 - 50 * DAY;
+    k.db.upsert(
+        k.car,
+        &[
+            update(&k, Source::Teslafi, 1, t - H, t, "2025.40.4"),
+            update(&k, Source::Teslamate, 1, t + 14 * DAY, t + 14 * DAY + 20 * MIN, "2025.40.4"),
+        ],
+    )
+    .unwrap();
+    let u = listed(&k);
+    assert_eq!(versions(&u), ["2025.40.4"], "{}", u["items"]);
+    let it = &u["items"][0];
+    assert_eq!((it["detected_by"].clone(), it["changed_ms"].clone()), (json!("teslafi"), json!(t)));
 }
 
 #[test]
@@ -433,4 +633,72 @@ fn the_last_charge_is_the_one_shown_not_an_imports_copy_of_it() {
     .unwrap();
     let last = query::signals::last_key(&k.engine, k.car).unwrap();
     assert_eq!(last.charge, Some((live.id, live.end_ms)));
+}
+
+/// Both imports cover the time and TeslaFi's side is the one shown (it has more drives): TeslaMate's install inside
+/// TeslaFi's window is not listed, so TeslaFi's row stays; and a version only TeslaMate has between still says the
+/// later TeslaFi row is another install.
+#[test]
+fn a_row_is_never_left_out_for_one_that_is_not_shown() {
+    let k = kit();
+    let (tm, tf) = (Source::Teslamate, Source::Teslafi);
+    let t = T0 - 60 * DAY;
+    let (mut rows, mut states) = (Vec::new(), Vec::new());
+    for d in 0..40u64 {
+        let (n, a) = (d as i64 + 1, t + d * DAY + 8 * H);
+        let odo = 1000.0 + d as f64 * 60.0;
+        rows.push(drive(&k, tm, n, a, a + H, odo, 30.0));
+        rows.push(drive(&k, tf, n, a + MIN, a + H, odo, 30.0));
+        rows.push(drive(&k, tf, n + 100, a + 6 * H, a + 7 * H, odo + 30.0, 30.0));
+        states.push(state(&k, tm, n, a - 8 * H, a + 16 * H));
+        states.push(state(&k, tf, n, a - 8 * H, a + 16 * H));
+    }
+    k.db.upsert(k.car, &rows).unwrap();
+    k.db.upsert(k.car, &states).unwrap();
+    let ups = [
+        update(&k, tf, 1, t + 2 * DAY, t + 11 * DAY, "2025.40.4"),
+        update(&k, tm, 1, t + 6 * DAY, t + 6 * DAY + 20 * MIN, "2025.40.4"),
+    ];
+    k.db.upsert(k.car, &ups).unwrap();
+    let u = listed(&k);
+    assert_eq!(versions(&u), ["2025.40.4"], "{}", u["items"]);
+    assert_eq!(u["items"][0]["detected_by"], "teslafi", "{}", u["items"]);
+    let ups = [
+        update(&k, tm, 2, t + 15 * DAY, t + 15 * DAY + 20 * MIN, "2025.41.1"),
+        update(&k, tf, 2, t + 19 * DAY, t + 20 * DAY, "2025.40.4"),
+    ];
+    k.db.upsert(k.car, &ups).unwrap();
+    let u = listed(&k);
+    assert_eq!(versions(&u), ["2025.40.4", "2025.40.4"], "{}", u["items"]);
+}
+
+/// TeslaFi's window begins and ends where TeslaMate's side is shown, and TeslaMate's install lies in between where
+/// TeslaFi's side is shown: TeslaMate's row is not listed there, so TeslaFi's is. The install never goes from the list.
+#[test]
+fn an_install_is_listed_when_the_side_shown_changes_inside_the_window() {
+    let k = kit();
+    let (tm, tf) = (Source::Teslamate, Source::Teslafi);
+    let t = T0 - 90 * DAY;
+    let (mut rows, mut states) = (Vec::new(), Vec::new());
+    // three stretches of five days both imports have, twenty days apart; the side with more drives is shown in each
+    for (block, more) in [(0u64, tm), (1, tf), (2, tm)] {
+        for d in 0..5u64 {
+            let day = block * 20 + d;
+            let (n, a) = (day as i64 + 1, t + day * DAY + 8 * H);
+            let odo = 1000.0 + day as f64 * 60.0;
+            rows.push(drive(&k, tm, n, a, a + H, odo, 30.0));
+            rows.push(drive(&k, tf, n, a + MIN, a + H, odo, 30.0));
+            rows.push(drive(&k, more, n + 100, a + 6 * H, a + 7 * H, odo + 30.0, 30.0));
+            states.push(state(&k, tm, n, a - 8 * H, a + 16 * H));
+            states.push(state(&k, tf, n, a - 8 * H, a + 16 * H));
+        }
+    }
+    k.db.upsert(k.car, &rows).unwrap();
+    k.db.upsert(k.car, &states).unwrap();
+    let installed = t + 22 * DAY;
+    k.db.upsert(k.car, &[update(&k, tm, 1, installed, installed + 20 * MIN, "2025.40.4")]).unwrap();
+    k.db.upsert(k.car, &[update(&k, tf, 1, t + 4 * DAY + 12 * H, t + 41 * DAY, "2025.40.4")]).unwrap();
+    let u = listed(&k);
+    assert_eq!(versions(&u), ["2025.40.4"], "{}", u["items"]);
+    assert_eq!(u["items"][0]["detected_by"], "teslafi", "{}", u["items"]);
 }

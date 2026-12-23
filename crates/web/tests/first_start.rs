@@ -108,6 +108,7 @@ async fn a_server_no_one_set_up_writes_nothing_of_its_own_to_the_database() {
     assert_eq!(files(&k.data.join("db")), ["kv/names.key"], "only the key the records' names are hashed with");
     moving::import::unused_but(&k.data, &k.keys, &first_start()).unwrap();
     assert!(!engine::rehome::done_once(&k.db, "strays-v1").unwrap());
+    assert!(!engine::rehome::done_once(&k.db, engine::foreign::FOREIGN_ROWS).unwrap());
 
     // the first admin: the pass is noted done (nothing imported before now is left to check)
     let mut admin = k.s.admin().await;
@@ -126,7 +127,8 @@ async fn a_server_no_one_set_up_writes_nothing_of_its_own_to_the_database() {
     broker.abort();
     let mut noted = false;
     for _ in 0..200 {
-        noted = engine::rehome::done_once(&k.db, "strays-v1").unwrap();
+        noted = engine::rehome::done_once(&k.db, "strays-v1").unwrap()
+            && engine::rehome::done_once(&k.db, engine::foreign::FOREIGN_ROWS).unwrap();
         if noted {
             break;
         }
@@ -141,6 +143,7 @@ async fn a_server_with_a_car_checks_its_imported_rows_once_as_before() {
     let k = kit(true).await;
     web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
     assert!(engine::rehome::done_once(&k.db, "strays-v1").unwrap());
+    assert!(engine::rehome::done_once(&k.db, engine::foreign::FOREIGN_ROWS).unwrap());
     assert!(moving::import::unused_but(&k.data, &k.keys, &first_start()).is_err(), "a car is data");
 }
 

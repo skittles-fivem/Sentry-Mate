@@ -115,8 +115,12 @@ pub struct ChargeView {
     /// power at the inlet, so it is not the fast charger's grid side), or `invoice` (the kWh its Supercharger invoices
     /// billed by the kWh, for a charge with none kept: [`grid_from_invoice`]), or `typed` (the kWh the charger billed,
     /// typed with its cost: [`grid_typed`]), or `estimated` (a TeslaFi fast charge's with none of these, worked out from
-    /// the charging power the car reported: [`grid_estimated`]); null when it is null.
+    /// the charging power the car reported: [`grid_estimated`]; or an imported charge's from its curve:
+    /// [`charge_mend`]); null when it is null.
     pub energy_grid_source: Option<&'static str>,
+    /// Why `energy_grid_kwh` is null although the row has one (an imported charge's that cannot be right by what went into
+    /// the battery, with no better figure: [`charge_mend::mended`]), as a sentence to show with it; else null.
+    pub energy_grid_note: Option<&'static str>,
     pub dc_inlet_kwh: Option<f64>,
     /// Grid energy less energy added, and their ratio: null unless both are known over the same span.
     pub losses_kwh: Option<f64>,
@@ -141,6 +145,10 @@ pub struct ChargeView {
     pub range_added_km: Option<f64>,
     pub range_per_hour_km: Option<f64>,
     pub power_max_kw: Option<f64>,
+    /// Where `power_max_kw` came from: `reported`, or `estimated` (an imported charge that says 0 kW throughout: the most
+    /// its volts times its amps were, so at the wall and not into the pack: [`charge_mend::top_worked`]); null when it is
+    /// null.
+    pub power_max_source: Option<&'static str>,
     pub power_avg_kw: Option<f64>,
     /// Why `power_avg_kw` is null although the energy added and the time are known ([`power_avg_of`]).
     pub power_avg_note: Option<String>,
@@ -287,10 +295,23 @@ fn read_view(e: &Engine, c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>
     if worked.grid {
         charge_mend::say_grid_worked(&mut v);
     }
+    v.energy_grid_note = worked.grid_gone;
+    if let Some(top) = charge_mend::top_worked(e, c.id, ch, kind_of(ch, &x.places).kind)? {
+        v.power_max_kw = r(top, 1);
+        v.power_max_source = top.map(|_| "estimated");
+    }
     name_unnamed(e, c, ch, x, &mut v)?;
     charger_type(e, c.id, ch, x, &mut v)?;
     grid_side(e, c, ch, kept, &mut v)?;
     charge_mend::finish(e, c.id, ch, &mut v)?;
+    // (a place's price over the grid energy worked out: its price per kWh is over that one too)
+    let over_grid = kept.filter(|k| k.source == "tariff" && k.energy_basis.as_deref() == Some("grid"));
+    if v.energy_grid_source == Some("estimated")
+        && let (Some(k), Some(kwh)) = (over_grid, v.energy_grid_kwh.filter(|g| *g > 0.0))
+    {
+        let value = (k.amount / kwh * 10_000.0).round() / 10_000.0;
+        v.price_per_kwh = Some(PricePerKwh { value, basis: "grid", kwh: Some(kwh) });
+    }
     Ok(v)
 }
 
@@ -325,6 +346,7 @@ fn grid_side(e: &Engine, c: &Car, ch: &Charge, kept: Option<&CostEntry>, v: &mut
 fn put_grid(v: &mut ChargeView, kwh: f64, source: &'static str, basis: &'static str) {
     v.energy_grid_kwh = r(Some(kwh), 3);
     v.energy_grid_source = Some(source);
+    v.energy_grid_note = None;
     (v.losses_kwh, v.efficiency_pct, v.efficiency_basis, v.efficiency_note) = (None, None, None, None);
     billed_efficiency(v, basis);
 }
@@ -420,7 +442,9 @@ fn grid_typed(kept: Option<&CostEntry>, v: &mut ChargeView) -> bool {
 /// an AC charge's efficiency and losses and a typed cost's grid basis stay on the measured value alone (a DC
 /// charge's efficiency is over the billed kWh, labelled `billed`: [`billed_efficiency`]).
 fn grid_from_invoice(e: &Engine, c: &Car, ch: &Charge, v: &mut ChargeView) -> QResult<()> {
-    let imported = v.energy_grid_source == Some("imported");
+    // (what an import's was put right to is no more than the car's inlet reading either)
+    let worked = v.energy_grid_source == Some("estimated") && v.kind != Some(kind_word(ChargeKind::Ac));
+    let imported = v.energy_grid_source == Some("imported") || worked;
     if (imported || ch.energy_used_kwh.is_none() && v.energy_grid_kwh.is_none())
         && !v.flags.in_progress
         && let Some(kwh) = e.invoice_grid_kwh(c.id, ch)?
@@ -549,7 +573,7 @@ pub(crate) fn view_filled(
 }
 
 /// A live charge as the imports filled it, and which values they gave ([`super::gapfill::Gaps::charge`]).
-type FilledCharge = Arc<(Charge, super::gapfill::Filled)>;
+pub(crate) type FilledCharge = Arc<(Charge, super::gapfill::Filled)>;
 
 /// Live charges as the imports filled them (by a key of the charge as stored), kept in memory while the car's imported
 /// data and what the filling rests on ([`super::gapfill::Gaps::key`]) stay the same: filling reads a day or two of
@@ -595,7 +619,7 @@ struct FillDone {
 /// A charge with the values the chosen import fills, and which they are: kept in memory, else across restarts while
 /// what it was made from stays the same ([`FillDone`]), else filled (and kept). An import's day that is damaged fills
 /// nothing, the others what they have, and that is not kept.
-fn filled_charge(e: &Engine, car: CarId, ch: &Charge, fill: &super::gapfill::Gaps) -> QResult<FilledCharge> {
+pub(crate) fn filled_charge(e: &Engine, car: CarId, ch: &Charge, fill: &super::gapfill::Gaps) -> QResult<FilledCharge> {
     // (only live charges are ever filled)
     if ch.source != Source::Live || !fill.is_on() {
         return fill_one(ch, fill);
@@ -941,6 +965,36 @@ pub fn energy_from_grid(e: &Engine, ch: &Charge) -> Option<f64> {
     charge_mend::mended(e, ch.car, ch).map_or(ch.energy_used_kwh, |m| m.0.energy_used_kwh)
 }
 
+/// A finished charge as stored but for its energies, which are those its page shows ([`charge_mend::mended`],
+/// [`energy_added_of`]).
+pub(crate) fn with_own_energies(e: &Engine, ch: &Charge) -> QResult<Charge> {
+    let mut m = charge_mend::mended(e, ch.car, ch)?.0.into_owned();
+    m.energy_added_kwh = energy_added_of(&m).0;
+    Ok(m)
+}
+
+/// A finished charge as its `charge_ended` event tells it (MQTT's and the events list's): with the energies
+/// ([`with_own_energies`], and the grid's its volts times amps give: [`charge_mend::page_grid`]), the kind
+/// ([`kind_of`]) and the top power its page shows. Never for one still going, which is told as it comes in.
+pub(crate) fn as_ended(e: &Engine, ch: &Charge, x: &Ctx) -> QResult<Charge> {
+    let (own, worked) = charge_mend::mended(e, ch.car, ch)?;
+    let line = if worked.grid || worked.grid_gone.is_some() { None } else { charge_mend::page_grid(e, ch.car, &own)? };
+    let mut m = own.into_owned();
+    m.energy_added_kwh = energy_added_of(&m).0;
+    m.energy_used_kwh = line.or(m.energy_used_kwh);
+    m.kind = kind_of(&m, &x.places).kind;
+    if let Some(top) = charge_mend::top_worked(e, m.car, &m, m.kind)? {
+        m.power_max_kw = top;
+    }
+    Ok(m)
+}
+
+/// A charge as its `charge_started` event tells it: an import's row, whole when it comes, with the figures its page
+/// shows ([`as_ended`]); any other as it is.
+pub(crate) fn as_started(e: &Engine, ch: &Charge, x: &Ctx) -> QResult<Charge> {
+    if ch.source.is_imported() { as_ended(e, ch, x) } else { Ok(ch.clone()) }
+}
+
 fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeView {
     let live = x.live == Some(ch.id);
     let ms = ch.end_ms.saturating_sub(ch.start_ms);
@@ -1021,6 +1075,7 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
         energy_note: energy_note.map(str::to_string),
         energy_grid_kwh: r(grid, 3),
         energy_grid_source: grid.map(|_| if kind.kind == Some(ChargeKind::Dc) { "imported" } else { "measured" }),
+        energy_grid_note: None,
         dc_inlet_kwh: None,
         losses_kwh: r(compared.map(|(a, g)| g - a), 3),
         efficiency_pct: r(compared.map(|(a, g)| a / g * 100.0), 1),
@@ -1039,6 +1094,7 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
         range_added_km: r(range_added, 1),
         range_per_hour_km: r(range_added.filter(|_| hours > 0.01).map(|ra| ra / hours), 1),
         power_max_kw: r(ch.power_max_kw, 1),
+        power_max_source: ch.power_max_kw.map(|_| "reported"),
         power_avg_kw: r(power_avg, 1),
         power_avg_note: power_avg_note.map(str::to_string),
         outside_avg_c: r(ch.outside_temp_avg_c, 1),
@@ -1078,6 +1134,7 @@ pub(crate) fn provisional_view(c: &Car, p: &super::now::Provisional) -> ChargeVi
         energy_note: None,
         energy_grid_kwh: None,
         energy_grid_source: None,
+        energy_grid_note: None,
         dc_inlet_kwh: None,
         losses_kwh: None,
         efficiency_pct: None,
@@ -1092,6 +1149,7 @@ pub(crate) fn provisional_view(c: &Car, p: &super::now::Provisional) -> ChargeVi
         range_added_km: None,
         range_per_hour_km: None,
         power_max_kw: None,
+        power_max_source: None,
         power_avg_kw: None,
         power_avg_note: None,
         outside_avg_c: None,
@@ -2627,7 +2685,8 @@ pub struct PlaceStat {
     pub sessions: u64,
     pub energy_added_kwh: f64,
     pub cost_by_currency: Vec<Money>,
-    /// Over the grid energy where known, else the energy into the pack; null with more than one currency.
+    /// Over the grid energy where known, else the energy into the pack, of the charges whose energy is known; null with
+    /// more than one currency.
     pub price_per_kwh: Option<f64>,
     /// The saved place's price in force today (null for a spot that is no saved place, or a place with no price).
     pub place_price: Option<super::places::Price>,
@@ -2651,6 +2710,8 @@ struct Spot {
     /// those when several are as sure, so the label does not hang on which charge there is the oldest.
     named: NameFrom,
     cost: BTreeMap<String, f64>,
+    /// The cost of the charges whose energy is known, and that energy: the price per kWh is over them alone.
+    basis_cost: f64,
     basis_kwh: f64,
     cars: BTreeSet<CarId>,
 }
@@ -2706,6 +2767,7 @@ pub fn charging_places(
                 cars: Vec::new(),
             },
             cost: BTreeMap::new(),
+            basis_cost: 0.0,
             basis_kwh: 0.0,
             cars: BTreeSet::new(),
         });
@@ -2722,7 +2784,10 @@ pub fn charging_places(
             // (the energy its price is over: the kWh billed, the grid's it keeps or the pack's, which can be another
             // figure than the grid energy shown)
             let over = v.price_per_kwh.as_ref().and_then(|p| p.kwh);
-            s.basis_kwh += over.or(v.energy_grid_kwh).or(v.energy_added_kwh).unwrap_or(0.0);
+            if let Some(kwh) = over.or(v.energy_grid_kwh).or(v.energy_added_kwh).filter(|k| *k > 0.0) {
+                s.basis_cost += cost.amount;
+                s.basis_kwh += kwh;
+            }
         }
         Ok(true)
     })?;
@@ -2730,8 +2795,7 @@ pub fn charging_places(
         .into_iter()
         .map(|(key, s)| {
             let mut st = s.stat;
-            let total: f64 = s.cost.values().sum();
-            st.price_per_kwh = r((s.cost.len() == 1 && s.basis_kwh > 0.0).then(|| total / s.basis_kwh), 4);
+            st.price_per_kwh = r((s.cost.len() == 1 && s.basis_kwh > 0.0).then(|| s.basis_cost / s.basis_kwh), 4);
             st.energy_added_kwh = r(Some(st.energy_added_kwh), 3).unwrap_or(0.0);
             st.cost_by_currency = money(s.cost);
             st.cars = s.cars.into_iter().map(CarRef).collect();

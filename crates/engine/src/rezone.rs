@@ -486,6 +486,20 @@ impl Engine {
         }))
     }
 
+    /// Whether a re-dating of `input`'s data for `car` was ever done (an admin's, or one the server asked by itself).
+    pub(crate) fn rezone_on_record(&self, input: Input, car: CarId) -> Result<bool> {
+        let noted = self.rezone_noted(car, input)?;
+        Ok(!noted.done.is_empty() || !noted.zones.is_empty())
+    }
+
+    /// Carries on the re-dating of `input`'s data for `car` that was cut off, if any, as it was asked.
+    pub(crate) fn rezone_carry_on(&self, input: Input, car: CarId) -> Result<Option<Rezoned>> {
+        match records::get::<Job>(&self.inner.db, records::NS, &job_key(car, input))? {
+            Some(j) => self.api_rezone(input, car, &j.from, &j.to, j.before_ms).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Whether a re-dating of `car`'s data is under way (a job not done: a full rebuild waits for it), the repair of
     /// its TeslaFi rows an older server read as UTC too ([`Engine::teslafi_utc_pending`]: its rows taken off may be in
     /// its job only).

@@ -494,13 +494,13 @@ export async function mount(ctx) {
   const recent = dataTable(ctx, {
     // (a time in another zone than the page's says which: two cars' stops can be of two zones)
     title: 'Recent stops', icon: 'clock', path: 'visits', params: params({ sort: 'arrived_desc' }), limit: 15, csvName: 'travel-recent-stops', cover: 'locations.table.last_visited', cls: 'tv-tbl',
-    note: 'Newest first. A stop runs from arriving to leaving; one still under way says so.',
+    note: 'Newest first. A stop runs from arriving to leaving; one still under way says so, and the last one of a sold car, or of one an import alone knows, counts to the end of what is known.',
     columns: [
       { key: 'arrived_ms', label: 'Arrived', cover: 'locations.last_visited.date', render: (r) => dateTime(r.arrived_ms, rowTz(r)) + zoneTail(r.arrived_ms, rowTz(r), ctx.tz), csv: (r) => iso(r.arrived_ms) },
-      { key: 'left_ms', label: 'Left', render: (r) => (r.left_ms == null ? tag('still there', 'live') : dateTime(r.left_ms, rowTz(r)) + zoneTail(r.left_ms, rowTz(r), ctx.tz)), csv: (r) => iso(r.left_ms) },
+      { key: 'left_ms', label: 'Left', render: (r) => (r.left_ms == null ? (r.open_until_ms == null ? tag('still there', 'live') : h('span', { class: 'faint', title: 'No drive after it is known' }, 'last known there')) : dateTime(r.left_ms, rowTz(r)) + zoneTail(r.left_ms, rowTz(r), ctx.tz)), csv: (r) => iso(r.left_ms) },
       { key: 'dwell', label: 'Time there', num: true, title: 'Arriving to leaving; time without a log is named, not counted as asleep',
-        render: (r) => h('span', { class: 'cell-text' }, h('span', { class: 'main' }, dur((r.left_ms ?? ctx.api.now()) - r.arrived_ms)), r.unknown_ms ? h('span', { class: 'sub warn' }, `${dur(r.unknown_ms)} unknown`) : null),
-        csv: column('Time there (h)', (r) => Math.round(((r.left_ms ?? ctx.api.now()) - r.arrived_ms) / 36e3) / 100) },
+        render: (r) => h('span', { class: 'cell-text' }, h('span', { class: 'main' }, dur((r.left_ms ?? r.open_until_ms ?? ctx.api.now()) - r.arrived_ms)), r.unknown_ms ? h('span', { class: 'sub warn' }, `${dur(r.unknown_ms)} unknown`) : null),
+        csv: column('Time there (h)', (r) => Math.round(((r.left_ms ?? r.open_until_ms ?? ctx.api.now()) - r.arrived_ms) / 36e3) / 100) },
       { key: 'label', label: 'Place', cover: 'locations.last_visited.address',
         render: (r) => h('span', { class: 'cell-text' }, h('a', { class: 'main', href: placeHref(r), title: r.place ? 'Open this saved place' : 'Save this spot as a place' }, r.label || r.address?.short || spotText(r) || DASH),
           r.place && r.address?.short ? h('span', { class: 'sub' }, r.address.short) : null), csv: (r) => r.label },

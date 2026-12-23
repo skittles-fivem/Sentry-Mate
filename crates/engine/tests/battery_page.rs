@@ -400,6 +400,13 @@ fn a_car_giving_one_figure_for_rated_and_ideal_range_has_one_energy_factor() {
         assert_eq!(f["ideal_same_as_rated"], true, "{f}");
         assert!(f["rated_wh_per_km"].as_f64().is_some_and(|w| (w - 166.7).abs() < 0.1), "{f}");
         assert_eq!(f["ideal_wh_per_km"], f["rated_wh_per_km"], "computed: {f}");
+        assert!(f["readings"].as_u64().is_some_and(|n| n > 0), "{f}");
+        // one an import stored with the car says so: no readings behind it, nor a time of one
+        k.db.update_car(model::Car { efficiency_wh_km: Some(155.0), ..k.db.car(k.car).unwrap().unwrap() }).unwrap();
+        let f = factor();
+        assert_eq!(f["source"], "imported", "{f}");
+        assert_eq!(f["readings"], 0, "{f}");
+        assert_eq!((f["rated_wh_per_km"].as_f64(), f["as_of_ms"].is_null()), (Some(155.0), true), "{f}");
         // the owner's typed factor is the ideal one too
         let version = query::fleet::car_settings(e, k.car).unwrap().body.version;
         let body = serde_json::json!({ "version": version, "efficiency_wh_per_km_override": 150.0 });

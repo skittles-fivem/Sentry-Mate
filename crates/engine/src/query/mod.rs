@@ -33,6 +33,7 @@ pub mod gapfill;
 pub mod health_test;
 pub mod imports;
 pub mod keys;
+pub mod last_known;
 pub mod logbook;
 pub mod now;
 #[cfg(test)]

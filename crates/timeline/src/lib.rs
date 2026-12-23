@@ -70,7 +70,7 @@ pub use fuse::{
 pub use identified::Identified;
 pub use read::{LogRead, MAX_LOG_SAMPLES, read_log, read_log_with};
 pub use sample::{MAX_LIVE_MESSAGES, SampleBuilder, SampleParams, live_message_ids};
-pub use signals::{CHARGE_PIN_MIN_C, COOLANT_MIN_C, MIN_RECOMMENDED_BAR};
+pub use signals::{CHARGE_PIN_MIN_C, COOLANT_MIN_C, MIN_RECOMMENDED_BAR, NoReading};
 pub use states::{MAX_CHARGE_CARRY_MS, MIN_ASLEEP_MS, charge_carry_ms, is_settled};
 pub use timeline::{API_HOLD_MOST_MS, Input, Loss, Params, RULES_VERSION, Timeline, build, charge_id, drive_id};
 pub use vin::{VinCollector, decode_vin};

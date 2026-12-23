@@ -205,6 +205,17 @@ pub(crate) fn still_unknown(e: &Engine, car: CarId) -> QResult<Option<u64>> {
     }
 }
 
+/// Up to when a figure per day counts a car's days, if its data stopped (`still`, see [`still_unknown`]): there, or
+/// where its newest known state, shown drive or charge ends when that is later (an import that goes on after the car's
+/// own logs). The days after it are unknown, not days without driving or charging.
+pub(crate) fn days_until(e: &Engine, car: CarId, shown: &Shown, still: Option<u64>) -> QResult<Option<u64>> {
+    let Some(t) = still else { return Ok(None) };
+    let known = super::timeline::known_until(e, car)?;
+    let drive = drive_before(e, car, u64::MAX, shown, false)?.map(|d| d.end_ms);
+    let charge = super::parked::first_of::<Charge>(e, car, 0, u64::MAX, shown, true)?.map(|c| c.end_ms);
+    Ok(Some(t).max(known).max(drive).max(charge))
+}
+
 /// The start of the newest state the car's own inputs gave, if it is unknown.
 fn newest_unknown(e: &Engine, car: CarId) -> QResult<Option<u64>> {
     let q = db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) };
@@ -318,6 +329,9 @@ pub struct StatRow {
     pub period_start_ms: u64,
     pub period_end_ms: u64,
     pub label: String,
+    /// The days the row's costs per day are over, not rounded up to one: its length, up to where the car's data stopped
+    /// ([`days_until`]); 0 for a row wholly after it.
+    pub days: f64,
     pub time_driven_ms: u64,
     pub drives: u64,
     /// The odometer at the period's end less the odometer at its start, each worked out at that moment alone
@@ -370,7 +384,7 @@ pub struct StatRow {
     pub cost_estimated_by_currency: Vec<Money>,
     /// The cost and the estimates together, per currency.
     pub cost_total_by_currency: Vec<Money>,
-    /// That total over the logged distance (empty under 1 km) and over the period's days (at least one).
+    /// That total over the logged distance (empty under 1 km) and over the period's `days` (at least one).
     pub cost_total_per_100km: Vec<Money>,
     pub cost_total_per_day: Vec<Money>,
     pub net_wh_per_km: Option<f64>,
@@ -406,7 +420,8 @@ struct Acc {
     grid: f64,
     with_grid: u64,
     cost: BTreeMap<String, f64>,
-    basis: BTreeMap<String, f64>,
+    /// What the price per kWh is worked out from: the cost and the energy of the charges that know both.
+    by_kwh: BTreeMap<String, (f64, f64)>,
     priced: u64,
     estimated: u64,
     est: BTreeMap<String, f64>,
@@ -494,7 +509,12 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
                     } else {
                         v.dc_inlet_kwh.or(v.energy_added_kwh)
                     };
-                    *g.basis.entry(cost.currency.clone()).or_default() += basis.unwrap_or(0.0);
+                    // (money over energy nobody knows would only raise the price)
+                    if let Some(kwh) = basis.filter(|k| *k > 0.0) {
+                        let x = g.by_kwh.entry(cost.currency.clone()).or_default();
+                        x.0 += cost.amount;
+                        x.1 += kwh;
+                    }
                 }
                 g.priced += 1;
             } else if let Some((cur, amount)) = estimate(e, &places, &ch, &v, &c.time_zone, default_price.as_ref()) {
@@ -534,6 +554,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
             acc[i].stand = Some(acc[i].stand.unwrap_or(0.0) + kwh);
         }
     }
+    let until = days_until(e, car, &shown, still)?;
     let odo = odometer::of(e, car, None)?;
     let still = odometer_until(&odo, still);
     let odos = slots.iter().map(|s| odometer_kept_over(&odo, s.start, s.end, still));
@@ -546,12 +567,9 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
         let net = (g.km_e > 0.1).then(|| g.kwh / g.km_e * 1000.0);
         let gross = g.stand.filter(|_| g.km_e > 0.1).map(|st| (g.kwh + st) / g.km_e * 1000.0);
         let price: Vec<PriceIn> = g
-            .cost
+            .by_kwh
             .iter()
-            .filter_map(|(cur, amt)| {
-                let b = g.basis.get(cur).copied().filter(|b| *b > 0.0)?;
-                Some(PriceIn { currency: cur.clone(), value: r(Some(amt / b), 4)? })
-            })
+            .filter_map(|(cur, (amt, kwh))| Some(PriceIn { currency: cur.clone(), value: r(Some(amt / kwh), 4)? }))
             .collect();
         let per100: Vec<Money> = if g.km > 1.0 {
             g.cost
@@ -565,18 +583,20 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
         for (cur, amt) in &g.est {
             *total.entry(cur.clone()).or_default() += amt;
         }
-        let days = (span as f64 / DAY as f64).max(1.0);
+        // (the time after the car's data stopped is no day it cost nothing)
+        let days = until.map_or(s.end, |t| s.end.min(t)).saturating_sub(s.start) as f64 / DAY as f64;
         let per = |by: f64| -> Vec<Money> {
             total.iter().map(|(cur, amt)| Money { currency: cur.clone(), amount: cents(amt / by) }).collect()
         };
         let total_per100 = if g.km > 1.0 { per(g.km / 100.0) } else { Vec::new() };
-        let total_per_day = per(days);
+        let total_per_day = per(days.max(1.0));
         rows.push(StatRow {
             car: CarRef(car),
             time_zone: e.day_zone_name(c),
             period_start_ms: s.start,
             period_end_ms: s.end,
             label: s.label.clone(),
+            days: r(Some(days), 4).unwrap_or(0.0),
             time_driven_ms: g.driven_ms,
             drives: g.drives,
             distance_odometer_km: r(o0.zip(o1).map(|(a, b)| (b - a).max(0.0)), 3),
@@ -857,7 +877,8 @@ pub struct Totals {
     pub not_logged_km: Option<f64>,
     pub charges: u64,
     pub energy_added_kwh: f64,
-    /// Null when there are charges and none knows its grid energy.
+    /// What the charges' own `energy_grid_kwh` add up to, whatever told it (measured, billed, typed, imported or
+    /// estimated), as Statistics, Travel and the Charges list add them. Null when there are charges and none knows its.
     pub energy_grid_kwh: Option<f64>,
     pub grid_coverage_pct: Option<f64>,
     pub charging_efficiency_pct: Option<f64>,
@@ -904,22 +925,28 @@ pub fn totals(e: &Engine, car: CarId, source: Option<&str>) -> QResult<Scoped<To
     let (mut ac, mut dc) = (KindTotal { charges: 0, kwh: 0.0 }, KindTotal { charges: 0, kwh: 0.0 });
     let mut unknown_kind = KindTotal { charges: 0, kwh: 0.0 };
     let places = e.places();
+    let cx = super::charges::ctx(e, &c)?;
     each::<Charge>(e, car, 0, u64::MAX, src, &shown, false, |ch| {
+        super::decoding::go_on()?;
         charges += 1;
-        let ch = super::charge_mend::mended(e, car, &ch)?.0;
-        // (as the charges list shows them: a counter's stale energy left out, the kind told where no input said)
-        let kwh = super::charges::energy_added_of(&ch).0.unwrap_or(0.0);
-        added += kwh;
-        if let Some(g) = ch.energy_used_kwh {
+        // the grid energy as its page and every report have it (with nothing an import fills in: the totals are the same
+        // whether that is on or not); the rest, and the efficiencies, over its own two energies
+        if let Some(g) = super::charges::view(e, &c, &ch, &cx)?.energy_grid_kwh {
             grid += g;
             with_grid += 1;
         }
+        let (ch, worked) = super::charge_mend::mended(e, car, &ch)?;
+        // (as the charges list shows them: a counter's stale energy left out, the kind told where no input said)
+        let kwh = super::charges::energy_added_of(&ch).0.unwrap_or(0.0);
+        added += kwh;
         if let Some((a, g)) = super::charges::compared_energies(&ch) {
             added_compared += a;
             grid_compared += g;
         }
         let kind = super::charges::kind_of(&ch, &places).kind;
-        let fast = super::charges::dc_compared(kind, Some(kwh), ch.energy_used_kwh, ch.energies_comparable());
+        // (over what the import kept alone, never what its curve adds up to)
+        let kept = ch.energy_used_kwh.filter(|_| !worked.grid);
+        let fast = super::charges::dc_compared(kind, Some(kwh), kept, ch.energies_comparable());
         if let Some((a, g)) = fast {
             added_dc += a;
             grid_dc += g;

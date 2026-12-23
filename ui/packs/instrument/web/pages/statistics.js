@@ -85,7 +85,9 @@ const moneyCsv = (list) => (list || []).map((x) => `${x.amount ?? x.value} ${x.c
 const perDistCsv = (list) => (list || []).filter((x) => x.amount != null).map((x) => `${Math.round(convert(x.amount, 'money_per_distance') * 10000) / 10000} ${x.currency}`).join('; ');
 // the total cost of a row: priced plus estimated, per currency (an older server sends only the priced cost)
 const totalOf = (r) => r.cost_total_by_currency || r.cost_by_currency || [];
-const daysOf = (r) => Math.max(1, (r.period_end_ms - r.period_start_ms) / DAY);
+// the days its costs are over: up to where the car's data stopped (an older server does not say: the row's whole length)
+const recordedDays = (r) => r.days ?? (r.period_end_ms - r.period_start_ms) / DAY;
+const daysOf = (r) => Math.max(1, recordedDays(r));
 const scaled = (list, f) => (list || []).filter((x) => x.amount != null).map((x) => ({ currency: x.currency, amount: x.amount * f }));
 // the total per 100 km and per day of a row: from the server, else worked out from the row
 const totalPer100 = (r) => r.cost_total_per_100km || ((r.distance_logged_km ?? 0) > 1 ? scaled(totalOf(r), 100 / r.distance_logged_km) : []);
@@ -441,9 +443,10 @@ export async function mount(ctx) {
     const tagCur = total.size > 1;
     const costList = [...total].map(([currency, amount]) => ({ currency, amount: Math.round(amount * 100) / 100 }));
     const curText = (amount, c, kind = 'money') => `${format({ amount, currency: c }, kind)}${tagCur ? ` ${c}` : ''}`;
-    // the days of the period, once: with several cars every car's rows span the same days
+    // the days of the period, once: with several cars those of the car with the most (a row after a car's data stopped
+    // has none)
     const spanOf = new Map();
-    for (const r of rows) spanOf.set(r.car, (spanOf.get(r.car) || 0) + (r.period_end_ms - r.period_start_ms) / DAY);
+    for (const r of rows) spanOf.set(r.car, (spanOf.get(r.car) || 0) + recordedDays(r));
     const days = Math.max(1, ...spanOf.values());
     const priced = rows.some((r) => r.charges_priced != null) ? sum(rows.map((r) => r.charges_priced)) : null;
     const pricedText = priced == null ? (tagCur ? 'per currency, never added across' : null) : `priced ${formatNumber(priced)} of ${formatNumber(charges)} ${charges === 1 ? 'charge' : 'charges'}`;

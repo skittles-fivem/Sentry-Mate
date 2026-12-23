@@ -15,7 +15,11 @@
 //! engine  held/index               the held lots, by id
 //! engine  held/<id>/meta           what a lot holds and where it came from
 //! engine  held/<id>/part/<n>       its rows (a [`Bundle`] each)
+//! engine  car/<id>/moving-off      the lot whose rows are being taken off the car, while they are
 //! ```
+//!
+//! A car has one such note at a time: a move that was cut off is finished before another of the car begins
+//! ([`move_rows`]).
 
 use crate::importer::imported_id_of;
 use crate::query::logbook::{self, OwnPurpose};
@@ -204,6 +208,27 @@ impl Bundle {
         self.rows() == 0
     }
 
+    /// Whether it has every row of `o`, and what the owner entered on them.
+    fn has_all(&self, o: &Bundle) -> bool {
+        fn all<T, K: Ord>(have: &[T], want: &[T], key: impl Fn(&T) -> K) -> bool {
+            let have: BTreeSet<K> = have.iter().map(&key).collect();
+            want.iter().all(|x| have.contains(&key(x)))
+        }
+        // (a cost the file brought again was made again: the same amount)
+        let cost = |c: &(u64, u64, CostEntry)| (c.0, c.2.amount.to_bits(), c.2.currency.clone(), c.2.source.clone());
+        all(&self.drives, &o.drives, |d| (d.id, d.start_ms, d.end_ms))
+            && all(&self.charges, &o.charges, |c| (c.id, c.start_ms, c.end_ms))
+            && all(&self.states, &o.states, |s| (s.id, s.span.start_ms, s.span.end_ms))
+            && all(&self.updates, &o.updates, |u| (u.id, u.update.start_ms, u.update.end_ms))
+            && all(&self.samples, &o.samples, |p| p.t_ms)
+            && all(&self.points, &o.points, |p| p.t_ms)
+            && all(&self.costs, &o.costs, cost)
+            && o.purposes.iter().all(|x| self.purposes.contains(x))
+            && o.costs_before.iter().all(|x| self.costs_before.contains(x))
+            && o.charger_types.iter().all(|x| self.charger_types.contains(x))
+            && o.update_offers.iter().all(|x| self.update_offers.contains(x))
+    }
+
     fn span(&self) -> Option<(u64, u64)> {
         let a = self.spans.iter().map(|s| s.0).min()?;
         let b = self.spans.iter().map(|s| s.1).max()?;
@@ -353,7 +378,73 @@ pub(crate) fn detach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
     Ok(())
 }
 
-/// Stores a bundle on `car`: each row under the id it has there, with its cost and purpose.
+/// Why [`assign`] refuses a lot whose rows would replace other rows of the car ([`in_the_way`]).
+pub const OTHER_ROWS_THERE: &str = "The car has other rows of its own under the numbers of these rows (they come from \
+                                    another database of the same program), and they would be replaced. Nothing was \
+                                    changed.";
+
+/// Whether the car has another row under the id one of `rows` would get there. TeslaMate numbers its rows from 1 in each
+/// database, so two databases' rows can meet in one id; the same row, there already, starts when it does. (TeslaFi's
+/// numbers are the site's own: a row that shares the time too is the same one, read again.)
+fn others_under<T: Item>(db: &Db, car: CarId, source: Source, rows: &[T]) -> Result<bool> {
+    for r in rows {
+        let Some(there) = db.get::<T>(car, imported_id_of(source, car, own_id(r.id())))? else { continue };
+        let read_again = source == Source::Teslafi && there.start_ms() <= r.end_ms() && there.end_ms() >= r.start_ms();
+        if there.start_ms() != r.start_ms() && !read_again {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the lot's rows, given to `car`, would replace other rows it has ([`others_under`]). Nothing is changed.
+pub fn in_the_way(db: &Db, lot: &str, car: CarId) -> Result<bool> {
+    let Some(h) = held(db, lot)? else { return Ok(false) };
+    for n in 0..h.parts {
+        let Some(b) = records::get::<Bundle>(db, NS, &part_key(lot, n))? else { continue };
+        if others_under(db, car, b.source, &b.drives)?
+            || others_under(db, car, b.source, &b.charges)?
+            || others_under(db, car, b.source, &b.states)?
+            || others_under(db, car, b.source, &b.updates)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Keeps the cost a row brought to the charge `id` of `car`. One typed on that charge holds against any but one typed
+/// later; of the two, an import's own cost is put aside behind the typed one, as [`crate::costs`] does.
+fn attach_cost(db: &Db, car: CarId, source: Source, (id, start_ms): (u64, u64), cost: &CostEntry) -> Result<()> {
+    let typed = |k: &CostEntry| k.source == "manual";
+    let mut aside = None;
+    records::change_costs(db, car, start_ms, |all| {
+        if all.get(&id).is_some_and(|k| typed(k) && (!typed(cost) || k.at_ms > cost.at_ms)) {
+            aside = Some(cost.clone());
+            return false;
+        }
+        aside = all.insert(id, cost.clone()).filter(|_| typed(cost));
+        true
+    })?;
+    match aside.filter(|k| source.site().is_some_and(|s| k.source == s.word())) {
+        // (over a place's price put aside before; not a 0 kept at a place, whose import told no currency)
+        Some(own) if own.place.is_none() => records::put(db, NS, &before_key(car, id), &own),
+        Some(own) => put_before(db, car, id, &own),
+        None => Ok(()),
+    }
+}
+
+/// Keeps the cost a charge had before one was typed, where none is kept yet.
+fn put_before(db: &Db, car: CarId, charge: u64, before: &CostEntry) -> Result<()> {
+    let key = before_key(car, charge);
+    if records::get::<CostEntry>(db, NS, &key)?.is_none() {
+        records::put(db, NS, &key, before)?;
+    }
+    Ok(())
+}
+
+/// Stores a bundle on `car`: each row under the id it has there, with its cost and purpose. A cost typed there holds
+/// ([`attach_cost`]).
 pub(crate) fn attach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
     let src = b.source;
     let id = |old: u64| imported_id_of(src, car, own_id(old));
@@ -408,10 +499,10 @@ pub(crate) fn attach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
         crate::importer::write_merged(db, car, src, &mut b.points.clone())?;
     }
     for (cid, start, cost) in &b.costs {
-        records::put_cost(db, car, id(*cid), *start, Some(cost.clone()))?;
+        attach_cost(db, car, src, (id(*cid), *start), cost)?;
     }
     for (cid, before) in &b.costs_before {
-        records::put(db, NS, &before_key(car, id(*cid)), before)?;
+        put_before(db, car, id(*cid), before)?;
     }
     let purposes: Vec<(u64, u64, OwnPurpose)> =
         b.purposes.iter().map(|(did, s, p)| (id(*did), *s, p.clone())).collect();
@@ -738,12 +829,56 @@ pub struct Move {
     pub at_ms: u64,
 }
 
+/// The lot of no import that came off the same car and holds every row of `b` already, with what the owner entered on
+/// them: a move cut off before the rows were taken off the car, or a file read again that brought them back.
+fn lot_with(db: &Db, source: Source, how: &HoldAs, b: &Bundle) -> Result<Option<String>> {
+    if how.import.is_some() || how.from_car.is_none() {
+        return Ok(None);
+    }
+    let Some((a, z)) = b.span() else { return Ok(None) };
+    for h in held_all(db)? {
+        let same = h.import.is_none() && h.from_car == how.from_car && h.source == source && h.status != "assigned";
+        let over = h.held.first_ms.is_some_and(|t| t <= a) && h.held.last_ms.is_some_and(|t| t >= z);
+        if !same || !over {
+            continue;
+        }
+        let mut have = Bundle::new(source);
+        for n in 0..h.parts {
+            if let Some(p) = records::get::<Bundle>(db, NS, &part_key(&h.id, n))? {
+                have.drives.extend(p.drives);
+                have.charges.extend(p.charges);
+                have.states.extend(p.states);
+                have.updates.extend(p.updates);
+                have.samples.extend(p.samples);
+                have.points.extend(p.points);
+                have.costs.extend(p.costs);
+                have.purposes.extend(p.purposes);
+                have.costs_before.extend(p.costs_before);
+                have.charger_types.extend(p.charger_types);
+                have.update_offers.extend(p.update_offers);
+            }
+        }
+        if have.has_all(b) {
+            return Ok(Some(h.id));
+        }
+    }
+    Ok(None)
+}
+
 /// Moves the rows of `source` that start in `spans` (inclusive) from `from` to `to`, what the owner entered on them
 /// with them. The rows are stored at their new place before they are taken off the old one. The cars they go from and to
 /// are noted as to be made again first: the caller asks for it once all is moved, and the next start does should the
-/// server be killed before ([`Engine::note_whole_asked`]).
+/// server be killed before ([`Engine::note_whole_asked`]). A move off `from` that was cut off is finished first: its
+/// note would be lost to this one's.
 pub fn move_rows(e: &Engine, from: CarId, to: &Dest, source: Source, spans: &[(u64, u64)]) -> Result<Option<Move>> {
     let db = e.db();
+    if move_cut_off(db, from)? {
+        if e.teslafi_utc_pending(from) {
+            return Err(crate::Error::Other(crate::import_rezone::TESLAFI_UTC_BUSY.into()));
+        }
+        // (before the rows are read: what is left of the first move is in its lot already)
+        finish_cut_off(e, from)?;
+    }
     let b = collect(db, from, source, spans)?;
     if b.is_empty() {
         return Ok(None);
@@ -760,12 +895,25 @@ pub fn move_rows(e: &Engine, from: CarId, to: &Dest, source: Source, spans: &[(u
         }
         Dest::Hold(how) => {
             let how = HoldAs { from_car: Some(from), ..how.clone() };
-            let id = open_lot(db, source, &how, false)?;
-            hold(db, &id, b.clone())?;
+            let id = match lot_with(db, source, &how, &b)? {
+                Some(id) => id,
+                None => {
+                    let id = open_lot(db, source, &how, false)?;
+                    hold(db, &id, b.clone())?;
+                    id
+                }
+            };
             (None, Some(id))
         }
     };
+    // (noted until all are off: killed in between, the rest is taken off by [`finish_move`])
+    if let Some(id) = &lot {
+        records::put(db, NS, &moving_key(from), id)?;
+    }
     detach(db, from, &b)?;
+    if lot.is_some() {
+        db.kv().delete(NS, &moving_key(from))?;
+    }
     let (a, z) = b.span().unwrap_or((0, u64::MAX));
     for c in std::iter::once(from).chain(to_car) {
         e.emit(Event::Rows {
@@ -779,8 +927,63 @@ pub fn move_rows(e: &Engine, from: CarId, to: &Dest, source: Source, spans: &[(u
     Ok(Some(Move { from_car: Some(from), to_car, held: lot, moved, at_ms: now_ms() }))
 }
 
+/// The lot whose rows are being taken off a car ([`move_rows`]).
+fn moving_key(car: CarId) -> String {
+    format!("car/{car}/moving-off")
+}
+
+/// Whether a move of the car's rows to a lot was cut off before all were taken off it.
+pub fn move_cut_off(db: &Db, car: CarId) -> Result<bool> {
+    Ok(records::get::<String>(db, NS, &moving_key(car))?.is_some())
+}
+
+/// Takes off `car` what is left of the rows a move to a lot was cut off at: all of them are in the lot. Whether there
+/// was such a move (the caller asks for the car to be made again).
+pub fn finish_move(e: &Engine, car: CarId) -> Result<bool> {
+    if !move_cut_off(e.db(), car)? {
+        return Ok(false);
+    }
+    let _times = e.teslafi_utc_hold_off(car)?;
+    finish_cut_off(e, car)
+}
+
+/// [`finish_move`], by a caller that keeps the car's TeslaFi rows from being dated again meanwhile.
+fn finish_cut_off(e: &Engine, car: CarId) -> Result<bool> {
+    let db = e.db();
+    let Some(id) = records::get::<String>(db, NS, &moving_key(car))? else { return Ok(false) };
+    // (given a car meanwhile: its rows may be this car's again)
+    if let Some(h) = held(db, &id)?.filter(|h| h.status != "assigned" && h.from_car == Some(car)) {
+        e.note_whole_asked(car)?;
+        let mut parts = Vec::new();
+        for n in 0..h.parts {
+            parts.extend(records::get::<Bundle>(db, NS, &part_key(&id, n))?);
+        }
+        // (only the points the lot has: an import since may have brought others in its time)
+        let samples: BTreeSet<u64> = parts.iter().flat_map(|b| b.samples.iter().map(|p| p.t_ms)).collect();
+        let points: BTreeSet<u64> = parts.iter().flat_map(|b| b.points.iter().map(|p| p.t_ms)).collect();
+        let spans: BTreeSet<(u64, u64)> = parts.iter().flat_map(|b| b.spans.iter().copied()).collect();
+        for (a, z) in spans {
+            let z = z.saturating_add(1);
+            let mut left = db.read_points::<Sample>(car, h.source, a, z)?;
+            left.retain(|p| !samples.contains(&p.t_ms));
+            db.write_points::<Sample>(car, h.source, a, z, &left)?;
+            let mut left = db.read_points::<ChargePoint>(car, h.source, a, z)?;
+            left.retain(|p| !points.contains(&p.t_ms));
+            db.write_points::<ChargePoint>(car, h.source, a, z, &left)?;
+        }
+        for b in &mut parts {
+            b.spans.clear();
+            detach(db, car, b)?;
+        }
+    }
+    db.kv().delete(NS, &moving_key(car))?;
+    Ok(true)
+}
+
 /// Puts a held lot's rows on `car` (the lot is then `assigned`, its parts gone to the car). The car is noted as to be
-/// made again first, as [`move_rows`] notes it.
+/// made again first, as [`move_rows`] notes it. Refused with [`OTHER_ROWS_THERE`], nothing changed, where it would
+/// replace other rows of the car ([`in_the_way`]); the same rows there already (given before, or by an assignment that
+/// was cut off) are no hindrance.
 pub fn assign(e: &Engine, id: &str, car: CarId) -> Result<Move> {
     let db = e.db();
     if db.car(car)?.is_none() {
@@ -793,6 +996,9 @@ pub fn assign(e: &Engine, id: &str, car: CarId) -> Result<Move> {
     let Some(mut h) = held(db, id)? else { return Err(crate::Error::Damaged(format!("no held lot {id}"))) };
     if h.status == "assigned" {
         return Err(crate::Error::Damaged(format!("held lot {id} went to a car already")));
+    }
+    if in_the_way(db, id, car)? {
+        return Err(crate::Error::Other(OTHER_ROWS_THERE.into()));
     }
     e.note_whole_asked(car)?;
     let mut moved = Moved::default();
@@ -1089,8 +1295,10 @@ pub fn strays(e: &Engine, car: CarId) -> Result<Vec<Stray>> {
     Ok(out)
 }
 
-/// Without the import's files: moves each car's [`strays`] to a lot of their own, to wait for a car.
+/// Without the import's files: moves each car's [`strays`] to a lot of their own, to wait for a car. A move off the car
+/// that was cut off is finished first.
 pub fn rehome_strays(e: &Engine, car: CarId) -> Result<Vec<Move>> {
+    finish_move(e, car)?;
     let mut out = Vec::new();
     for st in strays(e, car)? {
         let how = HoldAs {

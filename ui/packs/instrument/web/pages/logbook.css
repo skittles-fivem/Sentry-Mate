@@ -61,6 +61,10 @@
 .lb-where { max-width: round(11.5rem, var(--e)); }
 .lb-table .col-grow { --min: round(7.5rem, var(--e)); --share: 50%; } /* From and To: half each of the room the others leave (app.css, col-grow) */
 .lb-where .main, .lb-where .sub { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* a place's name takes up to two lines over its address, and every row has the room for them: the list is drawn a window
+   at a time, by one height for all (shared/vlist.js) */
+.lb-table .vl-box { --vl-row: calc(round(4.5rem, var(--e)) + 1px); max-height: calc(round(2.625rem, var(--e)) + 1px + 8 * var(--vl-row)); }
+.lb-table .vl-table > tbody > tr:not(.vl-gap) > td { height: calc(round(4.5rem, var(--e)) - 2 * round(0.375rem, var(--e))); }
 .lb-pcell { max-width: round(15rem, var(--e)); }
 /* a narrower table (a laptop): the places and the purpose take less room, so every column fits without scrolling */
 .lb-table { container: lb-list / inline-size; }
@@ -126,6 +130,7 @@
 :root[data-phone] .lb-table .q-u { font-size: max(0.86em, var(--fs-floor)); }
 :root[data-phone] .lb-page .cell-text .sub { font-size: max(0.875rem, var(--fs-floor)); }
 :root[data-phone] .lb-seq { display: inline-flex; align-items: center; min-width: var(--tap); justify-content: flex-end; }
+:root[data-phone] .lb-where { min-width: round(10rem, var(--e)); } /* (the table scrolls sideways here: a name that wraps would leave its column one word wide) */
 :root[data-phone] .lb-rule { flex-wrap: wrap; }
 :root[data-phone] .lb-rule-text { flex-basis: 100%; overflow-wrap: anywhere; }
 /* (one column where two would cut a purpose's count, at a large Interface size) */

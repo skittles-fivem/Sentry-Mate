@@ -185,12 +185,14 @@ export async function mount(ctx) {
   // it out, never the fast charger's grid side
   const IMPORTED_USED = 'as imported: the car’s own reading at the inlet, not the charger’s grid side';
   const drawn = invoiced != null ? metric('From the grid', invoiced, 'energy', { cover: 'cd.stat.energy_used', explain: c.dc_inlet_kwh != null ? `${BILLED}; ${format(c.dc_inlet_kwh, 'energy')} at the inlet` : BILLED })
-    : ac && worked == null ? metric('Energy drawn', gridKwh, 'energy', { cover: 'cd.stat.energy_used', explain: est ? estWord : 'from the supply, AC line volts × amps', why: imported || apiAlone ? notIn : why })
-    : worked != null && !dc ? metric('Energy drawn', worked, 'energy', { cover: 'cd.stat.energy_used', explain: 'estimated from the volts and amps the car reported' })
+    : ac && worked == null ? metric('Energy drawn', gridKwh, 'energy', { cover: 'cd.stat.energy_used', explain: est ? estWord : 'from the supply, AC line volts × amps', why: c.energy_grid_note || (imported || apiAlone ? notIn : why) })
+    : worked != null && !dc ? metric('Energy drawn', worked, 'energy', { cover: 'cd.stat.energy_used', explain: 'estimated from the volts and amps, or the charging power, the car reported' })
     : worked != null ? metric('Energy used', worked, 'energy', { cover: 'cd.stat.energy_used', explain: 'estimated from the charging power the car reported; not the charger’s grid side' })
     : dc && gridKwh != null ? metric('Energy used', gridKwh, 'energy', { cover: 'cd.stat.energy_used', explain: IMPORTED_USED })
-    : dc ? metric('Delivered by the charger', c.dc_inlet_kwh, 'energy', { cover: 'cd.stat.energy_used', explain: c.fast_charger?.billed_kwh != null ? `at the inlet; the charger billed ${format(c.fast_charger.billed_kwh, 'energy')}` : "at the inlet (the charger's volts × amps); the grid side is not sent", why })
-      : metric('Energy drawn', null, 'energy', { cover: 'cd.stat.energy_used', why: 'Unknown whether AC or DC' });
+    : dc ? metric('Delivered by the charger', c.dc_inlet_kwh, 'energy', { cover: 'cd.stat.energy_used', explain: c.fast_charger?.billed_kwh != null ? `at the inlet; the charger billed ${format(c.fast_charger.billed_kwh, 'energy')}` : "at the inlet (the charger's volts × amps); the grid side is not sent", why: c.energy_grid_note || why })
+      : metric('Energy drawn', null, 'energy', { cover: 'cd.stat.energy_used', why: c.energy_grid_note || 'Unknown whether AC or DC' });
+  // an imported charge's 0 kW, worked out from its volts and amps: at the wall, so not beside "into the pack"
+  const peak = c.power_max_source === 'estimated' ? `peak ${format(c.power_max_kw, 'power')} at the wall, estimated from its volts and amps` : null;
   // (an AC charge of next to nothing that drew power all the same: why the figure is so low)
   const tookNone = ac && !live && c.energy_added_kwh != null && c.energy_added_kwh < 0.05 && c.energy_grid_kwh >= 0.1;
   const lost = c.losses_kwh != null ? `${format(c.losses_kwh, 'energy')} lost` : '';
@@ -211,7 +213,7 @@ export async function mount(ctx) {
       metric('Charging time', c.charging_ms, 'duration', { cover: 'cd.stat.duration', explain: c.plugged_ms != null ? `plugged in for ${formatDuration(c.plugged_ms)}` : 'first to last charging second' }),
       metric('Energy added', c.energy_added_kwh, 'energy', { cover: 'cd.stat.energy_added', explain: tookNone ? 'nothing measurable reached the battery; the car most likely used the power itself' : c.energy_added_kwh != null && c.energy_note ? 'worked out from the range added' : est ? estWord : "into the pack, the pack's volts × amps", why: c.energy_note || why }),
       drawn, eff,
-      metric('Average power', c.power_avg_kw, 'power', { cover: 'cd.stat.avg_power', explain: c.power_max_kw != null ? `peak ${format(c.power_max_kw, 'power')}, into the pack` : 'into the pack', why: c.power_avg_note || why }),
+      metric('Average power', c.power_avg_kw, 'power', { cover: 'cd.stat.avg_power', explain: peak ? `into the pack; ${peak}` : c.power_max_kw != null ? `peak ${format(c.power_max_kw, 'power')}, into the pack` : 'into the pack', why: c.power_avg_note || why }),
       avgTemp,
       metric('Range per hour', c.range_per_hour_km, 'range_rate', { explain: 'range added per hour of charging', why })),
     h('div', { class: 'charge-soc' },
@@ -528,7 +530,7 @@ export async function mount(ctx) {
       zoomed ? metric('Energy added', pw.length ? kwh : null, 'energy', { size: 'sm', explain: 'from the 1 Hz curve, power × time', why: 'No power here' })
         : metric('Energy added', c.energy_added_kwh, 'energy', { size: 'sm', explain: est ? estWord : 'the figure for this charge', why: c.energy_note || why }),
       zoomed ? metric('Average power', pw.length ? pw.reduce((s, v) => s + v, 0) / pw.length : null, 'power', { size: 'sm', explain: 'from the 1 Hz curve', why: 'No power here' })
-        : metric('Average power', c.power_avg_kw, 'power', { size: 'sm', explain: c.power_max_kw != null ? `peak ${format(c.power_max_kw, 'power')}` : null, why: c.power_avg_note || why }),
+        : metric('Average power', c.power_avg_kw, 'power', { size: 'sm', explain: peak || (c.power_max_kw != null ? `peak ${format(c.power_max_kw, 'power')}` : null), why: c.power_avg_note || why }),
       zoomed ? metric('Battery', soc.length > 1 ? soc[soc.length - 1] - soc[0] : null, 'percent', { size: 'sm', sign: true, explain: 'from the 1 Hz curve', why: 'No battery % here' })
         : metric('Battery', socAdded, 'percent', { size: 'sm', sign: true, why }));
   }

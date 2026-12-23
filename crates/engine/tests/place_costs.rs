@@ -776,6 +776,70 @@ async fn a_charge_without_a_position_is_where_the_car_stood_before_and_after_it(
     assert!(query::charges::charge(&e, d.car, too.id).unwrap().charge.position.is_none());
 }
 
+/// A logged charge whose position came without the odometer has the reading of before and after it, where the two are
+/// the same: from a drive or a charge, through several in a row, and the charge without a position beside it is placed
+/// by it. Nothing else of it changes, and where the car moved, a drive has no reading or one side is missing, it stays
+/// unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_charge_without_the_odometer_has_the_reading_the_car_stood_at() {
+    let d = data();
+    let older = d.start().await;
+    home(&older, d.car, Some(flat(0.30)));
+    older.idle().await;
+    assert!(older.stop_writers(Duration::from_secs(30)));
+    drop(older);
+    let at = |day: u64, odometer_km: Option<f64>| {
+        let mut ch = d.charge(Source::Live, 0, T0 + day * DAY);
+        if let Some(p) = &mut ch.position {
+            p.odometer_km = odometer_km;
+        }
+        ch
+    };
+    let (first, second) = (at(2, None), at(3, None));
+    let blind = Charge { position: None, ..at(4, None) };
+    let (moved, unread, last) = (at(8, None), at(11, None), at(14, None));
+    d.put(&[
+        first.clone(),
+        second.clone(),
+        blind.clone(),
+        at(5, Some(1000.1)),
+        moved.clone(),
+        at(9, Some(1050.0)),
+        unread.clone(),
+        at(13, Some(1050.0)),
+        last.clone(),
+    ]);
+    // (the one of day 12 went off and back unseen by the odometer)
+    let mut no_reading = drive(d.car, T0 + 12 * DAY, 0.0);
+    (no_reading.start_odometer_km, no_reading.end_odometer_km) = (None, None);
+    d.db.upsert(d.car, &[drive(d.car, T0 + DAY, 980.0), drive(d.car, T0 + 7 * DAY, 1000.1), no_reading]).unwrap();
+    let stored = |ch: &Charge| {
+        let rows = d.db.list::<Charge>(d.car, &db::Query::between(0, u64::MAX).limit(100)).unwrap().items;
+        rows.into_iter().find(|c| c.id == ch.id).unwrap()
+    };
+    let e = d.start().await;
+    for ch in [&first, &second] {
+        let mut want = ch.position.clone().unwrap();
+        want.odometer_km = Some(1000.0);
+        let got = stored(ch);
+        assert_eq!(got.position, Some(want), "its own position and time");
+        assert_eq!((got.start_ms, got.end_ms, got.place), (ch.start_ms, ch.end_ms, ch.place));
+        assert_eq!(query::charges::charge(&e, d.car, ch.id).unwrap().charge.odometer_km, Some(1000.0));
+        assert_eq!(shown(&e, ch), cost(6.6, "tariff"));
+    }
+    assert_eq!(shown(&e, &blind), cost(6.6, "tariff"), "placed between the two");
+    for ch in [&moved, &unread, &last] {
+        assert_eq!(stored(ch).position, ch.position, "day {}", (ch.start_ms - T0) / DAY);
+    }
+    // the charge worked out again without it (a late log, a rebuild): it has it again at the next run
+    assert!(e.stop_writers(Duration::from_secs(30)));
+    drop(e);
+    d.put(std::slice::from_ref(&first));
+    let e = d.start().await;
+    assert_eq!(query::charges::charge(&e, d.car, first.id).unwrap().charge.odometer_km, Some(1000.0));
+    assert_eq!(shown(&e, &first), cost(6.6, "tariff"));
+}
+
 /// A drive that comes late right before a charge takes its place and its cost off, though the charge itself is worked
 /// out again with it; and the place removed leaves the cost as it is, as any charge's, when the charge is again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1085,4 +1149,38 @@ async fn mqtt_tells_the_cost_the_lists_show() {
     let amount = |ch: &Charge| (ch.id, shown(&e, ch).map(|c| c.0));
     assert_eq!(told, [(away.id, None), (own.id, Some(6.6))]);
     assert_eq!(told, [amount(&away), amount(&own)], "as on their pages");
+}
+
+/// A logged charge whose cost an older server kept over a fraction of it, without a note of what it was over, costs all
+/// of its energy at the price it was kept at. One kept over a little less, or over more than it has now, stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cost_left_over_a_fraction_of_a_logged_charge_is_put_over_all_of_it() {
+    let d = data();
+    let e = d.start().await;
+    let pid = home(&e, d.car, Some(flat(0.30)));
+    let [cut, near, more] = [1, 2, 3].map(|n| d.charge(Source::Live, 0, T0 + n * DAY));
+    d.put(&[cut.clone(), near.clone(), more.clone()]);
+    e.place_costs_soon();
+    e.idle().await;
+    assert_eq!(everywhere(&e, d.car), vec![19.8; 4]);
+    save(&e, d.car, pid, price(flat(1.0)));
+    e.idle().await;
+    let key = format!("car/{}/costs/2026-01", d.car);
+    let raw = d.db.kv().get("engine", &key).unwrap().unwrap();
+    let mut all: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    for (ch, kwh, amount) in [(&cut, 1.5, 0.45), (&near, 21.9, 6.57), (&more, 30.0, 9.0)] {
+        let c = &mut all[ch.id.to_string()];
+        c["amount"] = serde_json::json!(amount);
+        c["parts"] = serde_json::json!([{ "rate": null, "per_kwh": 0.3, "kwh": kwh, "cost": amount }]);
+        assert!(c.as_object_mut().unwrap().remove("of").is_some());
+    }
+    d.db.kv().put("engine", &key, &serde_json::to_vec(&all).unwrap()).unwrap();
+    for _ in 0..2 {
+        e.place_costs_soon();
+        e.idle().await;
+        assert_eq!(shown(&e, &cut), cost(6.6, "tariff"), "22 kWh at the 0.30 it was kept at");
+        assert_eq!(query::charges::charge(&e, d.car, cut.id).unwrap().cost_breakdown.parts[0].kwh, Some(22.0));
+        assert_eq!(shown(&e, &near), cost(6.57, "tariff"));
+        assert_eq!(shown(&e, &more), cost(9.0, "tariff"));
+    }
 }

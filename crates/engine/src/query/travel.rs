@@ -69,10 +69,11 @@ pub struct Visit {
     /// When each of `charges` started (to place it on its day).
     #[serde(skip)]
     pub(crate) charge_starts: Vec<u64>,
-    /// Where a stop with no drive after it ends for counting: null while the car can still report (it lasts until
-    /// now), else when its history stops (a car with only imported history: nothing is known after that).
-    #[serde(skip)]
-    pub(crate) open_until: Option<u64>,
+    /// Where a stop with no drive after it ends for counting: left out while the car can still report (it lasts until
+    /// now), else when its history stops (a car with only imported history, or one marked sold: nothing is known after
+    /// that; [`super::timeline::history_end`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_until_ms: Option<u64>,
     /// Time inside the stop with no data (up to now when the car's data stopped during it).
     pub unknown_ms: u64,
     #[serde(flatten)]
@@ -190,7 +191,7 @@ struct Stops<'a> {
     live: Option<u64>,
     /// When the car's data stopped, if its newest state is unknown.
     still: Option<u64>,
-    /// When the history of a car with no CAN history stops (see [`Visit::open_until`]).
+    /// When the history of a car with no CAN history, or one marked sold, stops (see [`Visit::open_until_ms`]).
     history_end: Option<u64>,
     /// The offline town list, and the towns found so far by rounded position.
     towns: super::towns::Towns,
@@ -220,7 +221,7 @@ pub(crate) fn far_island_drives(e: &Engine, car: CarId, shown: &Shown) -> QResul
 impl Visit {
     /// When the stop ends for counting: when the car left, else when its history stops, else `now`.
     fn end_or(&self, now: u64) -> u64 {
-        self.left_ms.or(self.open_until).unwrap_or(now).min(now)
+        self.left_ms.or(self.open_until_ms).unwrap_or(now).min(now)
     }
 }
 
@@ -231,7 +232,7 @@ impl<'a> Stops<'a> {
         let day_zone = e.day_zone_name(&c);
         let live = super::drives::ctx(e, &c)?.live;
         let still = still_unknown(e, car)?;
-        let history_end = super::timeline::imported_history_end(e, car)?;
+        let history_end = super::timeline::history_end(e, car)?;
         let shown = Shown::new(e, car, None)?;
         let islands = far_island_drives(e, car, &shown)?;
         Ok(Stops {
@@ -300,7 +301,7 @@ impl<'a> Stops<'a> {
             drive_out: next.map(|n| n.id.to_string()),
             charges: Vec::new(),
             charge_starts: Vec::new(),
-            open_until: if next.is_none() { self.history_end.map(|t| t.max(d.end_ms)) } else { None },
+            open_until_ms: if next.is_none() { self.history_end.map(|t| t.max(d.end_ms)) } else { None },
             unknown_ms: 0,
             from: super::Sources::of(d.source, d.inputs),
         })

@@ -167,11 +167,14 @@ for (const pack of BUILTIN_PACKS) {
       assert.doesNotMatch(await page.locator('main').innerText(), /No signals yet|0 signals/);
       assert.equal(await page.locator('.hl-signals .tbl-count').innerText(), '', 'no false 0');
       broken.clear();
+      // (signals the car says it has no reading of)
+      await rewrite('/api/v1/cars/c1/signals/latest', (d) => ({ ...d, items: d.items.map((s) => ({ ...s, available: false, value: null, value_name: 'SNA' })) }));
       await tryAgain('.hl-totals, .hl-signals');
       await page.locator('.hl-totals .metric').first().waitFor({ timeout: 10000 });
       await page.locator('.hl-storage .hl-kinds').waitFor({ timeout: 30000 }); // (nobody pressed there: it is tried again by itself)
       await page.locator('.hl-signals tbody button[data-plot]').first().waitFor({ timeout: 10000 });
       assert.match(await page.locator('.hl-signals .tbl-count').innerText(), /\d/);
+      assert.equal(await page.locator('.hl-signals .hl-sig-val').first().innerText(), 'Not available');
       for (const box of ['.hl-totals', '.hl-storage', '.hl-signals']) assert.equal(await page.locator(`${box} [role="alert"]`).count(), 0, box);
 
       // the server: its health stands beside a storage that could not be read; no work is "none" twice; a disk that

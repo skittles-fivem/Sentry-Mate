@@ -393,12 +393,51 @@ fn plausible(kwh: f64, rated: Option<f64>) -> bool {
     }
 }
 
-/// What a charge's capacity reading is worked out with: the pack's rated size ([`plausible`]) and the car's own
-/// stored energy per km of rated range (kWh, [`stored_per_km`]).
+/// What a charge's capacity reading is worked out with: the pack's rated size ([`plausible`]), the car's own stored
+/// energy per km of rated range (kWh, [`stored_per_km`]) and the rated consumption its energy added is held against
+/// (Wh per km, [`energy_fits`]).
 #[derive(Debug, Clone, Copy, Default)]
 struct PerCharge {
     rated: Option<f64>,
     per_km: Option<f64>,
+    wh_per_km: Option<f64>,
+}
+
+impl PerCharge {
+    fn of(e: &Engine, c: &Car, s: &super::fleet::CarSettings, buffer: Option<f64>) -> QResult<PerCharge> {
+        let per_km = stored_per_km(e, c, buffer)?;
+        let wh_per_km = match sane_factor(per_km.map(|k| k * 1000.0)).or(sane_factor(c.efficiency_wh_km)) {
+            Some(w) => Some(w),
+            None => sane_factor(super::fleet::vehicle_defaults(e, c.id)?.efficiency_wh_per_km),
+        };
+        Ok(PerCharge { rated: rated_kwh(e, c.id, s)?, per_km, wh_per_km })
+    }
+}
+
+/// The charges that must give a believable capacity reading before a loss of capacity (or a value when new) rests on
+/// them: one or two whole-number % readings say too little.
+const MIN_CHARGES: usize = 3;
+/// The least share of the car's rated consumption that a charge's energy added may be per km of rated range it gained.
+/// The energy that went into the pack is never less than the pack stored; the rest is room for another build's factor.
+const LEAST_OF_FACTOR: f64 = 0.7;
+/// The energy added may be this many times the most a pack stores per km (heating the pack, running the car).
+const MOST_OVER_FACTOR: f64 = 1.5;
+/// The range at 100 % (km) a charge's % and range must give for its range to tell of its energy.
+const FULL_RANGE_KM: std::ops::RangeInclusive<f64> = 150.0..=900.0;
+
+/// Whether a charge's energy added can be what its range took. A pack worn or new stores the same energy per km of
+/// rated range (the range shrinks with the pack), so an energy far below that is not the charge's (an import's
+/// counter that missed most of it) and not a worn pack. True where there is nothing to tell by: no energy or range, or
+/// a range that does not go with the `pct` the charge added.
+fn energy_fits(ch: &Charge, pct: f64, wh_per_km: Option<f64>) -> bool {
+    let Some(added) = ch.energy_added_kwh.filter(|k| k.is_finite() && *k > 0.0) else { return true };
+    let Some(km) = ch.end_range_km.zip(ch.start_range_km).map(|(b, a)| b - a) else { return true };
+    if !FULL_RANGE_KM.contains(&(km / pct * 100.0)) {
+        return true;
+    }
+    let (lo, hi) = (*FACTOR_WH_PER_KM.start(), *FACTOR_WH_PER_KM.end());
+    let least = wh_per_km.map_or(lo, |w| (w * LEAST_OF_FACTOR).max(lo));
+    (least..=hi * MOST_OVER_FACTOR).contains(&(added * 1000.0 / km))
 }
 
 /// A charge's capacity reading: `(usable kWh, basis, energy stored kWh)`.
@@ -414,9 +453,13 @@ struct PerCharge {
 /// energy *stored* over that %: the rated range the charge added (the car works its rated range out from the energy
 /// above the buffer) times the car's own stored energy per km of rated range. Where no such factor is known (no pack
 /// energy readings), the energy added stands in for it (`energy_added`), and reads high.
+///
+/// The charge is given with the energies its page shows ([`super::charges::with_own_energies`]): the wall's power
+/// counted as the pack's, or the counter of the charge before, is none of them. One whose energy added still cannot
+/// be what its % and range took ([`energy_fits`]) gives no reading.
 fn charge_usable(ch: &Charge, pc: PerCharge) -> Option<(f64, &'static str, f64)> {
     let (a, b) = (r(ch.start_soc, 1)?, r(ch.end_soc, 1)?);
-    if b - a < 10.0 {
+    if b - a < 10.0 || !energy_fits(ch, b - a, pc.wh_per_km) {
         return None;
     }
     let by_range = pc
@@ -1004,13 +1047,14 @@ fn rated_factor_unchecked(e: &Engine, c: &Car, s: &super::fleet::CarSettings, bu
             as_of_ms: None,
         });
     }
+    // (the car keeps the number alone, not which import brought it)
     if let Some(v) = c.efficiency_wh_km {
         return Ok(Factor {
             rated: Some(v),
             ideal: ideal_of(v),
             ideal_same,
             has_ideal,
-            source: Some("energy_and_range"),
+            source: Some("imported"),
             readings: 0,
             as_of_ms: None,
         });
@@ -1179,6 +1223,23 @@ fn pack_json(swap: Option<Swap>) -> Value {
     json!({ "replaced_ms": swap.map(|w| w.at_ms), "source": swap.map(|w| w.source) })
 }
 
+/// The capacity when new ([`new_capacity`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct NewCapacity {
+    kwh: Option<f64>,
+    source: Option<&'static str>,
+    /// It is the full pack, not the usable capacity.
+    is_full: bool,
+    /// It rests on fewer than [`MIN_CHARGES`] charges: shown, but no loss is told from it.
+    few: bool,
+}
+
+impl NewCapacity {
+    fn known(kwh: f64, source: &'static str, is_full: bool) -> NewCapacity {
+        NewCapacity { kwh: Some(kwh), source: Some(source), is_full, few: false }
+    }
+}
+
 /// The usable capacity when new, where it comes from and whether it is the full pack (early readings without a
 /// buffer): the owner's, the pack's readings of its first 30 days (a history that starts with the car new), the
 /// pack when new of the car's build (VIN, CAN configuration: `vehicle_info`), the first imported charges (the energy
@@ -1191,11 +1252,11 @@ fn new_capacity(
     swap: Option<Swap>,
     shown: &Shown,
     pc: PerCharge,
-) -> QResult<(Option<f64>, Option<&'static str>, bool)> {
+) -> QResult<NewCapacity> {
     // after a replacement the owner's value when new is the new pack's
     let owner = if swap.is_some() { s.pack_new_kwh } else { s.capacity_new_kwh };
     if let Some(v) = owner {
-        return Ok((Some(v), Some("owner"), false));
+        return Ok(NewCapacity::known(v, "owner", false));
     }
     if let Some((t0, true)) = start {
         // usable (full pack less the buffer) where the pack names its buffer, else the full pack: `/battery` then
@@ -1208,10 +1269,10 @@ fn new_capacity(
             }
         }
         if let Some(m) = median(usable) {
-            return Ok((Some(m), Some("early_bms"), false));
+            return Ok(NewCapacity::known(m, "early_bms", false));
         }
         if let Some(m) = median(full) {
-            return Ok((Some(m), Some("early_bms"), true));
+            return Ok(NewCapacity::known(m, "early_bms", true));
         }
     }
     // the pack when new of the car's build (its usable kWh, else its full pack): ahead of the charges, which come
@@ -1220,7 +1281,7 @@ fn new_capacity(
     if swap.is_none()
         && let Some((v, full)) = super::fleet::vehicle_defaults(e, c.id)?.capacity_new_kwh
     {
-        return Ok((Some(v), Some(super::fleet::VehicleDefaults::SOURCE), full));
+        return Ok(NewCapacity::known(v, super::fleet::VehicleDefaults::SOURCE, full));
     }
     // the earliest ten imported charges' readings, on the same basis as the pack's own (the energy they stored, see
     // [`charge_usable`]); those that can only give the energy they added are kept apart: they read high
@@ -1228,20 +1289,20 @@ fn new_capacity(
     // (imported charges of the pack before a replacement are not the new pack's)
     let from = swap.map_or(0, |w| w.at_ms);
     each_row::<Charge>(e, c.id, from, u64::MAX, Some(super::SourceFilter::Import(None)), shown, false, |ch| {
-        match charge_usable(&ch, pc) {
+        match charge_usable(&super::charges::with_own_energies(e, &ch)?, pc) {
             Some((u, "rated_range", _)) => stored.push(u),
             Some((u, _, _)) if added.len() < 10 => added.push(u),
             _ => {}
         }
         Ok(stored.len() < 10)
     })?;
-    if let Some(m) = median(stored) {
-        return Ok((Some(m), Some("imported_charges"), false));
-    }
-    Ok(match median(added) {
-        Some(m) => (Some(m), Some("imported_charges_energy_added"), false),
-        None => (None, None, false),
-    })
+    let from_charges = |v: Vec<f64>, source: &'static str| {
+        let few = v.len() < MIN_CHARGES;
+        median(v).map(|m| NewCapacity { few, ..NewCapacity::known(m, source, false) })
+    };
+    Ok(from_charges(stored, "imported_charges")
+        .or_else(|| from_charges(added, "imported_charges_energy_added"))
+        .unwrap_or_default())
 }
 
 /// The full-charge range when new: the owner's, else from the drives of the first 30 days of a history that starts
@@ -1321,7 +1382,7 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
     let buffer = packs.iter().find_map(|p| p.buffer_kwh);
     // the charges' readings, newest first: the last five give a usable capacity where the pack sends none
     let live = live_charge(e, &c)?;
-    let pc = PerCharge { rated: rated_kwh(e, car, &s)?, per_km: stored_per_km(e, &c, buffer)? };
+    let pc = PerCharge::of(e, &c, &s, buffer)?;
     let (mut charge_usable_v, mut imported, mut charges_n) = (Vec::new(), false, 0u64);
     let mut charges_basis = None;
     // by kind, as `/totals` counts them: a charge whose kind no input told is neither AC nor DC
@@ -1332,6 +1393,8 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
     each_row::<Charge>(e, car, 0, u64::MAX, None, &shown, true, |ch| {
         charges_n += 1;
         imported |= ch.source.is_imported();
+        // (its energies as its page shows them, for its capacity reading and the totals alike)
+        let ch = super::charges::with_own_energies(e, &ch)?;
         if Some(ch.id) != live
             && charge_usable_v.len() < 5
             && ch.start_ms >= since
@@ -1343,7 +1406,7 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
                 charges_basis = Some(b);
             }
         }
-        let k = super::charges::energy_added_of(&super::charge_mend::mended(e, car, &ch)?.0).0.unwrap_or(0.0);
+        let k = ch.energy_added_kwh.unwrap_or(0.0);
         match super::charges::kind_of(&ch, &places).kind {
             Some(ChargeKind::Ac) => ac += k,
             Some(ChargeKind::Dc) => dc += k,
@@ -1359,7 +1422,8 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
         drive_kwh += super::drives::listed(&d, drive_rated).0.unwrap_or(0.0);
         Ok(true)
     })?;
-    let (new_kwh, new_source, new_is_full) = new_capacity(e, &c, &s, start, swap, &shown, pc)?;
+    let NewCapacity { kwh: new_kwh, source: new_source, is_full: new_is_full, few: new_few } =
+        new_capacity(e, &c, &s, start, swap, &shown, pc)?;
     let (range_new, range_new_source) = new_range(e, car, &s, start, &shown)?;
     let factor = rated_factor(e, &c, &s, buffer)?;
 
@@ -1392,7 +1456,10 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
     // the value when new on the basis of the usable readings: a full pack less the buffer (with no buffer known the
     // readings are full packs too, and it is the value itself)
     let new_usable = new_kwh.map(|n| if new_is_full { n - buffer.unwrap_or(0.0) } else { n });
-    let diff = new_kwh.zip(now_basis).map(|(n, u)| n - u);
+    // a loss is told from the pack's own reading, or from enough charges: not from one or two
+    let by_pack = basis == Some("pack") || (new_is_full && pack_full.is_some());
+    let too_few = new_few || (!by_pack && charge_usable_v.len() < MIN_CHARGES);
+    let diff = new_kwh.zip(now_basis).filter(|_| !too_few).map(|(n, u)| n - u);
     // a pack is never healthier than new: a reading above the value when new (a typed value too low, or one from
     // early readings below a noisy reading now) is no loss, and a note says so
     let above_new = diff.is_some_and(|d| d < 0.0);
@@ -1446,6 +1513,9 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
     }
     if swap.is_some() {
         notes.push("pack_replaced");
+    }
+    if has_history && too_few {
+        notes.push("too_few_readings");
     }
     if !has_history {
         notes.push("no_history");
@@ -1683,11 +1753,13 @@ pub fn capacity(
     let (start, swap) = pack_start(e, &c, &s, &shown)?;
     let since = swap.map_or(0, |w| w.at_ms);
     let buffer = recent_packs_newest_buffer(e, &c)?;
-    let pc = PerCharge { rated: rated_kwh(e, car, &s)?, per_km: stored_per_km(e, &c, buffer)? };
+    let pc = PerCharge::of(e, &c, &s, buffer)?;
     let rated = pc.rated;
-    let (new_kwh, _, new_is_full) = new_capacity(e, &c, &s, start, swap, &shown, pc)?;
+    let new = new_capacity(e, &c, &s, start, swap, &shown, pc)?;
+    // (one that rests on too few charges gives no warranty line, as it gives no health figure)
+    let new_kwh = new.kwh.filter(|_| !new.few);
     // (a full pack when new against usable readings; with no buffer known the readings are full packs too)
-    let over = if new_is_full { buffer.unwrap_or(0.0) } else { 0.0 };
+    let over = if new.is_full { buffer.unwrap_or(0.0) } else { 0.0 };
     let sig = format!("capacity|{car}|{}|{group}|{by_odo}|{}", period.sig(), e.zone_sig());
     let after = super::read_after(paging, &sig)?;
     let key_of = |rd: &Reading| -> (f64, String) {
@@ -1705,7 +1777,7 @@ pub fn capacity(
             let mut page = PageBuf { rows: Vec::new(), cap: limit + 1, after: after.as_ref() };
             each_row::<Charge>(e, car, a, b, None, &shown, false, |ch| {
                 if Some(ch.id) != live
-                    && let Some(rd) = charge_reading(&ch, buffer, pc)
+                    && let Some(rd) = charge_reading(&super::charges::with_own_energies(e, &ch)?, buffer, pc)
                 {
                     if let (Some(o), Some(u)) = (rd.odometer_km, rd.usable_kwh)
                         && rd.t_ms >= since
@@ -2608,8 +2680,8 @@ pub fn efficiency(
                 "rated_wh_per_km": r(f.rated, 1), "ideal_wh_per_km": r(f.ideal, 1), "ideal_same_as_rated": f.ideal_same,
                 "has_ideal_range": f.has_ideal, "source": f.source,
                 "readings": f.readings,
-                // a typed value has no time
-                "as_of_ms": if f.source == Some("owner") { None } else { f.as_of_ms.or(last_end) },
+                // a typed or imported value has no time
+                "as_of_ms": if matches!(f.source, Some("owner" | "imported")) { None } else { f.as_of_ms.or(last_end) },
             }),
         },
     ))

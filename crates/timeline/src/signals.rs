@@ -802,31 +802,71 @@ pub const CHARGE_PIN_MIN_C: f64 = -54.5;
 /// rule is dropped when the Now is read; the stored history keeps neither, so no rebuild is needed.
 pub const COOLANT_MIN_C: f64 = -39.95;
 
+/// The value of a raw one a signal's value names give: a signed signal's may give its raw bits unsigned
+/// (UI_energyAtDestination's SNA is 32768).
+fn scaled(sig: &dbc::Signal, raw: i64) -> f64 {
+    let half = (sig.signed && (1..=64).contains(&sig.length)).then(|| 1i128 << (sig.length - 1));
+    let raw = match half {
+        Some(h) if i128::from(raw) >= h && i128::from(raw) < 2 * h => i128::from(raw) - 2 * h,
+        _ => i128::from(raw),
+    };
+    raw as f64 * sig.factor + sig.offset
+}
+
+/// The value of an unsigned signal with every bit set.
+fn all_bits(sig: &dbc::Signal) -> Option<f64> {
+    (!sig.signed && (1..=63).contains(&sig.length) && sig.factor != 0.0)
+        .then(|| ((1u64 << sig.length) - 1) as f64 * sig.factor + sig.offset)
+}
+
+/// The values a signal's DBC names "not available".
+fn named_unavailable(sig: &dbc::Signal) -> Vec<f64> {
+    let names = || sig.values.iter().flatten().filter(|(_, n)| not_available(n));
+    let mut out: Vec<f64> = names().map(|(&r, _)| scaled(sig, r)).collect();
+    // a value name given in the signal's units, not its raw bits (Odometer3B6's SNA is 4294967, its 32 bits all set
+    // times 0.001): the raw value with every bit set is the one not available
+    if let Some(v) = all_bits(sig) {
+        let all = ((1u64 << sig.length) - 1) as f64;
+        if names().any(|(&r, _)| r as f64 == v.trunc() && r as f64 != all) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// The values a signal is sent with when the car has no reading of it: those its DBC names so (`SNA`, ...), and an
+/// empty (raw 0) or full (every bit set) field where Sentry Mate's own table (`WANTED`) reads that as no reading and
+/// the DBC gives it no other name. Any other value stands, however odd: nothing is told from the number alone.
+#[derive(Debug, Clone, Default)]
+pub struct NoReading(Vec<f64>);
+
+impl NoReading {
+    pub fn of(profile: dbc::Profile, sig: &dbc::Signal) -> NoReading {
+        let mut out = named_unavailable(sig);
+        let t = table(profile);
+        if let Some(cands) = t.by_series.get(sig.series.as_str()) {
+            // (a name that is not "not available" says what the value is: a speed limit's NONE is no limit)
+            let named = |v: f64| sig.values.iter().flatten().any(|(&raw, _)| same(scaled(sig, raw), v));
+            let unread = |v: f64| !named(v) && cands.iter().all(|&c| t.cands[c].read(v).is_none());
+            out.extend([Some(sig.offset), all_bits(sig)].into_iter().flatten().filter(|&v| unread(v)));
+        }
+        NoReading(out)
+    }
+
+    /// Whether a decoded value of the signal is one of them.
+    pub fn is(&self, v: f64) -> bool {
+        self.0.iter().any(|&n| same(n, v))
+    }
+}
+
 fn resolve(kind: Kind, sig: &dbc::Signal) -> Option<Cand> {
     let conv = match kind {
         Number(q, _, _) => conversion(q, &sig.unit)?,
         _ => Conv::SAME,
     };
-    // a signed signal's value names may give its raw bits unsigned (UI_energyAtDestination's SNA is 32768)
-    let half = (sig.signed && (1..=64).contains(&sig.length)).then(|| 1i128 << (sig.length - 1));
-    let scaled = |raw: i64| {
-        let raw = match half {
-            Some(h) if i128::from(raw) >= h && i128::from(raw) < 2 * h => i128::from(raw) - 2 * h,
-            _ => i128::from(raw),
-        };
-        raw as f64 * sig.factor + sig.offset
-    };
+    let scaled = |raw: i64| scaled(sig, raw);
     let names = sig.values.iter().flatten();
-    let mut unavailable: Vec<f64> = names.clone().filter(|(_, n)| not_available(n)).map(|(&r, _)| scaled(r)).collect();
-    // a value name given in the signal's units, not its raw bits (Odometer3B6's SNA is 4294967, its 32 bits all set
-    // times 0.001): the raw value with every bit set is the one not available
-    if !sig.signed && (1..=63).contains(&sig.length) && sig.factor != 0.0 {
-        let all = ((1u64 << sig.length) - 1) as f64;
-        let physical = (all * sig.factor + sig.offset).trunc();
-        if names.clone().any(|(&r, n)| not_available(n) && r as f64 == physical && r as f64 != all) {
-            unavailable.push(all * sig.factor + sig.offset);
-        }
-    }
+    let mut unavailable = named_unavailable(sig);
     let mut labels = Vec::new();
     let codes = match kind {
         Kind::Gear => names.filter_map(|(&r, n)| gear_named(n).map(|g| (scaled(r), gear_code(g)))).collect(),
@@ -1116,6 +1156,35 @@ mod tests {
             let warm = c.read(24.0).unwrap();
             assert!((warm - 24.0).abs() < 1e-9, "{name}: {warm}");
         }
+    }
+
+    /// What the Signals list shows as not available: only what the DBC or the table above says is no reading.
+    #[test]
+    fn a_signal_has_no_reading_only_where_the_dbc_or_the_table_says_so() {
+        let profile = dbc::Profile::Tesla3Y;
+        let of = |series: &str| {
+            let mut all = profile.dbc().messages.values().flat_map(|m| &m.signals);
+            NoReading::of(profile, all.find(|s| s.series == series).unwrap_or_else(|| panic!("{series}")))
+        };
+        // named by the DBC: every bit set, a signed field's lowest, and one named in the signal's own unit
+        let tyre = of("VCSEC_TPMSTemperature0");
+        assert!(tyre.is(215.0) && !tyre.is(21.0));
+        assert!(!tyre.is(150.0), "an odd value is the car's own: only an empty or full field is no reading");
+        let dest = of("UI_energyAtDestination");
+        assert!(dest.is(-327.68) && !dest.is(-3.2));
+        let odo = of("Odometer3B6");
+        assert!(odo.is(f64::from(u32::MAX) * 0.001) && !odo.is(43_210.5));
+        // the table's: an empty field and a full one of the charge port's pins
+        let pin = of("CP_pinTemperature1");
+        assert!(pin.is(-55.0) && pin.is(255.0 * 0.803_922 - 55.0) && !pin.is(0.803_922 - 55.0) && !pin.is(18.0));
+        // a 0 that is a reading stays one
+        assert!(!of("v12vBattCurrent261").is(0.0) && !of("UI_hvacReqTempSetpointLeft").is(15.0));
+        // the DBC's own name for a full field that is a state, not a missing reading
+        let limit = of("DAS_fusedSpeedLimit");
+        assert!(limit.is(0.0) && !limit.is(155.0) && !limit.is(50.0));
+        // nothing says what these mean at their lowest: left as sent
+        assert!(!of("v12vBattTemp261").is(-327.68) && !of("CP_boardTemperature").is(-50.0));
+        assert!(!of("VCFRONT_chillerInletTempEstimate").is(-64.0));
     }
 
     #[test]

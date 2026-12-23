@@ -50,6 +50,8 @@ def update_rows(req, h):
         mid = (u.end + nxt_start) // 2
         rows.append({
             "id": u.id, "car": car.id, "start_ms": u.start, "end_ms": None if live else u.end,
+            # (the mock has no update known only between two readings: each is dated by its start)
+            "changed_ms": u.start,
             "duration_ms": (req.now if live else u.end) - u.start,
             "since_previous_ms": u.start - prev_end if prev_end is not None else None,
             "version": v, "version_source": vs if v else None,
@@ -96,7 +98,7 @@ def _last_update(rows):
     if not rows:
         return None
     x = rows[-1]
-    return {k: x[k] for k in ("id", "start_ms", "end_ms", "version", "version_source")}
+    return {k: x[k] for k in ("id", "start_ms", "end_ms", "changed_ms", "version", "version_source")}
 
 
 def patch_update(req):

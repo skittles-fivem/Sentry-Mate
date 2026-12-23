@@ -170,6 +170,10 @@ entity's attributes:
 - With location publishing on, those of a drive, a charge and `user_present` also carry `latitude`, `longitude` and
   `address` (with `start_` and `end_` for a drive).
 
+A `drive_ended` gives the energy the drive's page shows, one worked out from the range used for an imported drive
+without its own. A `charge_ended` gives the `energy_added_kwh` and `kind` the charge's page shows, put right or worked
+out where the recorded ones are not the charge's; its `charge_started` tells what was known then.
+
 An automation for a drive that ended, for Home Assistant's automation editor (Edit in YAML):
 
 ```yaml

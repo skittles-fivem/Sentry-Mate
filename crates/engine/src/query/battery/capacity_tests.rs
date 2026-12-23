@@ -99,7 +99,8 @@ fn kit() -> Kit {
     kit_vin(NO_PACK_ROW)
 }
 
-fn kit_vin(vin_prefix: &str) -> Kit {
+/// A car with no history yet.
+fn bare(vin_prefix: &str) -> Kit {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -133,7 +134,14 @@ fn kit_vin(vin_prefix: &str) -> Kit {
     // a runtime for the queries, without the engine's own work (nothing here is to be decoded or rebuilt)
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     *crate::lock(&engine.inner.handle) = Some(rt.handle().clone());
-    let c = car_of(&engine, car).unwrap();
+    Kit { engine, car, _rt: rt, _dir: dir }
+}
+
+fn kit_vin(vin_prefix: &str) -> Kit {
+    let kit = bare(vin_prefix);
+    let (engine, car) = (&kit.engine, kit.car);
+    let db = engine.db().clone();
+    let c = car_of(engine, car).unwrap();
 
     // TeslaMate, from new: the first drive at 1,000 km, then a charge every 20 days for two years
     let t0 = DAY0 - 800 * DAY;
@@ -214,7 +222,7 @@ fn kit_vin(vin_prefix: &str) -> Kit {
             readings: 25,
             ..PackReading::default()
         };
-        super::super::pack_logs::keep(&engine, car, d, &name, 1, profile, day + 20 * HOUR, reading).unwrap();
+        super::super::pack_logs::keep(engine, car, d, &name, 1, profile, day + 20 * HOUR, reading).unwrap();
         let samples: Vec<Sample> = (8..20u64)
             .map(|h| {
                 let soc = 30.0 + 4.0 * (h - 8) as f64;
@@ -237,7 +245,31 @@ fn kit_vin(vin_prefix: &str) -> Kit {
     }
     records::put_meta(engine.db(), car, &meta).unwrap();
     db.upsert(car, &charges).unwrap();
-    Kit { engine, car, _rt: rt, _dir: dir }
+    kit
+}
+
+/// A car known from an import alone, with these charges, ten days apart: each `(% from, % to)` of a pack of `usable`
+/// kWh, with the energy it added or, where that is given, another one.
+fn imported_only(charges: &[((f64, f64), f64, Option<f64>)]) -> Kit {
+    let k = bare(LONG_RANGE);
+    let tm = Source::Teslamate;
+    let rows: Vec<Charge> = (0u64..)
+        .zip(charges)
+        .map(|(i, &(soc, usable, other))| {
+            let id = crate::importer::imported_id_of(tm, k.car, 500 + i as i64);
+            let (t, odo) = (DAY0 - 300 * DAY + i * 10 * DAY, 52_000.0 + 300.0 * i as f64);
+            let ch = charge(k.car, id, tm, model::Inputs::NONE, t, odo, soc, usable, 1.05);
+            Charge { energy_added_kwh: other.or(ch.energy_added_kwh), ..ch }
+        })
+        .collect();
+    k.engine.db().upsert(k.car, &rows).unwrap();
+    k
+}
+
+fn shown(k: &Kit) -> (Battery, Vec<Reading>) {
+    let paging = Paging { limit: Some(500), after: None };
+    let rows = capacity(&k.engine, k.car, &Period::new(None, None), None, None, &paging).unwrap().body.items;
+    (battery(&k.engine, k.car).unwrap().body, rows)
 }
 
 fn near(v: f64, want: f64, pct: f64) -> bool {
@@ -285,6 +317,79 @@ fn the_bms_the_value_when_new_and_every_charges_reading_agree() {
         let then = NEW - 1.4 * i as f64 / 35.0;
         assert!(near(rd.usable_kwh.unwrap(), then, 2.0), "{rd:?}: {then}");
     }
+}
+
+/// An import's one long charge whose energy is far too little for the % and range it gained is not a pack that lost
+/// more than half: no reading, no health, and the page says there is too little to tell by.
+#[test]
+fn a_charge_whose_energy_cannot_be_what_its_range_took_gives_no_capacity_or_health() {
+    let k = imported_only(&[((9.0, 74.0), 72.0, Some(22.5)), ((60.0, 66.0), 72.0, None)]);
+    let (b, rows) = shown(&k);
+    assert!(rows.is_empty(), "{rows:?}");
+    for key in ["usable_kwh", "health_pct", "degradation_pct", "difference_kwh", "basis"] {
+        assert!(b.capacity[key].is_null(), "{key}: {}", b.capacity);
+    }
+    assert!(b.notes.contains(&"too_few_readings"), "{:?}", b.notes);
+    // the pack when new is still the build's
+    assert_eq!(b.capacity["new_source"], json!("vehicle_info"), "{}", b.capacity);
+}
+
+/// One or two believable charges give their readings, but no loss; the third one does, and a wrong one among them
+/// changes nothing.
+#[test]
+fn health_waits_for_enough_believable_charges() {
+    let good = [((20.0, 80.0), 70.0, None), ((15.0, 85.0), 70.0, None), ((30.0, 90.0), 70.0, None)];
+    let (b, rows) = shown(&imported_only(&good[..2]));
+    assert_eq!(rows.len(), 2);
+    assert!(b.capacity["usable_kwh"].is_number() && b.capacity["health_pct"].is_null(), "{}", b.capacity);
+    assert!(b.notes.contains(&"too_few_readings"), "{:?}", b.notes);
+
+    let (all, rows) = shown(&imported_only(&good));
+    assert_eq!(rows.len(), 3);
+    assert!(all.capacity["health_pct"].is_number(), "{}", all.capacity);
+    assert!(!all.notes.contains(&"too_few_readings"), "{:?}", all.notes);
+
+    let mut mixed = good.to_vec();
+    mixed.push(((10.0, 75.0), 70.0, Some(24.0)));
+    let (b, rows) = shown(&imported_only(&mixed));
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(b.capacity["health_pct"], all.capacity["health_pct"]);
+}
+
+/// A pack that is truly worn keeps its figure: its range has shrunk with its energy.
+#[test]
+fn a_truly_worn_pack_keeps_its_health() {
+    let worn = [((20.0, 80.0), 48.0, None), ((15.0, 85.0), 48.0, None), ((30.0, 90.0), 48.0, None)];
+    let (b, rows) = shown(&imported_only(&worn));
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let f = |key: &str| b.capacity[key].as_f64().unwrap_or_else(|| panic!("{key}: {}", b.capacity));
+    assert!(near(f("usable_kwh"), 48.0 * 1.05, 0.5), "{}", b.capacity);
+    assert!(f("health_pct") < 75.0, "{}", b.capacity);
+    assert!(!b.notes.contains(&"too_few_readings"), "{:?}", b.notes);
+}
+
+/// What tells nothing against an energy leaves the reading alone: no range, a range that does not go with the %, or
+/// no energy at all.
+#[test]
+fn an_energy_is_only_judged_by_a_range_that_can_be() {
+    let ch = |added: Option<f64>, range: Option<(f64, f64)>| {
+        let made = charge(1, 1, Source::Teslamate, model::Inputs::NONE, DAY0, 100.0, (20.0, 70.0), 70.0, 1.05);
+        let (start_range_km, end_range_km) = (range.map(|x| x.0), range.map(|x| x.1));
+        Charge { energy_added_kwh: added, start_range_km, end_range_km, ..made }
+    };
+    let gained = Some((95.0, 335.0));
+    // 240 km of range: 36.75 kWh went in, 12 cannot have, nor 150
+    assert!(energy_fits(&ch(Some(36.75), gained), 50.0, Some(145.0)));
+    assert!(!energy_fits(&ch(Some(12.0), gained), 50.0, Some(145.0)));
+    assert!(!energy_fits(&ch(Some(12.0), gained), 50.0, None));
+    assert!(!energy_fits(&ch(Some(150.0), gained), 50.0, None));
+    // a slow charge on a cold day takes more than it stores
+    assert!(energy_fits(&ch(Some(55.0), gained), 50.0, Some(145.0)));
+    // nothing to judge by
+    assert!(energy_fits(&ch(Some(12.0), None), 50.0, Some(145.0)));
+    assert!(energy_fits(&ch(Some(12.0), Some((95.0, 100.0))), 50.0, Some(145.0)), "a range that stood still");
+    assert!(energy_fits(&ch(Some(12.0), Some((95.0, 900.0))), 50.0, Some(145.0)), "a range no car has");
+    assert!(energy_fits(&ch(None, gained), 50.0, Some(145.0)));
 }
 
 /// The rated consumption the drives lists weigh a drive against never waits for a log to be decoded while an older day

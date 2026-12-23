@@ -616,7 +616,7 @@ impl Engine {
             let job = match records::get::<Job>(db, NS, &job_key(car))? {
                 Some(j) => Some(j),
                 None if planning => {
-                    if self.teslafi_utc_held(car)? {
+                    if self.rebuild_holds(car)? {
                         pass.deferred.push(car);
                         continue;
                     }
@@ -633,7 +633,7 @@ impl Engine {
                 None => None,
             };
             let Some(job) = job else { continue };
-            if self.teslafi_utc_held(car)? {
+            if self.rebuild_holds(car)? {
                 // (its job is carried on at the next start)
                 pass.deferred.push(car);
                 continue;
@@ -655,7 +655,7 @@ impl Engine {
     }
 
     /// A full rebuild of the car, or a rebuild by day holding its records, is under way.
-    fn teslafi_utc_held(&self, car: CarId) -> Result<bool> {
+    pub(crate) fn rebuild_holds(&self, car: CarId) -> Result<bool> {
         let full = self
             .full_rebuild_status()?
             .is_some_and(|r| r.running() && (r.cars.contains(&car) || r.queued.iter().any(|p| p.car == car)));

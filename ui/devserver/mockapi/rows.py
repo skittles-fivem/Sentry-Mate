@@ -478,6 +478,8 @@ def charge_row(app, h, c, now, with_breakdown=False):
         "energy_grid_kwh": r(f["grid"], 3),
         # a DC charge's kept grid energy is an import's energy used (the car's inlet reading), labelled so
         "energy_grid_source": ("imported" if dc else "measured") if f["grid"] is not None else None,
+        # why an imported grid energy is left out (none here)
+        "energy_grid_note": None,
         "dc_inlet_kwh": r(f["inlet"], 3),
         "losses_kwh": r(f["grid"] - f["added"], 3) if f["grid"] is not None else None,
         "efficiency_pct": r(f["added"] / f["grid"] * 100, 1) if f["grid"] else None,
@@ -490,7 +492,8 @@ def charge_row(app, h, c, now, with_breakdown=False):
         "start_range_km": r(f["range0"], 1), "end_range_km": r(f["range1"], 1),
         "range_added_km": r(f["range_added"], 1),
         "range_per_hour_km": r(f["range_added"] / hours, 1) if hours > 0.01 else None,
-        "power_max_kw": r(f["pmax"], 1), "power_avg_kw": r(f["pavg"], 1), "power_avg_note": None,
+        "power_max_kw": r(f["pmax"], 1), "power_max_source": "reported" if f["pmax"] is not None else None,
+        "power_avg_kw": r(f["pavg"], 1), "power_avg_note": None,
         "outside_avg_c": r(c.outside, 1), "battery_avg_c": None if tm else r(f["batt_avg"], 1),
         **S.of_seg(c), "has_gaps": bool(c.gaps) or c.cut_ms is not None,
         "flags": {"in_progress": live, "gap_ms": int(f["gap_ms"]), "provisional": False},

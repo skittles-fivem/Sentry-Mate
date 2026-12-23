@@ -36,7 +36,7 @@ import { firstReads, chargeFilters, chargesBase, chargesQuery, chargeStatsQuery,
 import { soldParts, soldToggle } from '../core/carswitch.js';
 import { costSourceLabel, taxNoteWords } from '../shared/invoices.js';
 import { seed, turned } from './provisional.js';
-import { effWords, gridSummary } from './charge-efficiency.js';
+import { effWords, gridSummary, peakWord } from './charge-efficiency.js';
 
 export const id = 'charges';
 export const css = true;
@@ -55,7 +55,7 @@ const importedGrid = (c) => h('span', { class: 'cell-text cell-num', title: IMPO
 const ENTERED_GRID = 'Billed kWh, as entered with the cost (the car did not measure the grid side)';
 // a TeslaFi fast charge with no invoice: worked out from the charging power the car reported
 const WORKED_GRID = 'Estimated from the charging power the car reported each minute; not the fast charger’s grid side';
-const WORKED_AC = 'Estimated from the volts and amps the car reported each minute';
+const WORKED_AC = 'Estimated from the volts and amps, or the charging power, the car reported each minute';
 const workedGrid = (c) => h('span', { class: 'cell-text cell-num', title: c.kind === 'dc' ? WORKED_GRID : WORKED_AC }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'estimated'));
 const enteredGrid = (c) => h('span', { class: 'cell-text cell-num', title: ENTERED_GRID }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'entered'));
 const gridValue = (c) => (c.energy_grid_source === 'invoice' ? invoiceGrid(c) : c.energy_grid_source === 'typed' ? enteredGrid(c) : c.energy_grid_source === 'estimated' ? workedGrid(c) : c.energy_grid_source === 'imported' ? importedGrid(c) : null);
@@ -436,8 +436,8 @@ export async function mount(ctx) {
     { key: 'place', label: 'Place', cls: 'col-place col-grow', cover: ['charges.table.location', 'charges.link.geofence'], render: (c) => {
       const href = placeHref(c);
       return h('span', { class: 'cell-text' },
-        href ? h('a', { class: 'main place-link', href, title: c.place ? `Edit the place ${c.place.name}` : `${placeLabel(c)}: save this spot as a place` }, chargePlace(placeLabel(c), c)) : h('span', { class: 'main' }, chargePlace(placeLabel(c), c)),
-        c.place && c.address?.short && chargerLocation(c.address.short) !== placeLabel(c) ? h('span', { class: 'sub' }, chargerLocation(c.address.short)) : null,
+        href ? h('a', { class: 'main place-link', href, title: c.place ? `Edit the place ${c.place.name}` : `${placeLabel(c)}: save this spot as a place` }, h('span', { class: 'two-lines' }, chargePlace(placeLabel(c), c))) : h('span', { class: 'main', title: placeLabel(c) }, h('span', { class: 'two-lines' }, chargePlace(placeLabel(c), c))),
+        c.place && c.address?.short && chargerLocation(c.address.short) !== placeLabel(c) ? h('span', { class: 'sub', title: c.address.short }, chargerLocation(c.address.short)) : null,
         // a narrow table has no Charger column: the tag goes under the place
         h('span', { class: 'sub place-charger' }, chargerTag(c)));
     }, csv: (c) => placeLabel(c) },
@@ -453,11 +453,11 @@ export async function mount(ctx) {
       h('span', { class: 'sub added-soc' }, `${pct(c.start_soc_pct)} → ${pct(c.end_soc_pct)}`)),
       csv: column('Energy added', 'energy_added_kwh', 'energy') },
     { key: 'grid', label: 'From grid', num: true, cover: 'charges.table.energy_used', title: 'AC: measured at the car’s charger input. DC: the kWh its Supercharger invoice billed or entered with its cost, or the energy used its import kept (marked so), else what the charger delivered at the inlet.', render: (c) => (gridValue(c) || (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy')
-      : c.dc_inlet_kwh != null ? h('span', { class: 'cell-text cell-num', title: 'Not measured: a fast charger’s grid side is unknown. This is what the charger delivered at the car’s inlet.' }, h('span', { class: 'main faint' }, format(c.dc_inlet_kwh, 'energy')), h('span', { class: 'sub' }, 'at the inlet')) : h('span', { class: 'faint' }, '—'))),
+      : c.dc_inlet_kwh != null ? h('span', { class: 'cell-text cell-num', title: 'Not measured: a fast charger’s grid side is unknown. This is what the charger delivered at the car’s inlet.' }, h('span', { class: 'main faint' }, format(c.dc_inlet_kwh, 'energy')), h('span', { class: 'sub' }, 'at the inlet')) : h('span', { class: 'faint', title: c.energy_grid_note }, '—'))),
       csv: column('Energy from grid', 'energy_grid_kwh', 'energy') },
     { key: 'eff', label: 'Efficiency', num: true, cover: 'charges.table.efficiency', title: 'Energy into the pack over energy from the grid. DC: added ÷ the energy used its import kept or the kWh billed, when both are known', render: effCell, csv: (c) => c.efficiency_pct },
     { key: 'cost', label: 'Cost', num: true, cls: 'col-cost', sort: 'cost', cover: ['charges.table.cost', 'charges.link.set_cost', 'charges.table.cost_per_kwh'], title: 'The cost, then its price per kWh: of the grid energy (AC) or of the energy added (DC)', render: costCell, csv: (c) => (c.cost ? `${c.cost.amount} ${c.cost.currency}` : '') },
-    { key: 'power', label: 'Power', num: true, cls: 'col-power', sort: 'power_max', cover: 'charges.table.avg_power', title: 'Average while charging (waiting time left out); the peak in each value’s title', render: (c) => h('span', { class: 'nowrap', title: [c.power_avg_kw == null ? c.power_avg_note : null, c.power_max_kw != null ? `Peak ${format(c.power_max_kw, 'power')}` : null].filter(Boolean).join('. ') || null }, format(c.power_avg_kw, 'power')),
+    { key: 'power', label: 'Power', num: true, cls: 'col-power', sort: 'power_max', cover: 'charges.table.avg_power', title: 'Average while charging (waiting time left out); the peak in each value’s title', render: (c) => h('span', { class: 'nowrap', title: [c.power_avg_kw == null ? c.power_avg_note : null, peakWord(c, format)].filter(Boolean).join('. ') || null }, format(c.power_avg_kw, 'power')),
       csv: column('Average power', 'power_avg_kw', 'power') },
     { key: 'soc', label: 'Battery', cls: 'col-soc', sort: 'end_soc', cover: ['charges.table.start_soc', 'charges.table.end_soc', 'charges.table.temp'], title: 'Battery level at the start and the end; the temperatures in each value’s title', render: (c) => {
       const bar = h('span', { class: 'soc-bar', 'aria-hidden': 'true' }, h('i'));
@@ -496,7 +496,7 @@ export async function mount(ctx) {
       { key: 'end', label: 'Last recorded', cover: 'charges.incomplete.col.end_date', render: (c) => (c.end_ms ? formatTime(c.end_ms, shownZone(c.time_zone || tz)) : 'still going'), csv: (c) => iso(c.end_ms) },
       { key: 'why', label: 'What is missing', render: (c) => (c.flags?.in_progress || c.end_ms == null ? 'Under way; it ends when the next logs arrive' : `No data for ${formatDuration(c.flags?.gap_ms || 0)} inside it; open it to see where`) },
       { key: 'added', label: 'Added', num: true, cover: 'charges.incomplete.col.energy_added', render: (c) => format(c.energy_added_kwh, 'energy'), csv: column('Energy added', 'energy_added_kwh', 'energy') },
-      { key: 'grid', label: 'From grid', num: true, cover: 'charges.incomplete.col.energy_used', render: (c) => gridValue(c) || (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy') : h('span', { class: 'faint' }, c.kind === 'dc' ? 'not measured (DC)' : '—')), csv: column('Energy from grid', 'energy_grid_kwh', 'energy') },
+      { key: 'grid', label: 'From grid', num: true, cover: 'charges.incomplete.col.energy_used', render: (c) => gridValue(c) || (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy') : h('span', { class: 'faint', title: c.energy_grid_note }, c.kind === 'dc' && !c.energy_grid_note ? 'not measured (DC)' : '—')), csv: column('Energy from grid', 'energy_grid_kwh', 'energy') },
       { key: 'soc_a', label: 'Start %', num: true, cover: 'charges.incomplete.col.start_soc', render: (c) => pct(c.start_soc_pct), csv: (c) => c.start_soc_pct },
       { key: 'soc_b', label: 'End %', num: true, cover: 'charges.incomplete.col.end_soc', render: (c) => pct(c.end_soc_pct), csv: (c) => c.end_soc_pct },
       { key: 'duration', label: 'Charging', num: true, cover: 'charges.incomplete.col.duration', render: (c) => formatDuration(c.charging_ms), csv: (c) => (c.charging_ms == null ? null : Math.round(c.charging_ms / 60000)) },
@@ -911,8 +911,8 @@ export async function mount(ctx) {
   /* charging places: a map and two paged tables */
   async function paintPlaces(sp) {
     const pp = placesQuery(sp, fixedCar ? fixedCar.id : sp.cars);
-    const placeCell = (p) => (p.place ? h('a', { class: 'main place-link', href: state.buildUrl('places', { query: { place: p.place } }), title: `Edit the place ${p.label}` }, p.label)
-      : h('a', { class: 'main place-link', href: state.buildUrl('places', { query: { lat: p.lat.toFixed(5), lon: p.lon.toFixed(5), new: 1 } }), title: `${p.label}: save this spot as a place` }, p.label));
+    const placeCell = (p) => (p.place ? h('a', { class: 'main place-link', href: state.buildUrl('places', { query: { place: p.place } }), title: `Edit the place ${p.label}` }, h('span', { class: 'two-lines' }, p.label))
+      : h('a', { class: 'main place-link', href: state.buildUrl('places', { query: { lat: p.lat.toFixed(5), lon: p.lon.toFixed(5), new: 1 } }), title: `${p.label}: save this spot as a place` }, h('span', { class: 'two-lines' }, p.label)));
     const placeCol = (cv) => ({ key: 'label', label: 'Place', cover: cv, render: (p) => h('span', { class: 'cell-text' }, placeCell(p),
       multi && p.cars?.length ? h('span', { class: 'sub' }, p.cars.map(carName).join(', ')) : null, invoicePrice(p)), csv: (p) => p.label });
     // a place priced from its Supercharger invoices says so under its name

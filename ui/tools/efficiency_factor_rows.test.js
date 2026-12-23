@@ -61,3 +61,33 @@ test('instrument: Energy factor has one row when ideal is the same as rated, two
     await browser.close();
   }
 });
+
+test('instrument: an imported or typed energy factor says so, with no readings counted behind it', { skip: !playwright && 'no Playwright', timeout: 240000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer('instrument');
+  try {
+    for (const [source, words] of [['imported', 'an import'], ['owner', 'typed by the owner']]) {
+      const page = await browser.newPage({ viewport: SIZES.desktop });
+      await page.route((u) => u.pathname === '/api/v1/cars/c1/efficiency', async (route) => {
+        const res = await route.fetch();
+        if (res.status() === 304) return route.fulfill({ response: res });
+        const body = await res.json();
+        Object.assign(body.factor, { source, readings: 0, as_of_ms: null });
+        return route.fulfill({ response: res, json: body });
+      });
+      await page.goto(`${server.origin}/cars/c1/efficiency`);
+      await page.waitForFunction(() => document.documentElement.dataset.ready === 'efficiency', null, { timeout: 30000 });
+      await page.locator('.ef-factor-tbl tbody tr').first().waitFor({ timeout: 10000 });
+      const rows = await page.$$eval('.ef-factor-tbl tbody tr', (n) => n.map((x) => [...x.children].map((c) => c.textContent.trim())));
+      assert.equal(rows.length, 2);
+      assert.deepEqual(rows.map((r) => r[2]), ['—', '—'], source);
+      assert.equal(rows[0][3], words);
+      assert.match(rows[1][3], /the rated value and the car’s own ratio/);
+      assert.doesNotMatch(await page.locator('.panel', { has: page.locator('.ef-factor-tbl') }).innerText(), /Each reading is one second/);
+      await page.close();
+    }
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+});
