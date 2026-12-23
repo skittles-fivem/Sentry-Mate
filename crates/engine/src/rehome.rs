@@ -725,7 +725,7 @@ pub fn held_drive_spans(db: &Db) -> Result<Vec<(Source, u64, u64, String)>> {
     Ok(out)
 }
 
-/// The charges a held lot has (its start and end), and whose it may be.
+/// The charges a held lot has (the start and end of each that took anything), and whose they may be.
 pub(crate) struct HeldCharges {
     /// The car it was taken off, if any.
     pub from_car: Option<CarId>,
@@ -745,7 +745,8 @@ pub(crate) fn held_charge_spans(e: &Engine) -> Result<Vec<HeldCharges>> {
             let mut spans = Vec::new();
             for n in 0..h.parts {
                 if let Some(b) = records::get::<Bundle>(e.db(), NS, &part_key(&h.id, n))? {
-                    spans.extend(b.charges.iter().map(|c| (c.start_ms, c.end_ms)));
+                    let took = b.charges.iter().filter(|c| crate::query::not_logged::took_some(c));
+                    spans.extend(took.map(|c| (c.start_ms, c.end_ms)));
                 }
             }
             let spans = Arc::new(spans);

@@ -135,9 +135,15 @@ impl<'e> Gaps<'e> {
     /// A key of what the filling rests on besides the imported samples themselves (whether it is on, which import
     /// shows where, the import days): with the car's imported data version, what a kept fill was made from.
     pub(crate) fn key(&self) -> u64 {
+        self.key_over(0, u64::MAX)
+    }
+
+    /// [`Self::key`] for a fill that reads the imports in `[a, b)` alone: a lone row elsewhere ([`super::lone`]) leaves
+    /// it as it is.
+    pub(crate) fn key_over(&self, a: u64, b: u64) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.on, &self.sites, &self.days, crate::guarding::IMPORTS_JUDGED).hash(&mut h);
+        (self.on, &self.sites.over(a, b), &self.days, crate::guarding::IMPORTS_JUDGED).hash(&mut h);
         h.finish()
     }
 

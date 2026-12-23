@@ -601,7 +601,9 @@ charge once, chosen in this order:
   there instead.
 - A span both imports cover shows the import picked above; flip it to show the other import there. Inside live
   history this choice decides which import shows once that span is flipped to the imported side, and which import
-  fills the gaps there.
+  fills the gaps there. Until you choose, a whole drive or charge that only the other import has is shown too, where
+  the odometer or the battery level of the shown history jumps by what it says; once you choose, that import's rows
+  are shown alone.
 - Gap filling (rule 4) is on at first. Turn it off for the whole server (Settings → Server: `import_gap_fill`) or
   for one car (Settings → Cars: `import_gap_fill`, which wins over the server's); off, live rows and charts show
   only live values.

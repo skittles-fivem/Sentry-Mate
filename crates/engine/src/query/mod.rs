@@ -35,6 +35,7 @@ pub mod imports;
 pub mod keys;
 pub mod last_known;
 pub mod logbook;
+pub(crate) mod lone;
 pub mod not_logged;
 pub mod now;
 #[cfg(test)]

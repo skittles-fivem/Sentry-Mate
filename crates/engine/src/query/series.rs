@@ -482,13 +482,15 @@ pub fn series(e: &Engine, car: CarId, q: &SeriesQuery, now_ms: u64) -> QResult<S
                 Ok(super::dayparts::key_of(&[&"series-fine 1", &day_key(e, car, &ctx, HOURS_RULES)?]))
             };
             let key = key_now()?;
-            let holds = || key_now().is_ok_and(|k| k == key);
+            let sites = super::system::Sites::new(e, car)?;
+            let holds =
+                || key_now().is_ok_and(|k| k == key) && super::system::Sites::new(e, car).is_ok_and(|s| s == sites);
             let (before, after) = read_around(e);
             let whole: Vec<u64> = days.iter().copied().filter(|&d| d >= a && d.saturating_add(DAY) <= b).collect();
             let want: Vec<(u64, u64)> = whole
                 .iter()
                 .map(|&d| {
-                    let stamp = stamps.of_days(d.saturating_sub(before), d.saturating_add(after), key);
+                    let stamp = day_stamp(&stamps, &sites, d, (before, after), key);
                     (super::dayparts::key_of(&[&d, &w, &q.fields]), stamp)
                 })
                 .collect();
@@ -648,6 +650,21 @@ fn read_around(e: &Engine) -> (u64, u64) {
     (before, margin.div_ceil(DAY).max(1) * DAY)
 }
 
+/// The stamp of what is kept of the day `d` for `source=all`, read with the files `around` it ([`read_around`]) and
+/// `key` ([`day_key`]): with the lone rows there ([`super::lone`]), so that one makes no other day again.
+fn day_stamp(
+    stamps: &super::dayparts::Stamps,
+    sites: &super::system::Sites,
+    d: u64,
+    around: (u64, u64),
+    key: u64,
+) -> u64 {
+    let (from, to) = (d.saturating_sub(around.0), d.saturating_add(around.1));
+    let stamp = stamps.of_days(from, to, key);
+    let near = sites.over(from, to.saturating_add(DAY));
+    if near.has_lone() { super::dayparts::key_of(&[&stamp, &near]) } else { stamp }
+}
+
 /// The hours of each of `days` (whole ones), kept, else made and kept.
 fn hour_parts(
     e: &Engine,
@@ -660,10 +677,13 @@ fn hour_parts(
         return Ok(Vec::new());
     }
     let key = day_key(e, car, ctx, HOURS_RULES)?;
-    let holds = || day_key(e, car, ctx, HOURS_RULES).is_ok_and(|k| k == key);
+    let sites = super::system::Sites::new(e, car)?;
+    let holds = || {
+        day_key(e, car, ctx, HOURS_RULES).is_ok_and(|k| k == key)
+            && super::system::Sites::new(e, car).is_ok_and(|s| s == sites)
+    };
     let (before, after) = read_around(e);
-    let want: Vec<(u64, u64)> =
-        days.iter().map(|&d| (d, stamps.of_days(d.saturating_sub(before), d.saturating_add(after), key))).collect();
+    let want: Vec<(u64, u64)> = days.iter().map(|&d| (d, day_stamp(stamps, &sites, d, (before, after), key))).collect();
     let old_key = day_key(e, car, ctx, HOURS_BEFORE)?;
     let old = |d: u64| stamps.of_days(d.saturating_sub(before), d.saturating_add(after), old_key);
     let parts = super::dayparts::parts(
@@ -746,7 +766,8 @@ pub(crate) fn make_hours_again(e: &Engine, car: CarId) -> QResult<bool> {
 /// part's own make-up ([`HOURS_RULES`]; with [`HOURS_BEFORE`], the key as that version made it).
 fn day_key(e: &Engine, car: CarId, ctx: &DayCtx, rules: &str) -> QResult<u64> {
     let gap_sites = match ctx.source {
-        None => Some(super::system::Sites::new(e, car)?),
+        // (the lone rows are in the stamps of the days they are near: [`day_stamp`])
+        None => Some(super::system::Sites::new(e, car)?.over(0, 0)),
         Some(_) => None,
     };
     let fill = super::fleet::gap_fill_on(e, car)?;

@@ -38,7 +38,7 @@ const TOO_LITTLE_KWH: f64 = 0.05;
 const TOO_SHORT_MS: u64 = 60_000;
 /// A charge is learnt from when it gained this much range (km), or took this much from the grid (kWh).
 const LEARN_KM: f64 = 50.0;
-const LEARN_KWH: f64 = 5.0;
+pub(crate) const LEARN_KWH: f64 = 5.0;
 pub(crate) const LEARN_FROM: usize = 3;
 /// Two readings further apart than this (ms) say nothing of the time between them.
 const GAP_MS: u64 = 3 * 60_000;
@@ -114,7 +114,8 @@ pub(crate) fn median(mut v: Vec<f64>) -> Option<f64> {
 
 /// The energy (kWh) a km of rated range takes: the middle of the car's measured charges, else its own factor.
 pub(crate) fn per_km(e: &Engine, car: CarId) -> QResult<Option<f64>> {
-    let kept = e.memo(car, "charge-per-km", On::Charges, 0, || {
+    // (a drive written may change which of two imports' charges are shown: [`super::lone`])
+    let kept = e.memo(car, "charge-per-km", On::Rows, 0, || {
         let shown = super::system::Shown::new(e, car, None)?;
         let mut all = Vec::new();
         super::drives::each::<Charge>(e, car, 0, u64::MAX, None, &shown, false, |ch| {
@@ -432,7 +433,7 @@ struct Typical {
 }
 
 fn typical(e: &Engine, car: CarId) -> QResult<Arc<Typical>> {
-    e.memo(car, "charge-typical", On::Charges, 0, || {
+    e.memo(car, "charge-typical", On::Rows, 0, || {
         let shown = super::system::Shown::new(e, car, None)?;
         let (mut ac, mut dc) = (Vec::new(), Vec::new());
         super::drives::each::<Charge>(e, car, 0, u64::MAX, None, &shown, false, |ch| {

@@ -12,7 +12,9 @@ use engine::query::imports::{Matches, TeslafiSettings, teslafi_run};
 use engine::query::{Paging, Period};
 use engine::rehome::{self, Bundle, HoldAs};
 use engine::{Engine, Options, query};
-use model::{Car, CarId, Charge, ChargeKind, Drive, Input, Inputs, Position, Sample, Source, State, StateSpan};
+use model::{
+    Car, CarId, Charge, ChargeKind, ChargePoint, Drive, Input, Inputs, Position, Sample, Source, State, StateSpan,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -229,7 +231,10 @@ impl Kit {
 
     /// A new held lot with the fifth evening's charge.
     fn hold(&self, how: &HoldAs) -> String {
-        let ch = self.charge(4);
+        self.hold_charge(how, self.charge(4))
+    }
+
+    fn hold_charge(&self, how: &HoldAs, ch: Charge) -> String {
         let lot = rehome::open_lot(&self.db, TM, how, false).unwrap();
         let mut b = Bundle::new(TM);
         b.spans = vec![(ch.start_ms, ch.end_ms)];
@@ -389,6 +394,104 @@ fn a_charge_that_is_not_shown_covers_the_window_too() {
     assert!(k.estimates().is_empty());
 }
 
+/// A few seconds in which nothing went in, on the fifth evening, with no level read.
+fn took_nothing(k: &Kit) -> Charge {
+    let ch = k.charge(4);
+    Charge {
+        id: imported_id_of(TM, k.car, 91),
+        end_ms: ch.start_ms + 20_000,
+        energy_added_kwh: Some(0.0),
+        energy_used_kwh: None,
+        start_soc: None,
+        end_soc: None,
+        start_range_km: None,
+        end_range_km: None,
+        power_max_kw: None,
+        ..ch
+    }
+}
+
+/// A row that took nothing is not the missing charge: not one the lists do not show, nor one in a held lot, nor one
+/// they show, which has no level to compare either. A real one still is.
+#[test]
+fn a_row_that_took_nothing_does_not_hide_the_estimate() {
+    let whole = |k: &Kit| {
+        let v = k.estimate();
+        assert_eq!((v.start_ms, v.end_ms), (WINDOW.0, Some(WINDOW.1)));
+        assert!(near(v.energy_added_kwh, 15.0), "{v:?}");
+    };
+    let k = kit();
+    let empty = took_nothing(&k);
+    k.put(&empty);
+    assert_eq!(k.list(k.car, false).len(), 5, "shown");
+    whole(&k);
+    k.live_there(empty.start_ms - 10 * MIN, empty.start_ms + 10 * MIN);
+    assert_eq!(k.list(k.car, false).len(), 4, "not shown");
+    whole(&k);
+    k.put(&k.charge(4));
+    assert_eq!(k.list(k.car, false).len(), 4, "not shown");
+    assert!(k.estimates().is_empty(), "the real one");
+
+    let k = kit();
+    let of_car = HoldAs { from_car: Some(k.car), why: "odometer".into(), ..HoldAs::default() };
+    k.hold_charge(&of_car, took_nothing(&k));
+    whole(&k);
+    k.hold(&of_car);
+    assert!(k.estimates().is_empty(), "the real one");
+}
+
+/// A row with no energy and no level that was paid for is the charge that was there: an estimate beside it would count
+/// its cost twice. With the cost taken off it is an empty row again.
+#[test]
+fn an_empty_row_with_a_cost_is_the_charge() {
+    let k = kit();
+    k.price_the_others();
+    let empty = took_nothing(&k);
+    k.put(&empty);
+    k.estimate();
+    k.type_total(empty.id, 5.0);
+    assert!(k.estimates().is_empty());
+    assert_eq!(k.cost_on(empty.id), Some(5.0));
+    assert!(costs::clear_manual(&k.e, k.car, empty.id).unwrap());
+    assert_eq!(cost_of(&k.estimate()), Some((4.5, "estimated")));
+}
+
+/// So is an import's row with no energy whose curve tells one from its volts and amps.
+#[test]
+fn an_empty_row_whose_curve_has_energy_is_the_charge() {
+    let k = kit();
+    let ch = Charge { end_ms: k.charge(4).end_ms, ..took_nothing(&k) };
+    k.put(&ch);
+    k.estimate();
+    let read = |t_ms| ChargePoint {
+        t_ms,
+        power_kw: Some(0.0),
+        voltage_v: Some(230.0),
+        current_a: Some(16.0),
+        ..ChargePoint::default()
+    };
+    let curve: Vec<ChargePoint> = (ch.start_ms..=ch.end_ms).step_by(60_000).map(read).collect();
+    k.db.write_points(k.car, TM, ch.start_ms, ch.end_ms + 1, &curve).unwrap();
+    assert!(k.estimates().is_empty());
+}
+
+/// Rows taken off the car because their odometer was another car's say nothing of this one; its own do.
+#[test]
+fn a_held_lot_with_another_cars_odometer_does_not_hide_the_estimate() {
+    let k = kit();
+    let read = |a: f64, b: f64| HoldAs {
+        from_car: Some(k.car),
+        first_odo_km: Some(a),
+        last_odo_km: Some(b),
+        why: "odometer".into(),
+        ..HoldAs::default()
+    };
+    k.hold(&read(50_000.0, 60_000.0));
+    k.estimate();
+    k.hold(&read(20_000.0, 21_000.0));
+    assert!(k.estimates().is_empty());
+}
+
 // ---------------------------------------------------------------- the charges beside it
 
 /// What the charge before the window took over its own rise is off the estimate; with under half left there is none.
@@ -475,7 +578,8 @@ fn typed_kwh_far_over_the_charge_before_have_its_cost() {
 
 // ---------------------------------------------------------------- where it stood, and how cold it was
 
-/// A fix from before the garage (its own odometer says so) is no sign that the car moved; one read there is.
+/// A fix from before the garage (its own odometer says so) is no sign that the car moved; one read there is, and 2 km
+/// away it contradicts the odometer.
 #[test]
 fn a_stale_fix_does_not_say_the_car_moved() {
     let k = kit();
@@ -489,6 +593,40 @@ fn a_stale_fix_does_not_say_the_car_moved() {
     };
     assert!(off(2.0));
     assert!(!off(0.0));
+}
+
+/// Moved across the road with no drive logged, both fixes read where they say: a large rise is a charge, in the totals,
+/// but where it was is not known. So it has no place, no kind and no cost of the others', and one can be typed on it.
+#[test]
+fn a_car_moved_a_little_has_an_estimate_with_no_place() {
+    let k = kit();
+    k.price_the_others();
+    let moved = |points: f64| {
+        k.with(|_, b| {
+            further(b, 0.6);
+            up(b, points);
+            b.start.as_mut().unwrap().lat -= 0.002;
+        })
+    };
+    assert!(!moved(11.0));
+    assert!(moved(20.0));
+    let v = k.estimate();
+    assert_eq!((v.start_ms, v.end_ms), (WINDOW.0, Some(WINDOW.1)));
+    assert!(near(v.energy_added_kwh, 15.0), "{v:?}");
+    assert!(v.place.is_none() && v.position.is_none() && v.address.short.is_none(), "{v:?}");
+    assert_eq!((v.kind, v.energy_grid_kwh, cost_of(&v)), (None, None, None), "{v:?}");
+
+    let all = query::charges::car_charges(&k.e, k.car, &ChargesQuery::default(), &Paging::first(50)).unwrap().totals;
+    assert_eq!((all.count, all.charges_not_logged), (5, 1));
+    assert!(near(Some(all.energy_added_kwh), 75.0));
+    let totals = query::reports::totals(&k.e, k.car, None).unwrap().body;
+    assert!(near(Some(totals.energy_added_kwh), 75.0), "{totals:?}");
+    let q = ChargesQuery::default();
+    let spots = query::charges::charging_places(&k.e, &[k.car], &q, None, &Paging::first(5)).unwrap().items;
+    assert_eq!(spots.iter().map(|s| (s.sessions, s.charges_not_logged)).collect::<Vec<_>>(), [(4, 0)]);
+
+    k.type_total(id_of(&v), 6.0);
+    assert_eq!(cost_of(&k.estimate()), Some((6.0, "manual")));
 }
 
 /// A charge that says no odometer lies between two readings: where they are 40 km apart, the car may have driven on

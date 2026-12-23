@@ -1,6 +1,7 @@
 //! Overlaps between imported and CAN history and between two imports, a car's logs and their check results, `/cars/{car}/health`,
 //! `/cars/{car}/storage`, and the engine's own figures for `/system/health`.
 
+use super::lone::{self, Row, SiteSpan};
 use super::{List, Paging, Period, QResult, QueryError, Scoped, SourceFilter, car_of, paginate, scoped};
 use crate::records::{self, NS, Outcome};
 use crate::{Engine, now_ms};
@@ -49,45 +50,145 @@ fn choices(e: &Engine, car: CarId) -> QResult<Choices> {
 }
 
 /// The import site shown in each span both imports cover (by start, apart): elsewhere every site's rows are shown.
-#[derive(Debug, Clone, Default, Hash)]
-pub(crate) struct Sites(Vec<(u64, u64, ImportSite)>);
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Sites {
+    spans: Vec<SiteSpan>,
+    /// The drives and charges that only the site not shown there has, each its own time (by start, apart): shown too,
+    /// where they fill a hole ([`super::lone`]). No row of the site shown starts in one.
+    lone: Vec<SiteSpan>,
+}
+
+// (what is kept on disk goes by these two: with no lone rows they are what they were before there were any)
+impl std::fmt::Debug for Sites {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut t = f.debug_tuple("Sites");
+        t.field(&self.spans);
+        if !self.lone.is_empty() {
+            t.field(&self.lone);
+        }
+        t.finish()
+    }
+}
+
+impl std::hash::Hash for Sites {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.spans.hash(h);
+        if !self.lone.is_empty() {
+            self.lone.hash(h);
+        }
+    }
+}
+
+/// The site of the span `t` is in.
+fn site_at(spans: &[SiteSpan], t: u64) -> Option<ImportSite> {
+    spans.get(spans.partition_point(|s| s.1 <= t)).filter(|s| s.0 <= t).map(|s| s.2)
+}
 
 impl Sites {
     pub(crate) fn new(e: &Engine, car: CarId) -> QResult<Sites> {
-        // worked out again only when the imports or the choices change (it may read every position both imports
-        // have where they overlap)
         let ch = choices(e, car)?;
-        let kept = e.memo(car, "import-sites", crate::memo::On::Imported, crate::memo::key(&ch.sites), || {
-            Ok::<_, QueryError>(Sites::of(&import_pairs(e, car, &ch.sites)?))
-        })?;
-        Ok((*kept).clone())
-    }
-
-    fn of(pairs: &[Pair]) -> Sites {
-        Sites(pairs.iter().map(|p| (p.start_ms, p.end_ms, p.shown)).collect())
+        let im = imports(e, car, &ch.sites)?;
+        let spans = im.pairs.iter().map(|p| (p.start_ms, p.end_ms, p.shown)).collect();
+        if im.hidden.is_empty() {
+            return Ok(Sites { spans, lone: Vec::new() });
+        }
+        // (a live row written later may be the one the import's copies)
+        let flipped = flipped_spans(e, car)?;
+        let lone =
+            e.memo(car, "import-lone", crate::memo::On::Rows, crate::memo::key(&(&ch.sites, &flipped)), || {
+                let im = imports(e, car, &ch.sites)?;
+                lone_beside_live(e, car, &im, &flipped)
+            })?;
+        Ok(Sites { spans, lone: lone.to_vec() })
     }
 
     /// Whether a row or point of `site` at `t` is shown.
     pub(crate) fn shows(&self, site: ImportSite, t: u64) -> bool {
-        let i = self.0.partition_point(|s| s.1 <= t);
-        self.0.get(i).is_none_or(|s| s.0 > t || s.2 == site)
+        site_at(&self.lone, t).or_else(|| site_at(&self.spans, t)).is_none_or(|s| s == site)
     }
 
     pub(crate) fn keeps(&self, source: Source, t: u64) -> bool {
         source.site().is_none_or(|site| self.shows(site, t))
     }
 
-    /// Whether `source` is shown at `a`, at `b`, or in a span both imports cover anywhere between them.
+    /// Whether `source` is shown at `a`, at `b`, or in a span both imports cover anywhere between them. (A lone drive
+    /// or charge in there shows itself, not what else its site says of the time.)
     pub(crate) fn keeps_within(&self, source: Source, a: u64, b: u64) -> bool {
         source.site().is_none_or(|site| {
-            self.shows(site, a) || self.shows(site, b) || self.0.iter().any(|s| s.2 == site && s.0 <= b && s.1 > a)
+            [a, b].iter().any(|&t| site_at(&self.spans, t).is_none_or(|s| s == site))
+                || self.spans.iter().any(|s| s.2 == site && s.0 <= b && s.1 > a)
         })
+    }
+
+    /// These with only the lone rows that meet `[a, b)`: what an answer over that time rests on.
+    pub(crate) fn over(&self, a: u64, b: u64) -> Sites {
+        let lone = self.lone.iter().copied().filter(|s| s.0 < b && s.1 > a).collect();
+        Sites { spans: self.spans.clone(), lone }
+    }
+
+    pub(crate) fn has_lone(&self) -> bool {
+        !self.lone.is_empty()
+    }
+}
+
+/// What the car's two imports say of the time both cover, kept while the imports and the choices stay the same (it may
+/// read every position both have there).
+struct Imports {
+    pairs: Vec<Pair>,
+    /// The hidden rows that may be shown ([`lone::candidates`]), and with any the rows shown, by start.
+    hidden: Vec<Row>,
+    shown: Vec<Row>,
+}
+
+fn imports(e: &Engine, car: CarId, chosen: &[Flip]) -> QResult<std::sync::Arc<Imports>> {
+    e.memo(car, "import-sites", crate::memo::On::Imported, crate::memo::key(&chosen), || {
+        let (pairs, mut rows) = import_pairs(e, car, chosen)?;
+        rows.sort_by_key(|r| (r.start, r.end));
+        let spans: Vec<SiteSpan> = pairs.iter().map(|p| (p.start_ms, p.end_ms, p.shown)).collect();
+        let (hidden, shown): (Vec<Row>, Vec<Row>) =
+            rows.into_iter().partition(|r| site_at(&spans, r.start).is_some_and(|s| r.site != Some(s)));
+        let mut hidden = lone::candidates(&shown, hidden);
+        // (a side the owner chose is shown alone)
+        hidden.retain(|h| !pairs.iter().any(|p| p.by_hand && p.start_ms <= h.start && h.start < p.end_ms));
+        let shown = if hidden.is_empty() { Vec::new() } else { shown };
+        Ok(Imports { pairs, hidden, shown })
+    })
+}
+
+/// The hidden rows of `im` that are shown, the car's live rows beside them taken in: one that is a live row's too, or
+/// does not fit between the live rows, is not. (A live row hidden as its span shows the imported side says nothing:
+/// `flipped`, [`flipped_spans`].)
+fn lone_beside_live(e: &Engine, car: CarId, im: &Imports, flipped: &[(u64, u64)]) -> QResult<Vec<SiteSpan>> {
+    let mut shown = im.shown.clone();
+    for (a, b) in joined_within(im.hidden.iter().map(|h| lone::around(&im.shown, h)).collect(), 0) {
+        let mut add = |r: Row| {
+            if !flipped.iter().any(|f| f.0 <= r.start && r.start < f.1) {
+                shown.push(r);
+            }
+            Ok(true)
+        };
+        let live = Some(Source::Live);
+        super::reports::overlapping::<model::Drive>(e, car, a, b, live, false, |d| add(Row::of_drive(&d)))?;
+        super::reports::overlapping::<model::Charge>(e, car, a, b, live, false, |ch| add(Row::of_charge(&ch)))?;
+    }
+    let lone = lone::lone(shown, &im.hidden);
+    let is_lone = |h: &&Row| h.charge && lone.binary_search_by_key(&h.start, |s| s.0).is_ok();
+    price_lone(e, car, im.hidden.iter().filter(is_lone).map(|h| h.start).collect());
+    Ok(lone)
+}
+
+/// Has the lone charges that were not shown before (`starts`: all there are now) priced at their places: a row written
+/// beside one, at a time of its own, may be what shows it.
+fn price_lone(e: &Engine, car: CarId, starts: Vec<u64>) {
+    let before = crate::lock(&e.inner.lone_charges).insert(car, starts.clone()).unwrap_or_default();
+    for t in starts.into_iter().filter(|t| !before.contains(t)) {
+        e.place_costs_in(car, t, t.saturating_add(1));
     }
 }
 
 /// Whether a row is shown: with `source=all` an imported row inside CAN history is hidden (CAN wins), unless that
 /// overlap was flipped to show the imported side; where both imports cover the same time only one site's rows are
-/// shown (with `source=all` and `source=import`).
+/// shown (with `source=all` and `source=import`), and what only the other one has ([`super::lone`]).
 pub(crate) struct Shown {
     filter: Option<SourceFilter>,
     coverage: Vec<(u64, u64)>,
@@ -120,6 +221,12 @@ impl Shown {
             return Ok(Shown { filter, coverage: Vec::new(), flips: Vec::new(), sites });
         }
         Ok(Shown { filter, coverage: imported_coverage(e, car)?.to_vec(), flips: flips(e, car)?, sites })
+    }
+
+    /// Where a lone row starts or ends next after `t` (`u64::MAX`: nowhere): the import shown changes there.
+    pub(crate) fn lone_edge_after(&self, t: u64) -> u64 {
+        let lone = &self.sites.lone;
+        lone.get(lone.partition_point(|s| s.1 <= t)).map_or(u64::MAX, |s| if s.0 > t { s.0 } else { s.1 })
     }
 
     /// Whether a row of `source` from `inputs`, starting at `t`, is shown.
@@ -416,6 +523,8 @@ struct Pair {
     start_ms: u64,
     end_ms: u64,
     shown: ImportSite,
+    /// The owner chose it.
+    by_hand: bool,
     default: ImportSite,
     reason: &'static str,
 }
@@ -437,7 +546,7 @@ fn joined(v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 const IMPORT_HOLE_MS: u64 = 2 * 3_600_000;
 
 /// Spans (in start order) joined where they meet or are less than `gap` apart.
-fn joined_within(mut v: Vec<(u64, u64)>, gap: u64) -> Vec<(u64, u64)> {
+pub(super) fn joined_within(mut v: Vec<(u64, u64)>, gap: u64) -> Vec<(u64, u64)> {
     v.sort_unstable();
     let mut out: Vec<(u64, u64)> = Vec::new();
     for (a, b) in v {
@@ -473,7 +582,7 @@ fn at_least_a_moment(a: u64, b: u64) -> (u64, u64) {
 }
 
 /// How many of the starts (in order) are in `[a, b)`.
-fn starts_in(v: &[u64], a: u64, b: u64) -> u64 {
+pub(super) fn starts_in(v: &[u64], a: u64, b: u64) -> u64 {
     (v.partition_point(|&t| t < b) - v.partition_point(|&t| t < a)) as u64
 }
 
@@ -548,8 +657,9 @@ struct SiteRows {
 /// The spans where both import sites have history (only when a car has both): where both sites' states, drives and
 /// charges cover the same time, widened over the drives and charges that reach into it (so each starts in the span it
 /// is in), and only where each site has a row starting. Each shows the site `chosen` names for its start, else the
-/// one with more drives and charges, then more positions, then TeslaMate's ([`tie_broken`]).
-fn import_pairs(e: &Engine, car: CarId, chosen: &[Flip]) -> QResult<Vec<Pair>> {
+/// one with more drives and charges, then more positions, then TeslaMate's ([`tie_broken`]). With them every drive and
+/// charge of either site (none where there is no such span).
+fn import_pairs(e: &Engine, car: CarId, chosen: &[Flip]) -> QResult<(Vec<Pair>, Vec<Row>)> {
     let both = e.db().entry(car)?.is_some_and(|x| {
         ImportSite::ALL.iter().all(|s| {
             let t = x.summary.tally.of_site(*s);
@@ -557,11 +667,10 @@ fn import_pairs(e: &Engine, car: CarId, chosen: &[Flip]) -> QResult<Vec<Pair>> {
         })
     });
     if !both {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     let mut by: [SiteRows; ImportSite::ALL.len()] = Default::default();
-    // every drive and charge of either site: (start, end)
-    let mut reach: Vec<(u64, u64)> = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
     let family = Some(Source::Teslamate);
     super::reports::overlapping::<StateRow>(e, car, 0, u64::MAX, family, false, |s| {
         if let Some(site) = s.span.source.site()
@@ -577,28 +686,28 @@ fn import_pairs(e: &Engine, car: CarId, chosen: &[Flip]) -> QResult<Vec<Pair>> {
         e: &Engine,
         car: CarId,
         by: &mut [SiteRows; ImportSite::ALL.len()],
-        reach: &mut Vec<(u64, u64)>,
-        charge: bool,
+        rows: &mut Vec<Row>,
+        row: fn(&T) -> Row,
     ) -> QResult<()> {
         super::reports::overlapping::<T>(e, car, 0, u64::MAX, Some(Source::Teslamate), false, |r| {
             if let Some(s) = r.source().site().and_then(|site| by.get_mut(site.index())) {
                 // a row of one poll (TeslaFi's short drives and charges) ends where it starts: it still covers
-                // its moment, so the same drive from the other import meets it
-                let (a, b) = at_least_a_moment(r.start_ms(), r.end_ms());
-                s.cover.push((a, b));
-                s.starts.push(a);
-                if charge {
-                    s.charges.push(a)
+                // its moment ([`Row::end`]), so the same drive from the other import meets it
+                let r = row(&r);
+                s.cover.push((r.start, r.end));
+                s.starts.push(r.start);
+                if r.charge {
+                    s.charges.push(r.start)
                 } else {
-                    s.drives.push(a)
+                    s.drives.push(r.start)
                 }
-                reach.push((a, b));
+                rows.push(r);
             }
             Ok(true)
         })
     }
-    gather::<model::Drive>(e, car, &mut by, &mut reach, false)?;
-    gather::<model::Charge>(e, car, &mut by, &mut reach, true)?;
+    gather::<model::Drive>(e, car, &mut by, &mut rows, Row::of_drive)?;
+    gather::<model::Charge>(e, car, &mut by, &mut rows, Row::of_charge)?;
     for r in &mut by {
         r.cover = joined_within(std::mem::take(&mut r.cover), IMPORT_HOLE_MS);
         r.drives.sort_unstable();
@@ -608,13 +717,13 @@ fn import_pairs(e: &Engine, car: CarId, chosen: &[Flip]) -> QResult<Vec<Pair>> {
     let [tm, tf] = &by;
     let core = intersect(&tm.cover, &tf.cover);
     if core.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     // widened over the drives and charges that meet a span
     let mut wide = core.clone();
-    for &(a, b) in &reach {
+    for &Row { start: a, end: b, .. } in &rows {
         let mut i = core.partition_point(|s| s.1 <= a);
-        while core.get(i).is_some_and(|s| s.0 < b.max(a.saturating_add(1))) {
+        while core.get(i).is_some_and(|s| s.0 < b) {
             if let Some(w) = wide.get_mut(i) {
                 w.0 = w.0.min(a);
                 w.1 = w.1.max(b);
@@ -643,25 +752,25 @@ fn import_pairs(e: &Engine, car: CarId, chosen: &[Flip]) -> QResult<Vec<Pair>> {
                 default
             }
         };
-        let shown = chosen_for(chosen, a, b).and_then(|f| site_word(&f.shown)).unwrap_or(default);
-        out.push(Pair { start_ms: a, end_ms: b, shown, default, reason });
+        let picked = chosen_for(chosen, a, b).and_then(|f| site_word(&f.shown));
+        let (shown, by_hand) = (picked.unwrap_or(default), picked.is_some());
+        out.push(Pair { start_ms: a, end_ms: b, shown, by_hand, default, reason });
     }
     if before.is_some_and(|b| b != ties) {
         super::dayparts::write_kept(e, &ties_key, 0, &ties);
     }
-    Ok(out)
+    Ok((out, rows))
 }
 
-/// The `imports` overlaps: [`import_pairs`] with each site's counts, the shown site's as the imported side (each real
-/// drive once, as the lists show it), and the live side's, which still wins inside its own coverage.
-fn pair_overlaps(e: &Engine, car: CarId, ch: &Choices, pairs: Vec<Pair>) -> QResult<Vec<Overlap>> {
+/// The `imports` overlaps: [`import_pairs`] with each site's counts, the rows `sites` shows as the imported side (each
+/// real drive once, as the lists show it), and the live side's, which still wins inside its own coverage.
+fn pair_overlaps(e: &Engine, car: CarId, ch: &Choices, pairs: &[Pair], sites: &Sites) -> QResult<Vec<Overlap>> {
     let spans: Vec<(u64, u64)> = pairs.iter().map(|p| (p.start_ms, p.end_ms)).collect();
-    let imported = span_counts(e, car, Source::Teslamate, &spans, &Sites::default())?;
+    let imported = span_counts(e, car, Source::Teslamate, &spans, sites)?;
     let live = span_counts(e, car, Source::Live, &spans, &Sites::default())?;
     let mut items = Vec::new();
-    for ((p, (d, c)), (ld, lc)) in pairs.into_iter().zip(imported).zip(live) {
+    for ((p, (d, c)), (ld, lc)) in pairs.iter().zip(imported).zip(live) {
         let word = |s: ImportSite| format!("import:{}", s.word());
-        let shown = [import_slot(p.shown)];
         items.push(Overlap {
             id: format!("imports:{}", p.start_ms),
             kind: "imports",
@@ -672,10 +781,10 @@ fn pair_overlaps(e: &Engine, car: CarId, ch: &Choices, pairs: Vec<Pair>) -> QRes
             default_source: word(p.default),
             default_reason: Some(p.reason),
             live: counts_of(&ld, &lc, &[slot(Source::Live)]),
-            imported: counts_of(&d, &c, &shown),
+            imported: counts_of(&d, &c, &[SHOWN]),
             sites: site_counts(&d, &c),
             can: counts_of(&ld, &lc, &[slot(Source::Live)]),
-            teslamate: counts_of(&d, &c, &shown),
+            teslamate: counts_of(&d, &c, &[SHOWN]),
             sources: super::source_refs(&ImportSite::ALL.map(model::Origin::Import)),
             version: ch.changes + 1,
         });
@@ -764,11 +873,11 @@ pub(crate) fn flipped_spans(e: &Engine, car: CarId) -> QResult<Vec<(u64, u64)>> 
 /// Every overlap of a car, both kinds.
 fn all_overlaps(e: &Engine, car: CarId) -> QResult<Vec<Overlap>> {
     let ch = choices(e, car)?;
-    let pairs = import_pairs(e, car, &ch.sites)?;
-    let sites = Sites::of(&pairs);
+    let im = imports(e, car, &ch.sites)?;
+    let sites = Sites::new(e, car)?;
     let mut items =
         overlaps_of(e, car, imported_coverage(e, car)?.as_slice(), &flips(e, car)?, &sites, ch.changes + 1)?;
-    items.extend(pair_overlaps(e, car, &ch, pairs)?);
+    items.extend(pair_overlaps(e, car, &ch, &im.pairs, &sites)?);
     Ok(items)
 }
 
@@ -812,12 +921,12 @@ pub fn set_overlap(
             .to_string()
     };
     let ch = choices(e, car)?;
+    let sites = Sites::new(e, car)?;
     let mut o = if pair {
-        let pairs = import_pairs(e, car, &ch.sites)?;
-        pair_overlaps(e, car, &ch, pairs)?.into_iter().find(|o| o.start_ms == start).ok_or_else(none)?
+        let im = imports(e, car, &ch.sites)?;
+        pair_overlaps(e, car, &ch, &im.pairs, &sites)?.into_iter().find(|o| o.start_ms == start).ok_or_else(none)?
     } else {
         let span = imported_coverage(e, car)?.iter().copied().find(|s| s.0 == start).ok_or_else(none)?;
-        let sites = Sites::new(e, car)?;
         overlaps_of(e, car, &[span], &flips(e, car)?, &sites, ch.changes + 1)?.into_iter().next().ok_or_else(none)?
     };
     {
@@ -848,7 +957,7 @@ pub fn set_overlap(
     }
     if pair {
         o.shown_source = format!("import:{word}");
-        // the imported side is now the chosen site's rows
+        // the imported side is now the chosen site's rows, those alone
         let n = if word == ImportSite::Teslafi.word() { &o.sites.teslafi } else { &o.sites.teslamate };
         (o.imported, o.teslamate) = (n.clone(), n.clone());
     } else {
@@ -1965,5 +2074,41 @@ pub fn system_health(e: &Engine) -> SystemHealth {
             "fleet_commits": d.fleet_commits, "fleet_syncs": d.fleet_syncs, "fleet_max_batch": d.fleet_max_batch,
         }),
         engine: s,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::{Hash, Hasher};
+
+    fn hash(v: &impl Hash) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    }
+
+    /// The kept hours and charge fills of a car without lone rows stay: what they are stamped with is what it was.
+    #[test]
+    fn sites_without_lone_rows_are_stamped_as_before() {
+        let spans = vec![(1, 5, ImportSite::Teslamate), (8, 90, ImportSite::Teslafi)];
+        let sites = Sites { spans: spans.clone(), lone: vec![(10, 20, ImportSite::Teslamate)] };
+        let none = sites.over(30, 40);
+        assert_eq!(format!("{none:?}"), "Sites([(1, 5, Teslamate), (8, 90, Teslafi)])");
+        assert_eq!(hash(&none), hash(&spans));
+        assert_ne!(format!("{sites:?}"), format!("{none:?}"));
+        assert_ne!(hash(&sites), hash(&none));
+        assert!(sites.over(19, 40).has_lone() && !none.has_lone());
+    }
+
+    #[test]
+    fn a_lone_row_shows_its_own_time_and_no_more() {
+        let (tm, tf) = (ImportSite::Teslamate, ImportSite::Teslafi);
+        let sites = Sites { spans: vec![(0, 100, tm)], lone: vec![(10, 20, tf)] };
+        assert_eq!([9, 10, 19, 20].map(|t| sites.shows(tf, t)), [false, true, true, false]);
+        assert_eq!([9, 10, 19, 20].map(|t| sites.shows(tm, t)), [true, false, false, true]);
+        assert!(!sites.keeps_within(Source::Teslafi, 5, 50), "not an update seen between two polls around it");
+        assert!(sites.keeps_within(Source::Teslamate, 12, 15));
+        assert!(sites.keeps_within(Source::Teslafi, 5, 100), "nothing is hidden where the span ends");
     }
 }

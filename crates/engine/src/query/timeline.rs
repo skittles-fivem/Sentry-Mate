@@ -352,7 +352,8 @@ impl<F: FnMut(StateSpan) -> QResult<bool>> Once<'_, F> {
             let at = self.at;
             self.going.retain(|s| s.end_ms > at);
             let Some(end) = self.going.iter().map(|s| s.end_ms).min() else { break };
-            let end = end.min(t);
+            // (a lone drive or charge is its import's time, whatever state the other import says goes on over it)
+            let end = end.min(t).min(shown.lone_edge_after(at));
             self.at = end;
             // where the owner chose the import, its states alone count
             let live_counts = shown.keep(Source::Live, Inputs::NONE, at);

@@ -702,3 +702,261 @@ fn an_install_is_listed_when_the_side_shown_changes_inside_the_window() {
     assert_eq!(versions(&u), ["2025.40.4"], "{}", u["items"]);
     assert_eq!(u["items"][0]["detected_by"], "teslafi", "{}", u["items"]);
 }
+
+/// Eight days both imports have, TeslaMate's side shown (it has the evenings too): each day a drive of 60 km from
+/// 08:00 and one of 40 km from 18:00, and a charge at night. With `hole`, TeslaMate lacks what the car did at noon of
+/// the fourth day: its evening drive begins 30 km and 30 % further on than its morning one ended.
+fn two_imports(k: &Kit, hole: bool) {
+    let (tm, tf) = (Source::Teslamate, Source::Teslafi);
+    let (mut drives, mut charges, mut states) = (Vec::new(), Vec::new(), Vec::new());
+    for d in 0..8u64 {
+        let (t, odo, n) = (noon(d) - 12 * H, 1000.0 + 100.0 * d as f64, d as i64 + 1);
+        let holed = hole && d == 3;
+        drives.push(with_soc(drive(k, tm, n, t + 8 * H, t + 9 * H, odo, 60.0), 80.0, 60.0));
+        drives.push(with_soc(drive(k, tf, n, t + 8 * H + MIN, t + 9 * H, odo, 60.0), 80.0, 60.0));
+        let (km, soc) = if holed { (90.0, (90.0, 80.0)) } else { (60.0, (60.0, 45.0)) };
+        drives.push(with_soc(drive(k, tm, n + 100, t + 18 * H, t + 19 * H, odo + km, 100.0 - km), soc.0, soc.1));
+        if !holed {
+            for (source, late) in [(tm, 0), (tf, MIN)] {
+                let mut ch = charge(k, source, n, t + 20 * H + late, t + 22 * H, 25.0);
+                (ch.start_soc, ch.end_soc) = (Some(45.0), Some(80.0));
+                charges.push(ch);
+            }
+        }
+        states.push(state(k, tm, n, t, t + DAY));
+        states.push(state(k, tf, n, t, t + DAY));
+    }
+    k.db.upsert(k.car, &drives).unwrap();
+    k.db.upsert(k.car, &charges).unwrap();
+    k.db.upsert(k.car, &states).unwrap();
+}
+
+/// Noon of the made-up day `d`.
+fn noon(d: u64) -> u64 {
+    T0 - 40 * DAY + d * DAY + 12 * H
+}
+
+fn with_soc(d: model::Drive, from: f64, to: f64) -> model::Drive {
+    model::Drive { start_soc: Some(from), end_soc: Some(to), ..d }
+}
+
+/// What TeslaFi alone has of the hole: a drive of 30 km at noon, then a charge.
+fn lone_rows(k: &Kit) -> (model::Drive, model::Charge) {
+    let tf = Source::Teslafi;
+    let d = with_soc(drive(k, tf, 50, noon(3), noon(3) + H, 1360.0, 30.0), 60.0, 50.0);
+    let mut ch = charge(k, tf, 50, noon(3) + 2 * H, noon(3) + 4 * H, 28.0);
+    (ch.start_soc, ch.end_soc) = (Some(50.0), Some(90.0));
+    (d, ch)
+}
+
+/// The ids of the drives and of the charges the lists show, estimates too.
+fn ids(k: &Kit) -> (Vec<String>, Vec<String>) {
+    let page = Paging::first(100);
+    let drives = query::drives::drives(&k.engine, k.car, &Default::default(), &page).unwrap().body.items;
+    let charges = query::charges::car_charges(&k.engine, k.car, &Default::default(), &page).unwrap().items;
+    (drives.into_iter().map(|d| d.id).collect(), charges.into_iter().map(|c| c.id).collect())
+}
+
+/// How many drives and charges the lists, `/totals`, the statistics of every day and `/overlaps` say: all the same.
+fn counted(k: &Kit) -> (usize, usize) {
+    let (drives, charges) = ids(k);
+    let n = (drives.len(), charges.len());
+    let t = j(&query::reports::totals(&k.engine, k.car, None).unwrap());
+    assert_eq!((t["drives"].clone(), t["charges"].clone()), (json!(n.0), json!(n.1)), "{t}");
+    assert_eq!(t["charges_not_logged"], 0, "{t}");
+    let days: Vec<_> = (0..8).map(|d| day(k, noon(d) - 12 * H)).collect();
+    let sum = |v: Vec<&Value>| v.into_iter().filter_map(Value::as_u64).sum::<u64>() as usize;
+    assert_eq!((sum(days.iter().map(|d| &d.0).collect()), sum(days.iter().map(|d| &d.2).collect())), n, "{days:?}");
+    let o = overlaps(k);
+    let imports: Vec<&Value> = o.iter().filter(|o| o["kind"] == "imports").collect();
+    assert_eq!(imports.len(), 1, "{o:?}");
+    assert_eq!(imports[0]["shown_source"], "import:teslamate");
+    if o.len() == 1 {
+        let said = &imports[0]["imported"];
+        let live = &imports[0]["live"];
+        let both = |w: &str| said[w].as_u64().unwrap() + live[w].as_u64().unwrap();
+        assert_eq!((both("drives") as usize, both("charges") as usize), n, "{o:?}");
+    }
+    n
+}
+
+/// A drive and a charge that only the import not shown has fill the hole of the one shown: in every list and total,
+/// once, with no estimate beside them. They come and go with the import that has them.
+#[test]
+fn what_only_the_hidden_import_logged_is_shown_where_the_other_has_a_hole() {
+    let k = kit();
+    two_imports(&k, true);
+    assert_eq!(counted(&k), (16, 7));
+    let (d, ch) = lone_rows(&k);
+    k.db.upsert(k.car, std::slice::from_ref(&d)).unwrap();
+    k.db.upsert(k.car, std::slice::from_ref(&ch)).unwrap();
+    assert_eq!(counted(&k), (17, 8));
+    let (drives, charges) = ids(&k);
+    assert!(drives.contains(&d.id.to_string()) && charges.contains(&ch.id.to_string()));
+    assert_eq!(day(&k, noon(3) - 12 * H), (json!(3), json!(100.0), json!(1), json!(28.0)));
+    let t = j(&query::reports::totals(&k.engine, k.car, Some("import")).unwrap());
+    assert_eq!((t["drives"].clone(), t["charges"].clone()), (json!(17), json!(8)), "of the imports alone too: {t}");
+    let tl = query::timeline::TimelineQuery {
+        period: Period::new(Some(noon(3)), Some(noon(3) + 5 * H)),
+        kinds: Some("drive,charge".into()),
+        ..Default::default()
+    };
+    let tl = j(&query::timeline::timeline(&k.engine, k.car, &tl, &Paging::default()).unwrap());
+    assert_eq!(tl["items"].as_array().map(Vec::len), Some(2), "{tl}");
+
+    // TeslaFi saw a version change some time around it: still a row of the side not shown
+    let ups = [
+        update(&k, Source::Teslamate, 1, noon(1), noon(1) + 20 * MIN, "2025.36.1"),
+        update(&k, Source::Teslafi, 1, noon(2), noon(4), "2025.40.4"),
+    ];
+    k.db.upsert(k.car, &ups).unwrap();
+    assert_eq!(versions(&listed(&k)), ["2025.36.1"]);
+
+    k.db.delete::<model::Drive>(k.car, &[d.id]).unwrap();
+    k.db.delete::<model::Charge>(k.car, &[ch.id]).unwrap();
+    assert_eq!(counted(&k), (16, 7), "gone with the import's rows");
+}
+
+/// TeslaFi's rows stored hours off: copies of what is shown, standing where nothing else is, with a hole and without.
+#[test]
+fn a_copy_at_a_wrong_time_stays_hidden() {
+    for hole in [false, true] {
+        let k = kit();
+        two_imports(&k, hole);
+        let before = counted(&k);
+        let tf = Source::Teslafi;
+        let morning = with_soc(drive(&k, tf, 60, noon(3), noon(3) + H, 1300.0, 60.0), 80.0, 60.0);
+        let evening = with_soc(drive(&k, tf, 61, noon(5) + 2 * H, noon(5) + 3 * H, 1560.0, 40.0), 60.0, 45.0);
+        k.db.upsert(k.car, &[morning, evening]).unwrap();
+        let mut night = charge(&k, tf, 62, noon(3) + 2 * H, noon(3) + 4 * H, 25.0);
+        (night.start_soc, night.end_soc) = (Some(45.0), Some(80.0));
+        k.db.upsert(k.car, &[night]).unwrap();
+        assert_eq!(counted(&k), before, "hole: {hole}");
+    }
+}
+
+/// TeslaFi has one drive in two parts, at its time and hours off: neither part is a drive of its own.
+#[test]
+fn the_parts_of_a_drive_split_by_one_import_stay_hidden() {
+    let k = kit();
+    two_imports(&k, true);
+    let at = noon(2) - 4 * H;
+    let part = |n: i64, t: u64, km: f64| drive(&k, Source::Teslafi, n, t, t + 25 * MIN, 1200.0 + km, 30.0);
+    k.db.delete::<model::Drive>(k.car, &[id_of(&k, Source::Teslafi, 3, 0)]).unwrap();
+    k.db.upsert(k.car, &[part(70, at, 0.0), part(71, at + 30 * MIN, 30.0)]).unwrap();
+    k.db.upsert(k.car, &[part(72, noon(2), 0.0), part(73, noon(2) + H, 30.0)]).unwrap();
+    assert_eq!(counted(&k), (16, 7));
+}
+
+/// The owner chose TeslaMate there, the side shown at first too: TeslaMate's rows and no other.
+#[test]
+fn a_side_the_owner_chose_is_shown_alone() {
+    let k = kit();
+    two_imports(&k, true);
+    let (d, ch) = lone_rows(&k);
+    k.db.upsert(k.car, &[d]).unwrap();
+    k.db.upsert(k.car, &[ch]).unwrap();
+    assert_eq!(counted(&k), (17, 8));
+    let id = overlaps(&k)[0]["id"].as_str().unwrap().to_string();
+    query::system::set_overlap(&k.engine, k.car, &id, "import:teslamate", None).unwrap();
+    assert_eq!(counted(&k), (16, 7));
+}
+
+/// The car's own log of the drive comes later: it is that drive, and the import's row of it is hidden again. The
+/// charge after it still is the import's alone.
+#[test]
+fn a_live_row_of_it_written_later_takes_its_place() {
+    let k = kit();
+    two_imports(&k, true);
+    let (d, ch) = lone_rows(&k);
+    k.db.upsert(k.car, std::slice::from_ref(&d)).unwrap();
+    k.db.upsert(k.car, std::slice::from_ref(&ch)).unwrap();
+    assert_eq!(counted(&k), (17, 8));
+    let live = drive(&k, Source::Live, 0, noon(3) + MIN, noon(3) + H - MIN, 1360.0, 30.0);
+    let live = with_soc(live, 60.0, 50.0);
+    k.db.upsert(k.car, std::slice::from_ref(&live)).unwrap();
+    assert_eq!(counted(&k), (17, 8));
+    let (drives, charges) = ids(&k);
+    assert!(drives.contains(&live.id.to_string()) && !drives.contains(&d.id.to_string()), "{drives:?}");
+    assert!(charges.contains(&ch.id.to_string()));
+}
+
+/// TeslaMate's odometer moved 1 km between two drives, and the battery rose: an estimated charge. TeslaFi's drive of
+/// that km does not take the estimate away.
+#[test]
+fn a_drive_of_a_km_leaves_an_estimated_charge_beside_it() {
+    let k = kit();
+    two_imports(&k, false);
+    let (tm, tf) = (Source::Teslamate, Source::Teslafi);
+    let night = [id_of(&k, tm, 3, 0), id_of(&k, tf, 3, 0)];
+    k.db.delete::<model::Charge>(k.car, &night).unwrap();
+    let evening = drive(&k, tm, 103, noon(2) + 6 * H, noon(2) + 7 * H, 1260.0, 39.0);
+    k.db.upsert(k.car, &[with_soc(evening, 60.0, 45.0)]).unwrap();
+    let estimated = || j(&query::reports::totals(&k.engine, k.car, None).unwrap())["charges_not_logged"].clone();
+    let before = ids(&k);
+    assert_eq!((before.0.len(), estimated()), (16, json!(1)));
+    let moved = drive(&k, tf, 50, noon(2) + 8 * H, noon(2) + 8 * H + 5 * MIN, 1299.0, 1.0);
+    k.db.upsert(k.car, &[moved]).unwrap();
+    assert_eq!((ids(&k), estimated()), (before, json!(1)));
+}
+
+/// The last charge both imports' time has is TeslaFi's alone: with nothing after it, it is not shown and not priced.
+/// A live drive days later shows it, and it gets its place's price with no restart.
+#[test]
+fn a_charge_shown_by_a_later_row_gets_its_price() {
+    use query::places::{Asker, Draft, Price};
+    let k = kit();
+    two_imports(&k, false);
+    let home = Draft {
+        name: "Made-up spot".into(),
+        kind: "home".into(),
+        lat: -30.0,
+        lon: -140.0,
+        radius_m: 100.0,
+        time_zone: Some("UTC".into()),
+        prices: Vec::new(),
+        price_at: None,
+    };
+    let price = Price {
+        currency: "EUR".into(),
+        per_kwh: Some(0.3),
+        per_minute: None,
+        rates: Vec::new(),
+        session_fee: None,
+        tiers: None,
+    };
+    query::places::create(&k.engine, &Asker::admin(vec![k.car]), home.with_price(Some(price))).unwrap();
+    let mut ch = charge(&k, Source::Teslafi, 50, noon(7) + 10 * H + 30 * MIN, noon(7) + 11 * H + 30 * MIN, 10.0);
+    (ch.start_soc, ch.end_soc) = (Some(80.0), Some(95.0));
+    k.db.upsert(k.car, std::slice::from_ref(&ch)).unwrap();
+    k.engine.place_costs_soon();
+    k._rt.block_on(k.engine.idle());
+    assert_eq!(counted(&k), (16, 8));
+    let cost = || query::charges::charge(&k.engine, k.car, ch.id).ok().and_then(|c| c.charge.cost).map(|c| c.amount);
+    assert_eq!(cost(), None);
+    let live = drive(&k, Source::Live, 0, noon(9), noon(9) + H, 1800.0, 30.0);
+    k.db.upsert(k.car, &[with_soc(live, 95.0, 85.0)]).unwrap();
+    assert!(ids(&k).1.contains(&ch.id.to_string()));
+    k._rt.block_on(k.engine.idle());
+    assert_eq!(cost(), Some(3.0), "10 kWh at 0.30");
+}
+
+/// The owner had the import shown over live history that has grown since: the live rows past the end it had then are
+/// hidden too, and do not hide the drive only TeslaFi's import has beside them.
+#[test]
+fn a_live_row_hidden_by_a_choice_does_not_hide_the_imports() {
+    let k = kit();
+    two_imports(&k, true);
+    let (d, ch) = lone_rows(&k);
+    k.db.upsert(k.car, std::slice::from_ref(&d)).unwrap();
+    k.db.upsert(k.car, std::slice::from_ref(&ch)).unwrap();
+    let from = noon(0) - 12 * H;
+    k.db.upsert(k.car, &[state(&k, Source::Live, 0, from, noon(2))]).unwrap();
+    query::system::set_overlap(&k.engine, k.car, &format!("overlap:{from}"), "import", None).unwrap();
+    assert_eq!(counted(&k), (17, 8));
+    k.db.upsert(k.car, &[state(&k, Source::Live, 0, noon(2), noon(7))]).unwrap();
+    let live = drive(&k, Source::Live, 0, noon(3) + MIN, noon(3) + H - MIN, 1360.0, 30.0);
+    k.db.upsert(k.car, &[with_soc(live, 60.0, 50.0)]).unwrap();
+    assert_eq!(counted(&k), (17, 8));
+    assert!(ids(&k).0.contains(&d.id.to_string()), "the import's, once");
+}

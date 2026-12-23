@@ -52,7 +52,9 @@ const LIMIT_WORDS = {
 };
 const KIND_WORDS = { ac: 'AC charge', dc: 'Fast charge (DC)' };
 
-const placeLabel = (c) => chargerLocation(c.place?.name || c.address?.short) || spotText(c) || 'Unnamed spot';
+// (an estimate with no position: the car was moved a little in its window, so where it charged is not known)
+const nowhere = (c) => notLogged(c) && !c.place && c.position?.lat == null;
+const placeLabel = (c) => chargerLocation(c.place?.name || c.address?.short) || spotText(c) || (nowhere(c) ? 'Place not known' : 'Unnamed spot');
 const placeHref = (c) => (c.place?.id ? state.buildUrl('places', { query: { place: c.place.id } })
   : c.position?.lat != null ? state.buildUrl('places', { query: { lat: c.position.lat.toFixed(5), lon: c.position.lon.toFixed(5), new: 1 } }) : null);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -245,12 +247,12 @@ export async function mount(ctx) {
   const mapEl = h('div', { class: 'map', role: 'img', 'aria-label': `Map of where the car charged: ${placeLabel(c)}` });
   const pHref = placeHref(c);
   const placeCard = h('div', { class: 'glass-card place-card charge-place', cover: ['cd.stat.location', 'web.charge-cost.location'] },
-    h('span', { class: 'eyebrow' }, c.place?.kind ? `${c.place.kind[0].toUpperCase()}${c.place.kind.slice(1)}` : 'Not a saved place'),
+    h('span', { class: 'eyebrow' }, c.place?.kind ? `${c.place.kind[0].toUpperCase()}${c.place.kind.slice(1)}` : nowhere(c) ? 'Where it charged' : 'Not a saved place'),
     h('b', null, pHref ? h('a', { href: pHref }, chargePlace(placeLabel(c), c)) : chargePlace(placeLabel(c), c)),
     c.address?.short && c.place && chargerLocation(c.address.short) !== placeLabel(c) ? h('span', null, chargerLocation(c.address.short)) : null,
     // (a spot with no name is already named by its coordinates: not twice)
     c.position?.accuracy_m != null || c.position?.lat == null || spotText(c) !== placeLabel(c)
-      ? h('span', { class: 'faint' }, c.position?.accuracy_m != null ? `GPS within ${format(c.position.accuracy_m, 'length')}` : c.position?.lat != null ? spotText(c) : 'No GPS fix') : null,
+      ? h('span', { class: 'faint' }, c.position?.accuracy_m != null ? `GPS within ${format(c.position.accuracy_m, 'length')}` : c.position?.lat != null ? spotText(c) : nowhere(c) ? 'No one position is known for it' : 'No GPS fix') : null,
     pHref ? h('a', { class: 'panel-link', href: pHref }, c.place ? 'Edit this place' : 'Save as a place', icon('chev-r', 'ico--sm')) : null,
     ctx.admin && (c.place?.id || c.position?.lat != null) ? h('button', { class: 'btn btn--sm set-price', type: 'button',
       title: c.place?.id ? `Set the price at ${placeLabel(c)}` : 'Save this spot as a place, then set its price',
@@ -327,7 +329,7 @@ export async function mount(ctx) {
     h('span', { class: 'explain' }, cost ? [COST_SOURCE[cost.source] || cost.source,
       isManual ? manualWhy : c.price_per_kwh?.value != null ? ` · ${format(c.price_per_kwh.value, 'price_energy', { currency: cost.currency })} ${PRICE_BASIS[c.price_per_kwh.basis] || PRICE_BASIS.pack}` : '',
       !isManual ? taxText(cost, taxWhySaid) : '']
-      : nl ? 'None could be worked out from your other charges here. Enter it if you know it.' : price ? 'The place has a price, but it gave no figure for this charge.' : placeErr ? `The price of ${c.place.name} could not be loaded: ${placeErr.message}` : c.place ? `${c.place.name} has no price yet: add one on Places, or enter the cost of this charge here.` : 'Not at a saved place with a price: enter the cost of this charge here, or save the spot as a place with a price.'),
+      : nl ? `${nowhere(c) ? 'Where it charged is not known, so none could be worked out.' : 'None could be worked out from your other charges here.'} Enter it if you know it.` : price ? 'The place has a price, but it gave no figure for this charge.' : placeErr ? `The price of ${c.place.name} could not be loaded: ${placeErr.message}` : c.place ? `${c.place.name} has no price yet: add one on Places, or enter the cost of this charge here.` : 'Not at a saved place with a price: enter the cost of this charge here, or save the spot as a place with a price.'),
     cost?.source === 'manual' ? tag('Entered by hand', 'warm') : cost?.source === 'estimated' ? estimatedTag() : null);
   const invoices = invoiceFacts(c);
   const parts = (bd.parts || []).map((p) => ({ ...p }));

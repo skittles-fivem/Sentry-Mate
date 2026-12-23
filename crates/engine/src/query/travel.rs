@@ -198,7 +198,7 @@ struct Stops<'a> {
     towns: super::towns::Towns,
     /// The drives whose positions are a far island ([`far_island_drives`]): no stop is made of them.
     islands: std::collections::HashSet<u64>,
-    /// The charges no input logged ([`super::not_logged`]): when each window starts, and its id.
+    /// The charges no input logged whose place is known ([`super::not_logged`]): when each window starts, and its id.
     not_logged: Vec<(u64, u64)>,
 }
 
@@ -238,7 +238,7 @@ impl<'a> Stops<'a> {
         let history_end = super::timeline::history_end(e, car)?;
         let shown = Shown::new(e, car, None)?;
         let islands = far_island_drives(e, car, &shown)?;
-        let not_logged = Estimates::new(e, &c, None, &shown)?.windows().map(|w| (w.0, w.2)).collect();
+        let not_logged = Estimates::new(e, &c, None, &shown)?.placed().collect();
         Ok(Stops {
             e,
             islands,

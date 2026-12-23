@@ -823,7 +823,7 @@ fn fill_stamp(e: &Engine, car: CarId, ch: &Charge, fill: &super::gapfill::Gaps, 
         days.iter().map(|(site, d)| (*site, d.range(a / DAY * DAY..b).map(|(s, n)| (*s, *n)).collect())).collect();
     let mut h = Sha256::new();
     h.update(version.to_be_bytes());
-    h.update(fill.key().to_be_bytes());
+    h.update(fill.key_over(a, b).to_be_bytes());
     h.update(serde_json::to_vec(&(ch, p, &read)).unwrap_or_default());
     Ok(h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect())
 }

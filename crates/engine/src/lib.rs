@@ -822,6 +822,9 @@ pub(crate) struct Inner {
     /// A run that prices past charges without a cost is queued ([`place_costs::run`]), and the charges it looks at.
     pub(crate) place_costs_queued: std::sync::atomic::AtomicBool,
     pub(crate) place_costs_wanted: Mutex<place_costs::Wanted>,
+    /// The starts of each car's charges shown though only the import not shown has them, as last worked out
+    /// ([`query::system`]): one that is new is priced.
+    pub(crate) lone_charges: Mutex<HashMap<CarId, Vec<u64>>>,
     /// The cars' GPS layout fits ([`gps_fit`]), and the one that runs (one at a time).
     pub(crate) gps_fits: Mutex<gps_fit::Fits>,
     pub(crate) gps_fit_one: Mutex<()>,
@@ -1297,6 +1300,7 @@ impl Engine {
                 invoice_price_cars: Mutex::default(),
                 place_costs_queued: std::sync::atomic::AtomicBool::new(false),
                 place_costs_wanted: Mutex::default(),
+                lone_charges: Mutex::default(),
                 gps_fits: Mutex::default(),
                 gps_fit_one: Mutex::new(()),
                 gps_fit_wait: Mutex::new(std::time::Duration::from_secs(1)),

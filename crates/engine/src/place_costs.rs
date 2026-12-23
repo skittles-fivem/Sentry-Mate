@@ -33,8 +33,9 @@
 //! - **One charge that can't be read** (a damaged day of its curve) is passed over, the others are priced.
 //! - **Only the rows shown** are priced: an imported charge hidden by the overlap rules gets its cost once it shows.
 //! - **When** ([`Engine::place_costs_soon`]): at the server's start, after a place or its price is saved, after an
-//!   import, a rebuild, a move of rows, a change of what an overlap shows or of the free Supercharging days. One run
-//!   at a time; what is asked for while one is queued folds into it.
+//!   import, a rebuild, a move of rows, a change of what an overlap shows or of the free Supercharging days, and once a
+//!   charge only the import not shown has is found to be shown ([`crate::query::system`]). One run at a time; what is
+//!   asked for while one is queued folds into it.
 //! - **Crash-safe**: a month's costs are kept in one write, and the next start looks at every charge again.
 //!   A server with nothing to price writes nothing.
 //! - **Audited**: one entry per run ([`Engine::place_cost_audits`]).

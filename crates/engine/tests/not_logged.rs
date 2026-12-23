@@ -7,7 +7,7 @@ use engine::costs::{self, Mode};
 use engine::importer::imported_id_of;
 use engine::query::charges::{ChargeView, ChargesQuery};
 use engine::query::not_logged::is_id;
-use engine::query::places::{Asker, Draft};
+use engine::query::places::{Asker, Draft, Price};
 use engine::query::{Paging, Period};
 use engine::{Engine, Options, query, rehome};
 use model::{Car, CarId, Charge, ChargeKind, Drive, Inputs, Position, Source};
@@ -132,6 +132,26 @@ impl Kit {
         }
     }
 
+    /// A top-up at the same spot, `n` hours into the fifth day: 0.5 kWh added of 0.8 from the grid.
+    fn top_up(&self, n: u64) -> Charge {
+        let start_ms = T0 + 4 * DAY + n * H;
+        Charge {
+            id: imported_id_of(TM, self.car, 20 + n as i64),
+            start_ms,
+            end_ms: start_ms + H / 2,
+            position: Some(Position { t_ms: start_ms, lat: -30.0, lon: -140.0, ..Position::default() }),
+            energy_added_kwh: Some(0.5),
+            energy_used_kwh: Some(0.8),
+            start_soc: Some(80.0),
+            start_range_km: Some(320.0),
+            ..self.charge(4)
+        }
+    }
+
+    fn put(&self, ch: &Charge) {
+        self.db.upsert(self.car, std::slice::from_ref(ch)).unwrap();
+    }
+
     fn list(&self, car: CarId, not_logged: Option<bool>) -> query::charges::ChargesPage {
         let q = ChargesQuery { not_logged, ..ChargesQuery::default() };
         query::charges::car_charges(&self.e, car, &q, &Paging::first(50)).unwrap()
@@ -162,6 +182,31 @@ impl Kit {
 
     fn typed_record(&self, car: CarId) -> bool {
         self.db.kv().get("engine", &format!("car/{car}/not-logged-costs")).unwrap().is_some()
+    }
+
+    /// Saves the spot as a place, with a price per kWh or none.
+    fn save_spot(&self, radius_m: f64, per_kwh: Option<f64>) -> Asker {
+        let spot = Draft {
+            name: "Made-up spot".into(),
+            kind: "other".into(),
+            lat: -30.0,
+            lon: -140.0,
+            radius_m,
+            time_zone: Some("UTC".into()),
+            prices: Vec::new(),
+            price_at: None,
+        };
+        let price = per_kwh.map(|_| Price {
+            currency: "EUR".into(),
+            per_kwh,
+            per_minute: None,
+            rates: Vec::new(),
+            session_fee: None,
+            tiers: None,
+        });
+        let who = Asker::admin(vec![self.car]);
+        query::places::create(&self.e, &who, spot.with_price(price)).unwrap();
+        who
     }
 
     async fn price(&self) {
@@ -275,6 +320,93 @@ fn it_costs_what_the_others_there_cost() {
     }
     let v = few.estimate();
     assert_eq!((v.kind, v.energy_grid_kwh, cost_of(&v)), (None, None, None), "{v:?}");
+}
+
+/// The nearest charges at the spot are top-ups of 0.5 kWh, which lose a good part on the way: the cost is still its
+/// energy from the grid at the price per kWh from the grid, as the page says both. With no grid energy known it is over
+/// the energy added, at what the larger charges cost.
+#[test]
+fn top_ups_beside_it_do_not_make_it_dearer() {
+    let k = kit(4);
+    let all: Vec<Charge> = (0..4).map(|d| k.charge(d)).chain((1..=5).map(|n| k.top_up(n))).collect();
+    // (0.30 per kWh from the grid)
+    for ch in &all {
+        k.put(ch);
+        k.type_total(ch.id, (ch.energy_used_kwh.unwrap() * 30.0).round() / 100.0);
+    }
+    let price = |v: &ChargeView| v.price_per_kwh.as_ref().map(|p| (p.value, p.basis));
+    let v = k.estimate();
+    assert!(near(v.energy_grid_kwh, 16.5), "{v:?}");
+    assert_eq!((cost_of(&v), price(&v)), (Some((4.95, "estimated")), Some((0.3, "grid"))), "{v:?}");
+
+    for ch in all {
+        k.put(&Charge { energy_used_kwh: None, ..ch });
+    }
+    let v = k.estimate();
+    assert!(v.energy_grid_kwh.is_none(), "{v:?}");
+    assert_eq!((cost_of(&v), price(&v)), (Some((4.95, "estimated")), Some((0.33, "pack"))), "{v:?}");
+}
+
+/// Where there are top-ups alone they do not say what a larger charge costs, unless they were free: so is it then.
+#[test]
+fn top_ups_alone_say_only_that_a_spot_is_free() {
+    let k = kit(4);
+    // (the larger charges were somewhere else)
+    for ch in (0..4).map(|d| k.charge(d)) {
+        let position = ch.position.clone().map(|p| Position { lat: -31.0, ..p });
+        k.put(&Charge { position, ..ch });
+    }
+    let cost_at = |each: f64| {
+        for n in 1..=5 {
+            let ch = Charge { energy_used_kwh: None, ..k.top_up(n) };
+            k.put(&ch);
+            k.type_total(ch.id, each);
+        }
+        k.estimate().cost.map(|c| c.amount)
+    };
+    assert_eq!(cost_at(0.0), Some(0.0));
+    assert_eq!(cost_at(0.24), None);
+}
+
+/// A place's price per kWh is exact in the smallest charge: the nearest top-ups say it, not the larger charges of
+/// before, which cost another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_nearest_top_ups_say_a_places_price() {
+    let k = kit(4);
+    for day in 0..4 {
+        k.type_total(k.charge(day).id, 1.98);
+    }
+    for n in 1..=5 {
+        k.put(&k.top_up(n));
+    }
+    k.e.start().unwrap();
+    k.save_spot(100.0, Some(0.3));
+    k.price().await;
+    let v = k.estimate();
+    assert!(near(v.energy_grid_kwh, 16.5), "{v:?}");
+    assert_eq!(cost_of(&v), Some((4.95, "estimated")), "{v:?}");
+}
+
+/// Moved from one end of a saved place to the other with no drive logged, it charged at that place all the same.
+#[test]
+fn a_car_moved_within_a_saved_place_charged_there() {
+    let k = kit(4);
+    for day in 0..4 {
+        k.type_total(k.charge(day).id, 4.5);
+    }
+    // (about 220 m)
+    assert!(k.with(|_, b| {
+        b.start_odometer_km = b.start_odometer_km.map(|km| km + 0.6);
+        let p = b.start.as_mut().unwrap();
+        (p.lat, p.odometer_km) = (p.lat - 0.002, b.start_odometer_km);
+    }));
+    let v = k.estimate();
+    assert!(v.position.is_none() && v.kind.is_none() && v.cost.is_none(), "no saved place: {v:?}");
+    k.save_spot(400.0, None);
+    let v = k.estimate();
+    assert!(v.place.is_some() && v.position.is_some(), "{v:?}");
+    assert!(near(v.energy_grid_kwh, 16.5), "{v:?}");
+    assert_eq!((v.kind, cost_of(&v)), (Some("ac"), Some((4.5, "estimated"))), "{v:?}");
 }
 
 /// A cost typed on an estimate stays on it, and goes to the real charge that comes in its place, once.
@@ -402,18 +534,7 @@ fn sorted_by_duration_it_comes_last() {
 #[test]
 fn a_place_says_how_many_of_its_charges_are_estimates() {
     let k = kit(4);
-    let spot = Draft {
-        name: "Made-up spot".into(),
-        kind: "other".into(),
-        lat: -30.0,
-        lon: -140.0,
-        radius_m: 100.0,
-        time_zone: Some("UTC".into()),
-        prices: Vec::new(),
-        price_at: None,
-    };
-    let who = Asker::admin(vec![k.car]);
-    query::places::create(&k.e, &who, spot).unwrap();
+    let who = k.save_spot(100.0, None);
     let places = query::places::places(&k.e, &who, &Default::default(), &Paging::first(5)).unwrap().items;
     let counts = &places[0].counts;
     assert_eq!((places.len(), counts.charges, counts.charges_not_logged), (1, 5, 1));

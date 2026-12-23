@@ -4,14 +4,17 @@
 //! Worked out when read and never stored: a real charge that turns up later takes its place by being there, and every
 //! history already kept has them. Its start and end are the window the charge lies in, not the charge's own. Its energy
 //! is what the range (or %) gained takes; its kind, its energy from the grid and its cost are what the car's measured
-//! charges at that place had, and unknown with fewer than three of them. It has no curve, power, speed or efficiency, and
-//! nothing learns from it.
+//! charges at that place had, and unknown with fewer than three of them. The cost is over its own energy from the
+//! grid, at what those cost per kWh from the grid; only where one side's is not known, over the energy added. Where the
+//! car was moved a little (across the road) with no drive logged, and not within one saved place, where it charged is
+//! not known: it has its energy alone, at no place. It has no curve, power, speed or efficiency, and nothing learns
+//! from it.
 //!
 //! **Which rises count** ([`candidates`], [`Estimates::new`]): the row before and the one after are of one source and its
 //! inputs; the rise is one no warming battery or rounded % makes; the range rose with the %; the odometer or the position
-//! says the car stood still; no car charges faster; no stored charge, shown or not, nor one in a held lot, covers it;
-//! what the charges beside it took is off it; neither row is still going, and no log, import or rebuild is about to
-//! bring what is missing.
+//! says the car stood still; no car charges faster; no stored charge, shown or not, nor one in a held lot, covers it (a
+//! row that took nothing covers none, unless it was paid for: [`took_some`], [`paid_in`]); what the charges beside it
+//! took is off it; neither row is still going, and no log, import or rebuild is about to bring what is missing.
 //!
 //! **A cost typed on one** ([`Typed`]) is the one thing stored, by its window. It shows on the estimate that still has
 //! most of that window's rise; once a real charge takes the window's place it is that charge's ([`hand_over`]). Where
@@ -37,7 +40,7 @@ use std::sync::Arc;
 /// The least the battery rose (points).
 const RISE: f64 = 6.0;
 /// The least it rose where some of it may be no charge: in the cold (a battery that warms up gives back what it held
-/// locked), with no temperature known, or where the two rows' % may be from two inputs.
+/// locked), with no temperature known, where the two rows' % may be from two inputs, or where the car was moved.
 const RISE_UNSURE: f64 = 12.0;
 /// It is cold with less than this outside (°C), or a battery under [`COLD_C`].
 const COLD_OUTSIDE_C: f64 = 0.0;
@@ -46,7 +49,7 @@ const TEMP_NEAR_MS: u64 = 3_600_000;
 /// How far the km gained per point may be off the range per point the car shows: more is a % of another kind.
 const PER_POINT_OFF: f64 = 0.25;
 /// The most the odometer moved while the car stood still (km): a rounded reading.
-const STOOD_KM: f64 = 1.0;
+pub(super) const STOOD_KM: f64 = 1.0;
 /// A position's own odometer this close (km) to its row's says the fix is from there, not from before a garage.
 const FRESH_KM: f64 = 0.3;
 /// What a charge beside the window may have taken over what its own rise takes (kWh, and of its energy) before the rest
@@ -57,6 +60,8 @@ const BESIDE_SHARE: f64 = 0.08;
 const LEARN_PCT: f64 = 20.0;
 /// How many of the charges at the place, the nearest in time, say what one costs.
 const NEAREST: usize = 5;
+/// A charge that gained no more than this (kWh, points of % and km alike) took nothing: a rounded reading.
+const NOTHING: f64 = 0.1;
 /// The kWh billed for a charge beside the window are the window's too from this many times its own energy on.
 const BILLED_OVER: f64 = 1.3;
 /// A real charge with this much of the window's rise takes the window's place, and an estimate with less of it no longer
@@ -64,6 +69,8 @@ const BILLED_OVER: f64 = 1.3;
 const TAKES_PLACE: f64 = 0.8;
 
 const NOTE: &str = "Estimated from how far the battery rose while the car stood still: no input logged this charge.";
+const NOTE_NO_PLACE: &str =
+    "Estimated from how far the battery rose: no input logged this charge, and where the car charged is not known.";
 
 /// The id of the estimate whose window starts at `start_ms`: made as a logged row's, marked by a bit neither those nor
 /// an import's ids have.
@@ -114,7 +121,7 @@ impl NotLogged {
         v.kind = ch.kind.map(super::now::kind_word);
         (v.kind_inferred, v.kind_note) = (false, None);
         v.energy_added_kwh = r(ch.energy_added_kwh, 3);
-        v.energy_note = Some(NOTE.into());
+        v.energy_note = Some(if ch.position.is_some() { NOTE } else { NOTE_NO_PLACE }.into());
         v.energy_grid_kwh = r(self.grid(), 3);
         let billed = self.cost.as_ref().is_some_and(|k| k.billed.is_some());
         v.energy_grid_source = self.grid().map(|_| if billed { "typed" } else { "estimated" });
@@ -214,12 +221,27 @@ fn covers(ch: (u64, u64), w: (u64, u64)) -> bool {
     both > w.1 - w.0 || both > ch.1.saturating_sub(ch.0).max(1)
 }
 
+/// Whether a stored or held charge took anything: one with no energy and no gain in % or range (a charger's flicker, an
+/// import's empty row) is not the charge a window lacks.
+pub(crate) fn took_some(ch: &Charge) -> bool {
+    let gained = |a: Option<f64>, b: Option<f64>| b.zip(a).map(|(b, a)| b - a);
+    let took = [
+        charges::energy_added_of(ch).0,
+        ch.energy_used_kwh,
+        gained(ch.start_soc, ch.end_soc),
+        gained(ch.start_range_km, ch.end_range_km),
+    ];
+    took.into_iter().flatten().any(|x| x > NOTHING)
+}
+
 /// A window that counts by the car's rows alone, kept while those stay the same.
 struct Found {
     /// The estimate without its cost.
     charge: Charge,
-    /// The measured charges at its place nearest in time, the nearest first.
+    /// The measured charges at its place that may say what it costs ([`priced_like`]).
     like: Vec<u64>,
+    /// The stored charges over it that took nothing.
+    empty: Vec<u64>,
     /// The drives and the charges beside it.
     drives: Vec<u64>,
     charges: Vec<u64>,
@@ -246,7 +268,11 @@ fn candidates(e: &Engine, car: CarId, source: Option<SourceFilter>, shown: &Show
     })?;
     let mut all: Vec<Charge> = Vec::new();
     each::<Charge>(e, car, 0, u64::MAX, source, shown, false, |ch| {
-        rows.push(side_of_charge(&ch));
+        // (an empty row that says no level either would part the two rows that tell of the rise)
+        let levels = [ch.start_soc, ch.end_soc, ch.start_range_km, ch.end_range_km];
+        if took_some(&ch) || levels.iter().any(Option::is_some) {
+            rows.push(side_of_charge(&ch));
+        }
         all.push(ch);
         Ok(true)
     })?;
@@ -293,13 +319,16 @@ fn candidates(e: &Engine, car: CarId, source: Option<SourceFilter>, shown: &Show
             continue;
         }
         let (a, b) = (p.at.as_ref(), ns.from.as_ref());
-        let apart = a.zip(b).map(|(a, b)| places::distance_m(a.lat, a.lon, b.lat, b.lon) > SAME_M);
+        let off_m = a.zip(b).map(|(a, b)| places::distance_m(a.lat, a.lon, b.lat, b.lon));
         let read_there = (fresh(a, ps.km.1), fresh(b, ns.km.0));
+        // moved a little with no drive logged: a large rise is a charge still, at one spot or the other
+        let elsewhere = moved[j - 1].is_some() && read_there == (true, true) && off_m.is_some_and(|m| m > SAME_M);
         let stood = match moved[j - 1] {
-            Some(km) => km <= STOOD_KM && !(read_there == (true, true) && apart == Some(true)),
-            None => apart == Some(false),
+            // (two fixes further apart than that contradict the odometer)
+            Some(km) => km <= STOOD_KM && (!elsewhere || off_m.is_some_and(|m| m <= STOOD_KM * 1000.0)),
+            None => off_m.is_some_and(|m| m <= SAME_M),
         };
-        if !stood {
+        if !stood || elsewhere && rise < RISE_UNSURE {
             continue;
         }
         if rise < RISE_UNSURE {
@@ -334,20 +363,28 @@ fn candidates(e: &Engine, car: CarId, source: Option<SourceFilter>, shown: &Show
         if least / ((w.1 - w.0) as f64 / 3_600_000.0) > charges::POWER_PHYSICAL_KW {
             continue;
         }
-        let mut covered = false;
+        let (mut covered, mut empty) = (false, Vec::new());
         super::reports::overlapping::<Charge>(e, car, w.0, w.1, None, false, |ch| {
-            covered = covers((ch.start_ms, ch.end_ms), w);
+            if covers((ch.start_ms, ch.end_ms), w) {
+                // (an import's row with no energy may have one its curve tells)
+                covered = took_some(&ch) || took_some(&costs::priced_as(e, &ch));
+                empty.push(ch.id);
+            }
             Ok(!covered)
         })?;
         if covered {
             continue;
         }
+        // (moved within one saved place: that is where it charged, at either spot)
+        let place_of = |at: Option<&Position>| at.and_then(|at| places.place_at(at.lat, at.lon)).map(|x| x.id);
+        let one_place = place_of(a).is_some() && place_of(a) == place_of(b);
         let (position, address) = match (a, b) {
-            (Some(_), Some(at)) if !read_there.0 => (Some(at), &ns.from_address),
-            (Some(at), _) => (Some(at), &p.address),
-            (None, at) => (at, &ns.from_address),
+            _ if elsewhere && !one_place => (None, None),
+            (Some(_), Some(at)) if !read_there.0 => (Some(at), ns.from_address.as_ref()),
+            (Some(at), _) => (Some(at), p.address.as_ref()),
+            (None, at) => (at, ns.from_address.as_ref()),
         };
-        let place = position.and_then(|at| places.place_at(at.lat, at.lon)).map(|x| x.id);
+        let place = place_of(position);
         let like = like_at(&all, &places, position, place, w.0);
         let of = |ch: &&Charge| charge_mend::measured_efficiency(e, car, ch).map(|x| x.map(|x| x.1));
         let efficiencies: Vec<Option<f64>> = like.iter().map(of).collect::<QResult<_>>()?;
@@ -359,7 +396,7 @@ fn candidates(e: &Engine, car: CarId, source: Option<SourceFilter>, shown: &Show
             end_ms: w.1,
             position: position.cloned(),
             place,
-            address: address.clone(),
+            address: address.cloned(),
             kind: kind_like(&like, &places),
             charger_phases_max: None,
             charger_voltage_max_v: None,
@@ -380,7 +417,8 @@ fn candidates(e: &Engine, car: CarId, source: Option<SourceFilter>, shown: &Show
         };
         out.push(Found {
             charge,
-            like: like.iter().take(NEAREST).map(|ch| ch.id).collect(),
+            like: priced_like(&like),
+            empty,
             drives: [p, n].iter().filter_map(|b| b.drive).collect(),
             charges: beside,
             around: (p.start, n.end),
@@ -424,6 +462,18 @@ fn like_at<'a>(
     like
 }
 
+/// The charges of `like` (the nearest in time first) that may say what one costs: the nearest, and the nearest of
+/// [`charge_mend::LEARN_KWH`] or more. Which of them do, their costs tell ([`rate_of`]).
+fn priced_like(like: &[&Charge]) -> Vec<u64> {
+    let mut large = 0;
+    let near = like.iter().enumerate().filter(|(i, ch)| {
+        let is_large = charges::energy_added_of(ch).0.is_some_and(|k| k >= charge_mend::LEARN_KWH);
+        large += usize::from(is_large);
+        *i < NEAREST || is_large && large <= NEAREST
+    });
+    near.map(|(_, ch)| ch.id).collect()
+}
+
 /// The kind all of `like` had.
 fn kind_like(like: &[&Charge], places: &crate::placing::Places) -> Option<ChargeKind> {
     let mut kinds = like.iter().map(|ch| charges::kind_of(ch, places).kind);
@@ -457,16 +507,78 @@ impl Arriving {
     }
 }
 
-/// Whether a held lot has a charge of this car over the window: one taken off the car, or of no known car whose
-/// odometer was where this one's was.
+/// Whether a held lot has a charge of this car over the window: one taken off the car, or of no known car, whose
+/// odometer was where this one's was. Rows taken off the car whose odometer was elsewhere are another car's.
 fn held_over(held: &[crate::rehome::HeldCharges], car: CarId, f: &Found) -> bool {
     held.iter().any(|h| {
-        let its = match h.from_car {
-            Some(c) => c == car,
-            None => h.odo_km.zip(f.odometer_km).is_some_and(|((a, b), km)| (a..=b).contains(&km)),
+        let its = match h.odo_km.zip(f.odometer_km) {
+            _ if h.from_car.is_some_and(|c| c != car) => false,
+            Some(((a, b), km)) => (a - STOOD_KM..=b + STOOD_KM).contains(&km),
+            None => h.from_car.is_some(),
         };
         its && h.spans.iter().any(|&s| covers(s, f.window()))
     })
+}
+
+/// Whether a stored charge over the window that took nothing was paid for all the same (typed, billed, or an import's
+/// own cost): it is the charge that was there, and its cost counts already. A place's price is no such word.
+fn paid_in(e: &Engine, c: &Car, f: &Found) -> QResult<bool> {
+    for &id in &f.empty {
+        if !e.invoice_sessions_of(c.id, id)?.is_empty() {
+            return Ok(true);
+        }
+        let Some(ch) = e.db().get::<Charge>(c.id, id)?.map(|ch| e.row_read(ch)) else { continue };
+        let cost = charges::cost_of(e, c, &ch)?.filter(|k| k.source != "tariff");
+        if cost.is_some_and(|k| k.amount > 0.0 || k.billed.is_some_and(|b| b.kwh > 0.0)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What a charge cost, and the kWh that is for.
+#[derive(Clone)]
+struct Paid {
+    amount: f64,
+    currency: String,
+    /// From the grid: as billed, else as its price was over.
+    grid_kwh: Option<f64>,
+    added_kwh: Option<f64>,
+    /// Its place's price per kWh alone, with no fee and none per minute: exact, however small the charge.
+    plain: bool,
+}
+
+impl Paid {
+    /// Whether it is large enough for what a session fee, and the car itself while it charges, add to be a small part.
+    fn large(&self) -> bool {
+        self.added_kwh.is_some_and(|k| k >= charge_mend::LEARN_KWH)
+    }
+
+    fn per_grid_kwh(&self) -> Option<f64> {
+        self.grid_kwh.map(|k| self.amount / k)
+    }
+
+    /// Per kWh added: a small charge loses too much on the way to say it of a larger one, unless it was free.
+    fn per_added_kwh(&self) -> Option<f64> {
+        self.added_kwh.filter(|_| self.large() || self.amount == 0.0).map(|k| self.amount / k)
+    }
+}
+
+/// The middle of what the nearest of `paid` (the nearest in time first) cost `per` kWh, and its currency (none where
+/// they are in two): of those that are `sure`, else of any where there are too few of them.
+fn rate_of(
+    paid: &[Paid],
+    sure: impl Fn(&Paid) -> bool,
+    per: impl Fn(&Paid) -> Option<f64>,
+) -> Option<(f64, Option<String>)> {
+    let told: Vec<(&Paid, f64)> = paid.iter().filter_map(|x| Some((x, per(x)?))).collect();
+    let mut near: Vec<_> = told.iter().filter(|x| sure(x.0)).take(NEAREST).collect();
+    if near.len() < charge_mend::LEARN_FROM {
+        near = told.iter().take(NEAREST).collect();
+    }
+    let rate = median(near.iter().map(|x| x.1).collect())?;
+    let currency = &near.first()?.0.currency;
+    Some((rate, near.iter().all(|x| x.0.currency == *currency).then(|| currency.clone())))
 }
 
 /// A car's estimates as `source` shows its rows, made once for an answer: a charge at a place many of them share is
@@ -477,8 +589,8 @@ pub(crate) struct Estimates<'a> {
     found: Arc<Vec<Found>>,
     /// Those that count now (their places in `found`), and the costs typed on each.
     standing: Vec<(usize, Vec<Typed>)>,
-    /// What a charge cost per kWh added, and in what currency.
-    rates: RefCell<HashMap<u64, Option<(f64, String)>>>,
+    /// What the charges like them cost, by id.
+    paid: RefCell<HashMap<u64, Option<Paid>>>,
 }
 
 impl<'a> Estimates<'a> {
@@ -486,7 +598,7 @@ impl<'a> Estimates<'a> {
         let car = c.id;
         let key = crate::memo::key(&(format!("{source:?}"), shown.key()));
         let found = e.memo(car, "not-logged", crate::memo::On::Rows, key, || candidates(e, car, source, shown))?;
-        let mut out = Estimates { e, c, found, standing: Vec::new(), rates: RefCell::default() };
+        let mut out = Estimates { e, c, found, standing: Vec::new(), paid: RefCell::default() };
         if out.found.is_empty() {
             return Ok(out);
         }
@@ -496,9 +608,14 @@ impl<'a> Estimates<'a> {
         let counts = |f: &Found| {
             let going =
                 live.0.is_some_and(|id| f.drives.contains(&id)) || live.1.is_some_and(|id| f.charges.contains(&id));
-            !going && !held_over(&held, car, f) && !arriving.over(f.charge.source, f.window(), f.around)
+            let missing = !going && !held_over(&held, car, f) && !arriving.over(f.charge.source, f.window(), f.around);
+            Ok::<_, QueryError>(missing && !paid_in(e, c, f)?)
         };
-        out.standing = (0..out.found.len()).filter(|&i| counts(&out.found[i])).map(|i| (i, Vec::new())).collect();
+        for (i, f) in out.found.iter().enumerate() {
+            if counts(f)? {
+                out.standing.push((i, Vec::new()));
+            }
+        }
         if out.standing.is_empty() {
             return Ok(out);
         }
@@ -531,6 +648,12 @@ impl<'a> Estimates<'a> {
     pub fn windows(&self) -> impl Iterator<Item = (u64, u64, u64)> {
         let all = self.standing.iter().map(|s| &self.found[s.0].charge);
         all.map(|ch| (ch.start_ms, ch.end_ms, ch.id))
+    }
+
+    /// When the window of each whose place is known starts, and its id, oldest first.
+    pub fn placed(&self) -> impl Iterator<Item = (u64, u64)> {
+        let all = self.standing.iter().map(|s| &self.found[s.0].charge);
+        all.filter(|ch| ch.position.is_some()).map(|ch| (ch.start_ms, ch.id))
     }
 
     /// The first that meets `[a, b)`.
@@ -571,26 +694,26 @@ impl<'a> Estimates<'a> {
         Ok(false)
     }
 
-    /// The cost at the middle of what the nearest charges at the place cost per kWh added; none where they are in two
-    /// currencies.
+    /// Its energy from the grid at the middle of what the charges like it cost per kWh from the grid; where either is
+    /// not known, its energy added at what they cost per kWh added. None where they are in two currencies.
     fn cost_like(&self, f: &Found) -> QResult<Option<CostEntry>> {
-        let Some(kwh) = f.charge.energy_added_kwh else { return Ok(None) };
-        let mut rates = Vec::new();
+        let mut paid = Vec::new();
         for &id in &f.like {
-            rates.extend(self.rate_of(id)?);
+            paid.extend(self.paid_for(id)?);
         }
-        let Some(currency) = rates.first().map(|x| x.1.clone()) else { return Ok(None) };
-        if rates.iter().any(|x| x.1 != currency) {
-            return Ok(None);
-        }
-        let rate = median(rates.into_iter().map(|x| x.0).collect());
-        Ok(rate.map(|rate| CostEntry {
+        let grid = f.charge.energy_used_kwh.zip(rate_of(&paid, |x| x.plain || x.large(), Paid::per_grid_kwh));
+        let over = grid.map(|x| (x, "grid")).or_else(|| {
+            let added = f.charge.energy_added_kwh.zip(rate_of(&paid, Paid::large, Paid::per_added_kwh));
+            added.map(|x| (x, "pack"))
+        });
+        let Some(((kwh, (rate, Some(currency))), basis)) = over else { return Ok(None) };
+        Ok(Some(CostEntry {
             amount: costs::round2(rate * kwh),
             currency,
             source: "estimated".into(),
             mode: None,
             entered: None,
-            energy_basis: Some("pack".into()),
+            energy_basis: Some(basis.into()),
             place: None,
             parts: Vec::new(),
             session_fee: None,
@@ -603,19 +726,31 @@ impl<'a> Estimates<'a> {
         }))
     }
 
-    fn rate_of(&self, id: u64) -> QResult<Option<(f64, String)>> {
-        if let Some(known) = self.rates.borrow().get(&id) {
+    fn paid_for(&self, id: u64) -> QResult<Option<Paid>> {
+        if let Some(known) = self.paid.borrow().get(&id) {
             return Ok(known.clone());
         }
-        let rate = match self.row(id)? {
-            Some(ch) => {
-                let added = charges::energy_into_pack(self.e, &ch).filter(|k| *k > 0.0);
-                charges::cost_of(self.e, self.c, &ch)?.zip(added).map(|(k, kwh)| (k.amount / kwh, k.currency))
-            }
+        let paid = match self.row(id)? {
+            Some(ch) => charges::cost_of(self.e, self.c, &ch)?.map(|k| {
+                let some = |kwh: &f64| *kwh > 0.0;
+                let added_kwh = charges::energy_into_pack(self.e, &ch).filter(some);
+                // (a place's price is what a kWh from the grid costs, though it was over the energy added)
+                let over_added = k.source == "tariff" && k.energy_basis.as_deref() == Some("pack");
+                let own = if over_added { added_kwh } else { costs::priced_as(self.e, &ch).energy_used_kwh };
+                let grid_kwh = k.billed.map(|b| b.kwh).or(own).filter(some);
+                // (to the cent, a small charge's cost is a rough one: its parts are not rounded)
+                let parts: f64 = k.parts.iter().map(|p| p.cost).sum();
+                let plain = k.source == "tariff"
+                    && !k.parts.is_empty()
+                    && k.session_fee.unwrap_or(0.0) == 0.0
+                    && (k.amount - parts).abs() < 0.01;
+                let amount = if plain { parts } else { k.amount };
+                Paid { amount, currency: k.currency, grid_kwh, added_kwh, plain }
+            }),
             None => None,
         };
-        self.rates.borrow_mut().insert(id, rate.clone());
-        Ok(rate)
+        self.paid.borrow_mut().insert(id, paid.clone());
+        Ok(paid)
     }
 
     fn row(&self, id: u64) -> QResult<Option<Charge>> {
