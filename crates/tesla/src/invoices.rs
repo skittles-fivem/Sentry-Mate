@@ -13,9 +13,9 @@
 //! - **An invoice's PDF**: `/mobile-app/charging/invoice/{contentId}?deviceLanguage=en&deviceCountry=US&vin=...`.
 //!
 //! The backfill reads every page of each vehicle's history once (resumable: the next page is saved with the account),
-//! then the first pages are read again once a day and soon after a DC charge ends, until a page brings nothing new;
-//! then each invoice not kept yet is downloaded, one request at a time. A full VIN goes to Tesla in the query (Tesla
-//! asks for it) and is never stored or logged here.
+//! then the first pages are read again once a day and soon after a DC charge ends, up to a session that led the
+//! history when it was last read ([`Walk`]); then each invoice not kept yet is downloaded, one request at a time. A
+//! full VIN goes to Tesla in the query (Tesla asks for it) and is never stored or logged here.
 
 use crate::store::ErrorInfo;
 use serde::{Deserialize, Serialize};
@@ -24,10 +24,11 @@ use std::collections::BTreeMap;
 
 /// Records asked per page. Tesla may give fewer than asked: a short page is not the last one, an empty page is.
 pub const PAGE_SIZE: u32 = 25;
-/// Pages read at most per vehicle in one daily check (new sessions are few).
-pub const CHECK_PAGES: u32 = 10;
-/// The most pages of one vehicle's history read in a backfill (a lifetime of Supercharging is well under this).
+/// The most pages of one vehicle's history read in one go (a lifetime of Supercharging is well under this).
 pub const MAX_PAGES: u32 = 400;
+/// A page past the first that Tesla fails this many times in a row, waits between them, is taken for one past the
+/// end: not a sure end, so it is asked for again once a day ([`Backfill::ended_by_error`]).
+pub const END_TRIES: u32 = 4;
 /// A PDF that failed is tried again this much later; after [`PDF_TRIES`] times only every [`PDF_RETRY_LATE_MS`].
 pub const PDF_RETRY_MS: u64 = 24 * 3_600_000;
 pub const PDF_TRIES: u32 = 5;
@@ -86,19 +87,15 @@ pub struct Progress {
     /// Each vehicle's backfill (by Tesla's id of it).
     #[serde(default)]
     pub backfill: BTreeMap<String, Backfill>,
-    /// Pages are numbered from this (Tesla does not say: 0 is tried first, and 1 when 0 is refused). Every check asks
-    /// page 0 first again, so a 0 refused in passing does not leave the newest page out for good.
-    #[serde(default)]
-    pub first_page: Option<u32>,
     #[serde(default)]
     pub last_check_ms: Option<u64>,
     /// The next daily check (or a check soon after a DC charge ended).
     #[serde(default)]
     pub next_check_ms: u64,
-    /// The check under way: each vehicle's next page to read (empty: none under way).
+    /// The checks under way, by vehicle (empty: none).
     #[serde(default)]
-    pub checking: BTreeMap<String, u32>,
-    /// No invoice request before this (after an error), and how many errors in a row.
+    pub checks: BTreeMap<String, Walk>,
+    /// No invoice request before this (after an error of the whole account's), and how many errors in a row.
     #[serde(default)]
     pub wait_until_ms: u64,
     #[serde(default)]
@@ -116,21 +113,119 @@ pub struct Progress {
     pub pdf_failed: BTreeMap<String, (u64, u32)>,
 }
 
+/// One read of a vehicle's history, page after page from the newest: its backfill, or a check for new sessions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Walk {
+    pub next_page: u32,
+    /// The first page that answered (none yet). Tesla does not say whether pages count from 0 or from 1: page 0 is
+    /// asked for first each time, and page 1 when 0 is refused or empty.
+    pub first: Option<u32>,
+    /// The keys of the last page read, to tell a server that ignores the page number (the same page again).
+    pub last_page: Vec<String>,
+    /// The keys of the first page with sessions: a later check that meets one has read all that came since.
+    pub top: Vec<String>,
+    /// The page to read next failed: not asked for before this, how many errors in a row, and how many of those were
+    /// Tesla's answer for it. One vehicle's failing history holds up no other vehicle, nor the PDFs.
+    pub retry_ms: u64,
+    pub errors: u32,
+    pub refusals: u32,
+    pub error: Option<ErrorInfo>,
+}
+
+/// What Tesla's refusal of a page means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// Another page is asked for at once.
+    Next,
+    /// The same is asked for again later.
+    Later,
+    /// The end of the history: sure, or as far as can be told.
+    End { sure: bool },
+}
+
+impl Walk {
+    /// Takes in the page asked for: how many records it held, and the keys of its sessions. Whether the walk is over:
+    /// at an empty page, at a session of `known` (the [`Walk::top`] of the read before), or at a page given again.
+    /// The first page may come twice (as page 0 and as page 1), and page 0 may be empty where pages count from 1.
+    /// A page with no readable session is never taken for one given again: there is nothing to compare.
+    pub fn read(&mut self, records: usize, keys: Vec<String>, known: &[String]) -> bool {
+        let page = self.next_page;
+        let first = *self.first.get_or_insert(page);
+        let over = (records == 0 && page > 0)
+            || (page > first + 1 && !keys.is_empty() && keys == self.last_page)
+            || keys.iter().any(|k| known.contains(k))
+            || page.saturating_sub(first) + 1 >= MAX_PAGES;
+        if self.top.is_empty() {
+            self.top.clone_from(&keys);
+        }
+        self.last_page = keys;
+        self.next_page = page + 1;
+        self.clear();
+        over
+    }
+
+    /// Tesla would not give the page asked for (`gone`: it says there is no such page).
+    pub fn refused(&mut self, gone: bool) -> Refused {
+        match self.first {
+            // pages may count from 1: a refused page 0 says so
+            None if gone && self.next_page == 0 => {
+                self.next_page = 1;
+                Refused::Next
+            }
+            // no page came at all: the vehicle's history is refused, and may be open later
+            None => {
+                self.next_page = 0;
+                Refused::Later
+            }
+            // page 0 was empty, and there is no page 1: a vehicle with no sessions
+            Some(_) if gone && self.next_page == 1 && self.top.is_empty() => Refused::End { sure: true },
+            // past the last page, or a passing error
+            Some(_) => {
+                self.refusals += 1;
+                if self.refusals >= END_TRIES { Refused::End { sure: false } } else { Refused::Later }
+            }
+        }
+    }
+
+    /// The page to read next failed with `e`: asked for again later, each time later than the last.
+    pub fn wait(&mut self, e: ErrorInfo, first_ms: u64, max_ms: u64) {
+        self.retry_ms = e.at_ms.saturating_add(wait_ms(self.errors, first_ms, max_ms));
+        // (new sessions may move the page read before to this one meanwhile: that is not the same page again)
+        self.last_page.clear();
+        self.errors += 1;
+        self.error = Some(e);
+    }
+
+    /// Nothing wrong with the page to read next.
+    fn clear(&mut self) {
+        (self.retry_ms, self.errors, self.refusals, self.error) = (0, 0, 0, None);
+    }
+}
+
+/// The wait after `errors` errors in a row and one more: doubling, up to the longest.
+fn wait_ms(errors: u32, first_ms: u64, max_ms: u64) -> u64 {
+    first_ms.saturating_mul(1u64 << errors.min(16)).min(max_ms)
+}
+
 /// One vehicle's backfill.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Backfill {
-    pub next_page: u32,
+    /// Where it is (its `top` is then moved on by each check).
+    #[serde(flatten)]
+    pub walk: Walk,
     pub done: bool,
-    /// The keys of the last page read, to tell a server that ignores the page number (the same page again).
+    /// Done only because the next page failed [`END_TRIES`] times: that page is asked for again once a day, and the
+    /// history read on from it when it comes.
     #[serde(default)]
-    pub last_page: Vec<String>,
+    pub ended_by_error: bool,
     #[serde(default)]
     pub found: u64,
-    /// The car the vehicle was matched to when its history was read (`None` in a progress saved before this was
-    /// kept: read again once). The sessions carry the car they were read for, so a backfill read while the vehicle
-    /// was not matched yet left them with no car: a new match reads the history again ([`Progress::rematched`]).
+    /// The car the vehicle was matched to when its history was read (`None`: not matched). The sessions carry the
+    /// car they were read for, so a backfill read while the vehicle was not matched yet left them with no car: a new
+    /// match reads the history again ([`Progress::rematched`]).
     #[serde(default)]
-    pub car: Option<Option<model::CarId>>,
+    pub car: Option<model::CarId>,
     /// How its sessions were read ([`READ_AS`]; 0 in a progress saved before this was kept): a history read an
     /// older way is read again once, so the sessions stored from it are read as they are now (local times put in the
     /// site's zone, the rates and currency read as now).
@@ -139,8 +234,9 @@ pub struct Backfill {
 }
 
 /// How sessions are read now: a backfill read an older way ([`Backfill::read_as`]) is done again once. 2: up to an
-/// empty page (before, a page shorter than asked ended it, and the older sessions were never read).
-pub const READ_AS: u32 = 2;
+/// empty page (before, a page shorter than asked ended it, and the older sessions were never read). 3: a page that
+/// fails is no sure end (before, one passing error could end it, and a check could leave new sessions unread).
+pub const READ_AS: u32 = 3;
 
 impl Progress {
     /// Starts the backfill again for each vehicle (Tesla id, the car it is matched to now) whose history was read
@@ -149,17 +245,13 @@ impl Progress {
     pub fn rematched(&mut self, vehicles: &[(String, Option<model::CarId>)]) -> Vec<String> {
         let mut again = Vec::new();
         for (tid, car) in vehicles {
-            if self.read_otherwise(tid, *car) {
+            if self.backfill.get(tid).is_some_and(|b| b.car != *car || b.read_as < READ_AS) {
                 self.backfill.remove(tid);
+                self.checks.remove(tid);
                 again.push(tid.clone());
             }
         }
         again
-    }
-
-    /// Whether the history of the vehicle `tid` was read for another car than `car`, or an older way ([`READ_AS`]).
-    pub fn read_otherwise(&self, tid: &str, car: Option<model::CarId>) -> bool {
-        self.backfill.get(tid).is_some_and(|b| b.car != Some(car) || b.read_as < READ_AS)
     }
 
     /// Whether a backfill is not done for some vehicle of `vehicles` (Tesla ids).
@@ -178,16 +270,59 @@ impl Progress {
         }
     }
 
+    /// The walk under way of a vehicle: its check's, or its backfill's.
+    pub fn walk(&mut self, tid: &str, check: bool) -> Option<&mut Walk> {
+        if check { self.checks.get_mut(tid) } else { self.backfill.get_mut(tid).map(|b| &mut b.walk) }
+    }
+
+    /// The backfill of a vehicle came to its end at `now_ms`, a `sure` one or not.
+    pub fn backfilled(&mut self, tid: &str, sure: bool, now_ms: u64, check_ms: u64) {
+        let Some(b) = self.backfill.get_mut(tid) else { return };
+        b.walk.clear();
+        b.walk.last_page.clear();
+        (b.done, b.ended_by_error) = (true, !sure);
+        if !sure {
+            b.walk.retry_ms = now_ms.saturating_add(check_ms);
+        }
+        if self.last_check_ms.is_none() {
+            self.last_check_ms = Some(now_ms);
+            self.next_check_ms = now_ms.saturating_add(check_ms);
+        }
+    }
+
+    /// The check of a vehicle came to its end at `now_ms`. At one that is not `sure`, sessions may be left unread from
+    /// its next page on: the backfill has that page asked for again once a day, and reads on from it.
+    pub fn checked(&mut self, tid: &str, sure: bool, now_ms: u64, check_ms: u64) {
+        self.last_check_ms = Some(now_ms);
+        let (Some(c), Some(b)) = (self.checks.remove(tid), self.backfill.get_mut(tid)) else { return };
+        if !c.top.is_empty() {
+            b.walk.top = c.top;
+        }
+        if sure {
+            return;
+        }
+        let pending = !b.done || b.ended_by_error;
+        if !pending || c.next_page < b.walk.next_page {
+            b.walk.next_page = c.next_page;
+            b.walk.last_page.clear();
+        }
+        if b.done {
+            b.ended_by_error = true;
+            b.walk.retry_ms = now_ms.saturating_add(check_ms);
+        }
+    }
+
     pub fn note_error(&mut self, e: ErrorInfo, first_ms: u64, max_ms: u64) {
-        let wait = first_ms.saturating_mul(1u64 << self.errors.min(16)).min(max_ms);
-        self.wait_until_ms = e.at_ms.saturating_add(wait);
+        self.wait_until_ms = e.at_ms.saturating_add(wait_ms(self.errors, first_ms, max_ms));
         self.errors += 1;
         self.last_error = Some(e);
     }
 
+    /// A request went well: what is still wrong is a vehicle's history that is refused (none: nothing).
     pub fn note_ok(&mut self) {
         self.errors = 0;
-        self.last_error = None;
+        let walks = self.backfill.values().map(|b| &b.walk).chain(self.checks.values());
+        self.last_error = walks.filter_map(|w| w.error.as_ref()).max_by_key(|e| e.at_ms).cloned();
     }
 
     /// Whether Tesla would not give the PDF of `key` [`PDF_TRIES`] times: asked for only once a month from then on.
@@ -195,11 +330,17 @@ impl Progress {
         self.pdf_failed.get(key).is_some_and(|(_, tries)| *tries >= PDF_TRIES)
     }
 
+    /// When each walk may go on.
+    fn retries(&mut self) -> impl Iterator<Item = &mut u64> {
+        self.backfill.values_mut().map(|b| &mut b.walk).chain(self.checks.values_mut()).map(|w| &mut w.retry_ms)
+    }
+
     /// The clock went back by `back_ms`: what is due moves back as far.
     pub fn clock_back(&mut self, back_ms: u64) {
         let earlier = |t: &mut u64| *t = t.saturating_sub(back_ms);
         earlier(&mut self.next_check_ms);
         earlier(&mut self.wait_until_ms);
+        self.retries().for_each(earlier);
         if let Some(t) = &mut self.last_check_ms {
             earlier(t);
         }
@@ -208,10 +349,13 @@ impl Progress {
     }
 
     /// Nothing is due later than it could have been set at `now_ms` (the saved times of a clock that ran ahead):
-    /// the check within `check_ms`, the wait within `wait_ms`; a PDF further off than its longest wait is due.
+    /// the check within `check_ms`, the waits within `wait_ms` (a failing page's within the longer of both); a PDF
+    /// further off than its longest wait is due.
     pub fn cap(&mut self, now_ms: u64, check_ms: u64, wait_ms: u64) {
         self.next_check_ms = self.next_check_ms.min(now_ms.saturating_add(check_ms));
         self.wait_until_ms = self.wait_until_ms.min(now_ms.saturating_add(wait_ms));
+        let longest = now_ms.saturating_add(check_ms.max(wait_ms));
+        self.retries().for_each(|t| *t = (*t).min(longest));
         let late = now_ms.saturating_add(PDF_RETRY_LATE_MS);
         self.pdf_failed.values_mut().filter(|(t, _)| *t > late).for_each(|(t, _)| *t = now_ms);
     }
@@ -223,7 +367,7 @@ impl Progress {
     }
 }
 
-/// A page of the history: its sessions, and how many records it held (a short page is the last).
+/// A page of the history: its sessions, and how many records it held (none: past the last page).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page {
     pub sessions: Vec<Session>,
@@ -254,18 +398,28 @@ fn round(v: f64, places: i32) -> f64 {
 }
 
 /// The records of a history answer: `{ data: [...] }`, `{ response: { data: [...] } }` or `{ response: [...] }`; a
-/// `data` of `null` holds none.
-fn records(v: &Value) -> Option<&Vec<Value>> {
-    static NONE: Vec<Value> = Vec::new();
-    let data = v.get("data").or_else(|| v.get("response").and_then(|r| r.get("data")));
-    if data.is_some_and(Value::is_null) {
-        return Some(&NONE);
+/// `data` of `null` holds none. No records and an error told beside them (`errors` or `error`) is no answer: not an
+/// empty page.
+fn records(v: &Value) -> Option<&[Value]> {
+    let inner = v.get("response");
+    let data = v.get("data").or_else(|| inner.and_then(|r| r.get("data")));
+    let recs: &[Value] = match data {
+        Some(Value::Null) => &[],
+        d => d.or(inner).unwrap_or(v).as_array()?,
+    };
+    let told = |o: &Value| {
+        ["errors", "error"].iter().filter_map(|k| o.get(k)).any(|e| match e {
+            Value::Null | Value::Bool(false) => false,
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            Value::String(s) => !s.is_empty(),
+            _ => true,
+        })
+    };
+    if recs.is_empty() && (told(v) || inner.is_some_and(told)) {
+        return None;
     }
-    v.get("data")
-        .and_then(Value::as_array)
-        .or_else(|| v.get("response").and_then(|r| r.get("data")).and_then(Value::as_array))
-        .or_else(|| v.get("response").and_then(Value::as_array))
-        .or_else(|| v.as_array())
+    Some(recs)
 }
 
 /// Reads a history page. `None`: not a history answer.
@@ -651,33 +805,135 @@ mod tests {
         assert_eq!((p.next_check_ms, p.wait_until_ms), (now + DAY, now + 2 * DAY));
         assert_eq!((p.pdf_failed["ahead"], p.pdf_failed["given-up"]), ((now, 2), (now, PDF_TRIES)));
         assert_eq!(p.pdf_failed["later"], (now, 1), "what is due stays as it is");
+        // so do the waits of a failing page
+        p.backfill.insert("1".into(), Backfill::default());
+        p.checks.insert("1".into(), Walk { retry_ms: now + DAY, ..Walk::default() });
+        p.clock_back(DAY);
+        assert_eq!(p.checks["1"].retry_ms, now);
+        p.checks.insert("1".into(), Walk { retry_ms: now + 365 * DAY, ..Walk::default() });
+        p.cap(now, DAY, 2 * DAY);
+        assert_eq!((p.checks["1"].retry_ms, p.backfill["1"].walk.retry_ms), (now + 2 * DAY, 0));
     }
 
     #[test]
     fn a_vehicle_matched_after_its_history_was_read_is_read_again() {
-        let done = |car| Backfill { next_page: 3, done: true, car, read_as: READ_AS, ..Default::default() };
+        let done = |car| Backfill { done: true, car, read_as: READ_AS, ..Default::default() };
         let mut p = Progress::default();
-        p.backfill.insert("1001".into(), done(Some(None))); // read while not matched
-        p.backfill.insert("1002".into(), done(Some(Some(7)))); // read for car 7, still car 7
-        p.backfill.insert("1003".into(), done(None)); // saved before the car was kept: read again once
+        p.backfill.insert("1001".into(), done(None)); // read while not matched
+        p.backfill.insert("1002".into(), done(Some(7))); // read for car 7, still car 7
+        p.backfill.insert("1003".into(), done(Some(9))); // read for another car
+        p.checks.insert("1001".into(), Walk::default());
         let again = p.rematched(&[("1001".into(), Some(7)), ("1002".into(), Some(7)), ("1003".into(), Some(8))]);
         assert_eq!(again, vec!["1001".to_string(), "1003".to_string()]);
-        assert!(!p.backfill.contains_key("1001") && !p.backfill.contains_key("1003"));
+        assert!(!p.backfill.contains_key("1001") && !p.backfill.contains_key("1003") && p.checks.is_empty());
         assert!(p.backfill["1002"].done);
         // the same match again: nothing more to read
-        p.backfill.insert("1001".into(), done(Some(Some(7))));
+        p.backfill.insert("1001".into(), done(Some(7)));
         assert!(p.rematched(&[("1001".into(), Some(7)), ("1002".into(), Some(7))]).is_empty());
-        // unmatched again (left out or another car): read again for the new state
+        // unmatched again (left out or another car): read again for the new state, once (also after a restart)
         assert_eq!(p.rematched(&[("1002".into(), None)]), vec!["1002".to_string()]);
         assert!(p.backfilling(&["1002".into()]));
-        // read an older way (saved before `read_as`): read again once, then not again
-        let mut old = done(Some(Some(7)));
-        old.read_as = 0;
-        p.backfill.insert("1004".into(), old);
-        assert_eq!(p.rematched(&[("1004".into(), Some(7))]), vec!["1004".to_string()]);
-        p.backfill.insert("1004".into(), done(Some(Some(7))));
-        assert!(p.rematched(&[("1004".into(), Some(7))]).is_empty());
-        let saved: Backfill = serde_json::from_str(r#"{"next_page":3,"done":true,"car":7}"#).unwrap();
-        assert_eq!(saved.read_as, 0);
+        p.backfill.insert("1002".into(), done(None));
+        let mut p: Progress = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert!(p.rematched(&[("1002".into(), None)]).is_empty());
+        // read an older way (a progress saved by an older server, its check under way): read again once, then not again
+        let mut old: Progress = serde_json::from_value(json!({"first_page": 1, "checking": {"1004": 2}, "backfill": {
+            "1004": {"next_page": 3, "done": true, "last_page": ["tesla-1"], "found": 5, "car": 7, "read_as": 2}}}))
+        .unwrap();
+        assert_eq!((old.backfill["1004"].walk.next_page, old.backfill["1004"].done), (3, true));
+        assert_eq!(old.rematched(&[("1004".into(), Some(7))]), vec!["1004".to_string()]);
+        old.backfill.insert("1004".into(), done(Some(7)));
+        assert!(old.rematched(&[("1004".into(), Some(7))]).is_empty());
+        let oldest: Backfill = serde_json::from_str(r#"{"next_page":3,"done":true}"#).unwrap();
+        assert_eq!((oldest.read_as, oldest.car), (0, None));
+    }
+
+    /// GraphQL's shape of an error: status 200, no data, and what went wrong beside it.
+    #[test]
+    fn no_data_with_an_error_is_no_empty_page() {
+        let records = |v: Value| page(&v).map(|p| p.records);
+        assert_eq!(records(json!({"data": null})), Some(0));
+        assert_eq!(records(json!({"data": []})), Some(0));
+        assert_eq!(records(json!({"data": null, "errors": [], "error": null})), Some(0));
+        assert_eq!(records(json!({"response": {"data": null}})), Some(0));
+        assert_eq!(records(json!({"data": null, "errors": [{"message": "Made-up error"}]})), None);
+        assert_eq!(records(json!({"data": [], "error": "made up"})), None);
+        assert_eq!(records(json!({"response": {"data": null, "errors": [{"message": "Made-up error"}]}})), None);
+        assert_eq!(records(json!({"response": null})), None);
+        assert_eq!(records(Value::Null), None);
+        // records that came are taken, whatever is told beside them
+        assert_eq!(records(json!({"data": [{"nothing": 1}], "errors": [{"message": "Made-up error"}]})), Some(1));
+    }
+
+    #[test]
+    fn a_walk_ends_where_the_history_does() {
+        let keys = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let e = || ErrorInfo { code: "x".into(), message: "x".into(), at_ms: 0 };
+        // page 0 refused, then page 1 too: nothing came, never the end, and page 0 is asked for again
+        let mut w = Walk::default();
+        assert_eq!((w.refused(true), w.next_page), (Refused::Next, 1));
+        for _ in 0..2 * END_TRIES {
+            assert_eq!((w.refused(true), w.next_page), (Refused::Later, 0));
+            assert_eq!((w.refused(true), w.next_page), (Refused::Next, 1));
+        }
+        // page 0 empty: page 1 is asked for, once
+        for refused in [false, true] {
+            let mut w = Walk::default();
+            assert!(!w.read(0, Vec::new(), &[]));
+            assert_eq!(w.next_page, 1);
+            if refused {
+                assert_eq!(w.refused(true), Refused::End { sure: true });
+            } else {
+                assert!(w.read(0, Vec::new(), &[]));
+            }
+        }
+        // a page that fails each time: the end, not a sure one; an answer between them starts the count again
+        let mut w = Walk::default();
+        assert!(!w.read(1, keys(&["a"]), &[]));
+        assert_eq!(w.refused(true), Refused::Later);
+        w.wait(e(), 1000, 10_000);
+        assert_eq!((w.retry_ms, w.errors), (1000, 1));
+        assert!(!w.read(1, keys(&["b"]), &[]));
+        assert_eq!((w.retry_ms, w.errors, w.refusals, w.error.is_none()), (0, 0, 0, true));
+        for _ in 1..END_TRIES {
+            assert_eq!(w.refused(false), Refused::Later);
+        }
+        assert_eq!(w.refused(false), Refused::End { sure: false });
+        assert_eq!((w.next_page, w.top), (2, keys(&["a"])));
+        // a page with no readable session, right after an error: read past, not taken for the same page again; a page
+        // given again is the end
+        let mut w = Walk::default();
+        assert!(!w.read(1, keys(&["a"]), &[]));
+        assert!(!w.read(1, keys(&["b"]), &[]));
+        w.wait(e(), 1000, 10_000);
+        assert!(!w.read(1, Vec::new(), &[]));
+        assert!(!w.read(1, Vec::new(), &[]));
+        assert!(!w.read(1, keys(&["c"]), &[]));
+        assert!(w.read(1, keys(&["c"]), &[]));
+        // a check: up to a session that led the history before
+        let mut w = Walk::default();
+        assert!(!w.read(1, keys(&["c"]), &keys(&["a"])));
+        assert!(w.read(2, keys(&["b", "a"]), &keys(&["a"])));
+    }
+
+    #[test]
+    fn a_check_cut_off_by_errors_leaves_the_rest_to_the_backfill() {
+        let walk = |next_page, top: &str| Walk { next_page, first: Some(0), top: vec![top.into()], ..Walk::default() };
+        let mut p = Progress::default();
+        p.backfill.insert("1".into(), Backfill { walk: walk(9, "old"), done: true, ..Default::default() });
+        p.checks.insert("1".into(), walk(2, "new"));
+        p.checked("1", false, 1000, 50);
+        let b = &p.backfill["1"];
+        assert_eq!((b.walk.next_page, b.walk.retry_ms, b.done, b.ended_by_error), (2, 1050, true, true));
+        assert_eq!((b.walk.top[0].as_str(), p.checks.len(), p.last_check_ms), ("new", 0, Some(1000)));
+        // a later one that is cut off further on: the first page left out stays the one asked for
+        p.checks.insert("1".into(), walk(5, "newer"));
+        p.checked("1", false, 2000, 50);
+        assert_eq!((p.backfill["1"].walk.next_page, p.backfill["1"].walk.retry_ms), (2, 2050));
+        // one that came to its end: the page is still asked for
+        p.checks.insert("1".into(), walk(1, "newest"));
+        p.checked("1", true, 3000, 50);
+        assert!(p.backfill["1"].ended_by_error);
+        assert_eq!((p.backfill["1"].walk.next_page, p.backfill["1"].walk.top[0].as_str()), (2, "newest"));
     }
 }

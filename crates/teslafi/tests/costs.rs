@@ -1,5 +1,5 @@
 //! The charge costs TeslaFi lists, on a virtual clock against a fake TeslaFi: off by default, the log read back
-//! in chunks until it is empty, each charge kept once, then a daily check, all between the reads of the car and
+//! in chunks to its first day, each charge kept once, then a daily check, all between the reads of the car and
 //! between the polls, without a cap of their own. Everything is made up.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use teslafi::api::Poll;
+use teslafi::costs::{CHUNK_DAYS, OLDEST_DAY};
 use teslafi::{Account, AccountState, Cadence, Feed, FeedError, Match, Poller, Read, Secret, Store};
 
 const NOW: u64 = 1_800_000_000_000;
@@ -132,6 +133,11 @@ async fn run(p: &mut Poller<Fake, Sink>, from: u64, to: u64) {
     }
 }
 
+/// The windows of a whole read of the log, from `today` back to its first day.
+fn whole_log(today: i64) -> usize {
+    ((today + 1 - OLDEST_DAY + CHUNK_DAYS - 1) / CHUNK_DAYS) as usize
+}
+
 #[tokio::test]
 async fn off_until_turned_on() {
     let (_t, _s, fake, sink, mut p) = rig(Cadence::default());
@@ -145,8 +151,10 @@ async fn the_log_is_read_back_once_then_daily() {
     let (_t, store, fake, sink, mut p) = rig(Cadence { invoices: true, ..Cadence::default() });
     run(&mut p, NOW, NOW + 3_600_000).await;
     let asked = fake.charges.lock().unwrap().clone();
-    // three chunks with charges (today back to 270 days), two empty ones, then done
-    assert_eq!(asked.len(), 5, "{asked:?}");
+    // chunk after chunk back to the first day, however long there was no charge
+    let n = whole_log((NOW / DAY) as i64);
+    assert_eq!(asked.len(), n, "{asked:?}");
+    assert_eq!(asked[n - 1].0, OLDEST_DAY);
     assert!(asked.windows(2).all(|w| w[1].1 + 1 == w[0].0), "chunks back to back: {asked:?}");
     let kept = sink.kept.lock().unwrap().clone();
     assert_eq!(kept.len(), 3);
@@ -162,8 +170,8 @@ async fn the_log_is_read_back_once_then_daily() {
     // a day on: the last two weeks, once
     run(&mut p, NOW + 3_600_000, NOW + DAY + 2 * 3_600_000).await;
     let asked = fake.charges.lock().unwrap().clone();
-    assert_eq!(asked.len(), 6);
-    assert_eq!(asked[5].1 - asked[5].0, teslafi::costs::CHECK_DAYS);
+    assert_eq!(asked.len(), n + 1);
+    assert_eq!(asked[n].1 - asked[n].0, teslafi::costs::CHECK_DAYS);
     assert_eq!(sink.kept.lock().unwrap().len(), 3, "each charge once");
 }
 
@@ -204,10 +212,9 @@ async fn a_log_too_large_for_one_answer_is_read_in_smaller_windows() {
     let kept = sink.kept.lock().unwrap();
     let days: std::collections::BTreeSet<i64> = kept.values().map(|f| (f.session.start_ms / DAY) as i64).collect();
     assert_eq!(days.len(), 270);
-    // and it stopped after two chunks' worth of empty days, not two small empty windows
-    let asked = fake.charges.lock().unwrap().clone();
-    let oldest = asked.iter().map(|w| w.0).min().unwrap();
-    assert!(oldest <= today - 269 - 2 * teslafi::costs::CHUNK_DAYS + 5, "read back to {oldest}");
+    // and the empty days before them are read to the first one
+    let oldest = fake.charges.lock().unwrap().iter().map(|w| w.0).min().unwrap();
+    assert_eq!(oldest, OLDEST_DAY);
 }
 
 #[tokio::test]
@@ -253,9 +260,11 @@ async fn the_window_shrinks_for_a_dense_stretch_and_grows_back_after_it() {
     // once past it the windows are whole chunks again, not a day or a week (a few fit at the size below one found too
     // large before it grows back to it)
     let past = asked.iter().position(|(a, _)| *a < today - 180).unwrap();
-    assert!(sizes[past..].iter().all(|n| *n >= 45), "it grew back: {sizes:?}");
+    // (the last one ends at the log's first day)
+    assert!(sizes[past..sizes.len() - 1].iter().all(|n| *n >= 45), "it grew back: {sizes:?}");
     assert_eq!(c.chunk_days, None);
-    assert!(asked.len() < 40, "{} requests for two years", asked.len());
+    let two_years = asked.iter().filter(|(a, _)| *a >= today - 970).count();
+    assert!(two_years < 40, "{two_years} requests for two years");
 }
 
 /// A day passed over as too large is asked alone again once the backfill is done, and read once it fits.
@@ -284,13 +293,12 @@ async fn a_day_passed_over_is_asked_again_and_read_once_it_fits() {
     assert!(sink.kept.lock().unwrap().values().any(|f| f.session.total == Some(3.0)));
 }
 
-/// A day passed over as too large holds charges, so it ends a run of empty days as any day with charges does.
+/// Neither a day passed over as too large nor the empty days around it end the backfill.
 #[tokio::test]
-async fn a_day_passed_over_ends_a_run_of_empty_days() {
+async fn the_backfill_goes_on_past_a_day_passed_over_and_empty_days() {
     let (_t, store, fake, sink, mut p) = rig(Cadence { invoices: true, ..Cadence::default() });
     let today = (NOW / DAY) as i64;
     let huge = today - 150;
-    // 150 days with no charge before the huge day would stop nothing; counting through it does
     *fake.log.lock().unwrap() = vec![(today - 3, 12.5), (huge, 3.0), (today - 300, 7.25)];
     *fake.huge_day.lock().unwrap() = Some(huge);
     run(&mut p, NOW, NOW + 2 * DAY).await;
@@ -300,9 +308,8 @@ async fn a_day_passed_over_ends_a_run_of_empty_days() {
     let oldest = fake.charges.lock().unwrap().iter().map(|w| w.0).min().unwrap();
     assert!(
         sink.kept.lock().unwrap().values().any(|f| f.session.total == Some(7.25)),
-        "the charge 300 days back is never read: backfill stopped at day today-{} (empty_days={})",
-        today - oldest,
-        c.empty_days
+        "the charge 300 days back is never read: backfill stopped at day today-{}",
+        today - oldest
     );
 }
 
@@ -328,9 +335,12 @@ async fn a_window_found_too_large_is_not_asked_again_after_every_answer_that_fit
     run(&mut p, NOW, NOW + 6 * 3_600_000).await;
     let c = store.pacing("fa1").unwrap().costs;
     assert!(c.backfill_done, "{c:?}");
-    let sizes: Vec<i64> = fake.charges.lock().unwrap().iter().map(|(a, b)| b - a + 1).collect();
-    let too_large = sizes.iter().filter(|n| **n > 60).count();
-    assert!(too_large * 3 <= sizes.len(), "{too_large} of {} requests too large: {sizes:?}", sizes.len());
+    // the days with a charge in each window of the dense stretch (the empty years before it are read in whole chunks)
+    let asked = fake.charges.lock().unwrap().clone();
+    let dense: Vec<i64> =
+        asked.iter().filter(|(_, b)| *b > today - 720).map(|(a, b)| b - (*a).max(today - 719) + 1).collect();
+    let too_large = dense.iter().filter(|n| **n > 60).count();
+    assert!(too_large * 3 <= dense.len(), "{too_large} of {} requests too large: {dense:?}", dense.len());
 }
 
 /// The poller run as `run` does, noting when each charge-log window was asked.
@@ -403,4 +413,177 @@ async fn a_clock_set_back_moves_the_costs_check_back_too() {
         "no costs check within a day and an hour after the clock went back 3 days: next_check_ms is {} h ahead of the clock",
         (c.next_check_ms - back) / 3_600_000
     );
+}
+
+/// Years with no charge, the newest ones too, do not end the backfill: the charges before them are read.
+#[tokio::test]
+async fn a_long_time_without_a_charge_does_not_end_the_backfill() {
+    let (_t, store, fake, sink, mut p) = rig(Cadence { invoices: true, ..Cadence::default() });
+    let today = (NOW / DAY) as i64;
+    *fake.log.lock().unwrap() = vec![(today - 400, 12.5), (today - 1_500, 9.0), (OLDEST_DAY, 7.25)];
+    run(&mut p, NOW, NOW + 3_600_000).await;
+    assert!(store.pacing("fa1").unwrap().costs.backfill_done);
+    assert_eq!(sink.kept.lock().unwrap().len(), 3);
+}
+
+/// The server off for months after the backfill: the next check reads every day since the last good one, in windows no
+/// larger than a chunk, and the one after it the last two weeks again.
+#[tokio::test]
+async fn a_check_after_a_long_stop_reads_every_day_since_the_last_one() {
+    let (_t, store, fake, sink, mut p) = rig(Cadence { invoices: true, ..Cadence::default() });
+    let today = (NOW / DAY) as i64;
+    run(&mut p, NOW, NOW + 3_600_000).await;
+    let n = fake.charges.lock().unwrap().len();
+    fake.log.lock().unwrap().extend([(today + 20, 3.5), (today + 80, 4.5), (today + 199, 5.5)]);
+    let back = NOW + 200 * DAY;
+    run(&mut p, back, back + 3_600_000).await;
+    let asked = fake.charges.lock().unwrap()[n..].to_vec();
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(asked[0].0 <= today - 10, "costs listed late are read too: {asked:?}");
+    assert!(asked.iter().all(|(a, b)| b - a < CHUNK_DAYS), "{asked:?}");
+    assert!(asked.windows(2).all(|w| w[0].1 + 1 == w[1].0), "back to back: {asked:?}");
+    assert_eq!(asked[2].1, today + 200);
+    assert_eq!(sink.kept.lock().unwrap().len(), 6);
+    assert!(store.pacing("fa1").unwrap().costs.last_check_ms.unwrap() >= back);
+    run(&mut p, back + 3_600_000, back + DAY + 3_600_000).await;
+    let asked = fake.charges.lock().unwrap()[n + 3..].to_vec();
+    assert_eq!(asked, vec![(today + 201 - teslafi::costs::CHECK_DAYS, today + 201)]);
+}
+
+/// A long check whose windows are too large is read in smaller ones, as the backfill is, a day too large alone passed
+/// over.
+#[tokio::test]
+async fn a_long_check_too_large_for_one_answer_is_read_in_smaller_windows() {
+    let (_t, store, fake, sink, mut p) = rig(Cadence { invoices: true, ..Cadence::default() });
+    let today = (NOW / DAY) as i64;
+    fake.log.lock().unwrap().clear();
+    run(&mut p, NOW, NOW + 3_600_000).await;
+    let huge = today + 50;
+    *fake.log.lock().unwrap() = (1..=120).map(|d| (today + d, 4.0)).collect();
+    *fake.most.lock().unwrap() = Some(30);
+    *fake.huge_day.lock().unwrap() = Some(huge);
+    let back = NOW + 120 * DAY;
+    run(&mut p, back, back + 6 * 3_600_000).await;
+    let c = store.pacing("fa1").unwrap().costs;
+    assert_eq!((c.check_from, c.read_to), (None, Some(today + 120)), "{c:?}");
+    assert_eq!(c.skipped_days, vec![huge]);
+    assert_eq!(sink.kept.lock().unwrap().len(), 119, "every day but that one");
+}
+
+/// The TeslaFi car matched to another car: its costs are read again, for that car, once.
+#[tokio::test]
+async fn another_match_reads_the_costs_again_for_that_car() {
+    let (_t, store, fake, sink, mut p) = rig(Cadence { invoices: true, ..Cadence::default() });
+    run(&mut p, NOW, NOW + 3_600_000).await;
+    assert!(sink.kept.lock().unwrap().values().all(|f| f.car == Some(7)));
+    let set = |m: Option<Match>| store.update("fa1", None, None, |a| a.cars[0].matched = m).unwrap();
+    // unmatched and matched to the same car again: nothing to read again
+    let n = fake.charges.lock().unwrap().len();
+    set(None);
+    run(&mut p, NOW + 3_600_000, NOW + 2 * 3_600_000).await;
+    set(Some(Match::Car { car: 7 }));
+    run(&mut p, NOW + 2 * 3_600_000, NOW + 3 * 3_600_000).await;
+    assert_eq!(fake.charges.lock().unwrap().len(), n);
+    set(Some(Match::Car { car: 9 }));
+    run(&mut p, NOW + 3 * 3_600_000, NOW + 5 * 3_600_000).await;
+    assert_eq!(fake.charges.lock().unwrap().len(), 2 * n);
+    let kept = sink.kept.lock().unwrap();
+    assert_eq!(kept.len(), 3);
+    assert!(kept.values().all(|f| f.car == Some(9)), "{kept:?}");
+    let c = store.pacing("fa1").unwrap().costs;
+    assert_eq!((c.backfill_done, c.found), (true, 3));
+}
+
+/// The progress an older server saved: done after half a year with no charge, 200 days back.
+fn saved_before(today: i64) -> teslafi::costs::Progress {
+    let old = json!({"backfill_before": today - 200, "backfill_done": true, "empty_chunks": 2, "empty_days": 180,
+                     "last_check_ms": NOW - 3_600_000, "next_check_ms": NOW + 23 * 3_600_000, "found": 1});
+    serde_json::from_value(old).unwrap()
+}
+
+/// A server whose backfill an older version ended early reads the whole log once more by itself, not again after that.
+#[tokio::test]
+async fn a_log_read_an_older_way_is_read_again_once() {
+    let cad = Cadence { invoices: true, ..Cadence::default() };
+    let (_t, store, fake, sink, _p) = rig(cad.clone());
+    let today = (NOW / DAY) as i64;
+    fake.log.lock().unwrap().push((today - 900, 6.0));
+    let mut pacing = store.pacing("fa1").unwrap();
+    pacing.costs = saved_before(today);
+    store.set_pacing_exact("fa1", &pacing).unwrap();
+    let start =
+        || Poller::new(store.clone(), "fa1", fake.clone(), sink.clone(), cad.clone(), chrono_tz::Tz::UTC).unwrap();
+    run(&mut start(), NOW, NOW + 3_600_000).await;
+    assert_eq!(fake.charges.lock().unwrap().len(), whole_log(today));
+    assert_eq!(sink.kept.lock().unwrap().len(), 4);
+    assert!(store.pacing("fa1").unwrap().costs.backfill_done);
+    // a restart after it: nothing more until the daily check
+    run(&mut start(), NOW + 3_600_000, NOW + 2 * 3_600_000).await;
+    assert_eq!(fake.charges.lock().unwrap().len(), whole_log(today));
+}
+
+/// An account with a car sold and its successor: which of them a charge was of is not known, so an older server's
+/// backfill goes on from where it ended, and the costs read then are not all given to the car TeslaFi reads now, whether
+/// the car sold is still matched or not.
+#[tokio::test]
+async fn with_several_cars_an_older_backfill_goes_on_from_where_it_ended() {
+    let cad = Cadence { invoices: true, ..Cadence::default() };
+    for sold_as in [Some(Match::Car { car: 8 }), None] {
+        let (_t, store, fake, sink, _p) = rig(cad.clone());
+        let today = (NOW / DAY) as i64;
+        fake.log.lock().unwrap().push((today - 900, 6.0));
+        store
+            .update("fa1", None, None, |a| {
+                let mut sold = a.cars[0].clone();
+                (sold.vehicle, sold.vin_tag) = ("fv2".into(), Some("made-up".into()));
+                sold.matched = sold_as;
+                a.cars.push(sold);
+            })
+            .unwrap();
+        let mut pacing = store.pacing("fa1").unwrap();
+        pacing.costs = saved_before(today);
+        store.set_pacing_exact("fa1", &pacing).unwrap();
+        let mut p =
+            Poller::new(store.clone(), "fa1", fake.clone(), sink.clone(), cad.clone(), chrono_tz::Tz::UTC).unwrap();
+        run(&mut p, NOW, NOW + 3_600_000).await;
+        let asked = fake.charges.lock().unwrap().clone();
+        assert_eq!(asked[0].1, today - 201, "{asked:?}");
+        assert!(asked.windows(2).all(|w| w[1].1 + 1 == w[0].0), "{asked:?}");
+        assert!(store.pacing("fa1").unwrap().costs.backfill_done);
+        let kept: Vec<Option<f64>> = sink.kept.lock().unwrap().values().map(|f| f.session.total).collect();
+        assert_eq!(kept, [Some(6.0)], "only what was not read before");
+    }
+}
+
+/// A car sold and its successor, the successor's match put right: only the days read for it go to its new car, and the
+/// costs of the car sold stay with theirs.
+#[tokio::test]
+async fn another_match_of_a_second_car_leaves_the_first_ones_costs() {
+    let cad = Cadence { invoices: true, ..Cadence::default() };
+    let (_t, store, fake, sink, mut p) = rig(cad.clone());
+    let today = (NOW / DAY) as i64;
+    run(&mut p, NOW, NOW + 3_600_000).await;
+    // TeslaFi's polls are of another car from now on
+    store
+        .update("fa1", None, None, |a| {
+            let mut next = a.cars[0].clone();
+            (next.vehicle, next.matched) = ("fv2".into(), Some(Match::Car { car: 8 }));
+            a.cars[0].vin_tag = Some("made-up".into());
+            a.cars.push(next);
+        })
+        .unwrap();
+    fake.log.lock().unwrap().push((today + 1, 3.5));
+    let mut p = Poller::new(store.clone(), "fa1", fake.clone(), sink.clone(), cad, chrono_tz::Tz::UTC).unwrap();
+    run(&mut p, NOW + 3_600_000, NOW + 2 * DAY).await;
+    let car_of = |total: f64| {
+        let kept = sink.kept.lock().unwrap();
+        kept.values().find(|f| f.session.total == Some(total)).and_then(|f| f.car)
+    };
+    assert_eq!((car_of(3.5), car_of(9.0), car_of(7.25)), (Some(8), Some(7), Some(7)));
+    let n = fake.charges.lock().unwrap().len();
+    store.update("fa1", None, None, |a| a.cars[1].matched = Some(Match::Car { car: 9 })).unwrap();
+    run(&mut p, NOW + 2 * DAY, NOW + 2 * DAY + 3_600_000).await;
+    let asked = fake.charges.lock().unwrap()[n..].to_vec();
+    assert_eq!(asked, vec![(today + 1 - teslafi::costs::CHECK_DAYS, today + 2)]);
+    assert_eq!((car_of(3.5), car_of(9.0), car_of(7.25)), (Some(9), Some(7), Some(7)));
 }

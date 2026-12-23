@@ -1397,6 +1397,67 @@ fn an_imported_drive_without_energy_is_estimated_from_its_range_on_every_page() 
     assert_eq!((x.energy_kwh, x.without_energy, x.estimated_drives), (15.0, 0, 1));
 }
 
+/// A TeslaFi drive of 50 km in an hour that used 60 km of rated range and 12 % of the battery.
+fn teslafi_drive(k: &Kit, n: i64, start: u64, kwh: f64) -> Drive {
+    let mut d = live_drive(k, start, 60, 50.0, Some(kwh));
+    d.id = engine::importer::imported_id_of(Source::Teslafi, k.car, n);
+    d.source = Source::Teslafi;
+    d.inputs = model::Inputs::NONE;
+    (d.start_range_km, d.end_range_km) = (Some(300.0), Some(240.0));
+    (d.start_soc, d.end_soc) = (Some(60.0), Some(48.0));
+    d
+}
+
+#[test]
+fn a_teslafi_drives_energy_is_judged_by_the_cars_factor_and_not_a_typed_one_on_every_page() {
+    let k = kit();
+    factor(&k, 150.0);
+    let version = query::fleet::car_settings(&k.engine, k.car).unwrap().body.version;
+    let body = serde_json::json!({ "version": version, "efficiency_wh_per_km_override": 100.0 });
+    query::fleet::patch_settings(&k.engine, k.car, body.as_object().unwrap()).unwrap();
+    // one whose own energy is right by the car's factor (by the typed one it would not be), and one whose is not
+    put_drives(&k, &[teslafi_drive(&k, 1, D + 4 * H, 9.0), teslafi_drive(&k, 2, D + 8 * H, 30.0)]);
+    let list = query::drives::drives(&k.engine, k.car, &Default::default(), &Paging::default()).unwrap().body;
+    assert_eq!(list.items.iter().map(|v| v.energy_kwh).collect::<Vec<_>>(), [Some(9.0), Some(9.0)]);
+    assert_eq!(list.summary.energy_kwh, 18.0);
+    let stats = query::drives::drive_stats(&k.engine, k.car, &day(), None, now_after_day()).unwrap().body;
+    assert_eq!(stats.energy_kwh, 18.0);
+    let s = query::reports::statistics(&k.engine, &[k.car], "day", &day(), &Paging::first(10)).unwrap();
+    let r = s.items.iter().find(|r| r.drives == 2).unwrap();
+    assert_eq!((r.energy_used_kwh, r.driving_efficiency_rated_wh_per_km), (Some(18.0), Some(100.0)), "{r:?}");
+    let x = query::battery::efficiency(&k.engine, k.car, &day(), None, None, now_after_day()).unwrap().body;
+    assert_eq!(x.energy_kwh, 18.0);
+    let c = query::reports::compare(&k.engine, &[k.car], Some("wh_per_km"), &day(), None).unwrap();
+    assert_eq!(c.series[0].values, vec![180.0]);
+    let (page, settings) = (Paging::first(10), mqtt::Settings::default());
+    let events = query::software::events(&k.engine, k.car, &["drive_ended"], &day(), &page, &settings).unwrap().body;
+    let kwh: Vec<_> = events.items.iter().map(|x| x.payload["energy_used_kwh"].as_f64()).collect();
+    assert_eq!(kwh, [Some(9.0), Some(9.0)]);
+}
+
+#[test]
+fn a_top_speed_the_drives_page_hides_is_in_no_statistic_and_no_event() {
+    let k = kit();
+    // 50 km in an hour: a top speed of 20 is none
+    let slow = Drive { speed_max_kmh: Some(20.0), ..teslafi_drive(&k, 1, D + 4 * H, 9.0) };
+    put_drives(&k, std::slice::from_ref(&slow));
+    k.db.set_now(Now { car: k.car, at_ms: D + 24 * H, state: Some(State::Online), ..Now::default() }).unwrap();
+    let speeds = || {
+        let list = query::drives::drives(&k.engine, k.car, &Default::default(), &Paging::default()).unwrap().body;
+        let stats = query::drives::drive_stats(&k.engine, k.car, &day(), None, now_after_day()).unwrap().body;
+        let most = [stats.max_speed.period, stats.max_speed.last_30d, stats.max_speed.last_7d];
+        let events = query::published::drive_charge_events(&k.engine, k.car, D, D + 24 * H, 100).unwrap();
+        let ended = events.into_iter().find_map(|p| match p.event {
+            mqtt::Event::DriveEnded { drive, .. } => Some(drive.speed_max_kmh),
+            _ => None,
+        });
+        (list.items[0].speed_max_kph, most.map(|m| m.map(|m| m.kph)), ended)
+    };
+    assert_eq!(speeds(), (None, [None; 3], Some(None)));
+    put_drives(&k, &[Drive { speed_max_kmh: Some(90.0), ..slow }]);
+    assert_eq!(speeds(), (Some(90.0), [Some(90.0); 3], Some(Some(90.0))));
+}
+
 #[test]
 fn many_drives_add_up_to_the_same_energy_and_distance_on_every_page() {
     let k = kit();

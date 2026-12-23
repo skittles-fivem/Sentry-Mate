@@ -1098,16 +1098,16 @@ fn recent_wh_km_read(e: &Engine, car: CarId, at: u64) -> QResult<Option<f64>> {
     Ok((km >= 10.0).then(|| kwh * 1000.0 / km).filter(|w| *w > 50.0))
 }
 
-/// The rated consumption the car's page weighs its drives against ([`super::battery::rated_for_drives`]), for a Now:
-/// kept for [`RATED_KEPT_MS`] while no charge or setting of the car changes, as it may rest on days of samples and
-/// every Now asks; never decoding a log for it. One that cannot be read now is none: the Now goes on without it.
-fn rated_now(e: &Engine, car: CarId, at: u64) -> Option<f64> {
+/// The rated consumption the car's page reads its drives with ([`super::battery::rated_of_drives`]), for a Now: kept
+/// for [`RATED_KEPT_MS`] while no charge or setting of the car changes, as it may rest on days of samples and every Now
+/// asks; never decoding a log for it. One that cannot be read now is none: the Now goes on without it.
+fn rated_now(e: &Engine, car: CarId, at: u64) -> super::drives::DriveRated {
     let kept = e.memo(car, "rated-of-now", crate::memo::On::Charges, at / RATED_KEPT_MS, || {
         let (rated, _) =
-            super::pack_logs::light(|| car_of(e, car).and_then(|c| super::battery::rated_for_drives(e, &c)));
+            super::pack_logs::light(|| car_of(e, car).and_then(|c| super::battery::rated_of_drives(e, &c)));
         Ok::<_, QueryError>(rated?.0)
     });
-    kept.ok().and_then(|rated| *rated)
+    kept.map(|rated| *rated).unwrap_or_default()
 }
 
 /// How long a Now goes on with the rated consumption it read ([`rated_now`]): it is a median over two weeks of days.

@@ -2,8 +2,9 @@
 //!
 //! - `connectors.json`: every connector an admin added ([`Connector`]): its name, address, cars and place, and what
 //!   it said it is (firmware, part and serial number).
-//! - `sessions/<id>.json`: each connector's session log ([`Session`]), the newest [`MAX_SESSIONS`] kept. The open
-//!   session is written too (every few minutes and when it ends), so a restart goes on with it.
+//! - `sessions/<id>.json`: each connector's session log ([`Session`]), [`MAX_SESSIONS`] at most: past them the ones
+//!   that never charged go first, then the oldest. The open session is written too (every few minutes and when it
+//!   ends), so a restart goes on with it.
 //!
 //! No secret is in either (the connector has no password); they are sealed because the serial number is the
 //! connector's identity and the sessions say when someone was home.
@@ -17,8 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use vault::Vault;
 
-/// Sessions kept per connector at most (years of daily charging).
-pub const MAX_SESSIONS: usize = 4000;
+/// Sessions kept per connector at most (some 27 years of a charge a day; without their curves they are under 1 kB each,
+/// so the file stays under 10 MB).
+pub const MAX_SESSIONS: usize = 10_000;
 
 /// The newest sessions that keep their curve; older ones keep their totals only (the log stays small).
 pub const CURVES_KEPT: usize = 60;
@@ -204,6 +206,25 @@ struct Inner {
     lock: Mutex<()>,
     /// Each connector's sessions without their curves, read once (every charge's detail looks them up).
     summaries: Mutex<HashMap<String, Arc<Vec<Session>>>>,
+}
+
+/// Takes the sessions over `most` out of a log: those that never charged first, then the charged ones, the oldest of
+/// each first; never the session `keep` (the one being written) nor one that goes on. How many charged ones went.
+fn trim(sessions: &mut Vec<Session>, most: usize, keep: u64) -> usize {
+    let mut charged_gone = 0;
+    for charged in [false, true] {
+        let mut over = sessions.len().saturating_sub(most);
+        sessions.retain(|s| {
+            let its = s.charged || s.energy_wh.is_some_and(|wh| wh > 0.0);
+            let goes = over > 0 && its == charged && s.id != keep && !s.is_open();
+            if goes {
+                over -= 1;
+                charged_gone += usize::from(charged);
+            }
+            !goes
+        });
+    }
+    charged_gone
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -571,8 +592,9 @@ impl Store {
         Ok(all)
     }
 
-    /// Writes `s` into its connector's log (in place of a session with the same id), the newest kept, the curves
-    /// of the newest [`CURVES_KEPT`] only. Nothing for a connector that was removed meanwhile.
+    /// Writes `s` into its connector's log (in place of a session with the same id), [`MAX_SESSIONS`] kept at most
+    /// (those that never charged go first), the curves of the newest [`CURVES_KEPT`] only. Nothing for a connector that
+    /// was removed meanwhile.
     pub fn put_session(&self, s: &Session) -> Result<(), StoreError> {
         if !id_ok(&s.connector) {
             return Err(StoreError::NotFound);
@@ -609,8 +631,10 @@ impl Store {
             let at = x.last_ms;
             x.end(at);
         }
-        let extra = f.sessions.len().saturating_sub(MAX_SESSIONS);
-        f.sessions.drain(..extra);
+        let gone = trim(&mut f.sessions, MAX_SESSIONS, s.id);
+        if gone > 0 {
+            tracing::warn!(connector = %s.connector, gone, "the wall connector's log is full: its oldest charges went");
+        }
         let old = f.sessions.len().saturating_sub(CURVES_KEPT);
         for x in &mut f.sessions[..old] {
             x.points = Vec::new();
@@ -724,6 +748,38 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert!(!st.mend(&id).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    /// A full log loses the sessions that never charged before any that did, and never the one being written.
+    #[test]
+    fn a_full_log_keeps_the_sessions_that_charged() {
+        // the sessions 1 to 8, the even ones never charged; the last one goes on
+        let log = || -> Vec<Session> {
+            (1..=8u64)
+                .map(|i| {
+                    let mut s = Session::start("wc1", i * 1_000);
+                    s.charged = i % 2 == 1;
+                    if i < 8 {
+                        s.end(i * 1_000 + 500);
+                    }
+                    s
+                })
+                .collect()
+        };
+        let left = |most: usize, keep: u64| {
+            let mut l = log();
+            let gone = trim(&mut l, most, keep * 1_000);
+            (l.iter().map(|s| s.id / 1_000).collect::<Vec<u64>>(), gone)
+        };
+        assert_eq!(left(8, 8), (vec![1, 2, 3, 4, 5, 6, 7, 8], 0));
+        assert_eq!(left(6, 8), (vec![1, 3, 5, 6, 7, 8], 0), "the oldest that never charged");
+        assert_eq!(left(4, 8), (vec![3, 5, 7, 8], 1), "then the oldest charge, not the session that goes on");
+        assert_eq!(left(6, 2), (vec![1, 2, 3, 5, 7, 8], 0), "not the one being written");
+        // a session with energy counted charged, whatever an older server noted
+        let mut l = log();
+        l[1].energy_wh = Some(4_000.0);
+        assert_eq!(trim(&mut l, 7, 8_000), 0);
+        assert_eq!(l.iter().map(|s| s.id / 1_000).collect::<Vec<u64>>(), [1, 2, 3, 5, 6, 7, 8]);
     }
 
     #[test]

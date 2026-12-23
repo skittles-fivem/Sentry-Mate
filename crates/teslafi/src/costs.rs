@@ -8,14 +8,16 @@
 //! below 0) is left out; a cost is read with either decimal mark (`12.50`, `12,50`).
 //! The path is built from numbers only (two dates): no text from anywhere goes into it.
 //!
-//! The backfill reads the log [`CHUNK_DAYS`] at a time back from today until two chunks' worth of days in a row hold
-//! no charge (or 2012); a window whose answer is larger than [`crate::http::HISTORY_CAP`] is asked again in halves
-//! (down to a day), and the window doubles again after each answer that fits (back to a size found too large only
-//! after a few fit in a row). A single day larger than that is
+//! The backfill reads the log [`CHUNK_DAYS`] at a time back from today to [`OLDEST_DAY`]: months with no charge (a
+//! car stored, TeslaFi paused) do not end it, as older charges may be before them. A window whose answer is larger
+//! than [`crate::http::HISTORY_CAP`] is asked again in halves (down to a day), and the window doubles again after each
+//! answer that fits (back to a size found too large only after a few fit in a row). A single day larger than that is
 //! passed over and kept ([`Progress::skipped_days`]): its error stays until a read of it works, and once the backfill
-//! is done each such day is asked alone again, one a day. Then the last
-//! [`CHECK_DAYS`] days once a day, and soon after a charge ends. One request per tick, in the poller's gap
-//! ([`crate::poller`]); TeslaFi's 429 is waited out there as for the polls.
+//! is done each such day is asked alone again, one a day. Then the last [`CHECK_DAYS`] days once a day, and soon after
+//! a charge ends; after a longer stop, everything since the last good check, in the same windows
+//! ([`Progress::window`]). A history read for another car, or by an older server ([`READ_AS`]), is read again
+//! ([`Progress::read_for`]). One request per tick, in the poller's gap ([`crate::poller`]); TeslaFi's 429 is waited out
+//! there as for the polls.
 
 use crate::api::FeedError;
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,22 @@ pub const CHECK_DAYS: i64 = 14;
 pub const FITS_BEFORE_RETRY: u32 = 4;
 /// The first day the backfill reaches back to (days since the epoch of 2012-01-01).
 pub const OLDEST_DAY: i64 = 15_340;
+/// How the log is read now: one read an older way ([`Progress::read_as`]) is read again once. 1: back to
+/// [`OLDEST_DAY`] (before, half a year with no charge ended it), and every day since the last good check (before, the
+/// last [`CHECK_DAYS`] only).
+pub const READ_AS: u32 = 1;
+
+/// The TeslaFi car the log is read for: the costs carry it and the car it is matched to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reader {
+    /// `fv1`, `fv2`, ...
+    pub vehicle: String,
+    /// The car it was matched to when the log was read for it: another match reads the log again.
+    pub car: model::CarId,
+    /// The first day (since the epoch) read again then: [`OLDEST_DAY`] when the whole log was read for it, else that
+    /// of its first check (the costs before it are another TeslaFi car's).
+    pub first_day: i64,
+}
 
 /// How far TeslaFi's costs are read, saved with the account's pacing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,11 +54,20 @@ pub struct Progress {
     pub backfill_before: Option<i64>,
     #[serde(default)]
     pub backfill_done: bool,
+    /// How the log was read ([`READ_AS`]; 0 in a progress saved before this was kept).
     #[serde(default)]
-    pub empty_chunks: u32,
-    /// Days read back in a row with no charge: the backfill stops at two chunks' worth ([`CHUNK_DAYS`]).
+    pub read_as: u32,
+    /// The car the log was read for last.
     #[serde(default)]
-    pub empty_days: i64,
+    pub reader: Option<Reader>,
+    /// The log is read up to this day (days since the epoch): the day the backfill started, then the last day of the
+    /// checks.
+    #[serde(default)]
+    pub read_to: Option<i64>,
+    /// The next day of a check too long for one window, while it goes on, or of a log read again
+    /// ([`Progress::read_for`]).
+    #[serde(default)]
+    pub check_from: Option<i64>,
     /// Days the backfill asks for at once, when fewer than [`CHUNK_DAYS`] (TeslaFi's answer for more was larger than
     /// [`crate::http::HISTORY_CAP`]); doubled again after each answer that fit.
     #[serde(default)]
@@ -83,9 +110,99 @@ impl Progress {
     pub fn backfill_word(&self) -> &'static str {
         match (self.backfill_before, self.backfill_done) {
             (None, _) => "off",
-            (Some(_), false) => "running",
-            (Some(_), true) => "done",
+            (Some(_), done) if !done || self.check_from.is_some() => "running",
+            _ => "done",
         }
+    }
+
+    /// Whether the log was read for another car than the one `vehicle` is matched to now, or an older way
+    /// ([`READ_AS`]).
+    pub fn read_otherwise(&self, vehicle: &str, car: model::CarId) -> bool {
+        self.backfill_before.is_some()
+            && (self.read_as < READ_AS || self.reader.as_ref().is_some_and(|r| r.vehicle == vehicle && r.car != car))
+    }
+
+    /// Notes that the log is read for `vehicle`, matched to `car`, from now on. One read otherwise
+    /// ([`Progress::read_otherwise`]) is read again (the costs are kept one per charge: those read again take the place
+    /// of the old ones). The log does not say which car a charge was of, and the costs of a car sold must not all
+    /// become the present one's: another match reads again only from the first day read for `vehicle`, and for an
+    /// account with `several` cars an older server's backfill goes on from where it ended instead.
+    pub fn read_for(&mut self, vehicle: &str, car: model::CarId, several: bool, today: i64) {
+        let older = self.backfill_before.is_some() && self.read_as < READ_AS;
+        let known = self.reader.as_ref().filter(|r| !older && r.vehicle == vehicle).map(|r| (r.car, r.first_day));
+        let first_day = if let Some((read_for, first_day)) = known {
+            if read_for != car && self.backfill_before.is_some() {
+                self.read_again(first_day);
+            }
+            first_day
+        } else {
+            // what was being read again for another car is not read on for this one
+            self.check_from = None;
+            self.backfill_done = self.backfill_before.is_some_and(|d| d <= OLDEST_DAY);
+            if older {
+                self.read_to = self.last_check_ms.map(|t| (t / 86_400_000) as i64);
+            }
+            let again = older && !several;
+            if again {
+                self.read_again(OLDEST_DAY);
+            }
+            let whole = again || self.backfill_before.is_none();
+            if whole { OLDEST_DAY } else { self.check_start(today) }
+        };
+        self.read_as = READ_AS;
+        self.reader = Some(Reader { vehicle: vehicle.to_string(), car, first_day });
+    }
+
+    /// Reads the log again from `first_day` on, as a check: at once, or after a backfill it does not cover.
+    fn read_again(&mut self, first_day: i64) {
+        self.check_from = Some(first_day);
+        self.next_check_ms = 0;
+        if first_day <= OLDEST_DAY {
+            self.backfill_done = true;
+        }
+    }
+
+    /// The first day of the next check: [`CHECK_DAYS`] before the first day not read yet.
+    fn check_start(&self, today: i64) -> i64 {
+        (self.read_to.map_or(today, |d| (d + 1).min(today)) - CHECK_DAYS).max(OLDEST_DAY)
+    }
+
+    /// The days to ask for next, first and last: the backfill's next window back, or the check's: the last
+    /// [`CHECK_DAYS`] days, from as long before the last good check when that was not a day ago, a window at a time.
+    pub fn window(&self, today: i64) -> (i64, i64) {
+        let chunk = self.chunk_days.unwrap_or(CHUNK_DAYS).clamp(1, CHUNK_DAYS);
+        if self.backfill_done {
+            let from = self.check_from.unwrap_or_else(|| self.check_start(today));
+            let from = from.clamp(OLDEST_DAY, today.max(OLDEST_DAY));
+            (from, (from + chunk - 1).min(today))
+        } else {
+            let before = self.backfill_before.unwrap_or(today + 1);
+            ((before - chunk).max(OLDEST_DAY), before - 1)
+        }
+    }
+
+    /// The window `from..=to` ([`Progress::window`]) is read, or a day passed over: the next one follows, or the
+    /// backfill or the check is done, and the next check is `check_ms` later.
+    pub fn window_done(&mut self, (from, to): (i64, i64), today: i64, now_ms: u64, check_ms: u64) {
+        if !self.backfill_done {
+            self.backfill_before = Some(from);
+            if from > OLDEST_DAY {
+                return;
+            }
+            self.backfill_done = true;
+        } else if to < today {
+            self.check_from = Some(to + 1);
+            self.read_to = self.read_to.max(Some(to));
+            return;
+        } else {
+            self.check_from = None;
+            self.read_to = Some(today);
+            // (a backfill cut short by a read of the whole log again is done with it)
+            self.backfill_before = Some(OLDEST_DAY);
+        }
+        self.last_check_ms = Some(now_ms);
+        // (days to read again wait for the backfill only)
+        self.next_check_ms = if self.check_from.is_some() { now_ms } else { now_ms + check_ms };
     }
 
     /// The day passed over to ask alone again `today`, once the backfill is done: one a day, each in turn, and none
@@ -289,6 +406,32 @@ mod tests {
         assert_eq!(date(OLDEST_DAY), "2012-01-01");
         assert_eq!(date(20_600), "2026-05-27");
         assert_eq!(path(20_500, 20_590), "/history.php?command=charges&dateFrom=2026-02-16&dateTo=2026-05-17");
+    }
+
+    #[test]
+    fn another_car_does_not_go_on_with_a_log_read_again_for_the_one_before() {
+        let today = 20_801;
+        let mut p = Progress {
+            backfill_before: Some(20_600),
+            backfill_done: true,
+            last_check_ms: Some(20_800 * 86_400_000),
+            ..Progress::default()
+        };
+        p.read_for("fv1", 7, false, today);
+        assert_eq!(p.backfill_word(), "running");
+        let first = p.window(today);
+        assert_eq!(first, (OLDEST_DAY, OLDEST_DAY + CHUNK_DAYS - 1));
+        p.window_done(first, today, 0, 0);
+        // the older days never read, then the checks from the last one on
+        p.read_for("fv2", 8, true, today);
+        assert_eq!(p.window(today), (20_600 - CHUNK_DAYS, 20_599));
+        assert_eq!(p.reader.as_ref().map(|r| r.first_day), Some(today - CHECK_DAYS));
+        // matched to another car meanwhile: its own days again once the backfill is done
+        p.read_for("fv2", 9, true, today);
+        p.window_done((OLDEST_DAY, 20_599), today, 5, 100);
+        assert_eq!((p.window(today), p.next_check_ms), ((today - CHECK_DAYS, today), 5));
+        p.window_done((today - CHECK_DAYS, today), today, 6, 100);
+        assert_eq!((p.backfill_word(), p.next_check_ms), ("done", 106));
     }
 
     #[test]

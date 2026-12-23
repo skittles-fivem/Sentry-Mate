@@ -167,10 +167,10 @@ pub(crate) struct Ctx {
     /// The drive the car's newest values say is going on, but whose data stopped: no values for over
     /// [`super::now::STALE_MS`] (the bridge lost power or its connection mid-drive).
     pub stopped: Option<u64>,
-    /// What a drive's consumption is weighed against, and an imported drive's energy is estimated with
+    /// What a drive's consumption is weighed against, and an imported drive's energy is estimated with and judged by
     /// ([`energy_of`]): the car's stored factor alone, or Statistics' figure where the answer shows either
     /// ([`ctx_rated`]).
-    pub rated_wh_per_km: Option<f64>,
+    pub rated: DriveRated,
     pub now_ms: u64,
     /// Names for ends at no saved place with no address of their own ([`super::towns`]).
     pub towns: super::towns::Towns,
@@ -203,41 +203,107 @@ pub(crate) fn ctx(e: &Engine, c: &Car) -> QResult<Ctx> {
         places: e.places(),
         live,
         stopped,
-        rated_wh_per_km: c.efficiency_wh_km,
+        rated: DriveRated { shown: c.efficiency_wh_km, of_car: None },
         now_ms,
         towns: super::towns::Towns::new(e),
     })
 }
 
-/// [`ctx`] with the rated consumption Statistics weighs the drives against ([`super::battery::rated_for_drives`]): for
+/// [`ctx`] with the rated consumption Statistics weighs the drives against ([`super::battery::rated_of_drives`]): for
 /// an answer that shows the drives' energy or efficiency. Worked out once for the answer, never per drive.
 pub(crate) fn ctx_rated(e: &Engine, c: &Car) -> QResult<Ctx> {
     let mut x = ctx(e, c)?;
-    x.rated_wh_per_km = super::battery::rated_for_drives(e, c)?.0;
+    x.rated = super::battery::rated_of_drives(e, c)?.0;
     Ok(x)
 }
 
+/// The rated consumptions (Wh per km of rated range) a car's drives are read with
+/// ([`super::battery::rated_of_drives`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct DriveRated {
+    /// What a drive is weighed against, and one without an energy of its own is estimated with: the owner's typed
+    /// factor, else `of_car`.
+    pub shown: Option<f64>,
+    /// The imported, measured or build's factor, never a typed one: only this may rule a drive's own energy out.
+    pub of_car: Option<f64>,
+}
+
 /// The energy a drive used (kWh): its own, else, for an imported drive that has none but whose rated range at both ends
-/// is known, the range used times the car's rated consumption (`rated`, [`super::battery::rated_for_drives`]), as
-/// TeslaMate works out its own. That is an estimate, as every imported drive's energy is ([`estimated`]). None where
-/// the range did not fall.
-pub(crate) fn energy_of(d: &Drive, rated: Option<f64>) -> Option<f64> {
-    if d.energy_used_kwh.is_some() || !d.source.is_imported() {
+/// is known, the range used times the car's rated consumption (`rated`), as TeslaMate works out its own. That is an
+/// estimate, as every imported drive's energy is ([`estimated`]). None where the range did not fall. A TeslaFi drive's
+/// own energy that the range used rules out ([`ruled_out`]) gives way to the energy by the range, at the car's own
+/// factor: a typed one changes no drive that has an energy.
+pub(crate) fn energy_of(d: &Drive, rated: DriveRated) -> Option<f64> {
+    if !d.source.is_imported() {
         return d.energy_used_kwh;
     }
-    let used_km = d.start_range_km? - d.end_range_km?;
-    Some(used_km * rated? / 1000.0).filter(|k| k.is_finite() && *k > 0.0)
+    let Some(own) = d.energy_used_kwh else { return by_range(d, rated.shown) };
+    let judge = by_range(d, super::battery::sane_factor(rated.of_car));
+    judge.filter(|k| ruled_out(d, own, *k)).or(Some(own))
+}
+
+/// The energy (kWh) of the rated range a drive used, at `wh_per_km`; none where the range did not fall.
+fn by_range(d: &Drive, wh_per_km: Option<f64>) -> Option<f64> {
+    let used = d.start_range_km? - d.end_range_km?;
+    Some(used * wh_per_km? / 1000.0).filter(|k| k.is_finite() && *k > 0.0)
+}
+
+/// The least energy by the range used (kWh) that can rule a drive's own out: under it the range's own steps weigh too
+/// much.
+const RULES_OUT_KWH: f64 = 1.0;
+/// How far a drive's own energy may be from the one by the range used (as a share of it) before it is ruled out. The
+/// two agree within a tenth on nearly every drive.
+const RULED_OUT: std::ops::RangeInclusive<f64> = 0.7..=1.4;
+
+/// Whether a TeslaFi drive's own energy cannot be right: it is the battery's power at moments up to a minute or more
+/// apart, summed, and one spike or a stretch of coasting between them makes it several times too much or too little.
+/// The rated range at both ends has no such fault, where it is the whole drive's ([`range_holds`]).
+fn ruled_out(d: &Drive, own: f64, by_range: f64) -> bool {
+    d.source == model::Source::Teslafi
+        && by_range >= RULES_OUT_KWH
+        && !RULED_OUT.contains(&(own / by_range))
+        && range_holds(d, own > by_range)
+}
+
+/// The range (km) and the battery percentage at or under which a drive's end is at the floor: both stop at 0 while the
+/// car goes on, so they no longer tell what it used.
+const FLOOR_KM: f64 = 2.0;
+const FLOOR_PCT: f64 = 1.0;
+/// How far the percentage used and the one the range used comes to may be apart: points (the percentage is in whole
+/// ones), or a share of the percentage used where that is more.
+const AGREE_PCT: f64 = 1.0;
+const AGREE_SHARE: f64 = 0.2;
+/// The least range used over the distance driven that says the drive used less than its own energy (`less`).
+const LEAST_RANGE_SHARE: f64 = 0.5;
+
+/// Whether the rated range a drive used is the whole drive's: an import keeps the first and the last range it read,
+/// which may be of a part of the drive only. The battery percentage used, known at both ends, must confirm it, with
+/// neither at the floor. As the two may be missing from the same readings, a range that would make the drive's energy
+/// `less` must also be a likely one for the distance driven.
+fn range_holds(d: &Drive, less: bool) -> bool {
+    let (Some(from_km), Some(to_km)) = (d.start_range_km, d.end_range_km) else { return false };
+    let (Some(from_pct), Some(to_pct)) = (d.start_soc, d.end_soc) else { return false };
+    let used_pct = from_pct - to_pct;
+    let used_km = from_km - to_km;
+    let apart = (used_km / from_km * from_pct - used_pct).abs();
+    to_km > FLOOR_KM
+        && to_pct > FLOOR_PCT
+        && used_pct > 0.0
+        && apart <= AGREE_PCT.max(used_pct * AGREE_SHARE)
+        && (!less || d.distance_km.is_none_or(|km| used_km >= km * LEAST_RANGE_SHARE))
 }
 
 /// [`energy_of`] for an answer that may meet no drive that needs the rated consumption: `read` gives it, once, only
-/// when an imported drive without an energy of its own, whose range fell, comes up (it may read days of samples).
+/// when an imported drive whose range fell comes up that has no energy of its own, or one the range may rule out (it
+/// may read days of samples).
 #[derive(Debug, Default)]
-pub(crate) struct RatedWhenNeeded(Option<Option<f64>>);
+pub(crate) struct RatedWhenNeeded(Option<DriveRated>);
 
 impl RatedWhenNeeded {
-    pub(crate) fn energy_of(&mut self, d: &Drive, read: impl FnOnce() -> QResult<Option<f64>>) -> QResult<Option<f64>> {
+    pub(crate) fn energy_of(&mut self, d: &Drive, read: impl FnOnce() -> QResult<DriveRated>) -> QResult<Option<f64>> {
         let fell = d.start_range_km.zip(d.end_range_km).is_some_and(|(a, b)| a > b);
-        if d.energy_used_kwh.is_some() || !d.source.is_imported() || !fell {
+        let own = d.energy_used_kwh.is_some() && d.source != model::Source::Teslafi;
+        if own || !d.source.is_imported() || !fell {
             return Ok(d.energy_used_kwh);
         }
         let rated = match self.0 {
@@ -247,21 +313,22 @@ impl RatedWhenNeeded {
         Ok(energy_of(d, rated))
     }
 
-    /// `d` as its `drive_ended` event tells it (MQTT's and the events list's): with the energy its page shows.
+    /// `d` as its `drive_ended` event tells it (MQTT's and the events list's): with the energy and the top speed its
+    /// page shows.
     pub(crate) fn as_ended(&mut self, e: &Engine, c: &Car, d: &Drive) -> QResult<Drive> {
-        let energy_used_kwh = self.energy_of(d, || Ok(super::battery::rated_for_drives(e, c)?.0))?;
-        Ok(Drive { energy_used_kwh, ..d.clone() })
+        let energy_used_kwh = self.energy_of(d, || Ok(super::battery::rated_of_drives(e, c)?.0))?;
+        Ok(Drive { energy_used_kwh, speed_max_kmh: top_speed(d, d.end_ms.saturating_sub(d.start_ms)), ..d.clone() })
     }
 }
 
 /// A drive's energy (kWh, [`energy_of`]) and distance (km) as its row shows them: what every page adds up, so a total
 /// of the same drives is the same figure on each, however many there are.
-pub(crate) fn listed(d: &Drive, rated: Option<f64>) -> (Option<f64>, Option<f64>) {
+pub(crate) fn listed(d: &Drive, rated: DriveRated) -> (Option<f64>, Option<f64>) {
     (r(energy_of(d, rated), 3), r(d.distance_km, 3))
 }
 
 /// [`energy_of`] over the drive's distance (Wh per km), as [`Drive::efficiency_wh_km`].
-fn wh_per_km_of(d: &Drive, rated: Option<f64>) -> Option<f64> {
+fn wh_per_km_of(d: &Drive, rated: DriveRated) -> Option<f64> {
     energy_of(d, rated).zip(d.distance_km).filter(|(_, km)| *km > 0.1).map(|(kwh, km)| kwh * 1000.0 / km)
 }
 
@@ -295,13 +362,13 @@ impl Figures {
     fn of(d: &Drive, x: &Ctx) -> Figures {
         // a drive going on lasts up to now
         let end_ms = if x.live == Some(d.id) { x.now_ms.max(d.end_ms) } else { d.end_ms };
-        let (energy_kwh, distance_km) = listed(d, x.rated_wh_per_km);
+        let (energy_kwh, distance_km) = listed(d, x.rated);
         Figures {
             duration_ms: end_ms.saturating_sub(d.start_ms),
             distance_km,
             energy_kwh,
             energy_basis: if estimated(d) { "estimated" } else { "measured" },
-            wh_per_km: r(wh_per_km_of(d, x.rated_wh_per_km), 1),
+            wh_per_km: r(wh_per_km_of(d, x.rated), 1),
         }
     }
 
@@ -318,6 +385,13 @@ impl Figures {
     }
 }
 
+/// A drive's top speed (km/h), where it can be one: an import read about once a minute may have met a short drive only
+/// while it was slow, and a top speed below the drive's average is none.
+fn top_speed(d: &Drive, duration_ms: u64) -> Option<f64> {
+    let average = d.distance_km.filter(|_| duration_ms > 0).map(|km| km / (duration_ms as f64 / 3_600_000.0));
+    d.speed_max_kmh.filter(|top| !d.source.is_imported() || average.is_none_or(|a| *top + 1.0 >= a))
+}
+
 pub(crate) fn view(c: &Car, d: &Drive, x: &Ctx) -> DriveView {
     let live = x.live == Some(d.id);
     // (a drive with no position at its end is not one whose data stopped: its end is unknown, and says so)
@@ -325,7 +399,7 @@ pub(crate) fn view(c: &Car, d: &Drive, x: &Ctx) -> DriveView {
     let Figures { duration_ms: duration, distance_km, energy_kwh, energy_basis, wh_per_km } = Figures::of(d, x);
     // (a very short drive has no consumption of its own to show)
     let wh_per_km = wh_per_km.filter(|_| long_enough(d));
-    let whkm = wh_per_km_of(d, x.rated_wh_per_km).filter(|_| long_enough(d));
+    let whkm = wh_per_km_of(d, x.rated).filter(|_| long_enough(d));
     let (sp, ep) = (d.start.as_ref(), d.end.as_ref());
     // an end at no saved place with no address of its own (TeslaFi's and the live drives keep none) is named by the
     // town it is in, worked out when read (never stored): a stored address or a saved place always wins; the end of a
@@ -361,14 +435,14 @@ pub(crate) fn view(c: &Car, d: &Drive, x: &Ctx) -> DriveView {
         end_odometer_km: r(d.end_odometer_km, 3),
         distance_km,
         speed_avg_kph: r(d.distance_km.filter(|_| duration > 0).map(|km| km / (duration as f64 / 3_600_000.0)), 1),
-        speed_max_kph: r(d.speed_max_kmh, 1),
+        speed_max_kph: r(top_speed(d, duration), 1),
         power_max_kw: r(d.power_max_kw, 1),
         power_min_kw: r(d.power_min_kw, 1),
         energy_kwh,
         energy_basis,
         regen_kwh: None,
         wh_per_km,
-        efficiency_pct: r(x.rated_wh_per_km.zip(whkm).filter(|(_, w)| *w > 0.0).map(|(rated, w)| rated / w * 100.0), 1),
+        efficiency_pct: r(x.rated.shown.zip(whkm).filter(|(_, w)| *w > 0.0).map(|(rated, w)| rated / w * 100.0), 1),
         start_soc_pct: r(d.start_soc, 1),
         end_soc_pct: r(d.end_soc, 1),
         start_range_km: r(d.start_range_km, 1),
@@ -985,7 +1059,7 @@ impl<'a> Maker<'a> {
 
     /// The consumption the summary counts a drive with, on the basis asked, whatever its length.
     fn counted_wh_per_km(&self, d: &Drive) -> Option<f64> {
-        if self.filter.hill { hill_wh_per_km(d, self.mass) } else { r(wh_per_km_of(d, self.x.rated_wh_per_km), 1) }
+        if self.filter.hill { hill_wh_per_km(d, self.mass) } else { r(wh_per_km_of(d, self.x.rated), 1) }
     }
 
     /// The drive's row and its sort key, when it passes the filters (`cover`: the records of its time).
@@ -997,7 +1071,7 @@ impl<'a> Maker<'a> {
         v.purpose = self.purposes.of(self.e, &filled, &v)?;
         // (the consumption over the climb from the row's own climb: an imported one is never counted as measured)
         if self.filter.hill {
-            hill_corrected(&mut v, d, self.x.rated_wh_per_km, self.mass);
+            hill_corrected(&mut v, d, self.x.rated.shown, self.mass);
         }
         if !self.filter.keeps(&v) {
             return Ok(None);
@@ -1483,7 +1557,7 @@ pub fn drive(e: &Engine, car: CarId, id: u64, speed_band_kph: Option<f64>) -> QR
     // the consumption of the 30 days of drives before this one
     let (mut kwh, mut km) = (0.0, 0.0);
     each::<Drive>(e, car, d.start_ms.saturating_sub(30 * 86_400_000), d.start_ms, None, &shown, false, |o| {
-        if let (Some(a), Some(b)) = (energy_of(&o, x.rated_wh_per_km), o.distance_km) {
+        if let (Some(a), Some(b)) = (energy_of(&o, x.rated), o.distance_km) {
             kwh += a;
             km += b;
         }
@@ -1506,7 +1580,7 @@ pub fn drive(e: &Engine, car: CarId, id: u64, speed_band_kph: Option<f64>) -> QR
         speed_band_kph: band,
         speed_bands,
         gaps,
-        rated_wh_per_km: r(x.rated_wh_per_km, 1),
+        rated_wh_per_km: r(x.rated.shown, 1),
         start_ideal_range_km: r(s.iter().find_map(|x| x.ideal_range_km), 1),
         end_ideal_range_km: r(s.iter().rev().find_map(|x| x.ideal_range_km), 1),
         est_wh_per_km: r((km > 1.0).then(|| kwh * 1000.0 / km), 1),
@@ -1858,8 +1932,9 @@ const MAX_DAYS: usize = 20_000;
 /// The width of `/drive-stats`' speed bands.
 pub(super) const STAT_BAND_KPH: f64 = 10.0;
 
+/// `d` as the fastest so far where its top speed, as its row shows it ([`top_speed`]), is above `best`'s.
 fn faster(best: &mut Option<MaxSpeed>, d: &Drive) {
-    if let Some(s) = d.speed_max_kmh.filter(|s| s.is_finite())
+    if let Some(s) = top_speed(d, d.end_ms.saturating_sub(d.start_ms)).filter(|s| s.is_finite())
         && best.as_ref().is_none_or(|b| s > b.kph)
     {
         *best = Some(MaxSpeed { kph: r(Some(s), 1).unwrap_or(s), drive: d.id.to_string() });

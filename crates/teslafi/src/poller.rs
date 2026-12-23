@@ -1096,35 +1096,42 @@ impl<F: Feed, S: Sink> Poller<F, S> {
 impl<F: Feed, S: Sink> Poller<F, S> {
     fn costs_due(&self, now_ms: u64) -> Option<u64> {
         let cad = &self.cadence;
-        if !cad.invoices || self.account.state != AccountState::Ok || self.matched().is_none() {
+        if !cad.invoices || self.account.state != AccountState::Ok {
             return None;
         }
+        let car = self.matched()?;
         let c = &self.pacing.costs;
-        let want = if c.backfill_done { c.next_check_ms } else { now_ms };
+        let again = c.read_otherwise(self.current.as_deref()?, car);
+        let want = if c.backfill_done && !again { c.next_check_ms } else { now_ms };
         Some(want.max(c.wait_until_ms))
     }
 
     async fn costs_step(&mut self, now_ms: u64) {
+        let (Some(vehicle), Some(car)) = (self.current.clone(), self.matched()) else { return };
+        // (one sold and unmatched since counts too: its costs are kept)
+        let several = self.account.cars.len() > 1;
         let today = (now_ms / 86_400_000) as i64;
         self.pacing.costs.requests_today += 1;
+        if self.pacing.costs.read_otherwise(&vehicle, car) {
+            tracing::info!(account = %self.id, vehicle = %vehicle, "teslafi's charge log is read again");
+        }
+        self.pacing.costs.read_for(&vehicle, car, several, today);
+        if self.pacing.costs.backfill_before.is_none() {
+            self.pacing.costs.read_to = Some(today);
+        }
         // once the backfill is done, a day passed over as too large is asked alone again, one a day in turn, before
         // that day's check (which then follows at the next tick)
         let retry = self.pacing.costs.retry_due(today);
         let (from, to) = if let Some(d) = retry {
             self.pacing.costs.retried = Some((today, d));
             (d, d)
-        } else if self.pacing.costs.backfill_done {
-            (today - crate::costs::CHECK_DAYS, today)
         } else {
-            let before = self.pacing.costs.backfill_before.unwrap_or(today + 1);
-            let chunk =
-                self.pacing.costs.chunk_days.unwrap_or(crate::costs::CHUNK_DAYS).clamp(1, crate::costs::CHUNK_DAYS);
-            ((before - chunk).max(crate::costs::OLDEST_DAY), before - 1)
+            self.pacing.costs.window(today)
         };
         let answer = self.feed.charges(&self.token, from, to).await;
         let too_large = matches!(answer, Err(FeedError::Http(crate::http::HttpError::TooLarge)));
         let days = to - from + 1;
-        if too_large && !self.pacing.costs.backfill_done && days > 1 {
+        if too_large && days > 1 {
             // more charges than one answer holds: the same days again in halves, at the next tick
             tracing::info!(account = %self.id, days, "teslafi charge log too large; asked in smaller windows");
             let c = &mut self.pacing.costs;
@@ -1161,14 +1168,11 @@ impl<F: Feed, S: Sink> Poller<F, S> {
                 };
                 let (first, max) = (self.cadence.invoice_error_first_ms, self.cadence.invoice_error_max_ms);
                 self.pacing.costs.note_error(err(e.code(), message, now_ms), first, max);
-                if too_large && !self.pacing.costs.backfill_done {
+                if too_large {
                     // a single day too large to read: passed over and kept as such (said until a later read of it
-                    // works), the backfill goes on before it
+                    // works), the backfill or the check goes on with the days next to it
                     let c = &mut self.pacing.costs;
-                    c.backfill_before = Some(from);
-                    // a day with charges in it: the run of empty days ends there
-                    c.empty_days = 0;
-                    c.empty_chunks = 0;
+                    c.window_done((from, to), today, now_ms, self.cadence.invoice_check_ms);
                     if let Err(i) = c.skipped_days.binary_search(&from) {
                         c.skipped_days.insert(i, from);
                     }
@@ -1180,8 +1184,6 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             }
         };
         let tz = self.tz();
-        let car = self.matched();
-        let vehicle = self.current.clone();
         let found: Vec<tesla::invoices::Found> = records
             .iter()
             .filter_map(|r| crate::costs::session(r, tz))
@@ -1191,8 +1193,8 @@ impl<F: Feed, S: Sink> Poller<F, S> {
                 (!id.is_empty()).then(|| tesla::invoices::Found {
                     key: format!("teslafi-{id}"),
                     account: self.id.clone(),
-                    vehicle: vehicle.clone(),
-                    car,
+                    vehicle: Some(vehicle.clone()),
+                    car: Some(car),
                     session: s,
                 })
             })
@@ -1208,7 +1210,7 @@ impl<F: Feed, S: Sink> Poller<F, S> {
                 let since = c.last_error.as_ref().filter(|e| e.code == "too_large").map_or(now_ms, |e| e.at_ms);
                 c.last_error = c.skipped_error(since);
                 // an answer that fit: the next window twice as long again, up to a whole chunk
-                if !c.backfill_done
+                if retry.is_none()
                     && let Some(d) = c.chunk_days
                 {
                     // up to a size found too large only after a few fit in a row at this one
@@ -1230,21 +1232,9 @@ impl<F: Feed, S: Sink> Poller<F, S> {
                 return;
             }
         }
-        let c = &mut self.pacing.costs;
-        if retry.is_some() {
-            // the day's check is still due
-        } else if c.backfill_done {
-            c.last_check_ms = Some(now_ms);
-            c.next_check_ms = now_ms + self.cadence.invoice_check_ms;
-        } else {
-            c.backfill_before = Some(from);
-            c.empty_chunks = if records.is_empty() { c.empty_chunks + 1 } else { 0 };
-            c.empty_days = if records.is_empty() { c.empty_days + days } else { 0 };
-            if c.empty_days >= 2 * crate::costs::CHUNK_DAYS || from <= crate::costs::OLDEST_DAY {
-                c.backfill_done = true;
-                c.last_check_ms = Some(now_ms);
-                c.next_check_ms = now_ms + self.cadence.invoice_check_ms;
-            }
+        // (after a day passed over asked alone again the day's check is still due)
+        if retry.is_none() {
+            self.pacing.costs.window_done((from, to), today, now_ms, self.cadence.invoice_check_ms);
         }
     }
 }

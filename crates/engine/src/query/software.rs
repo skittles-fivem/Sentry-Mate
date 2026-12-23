@@ -1621,7 +1621,7 @@ pub fn events(
             if has("drive_ended") && live != Some(d.id) && (a..b).contains(&d.end_ms) {
                 let k = (d.end_ms as f64, format!("drive_ended:{id}"));
                 if past(&k) {
-                    // (with the energy its page shows)
+                    // (with the energy and the top speed its page shows)
                     let drive = Box::new(rated.as_ended(e, &c, &d)?);
                     let (t, p) =
                         message(&layout, &mqtt::Event::DriveEnded { drive, start_place: sp.clone(), end_place: ep });

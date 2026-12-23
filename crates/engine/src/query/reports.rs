@@ -452,7 +452,8 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
     let shown = Shown::new(e, car, None)?;
     let mut acc: Vec<Acc> = slots.iter().map(|_| Acc::default()).collect();
     let dx = super::drives::ctx(e, c)?;
-    let (rated, rated_source) = super::battery::rated_for_drives(e, c)?;
+    let (drive_rated, rated_source) = super::battery::rated_of_drives(e, c)?;
+    let rated = drive_rated.shown;
     // a live drive's mean temperature where only the chosen import has one ([`super::gapfill`])
     let gaps = super::gapfill::Gaps::new(e, car, None)?;
     each::<Drive>(e, car, wa, wb, None, &shown, false, |mut d| {
@@ -466,7 +467,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
             let ms = d.end_ms.saturating_sub(d.start_ms);
             g.drives += 1;
             g.driven_ms += ms;
-            let (energy, km) = super::drives::listed(&d, rated);
+            let (energy, km) = super::drives::listed(&d, drive_rated);
             g.km += km.unwrap_or(0.0);
             if let Some(kwh) = energy {
                 g.kwh += kwh;
@@ -1267,7 +1268,7 @@ pub fn compare(
                 "wh_per_km" | "odometer" => {
                     let mut acc: Vec<(f64, f64, Option<f64>, bool)> = vec![(0.0, 0.0, None, false); slots.len()];
                     let odo = if metric == "odometer" { Some(odometer::of(e, car, None)?) } else { None };
-                    let rated = super::battery::rated_for_drives(e, &c)?.0;
+                    let rated = super::battery::rated_of_drives(e, &c)?.0;
                     each::<Drive>(e, car, lo, end, None, &shown, false, |d| {
                         if let Some(i) = slot_of(&slots, d.start_ms) {
                             let g = &mut acc[i];

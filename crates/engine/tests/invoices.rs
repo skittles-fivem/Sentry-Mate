@@ -720,6 +720,66 @@ fn the_cost_is_what_the_invoice_billed_with_its_tax() {
     assert_eq!(taxed_view(&k, 101).0, json!([16.0, null, null, "unreadable"]));
 }
 
+/// Tesla's history names the invoice of an old session no more: its PDF, its tax and its cost stay.
+#[test]
+fn a_session_read_again_without_its_invoice_keeps_its_pdf_and_tax() {
+    let rt = rt();
+    let _in = rt.enter();
+    let k = kit();
+    k.engine.start().unwrap();
+    k.db.replace_window::<Charge>(
+        k.car,
+        T0 - 3_600_000,
+        T0 + 86_400_000,
+        &[charge(k.car, 211, T0, T0 + 30 * MIN, ChargeKind::Dc, 45.0)],
+    )
+    .unwrap();
+    let s = session("tesla-211", Some(k.car), T0, T0 + 30 * MIN, 14.6);
+    k.engine.invoice_upsert(std::slice::from_ref(&s)).unwrap();
+    let pdf = invoice_pdf("14.60", "0.88", "15.48");
+    assert!(k.engine.invoice_put_pdf("tesla-211", &pdf).unwrap());
+    let bare = Session { invoice_id: None, invoice_name: None, ..s.clone() };
+    assert_eq!(k.engine.invoice_upsert(std::slice::from_ref(&bare)).unwrap().same, 1);
+    // ... also when something else of it changed
+    let moved = Session { site: Some("Made-up Supercharger 2".into()), ..bare.clone() };
+    assert_eq!(k.engine.invoice_upsert(std::slice::from_ref(&moved)).unwrap().changed, 1);
+    let kept = k.engine.invoice_sessions().unwrap()["tesla-211"].clone();
+    assert_eq!((kept.pdf, kept.pdf_bytes, kept.invoice_id), (true, pdf.len() as u64, s.invoice_id.clone()));
+    assert_eq!(kept.site, moved.site);
+    assert_eq!(taxed_view(&k, 211).0, json!([15.48, 14.6, 0.88, null]));
+    assert!(k.engine.invoice_pdfs_wanted("tesla", "ta1").unwrap().is_empty());
+
+    // as an older server left it, the PDF let go: taken back when the session is read again
+    let mut all: serde_json::Value =
+        serde_json::from_slice(&k.db.kv().get("invoices", "sessions").unwrap().unwrap()).unwrap();
+    let one = all["tesla-211"].as_object_mut().unwrap();
+    for field in ["invoice_id", "invoice_name", "pdf", "pdf_bytes", "pdf_read", "taxed"] {
+        one.remove(field);
+    }
+    k.db.kv().put("invoices", "sessions", &serde_json::to_vec(&all).unwrap()).unwrap();
+    k.engine.invoice_upsert(std::slice::from_ref(&moved)).unwrap();
+    let kept = k.engine.invoice_sessions().unwrap()["tesla-211"].clone();
+    assert_eq!((kept.pdf, kept.pdf_bytes), (true, pdf.len() as u64));
+    assert_eq!(taxed_view(&k, 211).0, json!([15.48, 14.6, 0.88, null]));
+}
+
+/// Another invoice for a session: the new PDF is asked for, and until it comes the cost keeps the tax known.
+#[test]
+fn a_session_with_another_invoice_keeps_its_tax_until_the_new_pdf_comes() {
+    let k = kit();
+    let s = session("tesla-221", None, T0, T0 + 30 * MIN, 14.6);
+    k.engine.invoice_upsert(std::slice::from_ref(&s)).unwrap();
+    assert!(k.engine.invoice_put_pdf("tesla-221", &invoice_pdf("14.60", "0.88", "15.48")).unwrap());
+    k.engine.invoice_upsert(&[Session { invoice_id: Some("made-up-other".into()), ..s }]).unwrap();
+    let wanted = k.engine.invoice_pdfs_wanted("tesla", "ta1").unwrap();
+    assert_eq!(wanted, vec![("tesla-221".to_string(), "made-up-other".to_string(), Some("tv1".to_string()))]);
+    let total = || k.engine.invoice_sessions().unwrap()["tesla-221"].billed_total();
+    assert_eq!(total(), Some(15.48));
+    assert!(k.engine.invoice_put_pdf("tesla-221", &invoice_pdf("14.60", "1.00", "15.60")).unwrap());
+    assert_eq!(total(), Some(15.6));
+    assert!(k.engine.invoice_pdfs_wanted("tesla", "ta1").unwrap().is_empty());
+}
+
 #[test]
 fn an_unreadable_invoice_keeps_the_cost_before_tax() {
     let rt = rt();

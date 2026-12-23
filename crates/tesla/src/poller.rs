@@ -1038,11 +1038,14 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             };
         }
         // the invoices last: only when no car is due
-        let inv_due = self.invoice_due(now_ms);
-        if inv_due.is_some_and(|t| t <= now_ms) {
+        let inv = self.invoice_due(now_ms);
+        let inv_due = inv.as_ref().map(|(t, _)| *t);
+        if let Some((t, Some(work))) = inv
+            && t <= now_ms
+        {
             self.count(now_ms);
             self.inv.requests_today += 1;
-            return match self.invoice_step(now_ms).await {
+            return match self.invoice_step(work, now_ms).await {
                 Ok(()) => Some(now_ms + NEXT_MS),
                 Err(t) => soonest(t),
             };
@@ -1879,10 +1882,17 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
 /// A PDF to download: the session's key, Tesla's id of the invoice, the vehicle.
 type PdfWanted = (String, String, Option<String>);
 
+/// The next invoice request: a page of a vehicle's history (Tesla's id of it), or a PDF.
+enum InvoiceWork {
+    Backfill(String),
+    Check(String),
+    Pdf(PdfWanted),
+}
+
 /// The invoice reads ([`crate::invoices`]): one request per tick, after the cars, within the day's caps.
 impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
-    /// The vehicles whose history can be read now: (Tesla's id, this server's id, the car it is matched to).
-    fn invoice_vehicles(&self) -> Vec<(String, String, Option<CarId>)> {
+    /// The vehicles whose history can be read now: (Tesla's id, the car it is matched to).
+    fn invoice_vehicles(&self) -> Vec<(String, Option<CarId>)> {
         self.account
             .cars
             .iter()
@@ -1892,7 +1902,7 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
                     Some(Match::Car { car }) => Some(car),
                     _ => None,
                 };
-                (c.tesla_id.clone(), c.vehicle.clone(), car)
+                (c.tesla_id.clone(), car)
             })
             .collect()
     }
@@ -1911,10 +1921,11 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             .map(|(tried, w)| (tried.unwrap_or(now_ms), w))
     }
 
-    /// When the next invoice request is due (none: invoices off, nothing to read, or no VIN known yet).
-    fn invoice_due(&self, now_ms: u64) -> Option<u64> {
-        let cad = &self.cadence;
-        if !cad.invoices || self.account.state != AccountState::Ok {
+    /// When the next invoice request is due (none: invoices off, nothing to read, or no VIN known yet), and which it
+    /// is (none: a daily check to start then). First the pages of the histories, each when its own wait is over, then
+    /// the PDFs: a vehicle whose history is refused holds up nothing else.
+    fn invoice_due(&mut self, now_ms: u64) -> Option<(u64, Option<InvoiceWork>)> {
+        if !self.cadence.invoices || self.account.state != AccountState::Ok {
             return None;
         }
         self.creds.access.as_ref()?;
@@ -1923,16 +1934,50 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         if vehicles.is_empty() {
             return None;
         }
-        let ids: Vec<String> = vehicles.iter().map(|v| v.0.clone()).collect();
-        // (a history to read again is not left until the next daily check)
-        let again = vehicles.iter().any(|(t, _, car)| self.inv.read_otherwise(t, *car));
-        let want = if again || self.inv.backfilling(&ids) || !self.inv.checking.is_empty() {
-            now_ms
-        } else {
-            let pdf = self.invoice_pdf_next(now_ms).map_or(u64::MAX, |(t, _)| t.max(now_ms));
-            self.inv.next_check_ms.min(pdf)
-        };
-        Some(want.max(self.inv.wait_until_ms))
+        // a vehicle matched to another car (or first matched) since its history was read, or read an older way
+        // ([`crate::invoices::READ_AS`]): read it again, so its sessions carry the car (a backfill read before the
+        // match left them with none, and they matched nothing) and are stored as they are read now
+        for tid in self.inv.rematched(&vehicles) {
+            tracing::info!(account = %self.id, vehicle = %tid, "tesla invoices: the vehicle's match or how sessions are read changed, reading its history again");
+        }
+        let here = |tid: &String| vehicles.iter().any(|(t, _)| t == tid);
+        self.inv.checks.retain(|tid, _| here(tid));
+        // (nor is a vehicle not read any more still in trouble)
+        for (tid, b) in &mut self.inv.backfill {
+            if !here(tid) {
+                b.walk.error = None;
+            }
+        }
+        for (tid, car) in &vehicles {
+            self.inv.backfill.entry(tid.clone()).or_insert_with(|| crate::invoices::Backfill {
+                car: *car,
+                read_as: crate::invoices::READ_AS,
+                ..Default::default()
+            });
+        }
+        // the daily check (or the look after a DC charge) of each vehicle whose history was read; one still under way
+        // goes on where it is
+        let read: Vec<&String> =
+            vehicles.iter().map(|(t, _)| t).filter(|t| self.inv.backfill.get(*t).is_some_and(|b| b.done)).collect();
+        if !read.is_empty() && now_ms >= self.inv.next_check_ms {
+            for tid in &read {
+                self.inv.checks.entry((*tid).clone()).or_default();
+            }
+            self.inv.next_check_ms = now_ms.saturating_add(self.cadence.invoice_check_ms);
+        }
+        // (a history that ended at a failing page is asked for that page again, once a day)
+        let backfills = vehicles.iter().filter_map(|(tid, _)| {
+            let b = self.inv.backfill.get(tid)?;
+            (!b.done || b.ended_by_error).then(|| (b.walk.retry_ms, Some(InvoiceWork::Backfill(tid.clone()))))
+        });
+        let checks = self.inv.checks.iter().map(|(t, w)| (w.retry_ms, Some(InvoiceWork::Check(t.clone()))));
+        let mut next = backfills.chain(checks).min_by_key(|(t, _)| (*t).max(now_ms));
+        if next.as_ref().is_none_or(|(t, _)| *t > now_ms) {
+            let pdf = self.invoice_pdf_next(now_ms).map(|(t, w)| (t, Some(InvoiceWork::Pdf(w))));
+            let check = (!read.is_empty()).then_some((self.inv.next_check_ms, None));
+            next = next.into_iter().chain(pdf).chain(check).min_by_key(|(t, _)| (*t).max(now_ms));
+        }
+        next.map(|(t, work)| (t.max(now_ms).max(self.inv.wait_until_ms), work))
     }
 
     fn http_ownership(&self) -> Option<()> {
@@ -1982,153 +2027,124 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
                 Err(until)
             }
             other => {
-                let message = match other {
-                    ApiError::Forbidden | ApiError::Unauthorized => {
-                        "Tesla refuses this account's charging history".to_string()
-                    }
-                    ApiError::EndpointGone | ApiError::NotFound => {
-                        "Tesla's charging history is not there for this account".to_string()
-                    }
-                    o => o.to_string(),
-                };
-                tracing::warn!(account = %self.id, code = other.code(), "tesla invoice request failed");
+                let e = self.invoice_trouble(other, now_ms);
                 let (first, max) = (self.cadence.invoice_error_first_ms, self.cadence.invoice_error_max_ms);
-                self.inv.note_error(err(other.code(), message, now_ms), first, max);
+                self.inv.note_error(e, first, max);
                 Ok(())
             }
         }
     }
 
-    /// Reads one page, keeps its sessions: `(records on the page, keys, new sessions)`.
-    async fn invoice_page(
-        &mut self,
-        access: &crate::Secret,
-        tid: &str,
-        page: u32,
-        now_ms: u64,
-    ) -> Result<Option<(usize, Vec<String>, u64)>, u64> {
-        let Some(vin) = self.vins.get(tid).cloned() else { return Ok(None) };
+    /// What the status says of a failed invoice request.
+    fn invoice_trouble(&self, e: &ApiError, now_ms: u64) -> ErrorInfo {
+        let message = match e {
+            ApiError::Forbidden | ApiError::Unauthorized => "Tesla refuses this account's charging history".to_string(),
+            ApiError::EndpointGone | ApiError::NotFound => {
+                "Tesla's charging history is not there for this account".to_string()
+            }
+            o => o.to_string(),
+        };
+        tracing::warn!(account = %self.id, code = e.code(), "tesla invoice request failed");
+        err(e.code(), message, now_ms)
+    }
+
+    /// The page to read next of a vehicle's history (its check's, or its backfill's) failed: only that history waits.
+    fn invoice_page_waits(&mut self, tid: &str, check: bool, e: ErrorInfo) {
+        let (first, max) = (self.cadence.invoice_error_first_ms, self.cadence.invoice_error_max_ms);
+        if let Some(w) = self.inv.walk(tid, check) {
+            w.wait(e.clone(), first, max);
+        }
+        self.inv.last_error = Some(e);
+    }
+
+    /// A vehicle's check or backfill came to its end, a sure one or not ([`crate::invoices::END_TRIES`]).
+    fn invoice_walk_over(&mut self, tid: &str, check: bool, sure: bool, now_ms: u64) {
+        let every = self.cadence.invoice_check_ms;
+        if check {
+            self.inv.checked(tid, sure, now_ms, every);
+        } else {
+            self.inv.backfilled(tid, sure, now_ms, every);
+        }
+        self.inv.note_ok();
+    }
+
+    /// Reads the next page of a vehicle's history and keeps its sessions. The backfill reads every page, once, up to an
+    /// empty one (Tesla may give fewer records than asked for on every page); a check the first ones, up to a session
+    /// that led the history when it was last read.
+    async fn invoice_page(&mut self, access: &crate::Secret, tid: &str, check: bool, now_ms: u64) -> Result<(), u64> {
+        use crate::invoices::Refused;
+        let Some(vin) = self.vins.get(tid).cloned() else { return Ok(()) };
+        let Some(page) = self.inv.walk(tid, check).map(|w| w.next_page) else { return Ok(()) };
         let answer = self.tesla.charging_history(access, &vin, page).await;
         self.drain_streams();
         let p = match answer {
             Ok(p) => p,
             Err(e) => {
-                // pages may count from 1: a refused page 0 says so
-                let refused = matches!(e, ApiError::NotFound | ApiError::Tesla { status: 400..=499 });
-                if page == 0 && self.inv.first_page != Some(0) && refused {
-                    self.inv.first_page = Some(1);
-                    for b in self.inv.backfill.values_mut() {
-                        b.next_page = b.next_page.max(1);
-                    }
-                    for p in self.inv.checking.values_mut() {
-                        *p = (*p).max(1);
-                    }
-                    return Ok(None);
+                // of the whole account: the connection, a limit, a token to renew
+                let too_large = matches!(e, ApiError::Http(HttpError::TooLarge));
+                let account = matches!(e, ApiError::Http(_) | ApiError::RateLimited { .. }) && !too_large;
+                if account || (e == ApiError::Unauthorized && !self.unauthorized_once) {
+                    return self.invoice_error(&e, now_ms);
                 }
-                // past the last page: refused rather than empty, or failing each time while the pages before it came
-                let fails = matches!(e, ApiError::BadAnswer | ApiError::Tesla { .. }) && self.inv.errors >= 3;
-                if page > self.inv.first_page.unwrap_or(0) && (refused || fails) {
-                    self.inv.note_ok();
-                    return Ok(Some((0, Vec::new(), 0)));
+                // the page a finished history ended at still fails: asked for again a day later
+                if let Some(b) = self.inv.backfill.get_mut(tid).filter(|b| !check && b.done) {
+                    b.walk.retry_ms = now_ms.saturating_add(self.cadence.invoice_check_ms);
+                    return Ok(());
                 }
-                self.invoice_error(&e, now_ms)?;
-                return Ok(None);
+                let gone = matches!(e, ApiError::NotFound | ApiError::Tesla { status: 400..=499 });
+                match self.inv.walk(tid, check).map(|w| w.refused(gone)) {
+                    Some(Refused::Later) => {
+                        let e = self.invoice_trouble(&e, now_ms);
+                        self.invoice_page_waits(tid, check, e);
+                    }
+                    Some(Refused::End { sure }) => {
+                        if !sure {
+                            tracing::info!(account = %self.id, vehicle = %tid, page, code = e.code(), "tesla invoices: a page of the history fails each time, taken for its end and asked for again once a day");
+                        }
+                        self.invoice_walk_over(tid, check, sure, now_ms);
+                    }
+                    Some(Refused::Next) | None => {}
+                }
+                return Ok(());
             }
         };
         self.unauthorized_once = false;
-        if self.inv.first_page.is_none() || page == 0 {
-            self.inv.first_page = Some(page);
-        }
         let found = self.found(&p, tid);
         let keys: Vec<String> = found.iter().map(|f| f.key.clone()).collect();
         let fresh = found.iter().filter(|f| !self.sink.invoice_known(&f.key)).count() as u64;
-        match self.sink.invoices(&found) {
-            Ok(_) => self.inv.note_ok(),
-            Err(e) => {
-                tracing::warn!(account = %self.id, error = %e, "Tesla invoices could not be stored");
-                let (first, max) = (self.cadence.invoice_error_first_ms, self.cadence.invoice_error_max_ms);
-                self.inv.note_error(err("store_failed", "the sessions could not be stored", now_ms), first, max);
-                return Ok(None);
-            }
+        if let Err(e) = self.sink.invoices(&found) {
+            tracing::warn!(account = %self.id, error = %e, "Tesla invoices could not be stored");
+            self.invoice_page_waits(tid, check, err("store_failed", "the sessions could not be stored", now_ms));
+            return Ok(());
         }
-        Ok(Some((p.records, keys, fresh)))
+        let over = if check {
+            let known = self.inv.backfill.get(tid).map(|b| b.walk.top.clone()).unwrap_or_default();
+            self.inv.walk(tid, check).is_some_and(|w| w.read(p.records, keys, &known))
+        } else if let Some(b) = self.inv.backfill.get_mut(tid) {
+            b.found += fresh;
+            (b.done, b.ended_by_error) = (false, false);
+            b.walk.read(p.records, keys, &[])
+        } else {
+            false
+        };
+        if over {
+            if page >= crate::invoices::MAX_PAGES - 1 {
+                tracing::warn!(account = %self.id, vehicle = %tid, page, "tesla invoices: the history goes on past the most pages read");
+            }
+            self.invoice_walk_over(tid, check, true, now_ms);
+        } else {
+            self.inv.note_ok();
+        }
+        Ok(())
     }
 
-    async fn invoice_step(&mut self, now_ms: u64) -> Result<(), u64> {
+    async fn invoice_step(&mut self, work: InvoiceWork, now_ms: u64) -> Result<(), u64> {
         let Some(access) = self.creds.access.clone() else { return Ok(()) };
-        let vehicles = self.invoice_vehicles();
-        let first = self.inv.first_page.unwrap_or(0);
-        // 0. a vehicle matched to another car (or first matched) since its history was read, or read an older way
-        // ([`crate::invoices::READ_AS`]): read it again, so its sessions carry the car (a backfill read before the match
-        // left them with none, and they matched nothing) and are stored as they are read now
-        let now_matched: Vec<(String, Option<CarId>)> = vehicles.iter().map(|(t, _, c)| (t.clone(), *c)).collect();
-        for tid in self.inv.rematched(&now_matched) {
-            tracing::info!(account = %self.id, vehicle = %tid, "tesla invoices: the vehicle's match or how sessions are read changed, reading its history again");
-        }
-        // 1. the backfill: every page of each vehicle's history, once, up to an empty one (Tesla may give fewer records
-        // than asked for on every page). The same page twice is no end yet (page 0 and page 1 may both be the first),
-        // a third time it is
-        if let Some((tid, _, car)) = vehicles.iter().find(|v| !self.inv.backfill.get(&v.0).is_some_and(|b| b.done)) {
-            let tid = tid.clone();
-            let car = *car;
-            let page = self
-                .inv
-                .backfill
-                .entry(tid.clone())
-                .or_insert_with(|| crate::invoices::Backfill {
-                    next_page: first,
-                    car: Some(car),
-                    read_as: crate::invoices::READ_AS,
-                    ..Default::default()
-                })
-                .next_page;
-            let Some((records, keys, fresh)) = self.invoice_page(&access, &tid, page, now_ms).await? else {
-                return Ok(());
-            };
-            let first = self.inv.first_page.unwrap_or(first);
-            let b = self.inv.backfill.entry(tid).or_default();
-            let again = keys == b.last_page && page > first + 1;
-            b.found += fresh;
-            b.done = records == 0 || again || page.saturating_sub(first) + 1 >= crate::invoices::MAX_PAGES;
-            b.last_page = keys;
-            b.next_page = page + 1;
-            if self.inv.backfill.values().all(|b| b.done) && self.inv.last_check_ms.is_none() {
-                self.inv.last_check_ms = Some(now_ms);
-                self.inv.next_check_ms = now_ms + self.cadence.invoice_check_ms;
-            }
-            return Ok(());
-        }
-        // 2. the daily check (or the look after a DC charge): the first pages, until one brings nothing new. From
-        // page 0 also when it was refused before: a refusal that was only a passing error had left it out, and is
-        // made good here; one that is refused again costs that one request
-        if !self.inv.checking.is_empty() || now_ms >= self.inv.next_check_ms {
-            if self.inv.checking.is_empty() {
-                self.inv.checking = vehicles.iter().map(|v| (v.0.clone(), 0)).collect();
-            }
-            let Some((tid, page)) = self.inv.checking.iter().next().map(|(t, p)| (t.clone(), *p)) else {
-                return Ok(());
-            };
-            if !self.vins.contains_key(&tid) {
-                self.inv.checking.remove(&tid);
-                return Ok(());
-            }
-            let Some((records, _, fresh)) = self.invoice_page(&access, &tid, page, now_ms).await? else {
-                return Ok(());
-            };
-            let first = self.inv.first_page.unwrap_or(first);
-            if fresh == 0 || records == 0 || page.saturating_sub(first) + 1 >= crate::invoices::CHECK_PAGES {
-                self.inv.checking.remove(&tid);
-            } else {
-                self.inv.checking.insert(tid, page + 1);
-            }
-            if self.inv.checking.is_empty() {
-                self.inv.last_check_ms = Some(now_ms);
-                self.inv.next_check_ms = now_ms + self.cadence.invoice_check_ms;
-            }
-            return Ok(());
-        }
-        // 3. the PDFs not kept yet, oldest first
-        let Some((_, (key, id, vehicle))) = self.invoice_pdf_next(now_ms) else { return Ok(()) };
+        let (key, id, vehicle) = match work {
+            InvoiceWork::Backfill(tid) => return self.invoice_page(&access, &tid, false, now_ms).await,
+            InvoiceWork::Check(tid) => return self.invoice_page(&access, &tid, true, now_ms).await,
+            InvoiceWork::Pdf(wanted) => wanted,
+        };
         let vin = vehicle
             .and_then(|v| self.account.cars.iter().find(|c| c.vehicle == v))
             .and_then(|c| self.vins.get(&c.tesla_id).cloned());

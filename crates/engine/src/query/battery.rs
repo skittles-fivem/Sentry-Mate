@@ -1020,7 +1020,7 @@ fn ratios_are_one(days: &[(f64, u64)]) -> bool {
 }
 
 /// [`FACTOR_WH_PER_KM`]: the factor, if a car can have it.
-fn sane_factor(w: Option<f64>) -> Option<f64> {
+pub(super) fn sane_factor(w: Option<f64>) -> Option<f64> {
     w.filter(|w| FACTOR_WH_PER_KM.contains(w))
 }
 
@@ -1083,12 +1083,31 @@ fn rated_factor_unchecked(e: &Engine, c: &Car, s: &super::fleet::CarSettings, bu
 /// known: never a made-up value. Only the owner's may be outside [`FACTOR_WH_PER_KM`]; an imported one outside it
 /// gives none (the Efficiency page shows none either).
 pub(crate) fn rated_for_drives(e: &Engine, c: &Car) -> QResult<(Option<f64>, Option<&'static str>)> {
-    let s = super::fleet::settings_of(e, c.id)?;
-    if let Some(v) = s.efficiency_wh_per_km_override {
-        return Ok((Some(v), Some("owner")));
+    match super::fleet::typed_factor(e, c.id)? {
+        Some((v, _)) => Ok((Some(v), Some("owner"))),
+        None => rated_of_car(e, c, c.efficiency_wh_km),
     }
+}
+
+/// [`rated_for_drives`] with what a drive's own energy is judged by beside it ([`super::drives::DriveRated`]): the
+/// same but for the owner's typed factor, which says nothing of what the car used.
+pub(crate) fn rated_of_drives(e: &Engine, c: &Car) -> QResult<(super::drives::DriveRated, Option<&'static str>)> {
+    Ok(match super::fleet::typed_factor(e, c.id)? {
+        Some((v, imported)) => {
+            let of_car = rated_of_car(e, c, imported)?.0;
+            (super::drives::DriveRated { shown: Some(v), of_car }, Some("owner"))
+        }
+        None => {
+            let (v, source) = rated_of_car(e, c, c.efficiency_wh_km)?;
+            (super::drives::DriveRated { shown: v, of_car: v }, source)
+        }
+    })
+}
+
+/// [`rated_for_drives`] without the owner's typed factor: `imported`, else the measured one, else its build's.
+fn rated_of_car(e: &Engine, c: &Car, imported: Option<f64>) -> QResult<(Option<f64>, Option<&'static str>)> {
     // an imported factor a car cannot have is no factor at all, as on the Efficiency page ([`rated_factor`])
-    if let Some(v) = c.efficiency_wh_km {
+    if let Some(v) = imported {
         return Ok(match sane_factor(Some(v)) {
             Some(v) => (Some(v), Some("imported")),
             None => (None, None),
@@ -1418,7 +1437,7 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
         Ok(true)
     })?;
     let (mut drive_kwh, mut drives_n) = (0.0, 0u64);
-    let drive_rated = rated_for_drives(e, &c)?.0;
+    let drive_rated = rated_of_drives(e, &c)?.0;
     each_row::<Drive>(e, car, 0, u64::MAX, None, &shown, true, |d| {
         drives_n += 1;
         imported |= d.source.is_imported();
@@ -2596,7 +2615,7 @@ pub fn efficiency(
     let mut last_end: Option<u64> = None;
     // a live drive's outside temperature where only the chosen import has one ([`super::gapfill`])
     let gaps = super::gapfill::Gaps::new(e, car, None)?;
-    let drive_rated = rated_for_drives(e, &c)?.0;
+    let drive_rated = rated_of_drives(e, &c)?.0;
     each_row::<Drive>(e, car, a, end, None, &shown, false, |mut d| {
         if d.outside_temp_avg_c.is_none() && d.distance_km.is_some_and(|k| k >= min_km) {
             gaps.drive(&mut d)?;

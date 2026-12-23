@@ -46,7 +46,7 @@ pub const TIME_SLACK_MS: u64 = 10 * 60_000;
 pub const NEAR_M: f64 = 400.0;
 /// The largest PDF kept (bytes).
 pub const MAX_PDF: usize = 4 << 20;
-/// The most sessions kept (a long life of Supercharging is a few thousand).
+/// The most sessions kept (a long life of Supercharging is a few thousand); a new one past them is an error.
 pub const MAX_SESSIONS: usize = 50_000;
 
 /// One fee of a session.
@@ -125,7 +125,7 @@ pub struct Session {
     /// reads PDFs better reads every kept one again ([`Engine::invoice_read_pdfs`]).
     #[serde(default)]
     pub pdf_read: u32,
-    /// What the invoice billed, tax included, as its PDF prints it (none: no PDF, not read yet, or not readable).
+    /// What the invoice billed, tax included, as its PDF prints it (none: no PDF yet, not read yet, or not readable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taxed: Option<Taxed>,
 }
@@ -191,6 +191,8 @@ pub struct Upserted {
     pub new: u64,
     pub changed: u64,
     pub same: u64,
+    /// New ones there was no room for ([`MAX_SESSIONS`]).
+    pub left_out: u64,
 }
 
 /// A session and the charge it went to (none: not matched).
@@ -290,6 +292,73 @@ fn same(a: &Session, b: &Session) -> bool {
     strip(a) == strip(b)
 }
 
+/// Puts `sessions` into `all` ([`Engine::invoice_upsert`]), which holds `most` at most: what it did, and the cars'
+/// times whose costs may have changed.
+fn merge(
+    all: &mut BTreeMap<String, Session>,
+    sessions: &[Session],
+    now: u64,
+    most: usize,
+) -> (Upserted, Vec<(CarId, u64, u64)>) {
+    let mut out = Upserted::default();
+    let mut touched = Vec::new();
+    for s in sessions {
+        if !key_ok(&s.key) || s.start_ms == 0 || s.end_ms < s.start_ms {
+            continue;
+        }
+        let mut s = s.clone();
+        match all.get_mut(&s.key) {
+            Some(old) => {
+                // (read again with no invoice named: the one known stays)
+                if s.invoice_id.is_none() {
+                    s.invoice_id.clone_from(&old.invoice_id);
+                    s.invoice_name = s.invoice_name.or_else(|| old.invoice_name.clone());
+                }
+                if same(old, &s) {
+                    out.same += 1;
+                    continue;
+                }
+                // another invoice than the one kept: its PDF is still to come. What the kept PDF says stays with the
+                // session until then (the daily read of the history gives no tax), as long as it fits the fees
+                // ([`Session::taxed_ok`])
+                let other = old.invoice_id.is_some() && old.invoice_id != s.invoice_id;
+                let kept_pdf = old.pdf && !other;
+                touched.extend(old.car.map(|c| (c, old.start_ms, old.end_ms)));
+                touched.extend(s.car.map(|c| (c, s.start_ms, s.end_ms)));
+                *old = Session {
+                    first_seen_ms: old.first_seen_ms,
+                    updated_ms: now,
+                    pdf: kept_pdf,
+                    pdf_bytes: if kept_pdf { old.pdf_bytes } else { 0 },
+                    pdf_read: if kept_pdf { old.pdf_read } else { 0 },
+                    taxed: old.taxed,
+                    ..s
+                };
+                out.changed += 1;
+            }
+            None => {
+                if all.len() >= most {
+                    out.left_out += 1;
+                    continue;
+                }
+                touched.extend(s.car.map(|c| (c, s.start_ms, s.end_ms)));
+                let new = Session {
+                    first_seen_ms: now,
+                    updated_ms: now,
+                    pdf: false,
+                    pdf_bytes: 0,
+                    pdf_read: 0,
+                    taxed: None,
+                    ..s
+                };
+                all.insert(new.key.clone(), new);
+                out.new += 1;
+            }
+        }
+    }
+    (out, touched)
+}
+
 impl Engine {
     pub(crate) fn invoice_stamp(&self) -> u64 {
         self.inner.invoice_gen.load(std::sync::atomic::Ordering::Acquire)
@@ -318,63 +387,32 @@ impl Engine {
         Ok(all)
     }
 
-    /// Keeps sessions an input read: new ones added, changed ones replaced (what this server knows of the PDF kept),
-    /// the same ones left. Sessions with a bad key or no time are left out.
+    /// Keeps sessions an input read: new ones added, changed ones replaced (what this server knows of the PDF kept,
+    /// and of the invoice when the session names none any more), the same ones left. Sessions with a bad key or no
+    /// time are left out. An error when [`MAX_SESSIONS`] are kept and a new one found no room: the others are kept.
     pub fn invoice_upsert(&self, sessions: &[Session]) -> Result<Upserted> {
         // (it writes the db, from an input's poller or a page: none once the engine is stopping, and a stop waits for
         // one under way, [`Engine::hold_writer`])
         let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
         let _one = lock(&self.inner.invoice_write);
         let mut all = read_all(self)?;
-        let mut out = Upserted::default();
-        let now = now_ms();
         let mut touched: Vec<(CarId, u64, u64)> = Vec::new();
+        let mut back = false;
+        // a PDF an older server let go when its session was read again with no invoice named: still in the store
         for s in sessions {
-            if !key_ok(&s.key) || s.start_ms == 0 || s.end_ms < s.start_ms {
-                continue;
-            }
-            match all.get_mut(&s.key) {
-                Some(old) if same(old, s) => out.same += 1,
-                Some(old) => {
-                    let (first, pdf, bytes) = (old.first_seen_ms, old.pdf, old.pdf_bytes);
-                    let kept_pdf = pdf && old.invoice_id == s.invoice_id;
-                    // (what the kept PDF says stays with it: the daily read of the history gives no tax)
-                    let (read, taxed) = if kept_pdf { (old.pdf_read, old.taxed) } else { (0, None) };
-                    touched.extend(old.car.map(|c| (c, old.start_ms, old.end_ms)));
-                    *old = Session {
-                        first_seen_ms: first,
-                        updated_ms: now,
-                        pdf: kept_pdf,
-                        pdf_bytes: if kept_pdf { bytes } else { 0 },
-                        pdf_read: read,
-                        taxed,
-                        ..s.clone()
-                    };
-                    touched.extend(s.car.map(|c| (c, s.start_ms, s.end_ms)));
-                    out.changed += 1;
-                }
-                None => {
-                    if all.len() >= MAX_SESSIONS {
-                        continue;
-                    }
-                    all.insert(
-                        s.key.clone(),
-                        Session {
-                            first_seen_ms: now,
-                            updated_ms: now,
-                            pdf: false,
-                            pdf_bytes: 0,
-                            pdf_read: 0,
-                            taxed: None,
-                            ..s.clone()
-                        },
-                    );
-                    touched.extend(s.car.map(|c| (c, s.start_ms, s.end_ms)));
-                    out.new += 1;
-                }
-            }
+            let lost = |o: &&mut Session| o.source == "tesla" && !o.pdf && o.invoice_id.is_none();
+            let Some(old) = all.get_mut(&s.key).filter(lost) else { continue };
+            let Some(bytes) = self.inner.db.kv().get(NS, &pdf_key(&s.key))?.filter(|b| is_pdf(b)) else { continue };
+            old.pdf = true;
+            old.pdf_bytes = bytes.len() as u64;
+            old.pdf_read = PDF_READ;
+            old.taxed = tesla::invoice_pdf::read(&bytes).and_then(|a| taxed_from(old, &a));
+            touched.extend(old.car.map(|c| (c, old.start_ms, old.end_ms)));
+            back = true;
         }
-        if out.new + out.changed > 0 {
+        let (out, changed) = merge(&mut all, sessions, now_ms(), MAX_SESSIONS);
+        touched.extend(changed);
+        if out.new + out.changed > 0 || back {
             records::put(&self.inner.db, NS, SESSIONS, &all)?;
             self.invoice_bump();
             for (car, from, to) in touched {
@@ -382,6 +420,11 @@ impl Engine {
             }
             // the places' prices from invoices, with these sessions
             self.invoice_prices_soon();
+        }
+        if out.left_out > 0 {
+            tracing::warn!(left_out = out.left_out, most = MAX_SESSIONS, "no room for new charging sessions");
+            let n = out.left_out;
+            return Err(crate::Error::Other(format!("no room for {n} new sessions: {MAX_SESSIONS} are kept already")));
         }
         Ok(out)
     }
@@ -1013,6 +1056,17 @@ mod tests {
         assert_eq!(key_for("tesla", "//"), None);
         assert!(is_pdf(b"%PDF-1.4\n%made up"));
         assert!(!is_pdf(b"<html>"));
+    }
+
+    #[test]
+    fn a_new_session_past_the_most_kept_is_told_not_dropped_unseen() {
+        let mut all = BTreeMap::new();
+        let (out, _) = merge(&mut all, &[s("tesla-1", Some(1.0), "EUR"), s("tesla-2", Some(2.0), "EUR")], 10, 2);
+        assert_eq!((out.new, out.left_out), (2, 0));
+        // full: a known one is still kept up to date
+        let (out, _) = merge(&mut all, &[s("tesla-3", Some(3.0), "EUR"), s("tesla-1", Some(1.5), "EUR")], 20, 2);
+        assert_eq!((out.new, out.changed, out.left_out), (0, 1, 1));
+        assert_eq!((all.len(), all["tesla-1"].total), (2, Some(1.5)));
     }
 
     #[test]

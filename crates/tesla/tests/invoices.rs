@@ -31,6 +31,13 @@ struct World {
     zero_is_one: bool,
     /// Every page is the first one, whatever its number.
     one_page: bool,
+    /// Page 0 is empty, though the first page is page 1.
+    zero_is_empty: bool,
+    /// The next so many requests of a page are answered with this status: (page, status, how many).
+    failing: Vec<(u32, u16, u32)>,
+    /// A second vehicle is on the account, whose history is refused each time, and how often it was asked for.
+    refused_car: bool,
+    refused_calls: u32,
     /// A page past the last is answered with this status (0: an empty page).
     past_end: u16,
     history_calls: Vec<u32>,
@@ -76,13 +83,23 @@ fn record(n: usize) -> Value {
 
 impl Tesla for FakeTesla {
     async fn products(&self, _access: &Secret) -> Result<Vec<Vehicle>, ApiError> {
-        Ok(vec![Vehicle {
+        let mut list = vec![Vehicle {
             id: "1001".into(),
             vehicle_id: Some("501".into()),
             vin: Some(FullVin::new(common::VIN_A)),
             display_name: Some("Made-up three".into()),
             state: CarState::Asleep,
-        }])
+        }];
+        if self.0.lock().unwrap().refused_car {
+            list.push(Vehicle {
+                id: "1000".into(),
+                vehicle_id: None,
+                vin: Some(FullVin::new(common::VIN_B)),
+                display_name: Some("Made-up why".into()),
+                state: CarState::Asleep,
+            });
+        }
+        Ok(list)
     }
 
     async fn vehicle_data(&self, _access: &Secret, _id: &str, _location: bool) -> Result<Value, ApiError> {
@@ -97,9 +114,20 @@ impl Tesla for FakeTesla {
     }
 
     async fn charging_history(&self, _access: &Secret, vin: &FullVin, page: u32) -> Result<Page, ApiError> {
-        assert_eq!(vin.expose(), common::VIN_A);
         let mut w = self.0.lock().unwrap();
+        if w.refused_car && vin.expose() == common::VIN_B {
+            w.refused_calls += 1;
+            return Err(ApiError::Forbidden);
+        }
+        assert_eq!(vin.expose(), common::VIN_A);
         w.history_calls.push(page);
+        if let Some(one) = w.failing.iter_mut().find(|x| x.0 == page && x.2 > 0) {
+            one.2 -= 1;
+            return Err(ApiError::Tesla { status: one.1 });
+        }
+        if page == 0 && w.zero_is_empty {
+            return Ok(tesla::invoices::page(&json!({ "data": [] })).unwrap());
+        }
         if page < w.first_page {
             return Err(ApiError::Tesla { status: 400 });
         }
@@ -204,8 +232,35 @@ struct Rig {
 }
 
 fn rig(sessions: usize, cadence: tesla::Cadence) -> Rig {
+    rig_of(sessions, cadence, false)
+}
+
+/// `refused_car`: a vehicle whose history Tesla refuses comes first on the account.
+fn rig_of(sessions: usize, cadence: tesla::Cadence, refused_car: bool) -> Rig {
     let (t, data, v) = vault();
     let store = Store::new(&data, v);
+    let mut cars = vec![AccountCar {
+        vehicle: "tv1".into(),
+        tesla_id: "1001".into(),
+        tesla_vehicle_id: Some("501".into()),
+        vin_prefix: Some("5YJ3E1EA0PF".into()),
+        vin_tag: None,
+        model: Some('3'),
+        year: Some(2023),
+        display_name: Some("Made-up three".into()),
+        matched: Some(Match::Car { car: 7 }),
+    }];
+    if refused_car {
+        let other = AccountCar {
+            vehicle: "tv2".into(),
+            tesla_id: "1000".into(),
+            tesla_vehicle_id: None,
+            vin_prefix: None,
+            matched: None,
+            ..cars[0].clone()
+        };
+        cars.insert(0, other);
+    }
     let account = Account {
         id: String::new(),
         label: "Test".into(),
@@ -218,17 +273,7 @@ fn rig(sessions: usize, cadence: tesla::Cadence) -> Rig {
         state: AccountState::Ok,
         last_ok_ms: None,
         last_error: None,
-        cars: vec![AccountCar {
-            vehicle: "tv1".into(),
-            tesla_id: "1001".into(),
-            tesla_vehicle_id: Some("501".into()),
-            vin_prefix: Some("5YJ3E1EA0PF".into()),
-            vin_tag: None,
-            model: Some('3'),
-            year: Some(2023),
-            display_name: Some("Made-up three".into()),
-            matched: Some(Match::Car { car: 7 }),
-        }],
+        cars,
     };
     // a token that lasts the whole test: no refresh
     let creds = Credentials {
@@ -238,7 +283,11 @@ fn rig(sessions: usize, cadence: tesla::Cadence) -> Rig {
     };
     store.add(account, &creds).unwrap();
     let tesla = FakeTesla::default();
-    tesla.0.lock().unwrap().sessions = (0..sessions).map(record).collect();
+    {
+        let mut w = tesla.0.lock().unwrap();
+        w.sessions = (0..sessions).map(record).collect();
+        w.refused_car = refused_car;
+    }
     let sink = Arc::new(Sink::default());
     let p = Poller::new(store.clone(), "ta1", tesla.clone(), sink.clone(), NoStreams, cadence.clone()).unwrap();
     Rig { _t: t, store, tesla, sink, cadence, p, now: T0 }
@@ -298,11 +347,11 @@ async fn the_whole_history_is_paged_once_and_every_pdf_kept_once() {
     assert!(p.backfill["1001"].done);
     assert_eq!(p.backfill_word(&["1001".into()]), "done");
     // no VIN is kept with the account
-    assert!(!format!("{p:?}").contains("000001"));
-    // a day later: the first page again, one new session on it (a full page), so the next too, nothing new there
+    assert!(!format!("{p:?}").contains(&common::VIN_A[9..]));
+    // a day later: the first page again, one new session on it before those known: no further
     r.tesla.0.lock().unwrap().sessions.insert(0, record(999));
     r.run(DAY + 60 * 60_000).await;
-    assert_eq!(r.history(), vec![0, 1, 2, 3, 4, 5, 0, 1]);
+    assert_eq!(r.history(), vec![0, 1, 2, 3, 4, 5, 0]);
     assert_eq!(r.sink.sessions.lock().unwrap().len(), 121);
     assert_eq!(r.sink.pdfs.lock().unwrap().len(), 121);
 }
@@ -410,22 +459,149 @@ async fn a_pdf_refused_with_a_401_holds_up_no_other() {
 #[tokio::test]
 async fn a_page_refused_in_passing_is_read_at_the_next_check() {
     let mut r = rig(60, on());
-    r.tesla.0.lock().unwrap().first_page = 1;
+    r.tesla.0.lock().unwrap().failing = vec![(0, 400, 1)];
     r.run(60 * 60_000).await;
-    assert_eq!(r.store.invoice_progress("ta1").unwrap().first_page, Some(1));
-    // Tesla numbers its pages from 0 after all: what was read as page 1 was the second one
-    {
-        let mut w = r.tesla.0.lock().unwrap();
-        w.first_page = 0;
-        w.history_calls.clear();
-    }
-    let newest: Vec<String> = r.sink.sessions.lock().unwrap().keys().cloned().collect();
-    for k in newest.iter().take(50) {
-        r.sink.sessions.lock().unwrap().remove(k);
-    }
+    assert_eq!(r.history(), vec![0, 1, 2, 3]);
+    assert_eq!(r.sink.sessions.lock().unwrap().len(), 35);
     r.run(DAY + 60 * 60_000).await;
     assert_eq!(r.sink.sessions.lock().unwrap().len(), 60);
-    assert_eq!(r.store.invoice_progress("ta1").unwrap().first_page, Some(0));
+    assert_eq!(r.history(), vec![0, 1, 2, 3, 0, 1]);
+}
+
+/// A page in the middle of the history fails once: it is asked for again, and the history read to its end. The PDFs
+/// known by then do not wait for it.
+#[tokio::test]
+async fn a_passing_error_does_not_end_the_history() {
+    for status in [400, 404, 500] {
+        let mut r = rig(120, on());
+        r.tesla.0.lock().unwrap().failing = vec![(2, status, 1)];
+        r.run(20 * 60_000).await;
+        assert_eq!(r.history(), vec![0, 1, 2], "{status}");
+        assert_eq!(r.sink.pdfs.lock().unwrap().len(), 50, "{status}");
+        r.run(60 * 60_000).await;
+        assert_eq!(r.history(), vec![0, 1, 2, 2, 3, 4, 5], "{status}");
+        assert_eq!(r.sink.sessions.lock().unwrap().len(), 120, "{status}");
+        let p = r.store.invoice_progress("ta1").unwrap();
+        assert!(p.backfill["1001"].done && !p.backfill["1001"].ended_by_error && p.last_error.is_none(), "{p:?}");
+    }
+}
+
+/// A page fails for hours: the history ends there for now, and is read on from it a day later.
+#[tokio::test]
+async fn a_history_ended_by_errors_goes_on_when_the_page_comes() {
+    let mut r = rig(120, on());
+    r.tesla.0.lock().unwrap().failing = vec![(2, 503, tesla::invoices::END_TRIES)];
+    r.run(4 * 60 * 60_000).await;
+    let b = r.store.invoice_progress("ta1").unwrap().backfill["1001"].clone();
+    assert!(b.done && b.ended_by_error, "{b:?}");
+    assert_eq!(r.sink.sessions.lock().unwrap().len(), 50);
+    // (a restart in between keeps it)
+    r.restart();
+    r.run(DAY).await;
+    assert_eq!(r.sink.sessions.lock().unwrap().len(), 120);
+    assert_eq!(r.sink.pdfs.lock().unwrap().len(), 120);
+    let b = r.store.invoice_progress("ta1").unwrap().backfill["1001"].clone();
+    assert!(b.done && !b.ended_by_error, "{b:?}");
+}
+
+/// Tesla refuses the history of the account's first vehicle: the other's comes all the same, with its PDFs and its
+/// daily checks, and the status goes on saying what is wrong.
+#[tokio::test]
+async fn a_refused_history_holds_up_no_other_vehicle() {
+    let mut r = rig_of(60, on(), true);
+    r.run(20 * 60_000).await;
+    assert_eq!(r.sink.sessions.lock().unwrap().len(), 60);
+    assert_eq!(r.sink.pdfs.lock().unwrap().len(), 60);
+    r.tesla.0.lock().unwrap().sessions.insert(0, record(999));
+    r.run(DAY).await;
+    assert_eq!(r.sink.sessions.lock().unwrap().len(), 61);
+    assert_eq!(r.sink.pdfs.lock().unwrap().len(), 61);
+    let p = r.store.invoice_progress("ta1").unwrap();
+    assert!(p.backfill["1001"].done && !p.backfill["1000"].done);
+    assert_eq!(p.last_error.map(|e| e.code).as_deref(), Some("forbidden"));
+    let asked = r.tesla.0.lock().unwrap().refused_calls;
+    assert!((2..10).contains(&asked), "asked again, each time later: {asked}");
+}
+
+/// Puts `n` new sessions before the others.
+fn add_new(r: &Rig, n: usize) {
+    r.tesla.0.lock().unwrap().sessions.splice(0..0, (0..n).map(|i| record(2000 + i)));
+}
+
+/// New sessions on more pages than one, between checks: all are read, also where page 0 and page 1 are both the first
+/// page, where Tesla gives few on a page, and where a page fails in passing or for hours.
+#[tokio::test]
+async fn a_daily_check_leaves_no_new_session_behind() {
+    type Change = fn(&mut World);
+    let cases: [(&str, usize, u64, Change); 5] = [
+        ("the first page twice", 40, 1, |w| w.zero_is_one = true),
+        ("many short pages", 150, 1, |w| w.most = 10),
+        ("refused once", 60, 1, |w| w.failing = vec![(1, 400, 1)]),
+        ("failing once", 60, 1, |w| w.failing = vec![(1, 500, 1)]),
+        ("failing for days", 60, 4, |w| w.failing = vec![(1, 500, 5)]),
+    ];
+    for (what, new, days, change) in cases {
+        let mut r = rig(60, on());
+        // (how Tesla numbers its pages holds from the start, an error comes later)
+        let mut w = World::default();
+        change(&mut w);
+        {
+            let mut now = r.tesla.0.lock().unwrap();
+            (now.zero_is_one, now.most) = (w.zero_is_one, w.most);
+        }
+        r.run(60 * 60_000).await;
+        assert_eq!(r.sink.sessions.lock().unwrap().len(), 60, "{what}");
+        r.tesla.0.lock().unwrap().failing = w.failing;
+        add_new(&r, new);
+        r.run(days * DAY + 60 * 60_000).await;
+        assert_eq!(r.sink.sessions.lock().unwrap().len(), 60 + new, "{what}");
+        let p = r.store.invoice_progress("ta1").unwrap();
+        assert!(p.checks.is_empty() && p.last_error.is_none(), "{what}: {p:?}");
+        // and then a page a day again
+        let asked = r.history().len();
+        r.run(2 * DAY).await;
+        assert!(r.history().len() <= asked + 4, "{what}: {:?}", r.history());
+    }
+}
+
+/// The server stops after it kept a check's first page and before it saved how far it was: the pages after are read.
+#[tokio::test]
+async fn a_check_cut_off_by_a_stop_is_read_again() {
+    let mut r = rig(60, on());
+    r.run(60 * 60_000).await;
+    add_new(&r, 40);
+    let before = r.store.invoice_progress("ta1").unwrap();
+    let asked = r.history().len();
+    let mut steps = 0;
+    while r.history().len() == asked {
+        r.now = r.p.tick(r.now).await.unwrap();
+        steps += 1;
+        assert!(steps < 1000);
+    }
+    assert_eq!(r.sink.sessions.lock().unwrap().len(), 85);
+    r.store.set_invoice_progress("ta1", &before).unwrap();
+    r.restart();
+    r.run(60 * 60_000).await;
+    assert_eq!(r.sink.sessions.lock().unwrap().len(), 100);
+}
+
+/// Page 0 is empty where pages count from 1: page 1 is asked for once.
+#[tokio::test]
+async fn an_empty_page_0_is_not_the_end_of_the_history() {
+    for sessions in [0, 60] {
+        let mut r = rig(sessions, on());
+        {
+            let mut w = r.tesla.0.lock().unwrap();
+            (w.zero_is_empty, w.first_page) = (true, 1);
+        }
+        r.run(60 * 60_000).await;
+        assert_eq!(r.sink.sessions.lock().unwrap().len(), sessions);
+        assert_eq!(r.history(), if sessions == 0 { vec![0, 1] } else { vec![0, 1, 2, 3, 4] });
+        // new ones come at the daily check
+        add_new(&r, 30);
+        r.run(DAY + 60 * 60_000).await;
+        assert_eq!(r.sink.sessions.lock().unwrap().len(), sessions + 30);
+    }
 }
 
 /// The server's clock ran a year ahead, then is put right (while it runs, and while it is stopped): the daily check
@@ -491,6 +667,16 @@ async fn a_page_past_the_end_that_fails_is_the_end() {
         assert_eq!(r.sink.pdfs.lock().unwrap().len(), 50, "{status}");
         let p = r.store.invoice_progress("ta1").unwrap();
         assert!(p.backfill["1001"].done && p.last_error.is_none(), "{status}: {p:?}");
+        // not a sure end: that page is asked for again, once a day (and the first one, for new sessions)
+        assert!(p.backfill["1001"].ended_by_error, "{status}: {p:?}");
+        assert_eq!(r.history(), vec![0, 1, 2, 2, 2, 2], "{status}");
+        r.run(3 * DAY).await;
+        let asked = r.history().len();
+        assert!((9..=14).contains(&asked), "{status}: {:?}", r.history());
+        assert!(r.store.invoice_progress("ta1").unwrap().last_error.is_none(), "{status}");
+        add_new(&r, 30);
+        r.run(2 * DAY).await;
+        assert_eq!(r.sink.sessions.lock().unwrap().len(), 80, "{status}");
     }
 }
 
@@ -501,7 +687,7 @@ async fn a_history_an_older_server_cut_short_is_read_again_once() {
     r.run(60 * 60_000).await;
     let mut p = r.store.invoice_progress("ta1").unwrap();
     let b = p.backfill.get_mut("1001").unwrap();
-    (b.read_as, b.next_page) = (1, 1);
+    (b.read_as, b.walk.next_page) = (2, 1);
     r.store.set_invoice_progress("ta1", &p).unwrap();
     let older: Vec<String> = r.sink.sessions.lock().unwrap().keys().skip(25).cloned().collect();
     for k in &older {

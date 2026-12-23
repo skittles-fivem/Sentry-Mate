@@ -537,3 +537,113 @@ fn the_summary_makes_no_row() {
     e.db().upsert(car, &[day_of(60)]).unwrap();
     assert_eq!(asked(false), (61, 4));
 }
+
+/// A drive of `km` with the energy, the rated range and the battery percentage at both ends given.
+fn used(own: Option<f64>, source: Source, km: f64, range: (f64, f64), pct: Option<(f64, f64)>) -> Drive {
+    Drive {
+        energy_used_kwh: own,
+        source,
+        start_range_km: Some(range.0),
+        end_range_km: Some(range.1),
+        start_soc: pct.map(|p| p.0),
+        end_soc: pct.map(|p| p.1),
+        ..row(1, 1, T, T + 40 * MIN, km, if source == Source::Live { Inputs::SMO } else { Inputs::NONE })
+    }
+}
+
+/// [`energy_of`], the same where the rated consumption is read only when needed.
+fn energy_both_ways(d: &Drive, rated: DriveRated) -> Option<f64> {
+    let got = energy_of(d, rated);
+    assert_eq!(RatedWhenNeeded::default().energy_of(d, || Ok(rated)).unwrap(), got, "{d:?}");
+    got
+}
+
+/// A TeslaFi drive's summed power that the range used rules out gives way to the energy by the range, on every reading
+/// of it; one that agrees, a short one, a live or TeslaMate one, and one with no rated consumption a car can have keep
+/// their own.
+#[test]
+fn an_energy_the_range_rules_out_gives_way_to_it() {
+    // 60 km of range at 150 Wh a km: 9 kWh (5 km of range are 1 %)
+    let d = |own: Option<f64>, source: Source, used_km: f64| {
+        used(own, source, 50.0, (300.0, 300.0 - used_km), Some((60.0, 60.0 - used_km / 5.0)))
+    };
+    let fi = Source::Teslafi;
+    let rated = Some(150.0);
+    for (own, source, used_km, rated, want) in [
+        (Some(1.5), fi, 60.0, rated, Some(9.0)),
+        (Some(25.0), fi, 60.0, rated, Some(9.0)),
+        (Some(8.0), fi, 60.0, rated, Some(8.0)),
+        (None, fi, 60.0, rated, Some(9.0)),
+        (Some(0.1), fi, 5.0, rated, Some(0.1)),
+        (Some(1.5), fi, -60.0, rated, Some(1.5)),
+        (Some(1.5), fi, 60.0, None, Some(1.5)),
+        (Some(1.5), fi, 60.0, Some(900.0), Some(1.5)),
+        (Some(1.5), Source::Teslamate, 60.0, rated, Some(1.5)),
+        (Some(1.5), Source::Live, 60.0, rated, Some(1.5)),
+    ] {
+        let got = energy_both_ways(&d(own, source, used_km), DriveRated { shown: rated, of_car: rated });
+        assert_eq!(got, want, "{own:?} {source:?} {used_km} {rated:?}");
+    }
+}
+
+/// The range rules a drive's own energy out only where it is the whole drive's: the battery percentage must confirm
+/// it, with neither at the floor.
+#[test]
+fn a_range_the_battery_percentage_does_not_confirm_rules_nothing_out() {
+    let rated = DriveRated { shown: Some(150.0), of_car: Some(150.0) };
+    for (own, km, range, pct, want, what) in [
+        (16.0, 100.0, (225.0, 200.0), Some((65.0, 40.0)), 16.0, "a range read only near the end"),
+        (16.0, 100.0, (225.0, 200.0), Some((45.0, 40.0)), 16.0, "range and percentage read only near the end"),
+        (25.0, 50.0, (300.0, 240.0), None, 25.0, "no percentage"),
+        (25.0, 50.0, (300.0, 240.0), Some((60.0, 60.0)), 25.0, "a percentage that did not fall"),
+        (25.0, 50.0, (300.0, 240.0), Some((61.0, 48.0)), 9.0, "a whole percent apart"),
+        (9.0, 45.0, (40.0, 0.0), Some((8.0, 0.0)), 9.0, "both at 0"),
+        (9.0, 45.0, (40.0, 0.0), Some((10.0, 2.0)), 9.0, "the range at 0"),
+        (9.0, 45.0, (45.0, 5.0), Some((9.0, 1.0)), 9.0, "the percentage at the floor"),
+        (9.0, 45.0, (50.0, 10.0), Some((10.0, 2.0)), 6.0, "both above it"),
+    ] {
+        let d = used(Some(own), Source::Teslafi, km, range, pct);
+        assert_eq!(energy_both_ways(&d, rated), Some(want), "{what}");
+    }
+}
+
+/// A consumption the owner typed estimates a drive without an energy, and never changes one that has its own.
+#[test]
+fn a_typed_consumption_rules_no_energy_out() {
+    let d = |own: Option<f64>| used(own, Source::Teslafi, 50.0, (300.0, 240.0), Some((60.0, 48.0)));
+    let typed = |of_car: Option<f64>| DriveRated { shown: Some(100.0), of_car };
+    assert_eq!(energy_both_ways(&d(Some(9.0)), typed(Some(150.0))), Some(9.0));
+    assert_eq!(energy_both_ways(&d(Some(25.0)), typed(Some(150.0))), Some(9.0), "at the car's own");
+    assert_eq!(energy_both_ways(&d(Some(25.0)), typed(None)), Some(25.0));
+    assert_eq!(energy_both_ways(&d(None), typed(Some(150.0))), Some(6.0));
+}
+
+/// What a drive's own energy is judged by is the car's imported factor, also while a typed one stands before it.
+#[test]
+fn a_typed_consumption_leaves_the_imported_one_to_judge_by() {
+    let (_dir, e) = engine();
+    let car = a_car(&e);
+    let mut c = car_of(&e, car).unwrap();
+    c.efficiency_wh_km = Some(150.0);
+    e.db().update_car(c).unwrap();
+    let read = || super::super::battery::rated_of_drives(&e, &car_of(&e, car).unwrap()).unwrap();
+    assert_eq!(read(), (DriveRated { shown: Some(150.0), of_car: Some(150.0) }, Some("imported")));
+    set(&e, car, "efficiency_wh_per_km_override", serde_json::json!(100.0));
+    assert_eq!(read(), (DriveRated { shown: Some(100.0), of_car: Some(150.0) }, Some("owner")));
+}
+
+/// An imported drive's top speed below its average is none; a live one's is kept as it is.
+#[test]
+fn a_top_speed_below_the_average_is_none() {
+    // 10 km in 10 minutes: 60 km/h
+    let d = |top: f64, source: Source| Drive {
+        speed_max_kmh: Some(top),
+        source,
+        ..row(1, 1, T, T + 10 * MIN, 10.0, if source == Source::Live { Inputs::SMO } else { Inputs::NONE })
+    };
+    assert_eq!(top_speed(&d(20.0, Source::Teslafi), 10 * MIN), None);
+    assert_eq!(top_speed(&d(59.5, Source::Teslafi), 10 * MIN), Some(59.5));
+    assert_eq!(top_speed(&d(90.0, Source::Teslafi), 10 * MIN), Some(90.0));
+    assert_eq!(top_speed(&d(20.0, Source::Live), 10 * MIN), Some(20.0));
+    assert_eq!(top_speed(&d(20.0, Source::Teslafi), 0), Some(20.0));
+}

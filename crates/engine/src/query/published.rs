@@ -51,7 +51,7 @@ pub fn drive_charge_events(e: &Engine, car: CarId, from_ms: u64, to_ms: u64, lim
     each::<Drive>(e, car, reach, to_ms, None, &shown, true, |d| {
         let (sp, ep) = (name_at(d.start.as_ref()), name_at(d.end.as_ref()));
         if live != Some(d.id) && within(d.end_ms) && settled(d.end_ms) {
-            // (with the energy its page shows)
+            // (with the energy and the top speed its page shows)
             let drive = Box::new(rated.as_ended(e, &c, &d)?);
             out.push(Published {
                 key: format!("drive_ended:{}", d.id),

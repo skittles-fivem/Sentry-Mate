@@ -464,16 +464,28 @@ an admin turns it on** (the password asked again, an audit entry written): befor
   documents no way to download the Supercharger invoices it fetches for its own pages. The server reads TeslaFi's
   charge log, `GET /history.php?command=charges&dateFrom=<date>&dateTo=<date>` (the path made of two dates only,
   the token in the `Authorization` header as for the polls), and takes the cost TeslaFi lists for each charge. No
-  PDFs come from TeslaFi.
+  PDFs come from TeslaFi. The log is read 90 days at a time from today back to 2012 (some 60 requests), whether or
+  not there were charges in them; after that once a day the last two weeks, or everything since the last good check
+  when the server, the token or the switch was off for longer. A TeslaFi car matched to another car has its costs
+  read again for that car, and a log an older version read only in part is read once more by itself after the update.
+  TeslaFi's log does not say which car a charge was of: on an account with several cars, another match reads again only
+  the days first read for that car, and the update only reads on where the older version stopped, so the costs kept for
+  a car sold stay with it.
 - **Paced.** One request at a time, after the car's own reads (never instead of one). In its own pace and
   gap between requests, with no cap of this server's own for either TeslaFi or Tesla (they do the limiting; a 429 is
   waited out as it asks). The first time, the whole history is read page by
   page (resumable: a restart goes on where it was); then once a day, and soon after a DC charge (TeslaFi: a charge)
   ends. An error waits half an hour, doubling up to a day; Tesla's or TeslaFi's `Retry-After` is followed.
+  Tesla's history is read to an empty page; a daily look reads its first pages, up to a session known to lead it the
+  last time. A page Tesla fails waits like any error, but only that car's history: the other cars, the daily looks and
+  the PDFs go on. A page past the first that fails four times in a row (some hours) is taken for the end for now, and
+  asked for again once a day; when it comes, the history is read on from it. The update that brought this reads each
+  car's history once more by itself.
 - **Kept sealed, once.** Each session (one per Tesla session id or TeslaFi charge id) and each PDF (at most 4 MiB,
   only a file that is a PDF) is kept in the server's database, sealed with the vault like everything else, and moves
   and is backed up with it. It is kept as it came: rebuilding the cars' history never changes it, and a full rebuild
-  matches it again.
+  matches it again. A session Tesla lists later without its invoice keeps the invoice, PDF and tax it had. At most
+  50,000 sessions are kept; when there is no room for a new one the status says so (`store_failed`).
 - **Who sees it.** A charge's invoice, and its PDF, are shown to whoever may see that car; the list of every session,
   its CSV and the zip of all PDFs are for admins (the zip writes an audit entry).
 - **What it changes:** a session is matched to the car's DC charge it overlaps in time (with ten minutes of slack;

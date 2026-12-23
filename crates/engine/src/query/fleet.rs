@@ -939,6 +939,13 @@ pub(crate) fn note_imported_factor(e: &Engine, car: CarId, v: f64) -> crate::Res
     records::put_noted(e.db(), NS, &owner_key(car), &o, note)
 }
 
+/// The consumption factor the owner typed for the car (Wh per km), and the imported one kept behind it (the car itself
+/// holds the typed one then). `None`: none is typed.
+pub(super) fn typed_factor(e: &Engine, car: CarId) -> QResult<Option<(f64, Option<f64>)>> {
+    let o = owner(e, car)?;
+    Ok(o.settings.efficiency_wh_per_km_override.map(|v| (v, o.efficiency_before)))
+}
+
 /// What the cars of one page add to their list item: since when they are in their state and their attention codes,
 /// from the db's small per-car records. A car's store is read only when something of the car changed since the last
 /// list ([`super::now::listed_now`]) and for a car with no key, no token and no history of its own, whose import is
