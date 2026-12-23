@@ -45,6 +45,34 @@ fn rows_round_trip_and_survive_a_restart() {
 }
 
 #[test]
+fn rows_are_changed_as_they_are_stored_and_none_comes_back() {
+    let mut t = test_db(Options::default());
+    let car = t.db.create_car(new_car("Model Y", &[])).unwrap().id;
+    let rows: Vec<Drive> = (1..=3).map(|i| drive(car, i, DAY0 + i * H, 30, 10.0, Source::Teslamate)).collect();
+    t.db.upsert(car, &rows).unwrap();
+    // one read before, then removed; one written again meanwhile
+    t.db.delete::<Drive>(car, &[1]).unwrap();
+    let again = Drive { distance_km: Some(12.0), ..rows[1].clone() };
+    t.db.upsert(car, std::slice::from_ref(&again)).unwrap();
+    let before = t.db.version(car);
+    let further = |d: &Drive| d.distance_km.map(|km| Drive { distance_km: Some(km + 1.0), ..d.clone() });
+    let changed = t.db.change::<Drive>(car, &[1, 2, 2, 9], further).unwrap();
+    assert_eq!(changed, [Drive { distance_km: Some(13.0), ..again }]);
+    assert_ne!(t.db.version(car), before);
+    // nothing to change writes nothing, and a row can't change its id or its car
+    let before = t.db.version(car);
+    assert_eq!(t.db.change::<Drive>(car, &[1, 2, 3], |_| None).unwrap(), []);
+    assert_eq!(t.db.version(car), before);
+    assert!(t.db.change::<Drive>(car, &[3], |d| Some(Drive { id: 4, ..d.clone() })).is_err());
+    assert!(t.db.change::<Drive>(car, &[3], |d| Some(Drive { car: car + 1, ..d.clone() })).is_err());
+    t.reopen(Options::default());
+    assert_eq!(t.db.get::<Drive>(car, 1).unwrap(), None);
+    assert_eq!(t.db.get::<Drive>(car, 2).unwrap(), changed.first().cloned());
+    assert_eq!(t.db.get::<Drive>(car, 3).unwrap(), Some(rows[2].clone()));
+    assert_eq!(t.db.count::<Drive>(car).unwrap(), 2);
+}
+
+#[test]
 fn listing_pages_through_a_time_range_both_ways() {
     let t = test_db(Options::default());
     let car = t.db.create_car(new_car("Model 3", &[])).unwrap().id;

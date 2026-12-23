@@ -11,22 +11,31 @@
 //! - **Its cost** goes with it: a place's price notes the position from before the charge that it is by
 //!   ([`records::CostEntry::stood`]), and is dropped once the charge has none, or one elsewhere, whatever wrote the
 //!   charge since. A cost typed in is the owner's and stays.
+//! - **Imported charges** ([`settle_imported`]) that came without a position get theirs the same way, by the rows shown
+//!   around them; nothing an import brought is ever taken off.
 //! - **Run** ([`settle`]) with the background pricing of charges ([`crate::place_costs`]), which then prices them: over
 //!   every charge at the server's start, so those logged before are put right too, and over those a window just written
 //!   tells of ([`Engine::stayed_soon`]). While a rebuild makes the car's rows again nothing is given or taken off: the
 //!   run at its end does so, with every row back.
 
 use crate::pipeline::all_rows;
+use crate::query::QResult;
+use crate::query::drives::{each, each_by};
+use crate::query::system::Shown;
 use crate::records::{self, CostEntry};
 use crate::{Engine, Error, Result, costs};
 use db::Query;
 use model::{CarId, Charge, Drive, Position, Source};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Two positions this close (m) are one place: a fix in a garage is off by a good deal.
 pub(crate) const SAME_M: f64 = 150.0;
-/// Two odometer readings this close (km) are the same: an input may round its own.
-const SAME_KM: f64 = 0.2;
+/// Two odometer readings this close (km) are the same: an input may round its own, or read it a little before the car
+/// stopped. A car that did move went no further than the one place ([`SAME_M`]), there and back.
+const SAME_KM: f64 = 0.3;
+/// How far before or after an imported stretch an imported charge may still get its position by what the stretch
+/// brought (one further off gets it at the server's next start).
+const IMPORT_NEAR_MS: u64 = 30 * records::DAY_MS;
 
 /// A drive or a charge, as far as it says where the car was.
 struct Seen<'a> {
@@ -51,6 +60,11 @@ fn own(c: &Charge) -> bool {
 fn stood_at(rows: &[Seen], i: usize) -> Option<Position> {
     let a = rows.get(..i)?.iter().rev().find(|x| !x.blind)?.at.1?;
     let b = rows.get(i + 1..)?.iter().find(|x| !x.blind)?.at.0?;
+    between(a, b)
+}
+
+/// Where the car stood from the position `a` to the later `b`, when it never moved between them.
+fn between(a: &Position, b: &Position) -> Option<Position> {
     let (from, to) = (a.odometer_km?, b.odometer_km?);
     let same = places::distance_m(a.lat, a.lon, b.lat, b.lon) <= SAME_M && (to - from).abs() <= SAME_KM;
     same.then(|| Position {
@@ -180,6 +194,95 @@ pub(crate) fn settle(e: &Engine, car: CarId, from: u64, to: u64) -> Result<Optio
     }
     e.db().upsert(car, &changed)?;
     Ok(span)
+}
+
+/// The first row shown that starts in `[a, b)`, newest or oldest, that `keep` takes (a few read at a time: it is near).
+fn nearest<T: db::Item>(
+    e: &Engine,
+    car: CarId,
+    (a, b): (u64, u64),
+    shown: &Shown,
+    newest_first: bool,
+    keep: impl Fn(&T) -> bool,
+) -> QResult<Option<T>> {
+    let mut out = None;
+    each_by::<T>(e, car, a, b, None, shown, newest_first, 8, |row| {
+        out = Some(row).filter(&keep);
+        Ok(out.is_none())
+    })?;
+    Ok(out)
+}
+
+/// The position of the car at an imported charge without one, by the rows shown before and after it, whichever import or
+/// input they are of.
+fn stood_at_import(e: &Engine, shown: &Shown, c: &Charge) -> QResult<Option<Position>> {
+    let (car, at) = (c.car, c.start_ms);
+    let placed = |x: &Charge| x.position.is_some();
+    let d = nearest::<Drive>(e, car, (0, at), shown, true, |_| true)?;
+    let from = d.as_ref().map_or(0, |d| d.start_ms);
+    let a = match nearest::<Charge>(e, car, (from, at), shown, true, placed)? {
+        Some(x) => x.position,
+        None => d.and_then(|d| d.end),
+    };
+    // (a drive that went on into the charge says nothing of where it was)
+    let Some(a) = a.filter(|p| p.t_ms <= at) else { return Ok(None) };
+    let d = nearest::<Drive>(e, car, (at, u64::MAX), shown, false, |_| true)?;
+    let to = d.as_ref().map_or(u64::MAX, |d| d.start_ms);
+    let b = match nearest::<Charge>(e, car, (at, to), shown, false, placed)? {
+        Some(x) => x.position,
+        None => d.and_then(|d| d.start),
+    };
+    Ok(b.and_then(|b| between(&a, &b)))
+}
+
+/// Gives the imported charges shown from shortly before `from` to shortly after `to` that came without a position the
+/// one the car stood at. Only that: a position an import brought is never taken off, nor is a cost. A charge read again
+/// without its position gets it again with the run after the import. Answers the span of the charges changed. The car
+/// must not be held.
+pub(crate) fn settle_imported(e: &Engine, car: CarId, from: u64, to: u64) -> QResult<Option<(u64, u64)>> {
+    // (as [`due`]: a logged drive between may only not be made again yet)
+    if records::rebuild_mark(e.db(), car)?.is_some() {
+        return Ok(None);
+    }
+    let shown = Shown::new(e, car, None)?;
+    let mut blind: Vec<Charge> = Vec::new();
+    let (a, b) = (from.saturating_sub(IMPORT_NEAR_MS), to.saturating_add(IMPORT_NEAR_MS));
+    each::<Charge>(e, car, a, b, None, &shown, false, |c| {
+        if c.source.is_imported() && c.position.is_none() {
+            blind.push(c);
+        }
+        Ok(!e.is_stopping())
+    })?;
+    let mut given: HashMap<u64, (u64, Position)> = HashMap::new();
+    for c in &blind {
+        if e.is_stopping() {
+            return Err(Error::Other(crate::STOPPED_HERE.into()).into());
+        }
+        if let Some(p) = stood_at_import(e, &shown, c)? {
+            given.insert(c.id, (c.start_ms, p));
+        }
+    }
+    if given.is_empty() {
+        return Ok(None);
+    }
+    let l = e.car_lock(car);
+    let Some(_held) = e.lock_live_with(car, &l, || !e.is_stopping()) else {
+        return Err(Error::Other(crate::STOPPED_HERE.into()).into());
+    };
+    let places = e.places();
+    // (an import writes its rows without holding the car: only the row as it is stored at the write is changed, still
+    // without one, and one an import took away meanwhile does not come back)
+    let ids: Vec<u64> = given.keys().copied().collect();
+    let rows = e.db().change::<Charge>(car, &ids, |c| {
+        let (start_ms, p) = given.get(&c.id)?;
+        (c.position.is_none() && c.start_ms == *start_ms).then(|| Charge {
+            place: places.place_at(p.lat, p.lon).map(|x| x.id),
+            position: Some(p.clone()),
+            ..c.clone()
+        })
+    })?;
+    let from = rows.iter().map(|c| c.start_ms).min();
+    Ok(from.zip(rows.iter().map(|c| c.end_ms.max(c.start_ms) + 1).max()))
 }
 
 impl Engine {

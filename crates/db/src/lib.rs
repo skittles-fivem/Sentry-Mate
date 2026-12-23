@@ -1193,6 +1193,47 @@ impl Db {
         r
     }
 
+    /// Changes the rows of `ids` that there are: `change` is given each as it is stored at the moment of the write
+    /// and answers the row to put in its place, or `None` to leave it. Nothing else writes the car's rows in between:
+    /// a row removed meanwhile stays removed, one written again meanwhile is seen so. All or none. Returns the rows as
+    /// changed.
+    pub fn change<T: Item>(&self, car: CarId, ids: &[u64], mut change: impl FnMut(&T) -> Option<T>) -> Result<Vec<T>> {
+        let r = self.with_car(car, |db, data, dir| {
+            let t = db.table::<T>(data, car, dir)?;
+            let mut delta = Tally::default();
+            let mut last = None;
+            let mut put: Vec<T> = Vec::new();
+            let mut seen = HashSet::with_capacity(ids.len());
+            for id in ids {
+                if !seen.insert(*id) {
+                    continue;
+                }
+                let Some(old) = t.state.get(*id) else { continue };
+                let Some(new) = change(old) else { continue };
+                if new.id() != *id {
+                    return Err(Error::invalid(format!("row {id} of {} changed its id", T::TABLE.name())));
+                }
+                old.tally(&mut delta, -1);
+                new.tally(&mut delta, 1);
+                last = last.max(Some(new.end_ms()));
+                put.push(new);
+            }
+            if put.is_empty() {
+                return Ok(put);
+            }
+            check_rows(car, &put)?;
+            t.commit(&db.inner.ctx, Batch { del: Vec::new(), put: put.clone() })?;
+            let w = t.weight();
+            data.set_weight(T::TABLE, w);
+            db.bump(car, &delta, last)?;
+            Ok(put)
+        });
+        if !matches!(&r, Ok(rows) if rows.is_empty()) {
+            self.inner.versions.bump_of(car, true, true, T::TABLE == Table::Charges);
+        }
+        r
+    }
+
     /// Replaces the CAN rows that start in `[from_ms, to_ms)` with `rows` (which must start there too), all or
     /// none: a rebuilt window. Rows from TeslaMate stay. Returns how many rows were removed.
     pub fn replace_window<T: Item>(&self, car: CarId, from_ms: u64, to_ms: u64, rows: &[T]) -> Result<usize> {

@@ -225,7 +225,9 @@ impl CarJob<'_> {
         }
         // (a charge without a position that stood where the car was before and after it: its place, then its price)
         let (mut from, mut to) = (from, to);
-        if let Some((from_ms, to_ms)) = crate::stayed::settle(e, car, from, to)? {
+        let logged = crate::stayed::settle(e, car, from, to)?;
+        let imported = crate::stayed::settle_imported(e, car, from, to)?;
+        for (from_ms, to_ms) in logged.into_iter().chain(imported) {
             e.emit(crate::Event::Rows { car, kinds: vec!["charges"], from_ms, to_ms });
             (from, to) = (from.min(from_ms), to.max(to_ms));
         }
