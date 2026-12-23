@@ -4,7 +4,8 @@
 // - a list left open is open again, at the same place, on Back, and stays open when the page is built again live;
 // - print and Ctrl+F get every row;
 // - Settings: Integrations: every value, the groups and the entities the same, also when they are made again by a save;
-// - Logbook: an address stands whole in two lines under its place's name, in rows of one height.
+// - Logbook: an address stands whole in two lines under its place's name, in rows of one height;
+// - a date or a time in a table never loses its last letter to a column set on whole pixels.
 // Run: node --test ui/tools/first-rows.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -237,3 +238,23 @@ for (const [size, view, address] of [['a phone', PHONE, '1234 Example Street, Sa
     assert.ok(Math.abs(at - 40 * got.heights[0]) <= 2, `scrolled on by itself to ${at}`);
   }));
 }
+
+test('Trip, Charges and Logbook on a computer: no date or time loses its last letter to the column\'s rounding', RUN, async () => {
+  for (const width of [1366, 1440, 1537]) {
+    await withPage({ viewport: { width, height: 900 }, deviceScaleFactor: 1.25 }, async (page) => {
+      for (const id of ['trip', 'charges', 'logbook']) {
+        await open(page, `/cars/c1/${id}?preset=30d`, id);
+        await page.locator('#view td .main').first().waitFor({ timeout: 15000 });
+        await page.waitForTimeout(400); // (set on whole pixels)
+        const cut = await page.evaluate(() => [...document.querySelectorAll('#view td :is(.main, .sub)')].filter((e) => {
+          const s = getComputedStyle(e);
+          if (!e.offsetParent || s.overflowX === 'visible' || s.whiteSpace !== 'nowrap') return false;
+          const words = document.createRange(); words.selectNodeContents(e);
+          const over = words.getBoundingClientRect().width - (e.getBoundingClientRect().width - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight));
+          return over > 0.02 && over < 4; // (a long name is cut by more, and on purpose)
+        }).map((e) => e.textContent));
+        assert.deepEqual(cut, [], `${id} at ${width} px`);
+      }
+    });
+  }
+});

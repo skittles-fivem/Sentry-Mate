@@ -1401,6 +1401,8 @@ p:where(.note:not([hidden])) + p:where(.note) { margin-top: round(0.5rem, var(--
 .tbl tbody tr:focus-within { background: var(--live-soft); }
 .tbl .sub { display: block; font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tbl .main { display: block; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* (a column as wide as its longest words is set on whole pixels, up to a pixel or two narrower: they may stand that far into the room beside them, so none loses its last letter) */
+:root:not([data-phone]) .tbl td:not(.is-num, .col-grow, .col-route, .col-place, .col-name) :is(.main, .sub):not(.two-lines) { min-width: calc(100% + 2px); }
 /* a place's name or an address in a list: up to two lines, then an ellipsis (its title has all of it); on a phone's cards
    and bar lists all of it. Inside a link, not the link itself: a clamped box paints its next line in its own padding */
 .two-lines, .cell-text > .two-lines { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; min-width: 0; white-space: normal; overflow: hidden; overflow-wrap: anywhere; }
