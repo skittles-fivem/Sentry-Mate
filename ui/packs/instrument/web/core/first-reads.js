@@ -275,7 +275,7 @@ export const timelineFilters = (q) => ({
 export const timelineStatesRead = (ctx) => ctx.api.get(`${carPath(ctx)}/states`, { from_ms: ctx.period.from_ms, to_ms: ctx.period.to_ms, limit: 1 });
 // /activity defaults to the last 24 hours without a start: ask for the whole history when the period has none
 export const timelineActivityRead = (ctx) => ctx.api.get(`${carPath(ctx)}/activity`, { from_ms: ctx.period.from_ms ?? 0, to_ms: ctx.period.to_ms });
-export const timelineOverlapsRead = (ctx) => ctx.api.get(`${carPath(ctx)}/overlaps`);
+export const timelineOverlapsRead = (ctx) => ctx.api.get(`${carPath(ctx)}/overlaps`, { limit: 500 });
 export const timelineQuery = (ctx, f) => ({ from_ms: ctx.period.from_ms, to_ms: ctx.period.to_ms, kinds: f.kinds.join(','), place: f.place || null, q: f.text || null });
 /** Entries a page of the list has. */
 export const TIMELINE_PAGE = 50;

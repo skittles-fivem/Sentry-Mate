@@ -149,6 +149,40 @@ for (const [size, view] of SIZES) {
   }));
 }
 
+test('Travel: the place in the page is kept, and found again on Back, while its routes still load', RUN, () => withPage(DESKTOP, async (page) => {
+  await many(page, 'places', 60);
+  // (the map waits for the routes, and the page's own code for the map: neither ends within this test)
+  await page.route((u) => u.pathname === '/api/v1/tracks', async (r) => { await new Promise((go) => { setTimeout(go, 20000); }); await r.abort().catch(() => {}); });
+  await open(page, '/travel?preset=30d', 'travel');
+  await page.locator('.tv-places [data-show-all]').click();
+  await page.locator('.tv-places tbody tr').nth(50).scrollIntoViewIfNeeded();
+  await page.waitForTimeout(300);
+  const at = await page.evaluate(() => scrollY);
+  assert.ok(at > 1000, `scrolled down (${at})`);
+  await page.evaluate(() => { const a = document.createElement('a'); a.href = '/help'; document.querySelector('main').append(a); a.click(); });
+  await ready(page, 'help');
+  assert.equal(await page.evaluate(() => scrollY), 0, 'another page opens at its top');
+  await page.goBack();
+  await ready(page, 'travel');
+  await page.waitForFunction((y) => Math.abs(scrollY - y) <= 40, at, { timeout: 4000 });
+}));
+
+test('Travel: a field the reader is in keeps the focus when the routes come in at last', RUN, () => withPage(DESKTOP, async (page) => {
+  let go;
+  const held = new Promise((r) => { go = r; });
+  await page.route((u) => u.pathname === '/api/v1/tracks', async (r) => { await held; await r.abort().catch(() => {}); });
+  await open(page, '/help', 'help');
+  await page.evaluate(() => { const a = document.createElement('a'); a.href = '/travel?preset=30d'; document.querySelector('main').append(a); a.click(); });
+  await ready(page, 'travel');
+  const field = page.locator('.field--search input').first();
+  await field.click();
+  await page.keyboard.type('Sam');
+  go();
+  await page.locator('main', { hasText: 'The route could not be loaded' }).waitFor({ timeout: 15000 });
+  await page.waitForTimeout(11000); // (the page waits 10 s at most for its map)
+  assert.equal(await field.evaluate((e) => e === document.activeElement), true);
+}));
+
 test('Travel: a list opened stays open when new rows build the page again', RUN, async () => {
   const live = await devServer(['--rows-every-s', '2']);
   try {

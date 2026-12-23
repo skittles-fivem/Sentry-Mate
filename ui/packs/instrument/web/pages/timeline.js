@@ -431,18 +431,27 @@ export async function mount(ctx) {
       h('li', { cover: 'faq.no-sleep.mcu1' }, h('b', null, 'Older Model S and X. '), 'Cars with the older media computer sleep less deeply and wake more often; expect more awake time than on newer cars.'),
       h('li', { cover: 'faq.no-sleep.other-loggers' }, h('b', null, 'Other apps. '), 'Reading the car’s messages never keeps it awake. An app that asks Tesla’s servers for the car’s data can wake it; check the parked rows for awake spells when such an app runs.')));
 
-  const ovNote = h('p', { class: 'note tl-legend-note warn', hidden: true });
+  const ovNote = h('div', { class: 'tl-two', hidden: true });
   const paintOverlaps = async () => {
     const overlaps = await overlapsP;
     if (!ctx.alive() || !overlaps.length) return;
-    replace(ovNote, icon('info', 'ico--sm'), ' ',
-      overlaps.map((o, i) => [i ? '; ' : '', `${dateTime(o.start_ms, tz)} to ${dateTime(o.end_ms, tz)}: ${o.shown_source === 'live' ? 'live data' : 'imported history'} is shown (both exist)`]),
-      '. ', h('a', { class: 'link', href: state.buildUrl('import') + '#overlaps' }, 'Choose which side in Import'), '.');
+    // (one stretch is told with its times; of more, how many and what is shown, their times folded under it. Two
+    // histories: live data and an import, or two imports)
+    const live = overlaps.filter((o) => o.shown_source === 'live').length, n = overlaps.length;
+    const told = (o) => `${dateTime(o.start_ms, tz)} to ${dateTime(o.end_ms, tz)}: ${o.shown_source === 'live' ? 'live data' : 'imported history'} is shown`;
+    replace(ovNote, h('p', { class: 'note tl-legend-note warn' }, icon('info', 'ico--sm'), ' ',
+      n === 1 ? `${told(overlaps[0])} (both exist)`
+        : `${n} stretches have two histories: ${live === n ? 'the live data is shown' : live ? `live data is shown in ${live}, imported history in ${n - live}` : 'the imported history is shown'}`,
+      '. ', h('a', { class: 'link', href: state.buildUrl('import') + '#overlaps' }, 'Choose which side in Import'), '.'),
+    n > 1 ? h('details', { class: 'tbl-more tl-notes' }, h('summary', null, 'Show their times', icon('chev-d', 'ico--sm')), h('ul', null, overlaps.map((o) => h('li', null, told(o))))) : null);
     ovNote.hidden = false;
   };
-  function overlapNote() {
-    const where = h('p', { class: 'note tl-legend-note tl-src-note', title: car.sources?.length ? `${car.name}, all its history: ${srcText(car)}` : null }, document.documentElement.dataset.phone ? 'The page of a drive or charge says where its data came from.' : 'Hover an entry to see where its data came from; its own page has the details.');
-    return [where, ovNote];
+  function notes() {
+    const phone = !!document.documentElement.dataset.phone;
+    const how = h('p', { class: 'note tl-legend-note' }, 'A time opens that span as a trip. A kind opens the drive, charge or software page. A place name opens the place editor. A gap is never counted as parked time. The text filter only hides rows; it never changes their figures.');
+    const where = h('p', { class: 'note tl-legend-note tl-src-note', title: car.sources?.length ? `${car.name}, all its history: ${srcText(car)}` : null }, phone ? 'The page of a drive or charge says where its data came from.' : 'Hover an entry to see where its data came from; its own page has the details.');
+    // (folded on a phone, as a table's longer note is: the entries begin on the first screen of the list)
+    return phone ? [h('details', { class: 'tbl-more tl-notes' }, h('summary', null, 'More about this list', icon('chev-d', 'ico--sm')), how, where), ovNote] : [how, where, ovNote];
   }
 
   replace(root,
@@ -459,8 +468,7 @@ export async function mount(ctx) {
       'timeline.col.start', 'timeline.col.end', 'timeline.col.action', 'timeline.col.start_address', 'timeline.col.end_address', 'timeline.col.odometer', 'timeline.col.duration', 'timeline.col.distance', 'timeline.col.range', 'timeline.col.range_diff', 'timeline.col.energy_diff', 'timeline.col.soc', 'timeline.col.soc_diff', 'timeline.col.temp',
       'timeline.link.trip_span', 'timeline.link.slot_details', 'timeline.link.geofence_start', 'timeline.link.geofence_end', 'timeline.link.place_cells_other_rows'] },
     h('div', { class: 'tbl-bar' }, h('h2', { class: 'panel-title' }, icon('timeline'), h('span', null, 'Entries', h('span', { class: 'tl-wide' }, ', newest first'))), count, csvSlot),
-    h('p', { class: 'note tl-legend-note' }, 'A time opens that span as a trip. A kind opens the drive, charge or software page. A place name opens the place editor. A gap is never counted as parked time. The text filter only hides rows; it never changes their figures.'),
-    overlapNote(), list, foot),
+    notes(), list, foot),
     help);
 
   // the page built for this address after this one (live, Back or Forward) loads as many entries (the page asked for just

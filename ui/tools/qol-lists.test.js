@@ -346,6 +346,14 @@ test('Battery on a phone: the first tap on a reading shows it, the second one op
   assert.match(page.url(), /\/charges\//);
 }));
 
+test('Drives: a chart is drawn all the same when its library did not come at first', RUN, () => withPage(DESKTOP, async (page) => {
+  let asked = 0;
+  await page.route(/uPlot\.iife\.min\.js/, (r) => (++asked <= 2 ? r.abort() : r.continue()));
+  await open(page, '/cars/c1/drives?preset=30d', 'drives');
+  await page.locator('.daily-chart-plot .u-over').waitFor({ timeout: 15000 });
+  assert.equal(asked, 3);
+}));
+
 test('Drives: a bar of Distance per day opens that day, on a phone with the second tap', RUN, async () => {
   const oneDay = (page) => {
     const span = Number(param(page, 'to')) - Number(param(page, 'from'));

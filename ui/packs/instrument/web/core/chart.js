@@ -20,17 +20,28 @@ import { whenNear } from '../shared/lazy.js';
 let load = null;
 /**
  * Load uPlot once (its script and its style sheet, both relative to this file); resolves to window.uPlot once the
- * style sheet applies too, so no chart is laid out without it. Pages without a chart never load either.
+ * style sheet applies too, so no chart is laid out without it. Pages without a chart never load either. A script that
+ * did not come (a connection that dropped) is asked for twice more before a chart is given up.
  */
 export function loadUPlot() {
   load ??= Promise.all([
     window.uPlot ? window.uPlot : new Promise((resolve, reject) => {
-      const s = document.createElement('script');
-      s.src = new URL('../vendor/uplot/uPlot.iife.min.js', import.meta.url).href;
-      s.onload = () => { uplotRatio.release(); resolve(window.uPlot); };
-      s.onerror = () => { uplotRatio.release(); load = null; reject(new Error('The chart library did not load.')); };
-      uplotRatio.capture(); // uPlot asks for its pixel-ratio media query while its script runs
-      document.head.append(s);
+      const waits = [500, 3000];
+      const ask = () => {
+        const s = document.createElement('script');
+        s.src = new URL('../vendor/uplot/uPlot.iife.min.js', import.meta.url).href;
+        s.onload = () => { uplotRatio.release(); resolve(window.uPlot); };
+        s.onerror = () => {
+          uplotRatio.release();
+          s.remove();
+          if (waits.length) { setTimeout(ask, waits.shift()); return; }
+          load = null;
+          reject(new Error('The chart library did not load.'));
+        };
+        uplotRatio.capture(); // uPlot asks for its pixel-ratio media query while its script runs
+        document.head.append(s);
+      };
+      ask();
     }),
     styleSheet(new URL('../vendor/uplot/uPlot.min.css', import.meta.url).href, { first: true }),
   ]).then(([u]) => u);

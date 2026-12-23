@@ -111,7 +111,8 @@ const replacing = () => { replaced = true; setTimeout(() => { replaced = false; 
 const addressNow = () => globalThis.location.pathname + globalThis.location.search + globalThis.location.hash;
 
 /**
- * Scroll to y once the page is tall enough to show it (at most 3 s; a reader who scrolls first is left alone).
+ * Scroll to y once the page is tall enough to show it (at most 3 s after its mount is over; a reader who scrolls first is
+ * left alone).
  * It waits while the page is still being built hidden (data-building: a window scrolled down then shows nothing),
  * and stops when another page is mounted; a live refresh of the same page (same key) goes on.
  */
@@ -125,7 +126,7 @@ function restoreScroll(y, rec) {
     if (off || mounted?.key !== rec.key) { quit(); return; }
     if (document.documentElement.hasAttribute('data-building')) { requestAnimationFrame(step); return; } // (the wait starts once it is shown)
     const max = document.documentElement.scrollHeight - globalThis.innerHeight;
-    if (!t0) t0 = performance.now();
+    if (!t0 || !mounted.built) t0 = performance.now();
     if (max >= y - 1 || performance.now() - t0 > 3000) { globalThis.scrollTo(0, Math.max(0, Math.min(y, max))); quit(); return; }
     requestAnimationFrame(step);
   };
@@ -518,6 +519,8 @@ function stageView(view, finishOld, onSwap, saving) {
     const kept = readerChanges(view);
     // a list opened to all its rows, also while the new page was built (core/table.js firstRows)
     const openLists = new Set([...view.querySelectorAll('[data-list-open]')].map((e) => e.dataset.listOpen));
+    // a note the reader folded open (.tbl-more)
+    const folds = [...view.querySelectorAll('.tbl-more')].map((e) => e.open);
     // the control that had the focus: the same place in the new page gets it back
     const path = [];
     for (let e = document.activeElement; e && e !== view && view.contains(e); e = e.parentElement) path.unshift([...e.parentElement.children].indexOf(e));
@@ -526,6 +529,7 @@ function stageView(view, finishOld, onSwap, saving) {
     for (const [e, y] of boxes) e.scrollTop = y;
     onSwap();
     if (openLists.size) for (const b of view.querySelectorAll('[data-show-all]')) if (openLists.has(b.dataset.showAll)) b.click();
+    if (folds.includes(true)) view.querySelectorAll('.tbl-more').forEach((e, i) => { if (folds[i]) e.open = true; });
     putBack(view, kept); // (the page's own handlers may draw)
     setStale(false); // the page built again has checked answers only
     takeOld()?.();
@@ -817,6 +821,27 @@ async function mount(s, { keepScroll = false, live = false, wall = false, retrie
   // returns (a page that goes on loading after it is shown would throw the reader back up the page)
   let topped = false;
   const toTop = () => { if (keepScroll || live || topped) return; topped = true; dropHold(); window.scrollTo(0, 0); };
+  // From here on the place the reader scrolls to is kept for Back, and Back's own place is found again: once, as the page
+  // says it is ready (a page with a map goes on for a while after that, and its reader may have left by then), or when
+  // its mount is over
+  let placed = false;
+  // (a slow page is on screen before it is ready: a reader who uses it by then is left where they are)
+  let used = false, unwatch = () => {};
+  const watchReader = () => {
+    if (placed || !(restoreY > 0)) return;
+    const use = () => { used = true; }, evs = ['wheel', 'touchstart', 'keydown', 'mousedown'];
+    for (const e of evs) globalThis.addEventListener(e, use, { passive: true });
+    unwatch = () => { for (const e of evs) globalThis.removeEventListener(e, use); };
+    cleanups.push(unwatch);
+  };
+  const findPlace = () => {
+    if (placed) return;
+    placed = true;
+    unwatch();
+    rec.drawn = true; // (a live refresh too: its page is the one whose place Back must find)
+    toTop();
+    if (!keepScroll && !live && !used && restoreY > 0 && location.hash.length <= 1) restoreScroll(restoreY, rec);
+  };
   let shownCar = null; // the car once loaded: the trail of a page that fails before it is built names it
   const showError = (err, retry = () => mount(state.current(), { keepScroll: true })) => {
     if (!alive() || holdBack(err)) return;
@@ -945,7 +970,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false, retrie
   rec.mod = mod;
   if (!live && !BARE.has(id)) {
     // (once in place, the page's view is the view itself: what it looks up or draws later is there)
-    first = firstStage(frame.view(), () => { view = frame.view(); if (rec.ctx) rec.ctx.view = view; toTop(); });
+    first = firstStage(frame.view(), () => { view = frame.view(); if (rec.ctx) rec.ctx.view = view; toTop(); watchReader(); });
     cleanups.push(first.drop);
     view = first.stage;
   }
@@ -984,6 +1009,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false, retrie
       shownOnce = true;
       askedRefresh();
       st?.settle(() => scope.busy);
+      findPlace();
       // ready (once the fonts the page uses are in: a late swap would re-flow the text it just drew) and one snap of
       // what the page drew, after ready() too
       const settle = (markFirst) => {
@@ -1118,17 +1144,14 @@ async function mount(s, { keepScroll = false, live = false, wall = false, retrie
   // once, at ready: its mount often returns before its data is in, and every part it draws after would otherwise
   // start a whole-page snap of its own)
   setTimeout(() => afterScroll(rec.release), 2000);
-  rec.drawn = true; // (a live refresh too: its page is the one whose place Back must find)
+  rec.built = true;
+  findPlace();
   if (live) { firstMount = false; st.mounted(() => scope.busy); showPending(); return; }
   // a link to a section of a page (/cars/c1/charges?…#habits): open the page there (it wins over a place kept for Back)
   let target = null;
   try { target = location.hash.length > 1 ? document.getElementById(decodeURIComponent(location.hash.slice(1))) : null; } catch { /* not valid percent-encoding: no section to open */ }
-  const hashed = !!target;
-  if (!keepScroll) {
-    toTop();
-    if (!firstMount) frame.view().focus({ preventScroll: true });
-    if (restoreY > 0 && !hashed && location.hash.length <= 1) restoreScroll(restoreY, rec);
-  }
+  // (not away from a field the reader is in by now: a page with a map ends its mount long after it is shown)
+  if (!keepScroll && !firstMount && !frame.view().contains(document.activeElement)) frame.view().focus({ preventScroll: true });
   if (target && frame.view().contains(target)) {
     const bar = document.querySelector('.topbar')?.getBoundingClientRect().height || 0; // the sticky top bar
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;

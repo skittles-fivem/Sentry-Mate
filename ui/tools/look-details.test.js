@@ -93,6 +93,20 @@ test('heads: the button that opens the car switcher, and the two arrows, carry t
   }
 }));
 
+test('the side bar in a low window: its search button keeps its height, open and as a rail of icons', OPTS, () => withPage(COMPUTER, async ({ page, open }) => {
+  await open('/cars/c1/charges', 'charges');
+  for (const width of [1440, 1100]) {
+    const high = async (height) => {
+      await page.setViewportSize({ width, height });
+      await page.waitForTimeout(150);
+      return (await one(page, '.sidebar > .finder-btn')).height;
+    };
+    const [tall, low] = [await high(1600), await high(560)];
+    // (a low window's sizes are a little smaller throughout; pressed flat it had about half its height)
+    assert.ok(tall >= 28 && low >= tall * 0.9, `${width}: ${low} px, ${tall} in a tall window`);
+  }
+}));
+
 test('Charge on a phone: Back stands after the other buttons of the head', OPTS, () => withPage(PHONE, async ({ page, open }) => {
   await open(await detail(page, 'charges'), 'charge');
   assert.equal(await style(page, '.charge-page .page-actions .back', 'order'), '1');

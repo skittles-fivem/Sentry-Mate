@@ -53,6 +53,10 @@
 :root[data-phone] .tl-rows .day-head { padding-left: round(1rem, var(--e)); padding-right: round(1rem, var(--e)); }
 :root[data-phone] .tl-rows .day-head h3 { font-size: max(0.875rem, var(--fs-floor)); }
 :root[data-phone] .tl-legend-note { padding-left: round(1rem, var(--e)); padding-right: round(1rem, var(--e)); overflow-wrap: anywhere; }
+:root[data-phone] .tl-notes > .tl-legend-note { padding-inline: 0; }
+.tl-two > .tl-notes { padding-inline: round(1.25rem, var(--e)); }
+:root[data-phone] .tl-two > .tl-notes { padding-inline: round(1rem, var(--e)); }
+.tl-notes > ul { margin: 0; padding: 0 0 round(0.75rem, var(--e)) round(1.125rem, var(--e)); }
 :root[data-phone] .tl-rows .tl-item {
   grid-template-columns: round(1.125rem, var(--e)) minmax(0, 1fr) auto var(--tap);
   grid-template-rows: auto auto; column-gap: round(0.625rem, var(--e)); align-items: center;

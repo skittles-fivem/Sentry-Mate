@@ -366,16 +366,16 @@ export async function mount(ctx) {
     const sess = (k) => `${formatNumber(k)} ${k === 1 ? 'session' : 'sessions'}`;
     replace(summary, h('div', { class: 'charges-metrics' },
       metric('Sessions', n, 'count', { explain: none ? 'match the filters' : [`${formatNumber(priced)} priced, `, unpricedText(t.unpriced ?? 0)] }),
-      metric('Energy added', none ? null : t.energy_added_kwh, 'energy', { cover: 'charges.stat.energy_added', why: 'No charge matches', explain: `into the pack, over ${sess(n)}` }),
+      metric('Energy added', none ? null : t.energy_added_kwh, 'energy', { cover: 'charges.stat.energy_added', why: 'No charge matches', explain: none ? null : `into the pack, over ${sess(n)}` }),
       metric('From the grid', none || !t.energy_grid_known ? null : t.energy_grid_kwh, 'energy', {
         cover: 'charges.stat.energy_used', why: none ? 'No charge matches' : 'No charge with a meter reading or a billed kWh',
-        explain: none ? 'measured' : gridSummary(t, n, sess, formatNumber) + `${t.dc_inlet_kwh ? `; DC at the inlet ${format(t.dc_inlet_kwh, 'energy')}` : ''}`,
+        explain: none ? null : gridSummary(t, n, sess, formatNumber) + `${t.dc_inlet_kwh ? `; DC at the inlet ${format(t.dc_inlet_kwh, 'energy')}` : ''}`,
       }),
       metric('Cost', none ? null : moneyStack(t.cost_by_currency), null, {
         cover: 'charges.stat.cost', why: none ? 'No charge matches' : 'No charge has a price',
         explain: none ? null : `${(t.cost_by_currency || []).length > 1 ? 'per currency, never added across; ' : ''}${formatNumber(priced)} of ${sess(n)} priced`,
       }),
-      metric('Average charging time', none ? null : t.avg_duration_ms, 'duration', { cover: 'charges.stat.avg_duration', why: 'No charge matches', explain: `per session, time actually charging (not plugged-in waiting)` })));
+      metric('Average charging time', none ? null : t.avg_duration_ms, 'duration', { cover: 'charges.stat.avg_duration', why: 'No charge matches', explain: none ? null : 'per session, time actually charging (not plugged-in waiting)' })));
   };
 
   /* ---------- the session list */

@@ -225,6 +225,32 @@ test('A list\'s longer explanation opens under its note on a phone, and is the h
   }
 });
 
+test('Timeline: many stretches with two sources are told in one sentence, and its notes are folded on a phone', RUN, async () => {
+  const H = 3600e3;
+  for (const [size, folds] of [[PHONE, 1], [DESKTOP, 0]]) {
+    await withPage(size, async ({ page }) => {
+      // (by the server's clock, which stands still)
+      const end = (await (await page.request.get(`${server.origin}/api/v1/cars/c1/drives?limit=1`)).json()).items[0].start_ms;
+      const items = Array.from({ length: 8 }, (_, i) => ({ start_ms: end - (i * 3 + 2) * H, end_ms: end - i * 3 * H, ...(i ? { kind: 'live', shown_source: 'live' } : { kind: 'imports', shown_source: 'import:teslamate' }) }));
+      await page.route((u) => u.pathname === '/api/v1/cars/c1/overlaps', (r) => r.fulfill({ json: { items } }));
+      await open(page, '/cars/c1/timeline?preset=all', 'timeline');
+      const told = page.locator('.tl-legend-note.warn');
+      await told.waitFor({ timeout: 15000 });
+      assert.match(await told.innerText(), /^\s*8 stretches have two histories: live data is shown in 7, imported history in 1\. Choose which side in Import\.$/);
+      const times = page.locator('.tl-two details');
+      assert.equal(await times.locator('li').first().isVisible(), false);
+      await times.locator('summary').click();
+      assert.equal(await times.locator('li').filter({ visible: true }).count(), 8);
+      const fold = page.locator('.tl-rows details.tl-notes', { hasText: 'More about this list' }), how = page.locator('.tl-legend-note', { hasText: 'A time opens that span' });
+      assert.equal(await fold.count(), folds);
+      assert.equal(await how.isVisible(), !folds);
+      if (!folds) return;
+      await fold.locator('summary').click();
+      assert.equal(await how.isVisible(), true);
+    });
+  }
+});
+
 /* ------------------------------------------------------------------ where a link lands */
 
 test('Each notice about the server opens the panel it is about', RUN, async () => {
