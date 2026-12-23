@@ -859,7 +859,7 @@ export async function mount(ctx) {
       replace(valuesSlot, emptyState({ icon: 'car', title: carId ? 'The preview could not be made' : 'No car to preview', text: carId ? errText(pv?.error) : 'A car appears once its CAN Bridge uploads its first log. The list below still says what each value is.' }));
     } else replace(valuesSlot);
     valuesTable = dataTable(ctx, {
-      title: 'Every value', icon: 'signals', rows, csvName: `mqtt-values-${carId || 'none'}`, label: 'Published values',
+      title: 'Every value', icon: 'signals', rows, firstRows: 15, csvName: `mqtt-values-${carId || 'none'}`, label: 'Published values',
       side: h('span', { class: 'faint' }, `${counts.published} published · ${counts.api} from Tesla API / TeslaFi · ${counts.logged} logged · ${counts.signal} need a signal · ${counts.none + counts.never} left out`),
       note: `Payloads are what a broker gets now for ${pv?.name || 'this car'}, as text in the server units (${unitText('distance', units())}, ${unitText('temperature', units())}, ${unitText('pressure', units())}): MQTT has one set of units for everyone. Sort by Status to group them.`,
       sort: { key: 'status', dir: 'asc' },
@@ -1087,7 +1087,7 @@ export async function mount(ctx) {
   function paintEntities() {
     const ents = pv?.ha_entities || [];
     const groups = dataTable(ctx, {
-      title: 'What Home Assistant gets', icon: 'home', rows: ENTITY_GROUPS, csvName: 'home-assistant-entity-groups', label: 'Home Assistant entity groups',
+      title: 'What Home Assistant gets', icon: 'home', rows: ENTITY_GROUPS, firstRows: 15, csvName: 'home-assistant-entity-groups', label: 'Home Assistant entity groups',
       note: 'Read-only entities, one per published value. A group needing a new CAN signal shows up as soon as Sentry Mate decodes it.',
       columns: [
         { key: 'what', label: 'Group', sort: true, render: (r) => h('span', { cover: r.cid }, h('b', null, r.what)) },
@@ -1098,7 +1098,7 @@ export async function mount(ctx) {
       ],
     });
     const list = dataTable(ctx, {
-      title: `Entities for ${pv?.name || 'this car'}`, icon: 'signals', rows: ents, csvName: `home-assistant-entities-${carId || 'none'}`, label: 'Home Assistant entities',
+      title: `Entities for ${pv?.name || 'this car'}`, icon: 'signals', rows: ents, firstRows: 15, csvName: `home-assistant-entities-${carId || 'none'}`, label: 'Home Assistant entities',
       empty: () => emptyState({ icon: 'home', title: 'No entities', text: cfg && !cfg.ha_discovery.enabled ? 'Discovery is off. Turn it on above and every entity listed here goes to Home Assistant.' : 'There is no car to preview yet.' }),
       note: 'Exactly what discovery sends now: units are the server units, named to Home Assistant so it never mixes them up.',
       sort: { key: 'name', dir: 'asc' },

@@ -898,8 +898,10 @@ async function checkOne(browser, server, entry, size, sizeIndex, o, outDir) {
       }
     }
 
-    // measure the page
+    // measure the page, with every row of the lists that start with their first ones (core/table.js firstRows)
     try {
+      const opened = await within(10000, page.evaluate(() => { const l = [...document.querySelectorAll('[data-show-all]')]; for (const b of l) b.click(); return l.length; }), 'opening the long lists');
+      if (opened) await sleep(300); // (set on whole pixels)
       const dom = await within(30000, page.evaluate(pageChecks, { minPx: MIN_TEXT_PX, maxElements: 10 }), 'measuring the page');
       res._tokens = new Set(dom.tokens);
       res.overflow = dom.overflow;

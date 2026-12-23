@@ -516,6 +516,8 @@ function stageView(view, finishOld, onSwap, saving) {
     end();
     // what the reader typed or chose in the page on screen is put into the same controls of the new page
     const kept = readerChanges(view);
+    // a list opened to all its rows, also while the new page was built (core/table.js firstRows)
+    const openLists = new Set([...view.querySelectorAll('[data-list-open]')].map((e) => e.dataset.listOpen));
     // the control that had the focus: the same place in the new page gets it back
     const path = [];
     for (let e = document.activeElement; e && e !== view && view.contains(e); e = e.parentElement) path.unshift([...e.parentElement.children].indexOf(e));
@@ -523,6 +525,7 @@ function stageView(view, finishOld, onSwap, saving) {
     view.replaceChildren(...nodes);
     for (const [e, y] of boxes) e.scrollTop = y;
     onSwap();
+    if (openLists.size) for (const b of view.querySelectorAll('[data-show-all]')) if (openLists.has(b.dataset.showAll)) b.click();
     putBack(view, kept); // (the page's own handlers may draw)
     setStale(false); // the page built again has checked answers only
     takeOld()?.();

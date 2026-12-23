@@ -7,6 +7,8 @@
 // already has are drawn 200 at a time; the next 200 come as the foot scrolls into view (or "Show more").
 // A list from the API that was loaded on comes back as long and in the same order, in one read, when the reader comes
 // back to the page and when the page is built again live (see takeLeftList in first-reads.js).
+// A long table of local rows can start with its first ones alone (firstRows): "Show all" draws the rest, and a list
+// opened so stays open when it is made or built again and on Back and Forward.
 
 import * as state from '../shared/state.js';
 import { h, replace, cover, holdScroll } from '../shared/dom.js';
@@ -49,6 +51,10 @@ import { windowList, dayJumpMs } from '../shared/vlist.js';
  *   moreLabel,                          the button's words (default "Show more")
  *   reuseRows,                          a row that loads again with the same data keeps its element (only for
  *                                       columns whose cells come from the row alone, not from other rows or state)
+ *   firstRows,                          local rows, no box: only so many are drawn until "Show all" is pressed (never by
+ *                                       scrolling). A list of a few more (FEW_MORE) is drawn whole; the count, the order
+ *                                       and the CSV are of all rows, and print and Ctrl+F get them all. Its label (else
+ *                                       its title) names it on the page
  *   box,                                true or the box's accessible name: the rows scroll inside a box of about
  *                                       five rows (shared/scrollbox.js; app.css .scroll-box gives it its height
  *                                       from the start, the column header stays at its top); with autoMore the
@@ -61,6 +67,7 @@ import { windowList, dayJumpMs } from '../shared/vlist.js';
  * the value of row[key], or column.value(row)).
  */
 const LOCAL_STEP = 200; // rows the page already has, drawn at a time
+const FEW_MORE = 5; // so many rows past firstRows are not worth a button
 
 // The order the reader picked, by page address and table name: a live update builds the page again, and its tables
 // start in the order the reader chose, not the first one. The router forgets them when another page is opened.
@@ -75,13 +82,38 @@ function firstSort(opts, columns, left = null) {
 }
 function rememberSort(opts, sort) { const k = sortKey(opts); if (k && sort) chosenSorts.set(k, { ...sort }); }
 
+// A list of firstRows as the one before it on this page was (it is made again), else as it was left: { open, sort } or null.
+function takeFold(ctx, name) {
+  const l = ctx.leftLists?.[name], here = ctx.lists?.get(name);
+  if (l) delete ctx.leftLists[name];
+  return here ? { open: !!here.keep?.()?.open } : l ? { open: !!l.keep?.open, sort: l.sort } : null;
+}
+// "Show all" button -> its table: paper has every row, and Ctrl+F finds only what is drawn
+const folds = new WeakMap();
+let foldsHooked = false;
+function hookFolds() {
+  if (foldsHooked || typeof globalThis.addEventListener !== 'function') return;
+  foldsHooked = true;
+  const each = (f) => { for (const b of document.querySelectorAll('[data-show-all]')) { const t = folds.get(b); if (t) f(t, b); } };
+  const paper = (on) => each((t) => t.paper(on));
+  globalThis.addEventListener('beforeprint', () => paper(true));
+  globalThis.addEventListener('afterprint', () => paper(false));
+  globalThis.matchMedia?.('print')?.addEventListener?.('change', (e) => paper(e.matches));
+  globalThis.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || String(e.key).toLowerCase() !== 'f') return;
+    each((t, b) => { if (b.getClientRects().length) t.showAll(); });
+  });
+}
+
 export function dataTable(ctx, opts) {
   const { columns, rowHref = null, limit = 50, csv = true } = opts;
   let params = { ...(opts.params || {}) };
   // the table as it was left, or as it is on the page a live refresh takes away (only a list from the API that loads page
   // by page into the page itself: a box is scrolled by itself, and opens at its top)
   const listName = opts.path && !opts.rows && !opts.box ? opts.title || opts.label : null;
-  const left = listName ? takeLeftList(ctx, listName, limit) : null;
+  const firstRows = opts.rows && !opts.box ? opts.firstRows || 0 : 0;
+  const foldName = firstRows ? opts.label || opts.title : null;
+  const left = listName ? takeLeftList(ctx, listName, limit) : foldName ? takeFold(ctx, foldName) : null;
   let first = left?.first || limit; // rows the first read asks for, until it is answered
   let wanted = first;               // and the ones the last one asked for
   let sort = firstSort(opts, columns, left?.sort);
@@ -92,6 +124,11 @@ export function dataTable(ctx, opts) {
   // fails meanwhile says so, also a live refresh that overtook the asked one
   let asked = false;
   let shownLocal = LOCAL_STEP; // rows the page already has: how many are drawn
+  let open = !!left?.open, onPaper = false; // firstRows: every row is drawn (the reader asked for it; the page prints)
+  const localShown = () => {
+    const n = loaded.length;
+    return !firstRows ? Math.min(shownLocal, n) : open || onPaper || n <= firstRows + FEW_MORE ? n : firstRows;
+  };
   // the row elements drawn last, by their data: a row that comes again unchanged keeps its element
   let drawn = new Map();
 
@@ -109,7 +146,8 @@ export function dataTable(ctx, opts) {
   const thead = h('thead');
   const tbody = h('tbody');
   const table = h('table', { class: 'tbl', 'aria-label': opts.label || opts.title || null }, thead, tbody);
-  const moreBtn = h('button', { class: 'btn btn--sm', type: 'button', onclick: () => more() }, icon('chev-d', 'ico--sm'), opts.moreLabel || 'Show more');
+  const moreText = h('span', null, opts.moreLabel || 'Show more');
+  const moreBtn = h('button', { class: 'btn btn--sm', type: 'button', dataset: { showAll: foldName }, onclick: () => more() }, icon('chev-d', 'ico--sm'), moreText);
   const footText = h('span');
   const foot = h('div', { class: 'tbl-foot', hidden: true }, footText, moreBtn);
   const noteEl = opts.note ? h('p', { class: 'note tbl-note', cover: opts.noteCover || null, title: opts.noteMore || null }, opts.note) : null;
@@ -143,7 +181,7 @@ export function dataTable(ctx, opts) {
   // re-drawn), so nothing above moves; after each page, a foot still in view (a tall screen) asks for the next.
   const AHEAD = 240;
   let watcher = null;
-  if (((opts.autoMore && opts.path) || opts.rows) && !box && typeof IntersectionObserver === 'function') {
+  if (((opts.autoMore && opts.path) || opts.rows) && !box && !firstRows && typeof IntersectionObserver === 'function') {
     watcher = new IntersectionObserver((entries) => {
       if (!ctx.alive()) { watcher.disconnect(); return; }
       if (entries.some((e) => e.isIntersecting)) more();
@@ -270,8 +308,9 @@ export function dataTable(ctx, opts) {
 
   function setCount() {
     if (opts.rows) {
-      const n = loaded.length, shown = Math.min(shownLocal, n);
+      const n = loaded.length, shown = localShown();
       text(count, `${formatNumber(n)} ${n === 1 ? 'row' : 'rows'}`);
+      if (firstRows) text(moreText, `Show all ${formatNumber(n)}`);
       hide(foot, shown >= n);
       text(footText, `Showing ${formatNumber(shown)} of ${formatNumber(n)}`);
       return;
@@ -342,7 +381,7 @@ export function dataTable(ctx, opts) {
   function renderLocal() {
     loaded = sortedLocal();
     done = true; total = null;
-    if (loaded.length) setBody(rowEls(loaded.slice(0, shownLocal)));
+    if (loaded.length) setBody(rowEls(loaded.slice(0, localShown())));
     else { drawn = new Map(); replace(tbody, emptyRow(opts.empty ? opts.empty() : h('div', { class: 'empty' }, h('h3', null, 'Nothing to show')))); }
     box?.edge();
     setCount();
@@ -357,6 +396,31 @@ export function dataTable(ctx, opts) {
     tbody.append(...rowEls(add, true));
     setCount();
     if (watcher && ctx.alive()) requestAnimationFrame(() => { if (footNear()) moreLocal(); });
+  }
+
+  // firstRows: as many rows in the body as are to be drawn now, the ones on screen untouched
+  function fitLocal() {
+    if (!loaded.length) return;
+    const n = localShown(), have = tbody.children.length;
+    if (n > have) tbody.append(...rowEls(loaded.slice(have, n), true));
+    while (tbody.children.length > n) tbody.lastElementChild.remove();
+    setCount();
+  }
+  function showAll() {
+    if (open) return;
+    // (the button goes: a reader at the keyboard goes on at the first row that came)
+    const from = document.activeElement === moreBtn && moreBtn.matches(':focus-visible') ? tbody.children.length : -1;
+    open = true;
+    el.dataset.listOpen = foldName;
+    // (pressed: the rows come below the reader, and what stood under the list goes down; found by Ctrl+F from further
+    // down the page: what is on screen stays)
+    if (foot.getBoundingClientRect().bottom <= 0) holdScroll(tbody);
+    fitLocal();
+    const next = from < 0 ? null : tbody.children[from];
+    if (!next) return;
+    const to = next.querySelector('a[href], button') || next;
+    if (to === next) next.tabIndex = -1;
+    to.focus({ preventScroll: true });
   }
 
   // quiet (live refreshes, the default once the table has had an answer): the rows (or the empty state) on
@@ -386,6 +450,7 @@ export function dataTable(ctx, opts) {
   }
 
   async function more(my = gen) {
+    if (firstRows) { showAll(); return; }
     if (opts.rows) { moreLocal(); return; }
     if (busy || (done && !fresh) || !pager) return;
     busy = true;
@@ -438,6 +503,12 @@ export function dataTable(ctx, opts) {
       count: () => (fresh ? wanted : loaded.length + (busy ? limit : 0)),
       sort: () => (sort && opts.keepSort !== false ? { ...sort, by: sortParams().sort } : null),
     });
+  }
+  if (foldName) {
+    if (open) el.dataset.listOpen = foldName; // (the router opens it on the page a live refresh builds, too)
+    folds.set(moreBtn, { showAll, paper: (on) => { if (onPaper !== on) { onPaper = on; fitLocal(); } } });
+    hookFolds();
+    ctx.lists?.set(foldName, { count: localShown, sort: () => (sort && opts.keepSort !== false ? { ...sort } : null), keep: () => ({ open }) });
   }
   const ready = opts.rows ? (renderLocal(), Promise.resolve()) : load();
   // a live refresh that comes before the first answer waits for it (several are one): it must not take that load's

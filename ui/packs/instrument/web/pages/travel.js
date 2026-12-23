@@ -445,7 +445,7 @@ async function build(ctx) {
   paintRegionOpts();
   const cFind = h('input', { class: 'input input--sm tv-find', type: 'search', placeholder: 'Find a city', 'aria-label': 'Find a city' });
   const cityTable = dataTable(ctx, {
-    title: 'Cities', icon: 'pin', rows: cityRows(), csvName: 'travel-cities', cover: 'visited.table.cities', cls: 'tv-tbl tv-cities',
+    title: 'Cities', icon: 'pin', rows: cityRows(), firstRows: 15, csvName: 'travel-cities', cover: 'visited.table.cities', cls: 'tv-tbl tv-cities',
     side: h('span', { class: 'tv-col-filters', cover: 'visited.cities.column_filter' }, cFind, cCountry, cRegion),
     note: cities.more ? `The first ${formatNumber(CAP)} cities by stops; narrow the period or the filters for the rest.` : 'A city is its name with its region and country. Click one to list its days.',
     columns: [
@@ -545,7 +545,7 @@ async function build(ctx) {
     r.place ? (streetOf(r) ? h('span', { class: 'sub', title: streetOf(r) }, h('span', { class: 'two-lines' }, streetOf(r))) : null)
       : h('a', { class: 'sub', href: state.buildUrl('places', { query: { lat: r.lat.toFixed(5), lon: r.lon.toFixed(5), new: 1 } }), cover: 'locations.link.new_geofence', title: 'Make a saved place at this spot' }, icon('plus', 'ico--sm'), 'Save as a place'));
   const placesTable = dataTable(ctx, {
-    title: 'Places visited', icon: 'home', rows: placesG.items, csvName: 'travel-places', cover: ['locations.table.addresses', 'locations.table.geofences'], cls: 'tv-tbl tv-places',
+    title: 'Places visited', icon: 'home', rows: placesG.items, firstRows: 15, csvName: 'travel-places', cover: ['locations.table.addresses', 'locations.table.geofences'], cls: 'tv-tbl tv-places',
     note: `${placesG.more ? `The first ${formatNumber(CAP)} places by stops. ` : ''}Stops grouped by saved place, else by position (about 150 m), never by address text, so one spot is never listed twice. Saved places link to their editor; an unnamed spot can be saved as a place.`,
     columns: [
       { key: 'label', label: 'Place', cls: 'col-grow', sort: true, cover: ['locations.addresses.name', 'locations.geofences.name', 'locations.link.new_geofence', 'locations.link.edit_geofence'], render: placeCell, csv: (r) => r.label },

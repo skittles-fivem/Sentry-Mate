@@ -433,7 +433,7 @@ ul { margin: 0; padding: 0; list-style: none; }
    stay in view. The nav reaches out to the sidebar's sides so the current page's mark is not cut off. */
 .sidebar { overflow: hidden; }
 .nav.has-more { -webkit-mask-image: linear-gradient(#000 calc(100% - 2rem), transparent); mask-image: linear-gradient(#000 calc(100% - 2rem), transparent); }
-.nav { min-height: 0; overflow-y: auto; scrollbar-width: thin; margin-inline: calc(-1 * var(--side-pad-x)); padding-inline: var(--side-pad-x); }
+.nav { min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(150, 182, 240, 0.25) transparent; margin-inline: calc(-1 * var(--side-pad-x)); padding-inline: var(--side-pad-x); }
 .account {
   display: flex; align-items: center; gap: round(0.625rem, var(--e)); width: 100%; padding: round(0.375rem, var(--e)) round(0.625rem, var(--e)); text-align: left;
   border: 1px solid transparent; border-radius: round(0.75rem, var(--e)); background: none; transition: background 120ms, border-color 120ms;
@@ -1454,7 +1454,7 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 .tbl-skel .skel { height: round(0.625rem, var(--e)); width: 70%; }
 /* a long list in a box of ten rows (core/table.js windowTable): the header stays, the rows scroll, only those in view
    are drawn; every row is one table row high (each cell holds at most two lines) */
-.vl-box { --vl-row: calc(round(3.375rem, var(--e)) + 1px); max-height: calc(round(2.625rem, var(--e)) + 1px + 10 * var(--vl-row)); overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.vl-box { --vl-row: calc(round(3.375rem, var(--e)) + 1px); max-height: calc(round(2.625rem, var(--e)) + 1px + 10 * var(--vl-row)); overflow: auto; overscroll-behavior: contain; overflow-anchor: none; scrollbar-gutter: stable; } /* (no scroll anchoring: with a pinned first column it takes the rows put in and out for a shift, and a phone runs to the end of the list by itself) */
 .vl-box--rows { max-height: calc(round(2.625rem, var(--e)) + 1px + var(--vl-rows) * var(--vl-row)); }
 :root[data-phone] .vl-box.vl-box--rows { max-height: calc(round(2.625rem, var(--e)) + 1px + var(--vl-rows) * var(--vl-row)); }
 .vl-box:focus-visible { outline-offset: round(-0.125rem, var(--e)); }
@@ -1749,8 +1749,11 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
   .sidebar-foot { gap: round(0.25rem, var(--e)); padding-top: round(0.5rem, var(--e)); }
   .car-switch .kbd, .finder-btn .kbd { display: none; } /* key hints: not on the icon rail */
   /* the icon rail scrolls as a whole: the account button comes after the last icon */
-  .sidebar { overflow-y: auto; }
-  .sidebar .nav { flex: none; min-height: auto; overflow: visible; }
+  /* its thin scrollbar stands in the room kept for it at the right edge, and every part has one width with or without it:
+     no icon moves when it comes or goes */
+  .sidebar { overflow: hidden auto; scrollbar-width: thin; scrollbar-color: rgba(150, 182, 240, 0.25) transparent; scrollbar-gutter: stable; padding-right: 0; }
+  .sidebar > * { width: min(100%, calc(var(--sidebar-w) - 2 * var(--side-pad-x))); }
+  .sidebar .nav { flex: none; min-height: auto; overflow: visible; margin-inline: 0; padding-inline: 0; }
   .brand-text, .nav-label, .nav-count, .car-switch-text, .account-text, .account-chev,
   .finder-btn > span:not(.kbd) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .finder-btn { justify-content: center; padding: 0; }

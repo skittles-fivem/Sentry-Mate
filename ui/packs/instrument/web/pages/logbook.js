@@ -207,7 +207,7 @@ export async function mount(ctx) {
   const placeCell = (name, address, pid) => h('span', { class: 'cell-text lb-where' },
     pid ? h('a', { class: 'main link', href: state.buildUrl('places', { query: { place: pid } }), title: `${name}: this place in Places` }, h('span', { class: 'two-lines' }, name))
       : h('span', { class: 'main', title: address || null }, h('span', { class: 'two-lines' }, address || 'Address not known')),
-    pid && address && address !== name ? h('span', { class: 'sub', title: address }, address) : !pid ? h('span', { class: 'sub' }, 'not a saved place') : null);
+    pid && address && address !== name ? h('span', { class: 'sub', title: address }, h('span', { class: 'two-lines' }, address)) : !pid ? h('span', { class: 'sub' }, 'not a saved place') : null);
 
   function purposeCell(r) {
     const src = r.purpose_source === 'rule' ? 'by a rule' : r.purpose_source === 'owner' ? 'set by hand' : null;

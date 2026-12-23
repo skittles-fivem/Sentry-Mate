@@ -103,6 +103,7 @@ for (const pack of PACKS) {
         const name = (await get('cars/c1')).name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
         assert.ok(!cards.includes(`sensor.${name}_`), `${pack}: no id guessed from the name ${name}`);
         assert.ok(await page.$('.si-cards-wrap [data-ids-hint]'), `${pack}: the hint for ids made before this version`);
+        await page.$$eval('.si-ents [data-show-all]', (bs) => bs.forEach((b) => b.click())); // (it starts with its first rows)
         const entIds = await page.$$eval('.si-ents table tbody', (bs) => bs.map((b) => b.textContent || '').join(' '));
         assert.ok(entIds.includes('sensor.sentrymate_c1_soc'), `${pack}: the entity list shows the entity id`);
         // saving the connection again: the test was of the connection before, so its step is to do

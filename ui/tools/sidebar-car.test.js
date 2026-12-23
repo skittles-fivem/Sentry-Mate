@@ -1,5 +1,6 @@
 // The car in the side bar, in Chromium on the dev API server: an answer about the car shown before, still on its way
-// while the person opens another car, does not put that car back, and the side bar goes on following the one open.
+// while the person opens another car, does not put that car back, and the side bar goes on following the one open. And
+// the scrollbar of the icon rail: thin, in the page's colours, and no icon moves when it comes.
 // Run: node --test ui/tools/sidebar-car.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -90,4 +91,33 @@ test('a late answer about the car before does not come back to the side bar', { 
     await rename('c2', 'Second car');
     await shows('Second car');
   });
+});
+
+test('the icon rail\'s scrollbar is thin, in the page\'s colours, and moves no icon when it comes', { skip, timeout: 120000 }, async () => {
+  const browser = await playwright.chromium.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] }); // (a scrollbar that takes room)
+  const server = await devServer();
+  try {
+    const page = await (await browser.newContext({ viewport: { width: 1100, height: 1000 } })).newPage();
+    await page.goto(`${server.origin}/`);
+    await isReady(page, 'fleet');
+    const [fits, scrolls] = await page.evaluate(() => {
+      const side = document.querySelector('#sidebar'), nav = side.querySelector('.nav');
+      const look = () => ({
+        over: side.scrollHeight > side.clientHeight, wide: side.scrollWidth - side.clientWidth, rail: side.offsetWidth,
+        bar: getComputedStyle(side).scrollbarWidth, colour: getComputedStyle(side).scrollbarColor,
+        at: ['.brand', '.finder-btn .ico', '.car-switch', '.account'].map((s) => side.querySelector(s).getBoundingClientRect()).map((b) => [b.left, b.width]),
+      });
+      nav.style.display = 'none'; // (all of it fits)
+      const a = look();
+      nav.style.display = '';
+      nav.style.minHeight = '2000px';
+      return [a, look()];
+    });
+    assert.deepEqual([fits.over, scrolls.over], [false, true]);
+    assert.ok(scrolls.rail < 120, 'the rail of icons');
+    assert.deepEqual(scrolls.at, fits.at);
+    assert.ok(scrolls.wide <= 0, 'it does not scroll sideways');
+    assert.equal(scrolls.bar, 'thin');
+    assert.match(scrolls.colour, /rgba\(150, 182, 240, 0\.25\)/);
+  } finally { await browser.close(); await server.stop(); }
 });
