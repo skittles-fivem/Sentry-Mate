@@ -477,7 +477,7 @@ impl Engine {
     /// When a car's newest frame arrived and how long ago (ms, the server's clock), while frames came in the last
     /// [`IDLE_MS`]: [`Engine::live_can_now`]'s `arrived_ms` and `age_ms`, without its values (the Overview's tick looks
     /// at every car opted in each time frames wake it).
-    pub(crate) fn live_can_arrival(&self, car: CarId) -> Option<(u64, u64)> {
+    pub fn live_can_arrival(&self, car: CarId) -> Option<(u64, u64)> {
         let car_live = lock(&self.inner.live_can.state).cars.get(&car)?.clone();
         let c = lock(&car_live);
         c.now.as_ref()?;

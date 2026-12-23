@@ -25,6 +25,14 @@ struct World {
     sessions: Vec<Value>,
     /// Pages are numbered from this.
     first_page: u32,
+    /// The most records Tesla gives on a page, however many are asked for (0: as many as asked).
+    most: usize,
+    /// Page 0 is the first page too, as page 1 is.
+    zero_is_one: bool,
+    /// Every page is the first one, whatever its number.
+    one_page: bool,
+    /// A page past the last is answered with this status (0: an empty page).
+    past_end: u16,
     history_calls: Vec<u32>,
     pdf_calls: Vec<String>,
     /// Ids Tesla gives no PDF for.
@@ -95,8 +103,20 @@ impl Tesla for FakeTesla {
         if page < w.first_page {
             return Err(ApiError::Tesla { status: 400 });
         }
-        let at = (page - w.first_page) as usize * tesla::invoices::PAGE_SIZE as usize;
-        let data: Vec<Value> = w.sessions.iter().skip(at).take(tesla::invoices::PAGE_SIZE as usize).cloned().collect();
+        let size = match w.most {
+            0 => tesla::invoices::PAGE_SIZE as usize,
+            most => most.min(tesla::invoices::PAGE_SIZE as usize),
+        };
+        let nth = match page - w.first_page {
+            _ if w.one_page => 0,
+            n if w.zero_is_one => n.saturating_sub(1),
+            n => n,
+        };
+        let at = nth as usize * size;
+        if w.past_end != 0 && at >= w.sessions.len() {
+            return Err(ApiError::Tesla { status: w.past_end });
+        }
+        let data: Vec<Value> = w.sessions.iter().skip(at).take(size).cloned().collect();
         Ok(tesla::invoices::page(&json!({ "data": data })).unwrap())
     }
 
@@ -268,8 +288,8 @@ async fn nothing_is_asked_until_invoices_are_turned_on() {
 async fn the_whole_history_is_paged_once_and_every_pdf_kept_once() {
     let mut r = rig(120, on());
     r.run(60 * 60_000).await;
-    // 120 sessions: pages 0, 1 (full) and 2 (short, the last)
-    assert_eq!(r.history(), vec![0, 1, 2]);
+    // 120 sessions: pages 0 to 3 (full), 4 (short) and 5 (empty: the end)
+    assert_eq!(r.history(), vec![0, 1, 2, 3, 4, 5]);
     assert_eq!(r.sink.sessions.lock().unwrap().len(), 120);
     assert_eq!(r.sink.pdfs.lock().unwrap().len(), 120);
     let calls = r.tesla.0.lock().unwrap().pdf_calls.len();
@@ -282,7 +302,7 @@ async fn the_whole_history_is_paged_once_and_every_pdf_kept_once() {
     // a day later: the first page again, one new session on it (a full page), so the next too, nothing new there
     r.tesla.0.lock().unwrap().sessions.insert(0, record(999));
     r.run(DAY + 60 * 60_000).await;
-    assert_eq!(r.history(), vec![0, 1, 2, 0, 1]);
+    assert_eq!(r.history(), vec![0, 1, 2, 3, 4, 5, 0, 1]);
     assert_eq!(r.sink.sessions.lock().unwrap().len(), 121);
     assert_eq!(r.sink.pdfs.lock().unwrap().len(), 121);
 }
@@ -301,7 +321,7 @@ async fn a_restart_goes_on_where_the_backfill_was() {
     assert_eq!(r.history(), vec![0, 1]);
     r.restart();
     r.run(60 * 60_000).await;
-    assert_eq!(r.history(), vec![0, 1, 2], "page 0 and 1 not asked again");
+    assert_eq!(r.history(), vec![0, 1, 2, 3, 4, 5], "page 0 and 1 not asked again");
     assert_eq!(r.sink.sessions.lock().unwrap().len(), 120);
 }
 
@@ -325,7 +345,7 @@ async fn pages_numbered_from_one_are_found_and_a_missing_pdf_is_not_asked_foreve
         w.no_pdf = vec!["made-up-3".into()];
     }
     r.run(60 * 60_000).await;
-    assert_eq!(r.history(), vec![0, 1, 2]);
+    assert_eq!(r.history(), vec![0, 1, 2, 3, 4]);
     assert_eq!(r.sink.sessions.lock().unwrap().len(), 60);
     assert_eq!(r.sink.pdfs.lock().unwrap().len(), 59);
     r.run(10 * DAY).await;
@@ -426,4 +446,73 @@ async fn a_clock_set_back_does_not_stop_the_daily_check() {
         r.run(2 * DAY + 60 * 60_000).await;
         assert!(r.history().len() >= n + 2, "no check after the clock went back (stopped: {stopped})");
     }
+}
+
+/// Tesla gives fewer records on a page than asked for, on every page: the older sessions are read all the same.
+#[tokio::test]
+async fn short_pages_do_not_end_the_history() {
+    let mut r = rig(41, on());
+    r.tesla.0.lock().unwrap().most = 10;
+    r.run(60 * 60_000).await;
+    assert_eq!(r.sink.sessions.lock().unwrap().len(), 41);
+    assert_eq!(r.history(), vec![0, 1, 2, 3, 4, 5]);
+    assert!(r.store.invoice_progress("ta1").unwrap().backfill["1001"].done);
+}
+
+/// Page 0 and page 1 are both the first page: the pages after them are read.
+#[tokio::test]
+async fn a_first_page_given_twice_does_not_end_the_history() {
+    let mut r = rig(60, on());
+    r.tesla.0.lock().unwrap().zero_is_one = true;
+    r.run(60 * 60_000).await;
+    assert_eq!(r.sink.sessions.lock().unwrap().len(), 60);
+    assert_eq!(r.history(), vec![0, 1, 2, 3, 4]);
+}
+
+/// The page number does nothing: the same page a third time is the end.
+#[tokio::test]
+async fn the_same_page_each_time_ends_the_history() {
+    let mut r = rig(60, on());
+    r.tesla.0.lock().unwrap().one_page = true;
+    r.run(60 * 60_000).await;
+    assert_eq!(r.history(), vec![0, 1, 2]);
+    assert!(r.store.invoice_progress("ta1").unwrap().backfill["1001"].done);
+}
+
+/// A page past the last is refused, or fails each time, instead of being empty: the history is done, no error stays,
+/// and the PDFs come.
+#[tokio::test]
+async fn a_page_past_the_end_that_fails_is_the_end() {
+    for status in [400, 500] {
+        let mut r = rig(50, on());
+        r.tesla.0.lock().unwrap().past_end = status;
+        r.run(DAY).await;
+        assert_eq!(r.sink.sessions.lock().unwrap().len(), 50, "{status}");
+        assert_eq!(r.sink.pdfs.lock().unwrap().len(), 50, "{status}");
+        let p = r.store.invoice_progress("ta1").unwrap();
+        assert!(p.backfill["1001"].done && p.last_error.is_none(), "{status}: {p:?}");
+    }
+}
+
+/// A server that stopped at a short page (an older version): after the update the whole history is read, once.
+#[tokio::test]
+async fn a_history_an_older_server_cut_short_is_read_again_once() {
+    let mut r = rig(41, on());
+    r.run(60 * 60_000).await;
+    let mut p = r.store.invoice_progress("ta1").unwrap();
+    let b = p.backfill.get_mut("1001").unwrap();
+    (b.read_as, b.next_page) = (1, 1);
+    r.store.set_invoice_progress("ta1", &p).unwrap();
+    let older: Vec<String> = r.sink.sessions.lock().unwrap().keys().skip(25).cloned().collect();
+    for k in &older {
+        r.sink.sessions.lock().unwrap().remove(k);
+    }
+    r.tesla.0.lock().unwrap().history_calls.clear();
+    r.restart();
+    r.run(60 * 60_000).await;
+    assert_eq!(r.sink.sessions.lock().unwrap().len(), 41);
+    assert_eq!(r.history(), vec![0, 1, 2]);
+    r.restart();
+    r.run(60 * 60_000).await;
+    assert_eq!(r.history(), vec![0, 1, 2], "read again once only");
 }

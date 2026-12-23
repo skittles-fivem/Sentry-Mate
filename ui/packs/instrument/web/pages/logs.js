@@ -21,7 +21,7 @@ import { flash } from '../core/flash.js';
 import { once } from '../core/form.js';
 import { dateTime, agoEl, tzName } from '../core/fmt.js';
 import { fileTitle, hasWords, askRefused, readOverview } from './pi-log-files.js';
-import { linkNote, lastWords, outageWords } from './link-words.js';
+import { linkNote, lastWords, outageWords, tooOld, CHECKING } from './link-words.js';
 
 export const id = 'logs';
 export const css = true;
@@ -82,9 +82,9 @@ export async function mount(ctx) {
   // for the first time (the log below stands on its own); one that was read goes on by the clock (link-words.js)
   const linkLine = h('p', { class: 'lg-link', hidden: true });
   const linkList = h('ol', { class: 'lg-list lg-outages', 'aria-label': 'When the SMO app was offline', hidden: true });
-  let link = null;
+  let link = null, linkAt = null;
   function paintLink() {
-    const note = linkNote(link, now());
+    const note = link?.last && tooOld(linkAt, now()) ? { tone: 'plain', ...CHECKING } : linkNote(link, now());
     linkLine.hidden = !note;
     replaceChanged(linkLine, note ? [h('span', { title: note.title }, tag(note.text, note.tone)), h('span', null, lastWords(link, now()))] : []);
     const spells = (link?.outages || []).slice(0, OUTAGES);
@@ -96,6 +96,7 @@ export async function mount(ctx) {
       const v = await ctx.api.get(`${base}/link`, null, opts);
       if (!ctx.alive()) return;
       link = v;
+      linkAt = now();
     } catch (e) {
       if (!ctx.alive() || e?.name === 'AbortError') return;
     }
@@ -184,7 +185,7 @@ export async function mount(ctx) {
     load: () => ctx.api.get(`${base}/app-logs/summary`, null, fresh), overtaken: (read) => read,
     onValue: () => app.load(fresh),
   });
-  follow(ctx.api, { type: 'link', match: carOf(cid), onValue: () => loadLink(fresh) });
+  follow(ctx.api, { type: 'link', match: carOf(cid), onValue: () => loadLink(fresh), onLive: (up) => { if (up) loadLink(fresh); } });
   // (while the live stream is down, the reads below bring it)
   follow(ctx.api, { type: 'pi_log', match: carOf(cid), onValue: () => usb.load(fresh) });
   ctx.every(AGAIN_MS, () => { loadLink(fresh); can.load(fresh); usb.load(fresh); audit.load(fresh); });

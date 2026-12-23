@@ -55,14 +55,16 @@ def _state(scene, now):
     if scene == "uploads-stuck":
         return _reading(now, 8 * SEC, logs_waiting=3, last_upload_ms=now - 22 * MIN, upload_error="timeout"), \
             "uploads_stuck", now - 15 * MIN, ["uploads_stuck"], False
+    if scene == "live-only":  # its readings stopped, its live stream goes on
+        return _reading(now, 9 * HOUR), "ok", None, [], False
     return _reading(now, 8 * SEC), "ok", now - 50 * MIN, [], False
 
 
 def link(req):
     scene, now = _scenes(req.app).get(req.car, "none"), req.now
     if scene == "none":
-        return {"last": None, "heard_ms": None, "state": "none", "state_since_ms": None, "reasons": [], "rebooted": False,
-                "recent": [], "outages": []}
+        return {"last": None, "heard_ms": None, "live_ms": None, "state": "none", "state_since_ms": None, "reasons": [],
+                "rebooted": False, "recent": [], "outages": []}
     last, state, since, reasons, rebooted = _state(scene, now)
     outages = [dict(zip(OUTAGE_KEYS, o)) for o in (
         (now - 5 * HOUR, now - 5 * HOUR + 12 * MIN, "signal", True, "cellular", -119),
@@ -77,8 +79,8 @@ def link(req):
         recent.append({"t": t, "net": "none" if out else "wifi",
                        "rssi_dbm": None if out else -58 - (t // EVERY) % 9, "internet": not out})
     recent.append({k: last[k] for k in ("t", "net", "rssi_dbm", "internet")})
-    return {"last": last, "heard_ms": last["received_ms"], "state": state, "state_since_ms": since, "reasons": reasons,
-            "rebooted": rebooted, "recent": recent, "outages": outages}
+    return {"last": last, "heard_ms": last["received_ms"], "live_ms": now - SEC if scene == "live-only" else None,
+            "state": state, "state_since_ms": since, "reasons": reasons, "rebooted": rebooted, "recent": recent, "outages": outages}
 
 
 def dev(app, raw):

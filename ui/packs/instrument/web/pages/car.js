@@ -43,7 +43,7 @@ import { usualMinute } from './usual-minute.js';
 import { stepDigits } from './axis-digits.js';
 import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panelsFor, changedKeys, lagSentence, logLagS, LIVE_FAST_MS } from './live-now.js';
 import { follow, mergeRows, rowsSignature, rowsWait } from '../shared/live.js';
-import { linkNote, linkHelp, queueWords, lastWords } from './link-words.js';
+import { linkNote, linkHelp, queueWords, lastWords, tooOld, CHECKING } from './link-words.js';
 import { goneWords } from './update-offer-words.js';
 import { PACK_DIGITS, lvVolts, lvCell, lvState as lvStateOf } from './pack-now.js';
 
@@ -315,10 +315,13 @@ export async function mount(ctx) {
   nowRead(ctx, { fresh: true }).then((v) => { freshNow = v; }, () => {}).then(() => { freshDone = true; if (ctx.alive()) onFresh?.(); });
   const nowP = nowRead(ctx);
   // the word on the SMO app's connection (linkParts): asked for beside /now, so it is there with the first draw or soon after
-  let link = null, linkWaits = !state.isSold(car);
+  // (linkAt: when the answer shown was read; asked again at once when the stream is back, as after a phone's sleep: what
+  // was said meanwhile is lost, and the next word of it may be a minute away)
+  let link = null, linkWaits = !state.isSold(car), linkAt = null, linkAsked = 0, linkShown = 0, linkAskedAt = 0;
   if (linkWaits) {
     loadLink();
-    follow(ctx.api, { type: 'link', match: (d) => d?.car === cid, onValue: loadLink });
+    follow(ctx.api, { type: 'link', match: (d) => d?.car === cid, onValue: loadLink,
+      onLive: (up) => { if (up && Math.abs(ctx.api.now() - linkAskedAt) > 1000) loadLink(); } });
     ctx.every(60_000, () => { if (!document.hidden) loadLink(); });
   }
   const settingsP = settingsRead(ctx).catch(() => null);
@@ -435,6 +438,7 @@ export async function mount(ctx) {
   // they come (on a phone the word is a row of its own): as the last answer had them, else the word of a good connection
   // for a car that has SMO logs
   function linkParts() {
+    if (!linkWaits && link?.last && tooOld(linkAt, ctx.api.now())) return [h('span', { class: 'now-link faint', title: CHECKING.title }, `SMO: ${CHECKING.text}`), null];
     if (!linkWaits) return [linkPart(link, ctx.api.now()), linkHelpPart(link, ctx.api.now())];
     const was = linkKept.get(cid);
     const parts = was ? [linkPart(was.v, was.t), linkHelpPart(was.v, was.t)]
@@ -443,11 +447,15 @@ export async function mount(ctx) {
     return parts;
   }
   async function loadLink() {
+    const n = ++linkAsked;
+    linkAskedAt = ctx.api.now();
     try {
       const v = await ctx.api.get(`cars/${encodeURIComponent(cid)}/link`, null, { fresh: true });
-      if (!ctx.alive()) return;
+      if (!ctx.alive() || n < linkShown) return; // (one asked for later was answered before it)
+      linkShown = n;
       link = v;
-      linkKept.set(cid, { v, t: ctx.api.now() });
+      linkAt = ctx.api.now();
+      linkKept.set(cid, { v, t: linkAt });
     } catch { // an older server, or no answer: the last word stays and goes on by the clock
       if (!linkWaits || !ctx.alive()) return;
     }

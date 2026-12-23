@@ -24,6 +24,8 @@ pub const MAX_RECENT: usize = 500;
 pub const MAX_OUTAGES: usize = 20;
 /// A reading taken this long before it came in was kept while there was no connection.
 const KEPT_MS: u64 = 45_000;
+/// Live frames that came this long after a goodbye say that the unit is on all the same (the last ones come as it goes).
+const STILL_ON_MS: u64 = KEPT_MS;
 
 /// How the app is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -92,7 +94,8 @@ pub struct Outage {
 
 #[derive(Debug, Clone, Default)]
 pub struct View {
-    /// The newest reading by its own time.
+    /// The newest reading: of those that came in last, the latest by its own time. (The app sends them oldest first, so
+    /// one that comes in later was taken later, also when the unit's clock went back meanwhile.)
     pub last: Option<Reading>,
     /// When a reading last came in.
     pub heard_ms: Option<u64>,
@@ -108,13 +111,30 @@ pub struct View {
     pub outages: Vec<Outage>,
 }
 
+impl View {
+    /// The same with what the car's live stream says: `live_ms`, when its newest frame came in. The app sends both, so
+    /// while frames come it is connected, whatever became of its readings: never lost, asleep or off.
+    pub fn with_live(mut self, live_ms: Option<u64>, now: u64) -> View {
+        let gone = matches!(self.state, State::Lost | State::Asleep | State::Off);
+        let after = self.heard_ms.unwrap_or(0).saturating_add(STILL_ON_MS);
+        if gone && live_ms.is_some_and(|l| l > after && now.saturating_sub(l) <= QUIET_MS) {
+            (self.state, self.state_since_ms) = (State::Ok, None);
+            self.reasons.clear();
+        }
+        self
+    }
+}
+
 /// What `readings` (of one car, in any order) come to at `now`.
 pub fn view<'a>(readings: impl IntoIterator<Item = &'a Reading>, now: u64) -> View {
     let mut rs: Vec<&Reading> = readings.into_iter().collect();
     rs.sort_by_key(|r| (r.at(), r.received_ms, r.seq));
-    let Some(last) = rs.last().copied() else { return View::default() };
-    let heard = rs.iter().map(|r| r.received_ms).max().unwrap_or(last.received_ms);
-    let reasons = troubles(&rs, rs.len() - 1);
+    // (how it is now: by the order they came in, see [`View::last`])
+    let mut came = rs.clone();
+    came.sort_by_key(|r| (r.received_ms, r.at(), r.seq));
+    let Some(last) = came.last().copied() else { return View::default() };
+    let heard = last.received_ms;
+    let reasons = troubles(&came, came.len() - 1);
     let mut out = View {
         last: Some(last.clone()),
         heard_ms: Some(heard),
@@ -130,12 +150,12 @@ pub fn view<'a>(readings: impl IntoIterator<Item = &'a Reading>, now: u64) -> Vi
     } else {
         let worst = reasons.first().copied().unwrap_or(State::Ok);
         out.reasons = reasons;
-        match started(&rs).filter(|(first, _)| now.saturating_sub(first.at()) <= RESTARTED_MS) {
+        match started(&came).filter(|(first, _)| now.saturating_sub(first.at()) <= RESTARTED_MS) {
             Some((first, rebooted)) => {
                 out.rebooted = rebooted;
                 (State::Restarted, first.at())
             }
-            None => (worst, since_when(&rs, worst)),
+            None => (worst, since_when(&came, worst)),
         }
     };
     out.state = state;
@@ -414,6 +434,47 @@ mod tests {
         rs.push(r(1, 12, 500 * MIN));
         assert_eq!(state(&rs, 500 * MIN), (State::Ok, Some(500 * MIN)));
         assert!(view(&rs, T0 + 500 * MIN).outages.is_empty(), "asleep is not offline");
+    }
+
+    #[test]
+    fn a_clock_that_went_back_does_not_leave_it_asleep() {
+        let mut rs = minutes(0, 600);
+        rs[600].event = Event::Sleep;
+        // awake again, in the same run and in a new one, with a clock that is nine hours behind
+        for run in [1, 2] {
+            let mut rs = rs.clone();
+            let back = |i: u64| Reading { received_ms: T0 + (700 + i) * MIN, ..r(run, 602 + i, (160 + i) * MIN) };
+            rs.extend((0..5).map(back));
+            let v = view(&rs, T0 + 704 * MIN);
+            assert_eq!((v.state, v.heard_ms), (State::Ok, Some(T0 + 704 * MIN)), "run {run}");
+            assert_eq!(v.last.unwrap().seq, 606);
+            assert!(v.recent.windows(2).all(|w| w[0].t <= w[1].t), "the day stays in the order of its times");
+        }
+    }
+
+    #[test]
+    fn a_live_stream_says_that_it_is_connected() {
+        let mut rs = minutes(0, 10);
+        rs[10].rssi_dbm = Some(-86);
+        let with = |rs: &[Reading], live: Option<u64>, at: u64| {
+            let v = view(rs, T0 + at).with_live(live.map(|l| T0 + l), T0 + at);
+            (v.state, v.state_since_ms.map(|s| s - T0), v.reasons)
+        };
+        let nine = 550 * MIN;
+        assert_eq!(with(&rs, Some(nine - SEC), nine), (State::Ok, None, vec![]));
+        // none, or one that stopped too
+        let lost = (State::Lost, Some(10 * MIN), vec![State::Weak]);
+        assert_eq!(with(&rs, None, nine), lost);
+        assert_eq!(with(&rs, Some(nine - 4 * MIN), nine), lost);
+        // while readings come they say it better
+        assert_eq!(with(&rs, Some(11 * MIN), 11 * MIN).0, State::Weak);
+        for (event, said) in [(Event::Sleep, State::Asleep), (Event::Shutdown, State::Off)] {
+            rs[10].event = event;
+            assert_eq!(with(&rs, Some(nine - SEC), nine).0, State::Ok);
+            assert_eq!(with(&rs, Some(10 * MIN + 5 * SEC), 11 * MIN).0, said, "its last frames");
+        }
+        // an app that never sent a reading is not told of
+        assert_eq!(with(&[], Some(nine), nine).0, State::None);
     }
 
     #[test]

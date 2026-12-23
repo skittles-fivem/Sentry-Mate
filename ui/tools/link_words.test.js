@@ -90,3 +90,12 @@ test('the last reading and the spells offline', async () => {
   for (const why of ['no_internet', 'server', 'app', 'unit', 'paused']) assert.match(outageWords({ ...o, why, net: null, rssi_dbm: null }).why, /\w\.$/, why);
   assert.equal(outageWords({ ...o, why: 'new', net: null, rssi_dbm: null }).why, '');
 });
+
+test('readings that stopped while the live stream comes: connected, with no old signal; an answer the page read long ago says nothing', async () => {
+  const { linkNote, linkState, queueWords, tooOld } = await load();
+  const v = link('ok', { ago: 540 * MIN, since: null, last: { logs_waiting: 9 }, live_ms: T - 1000 });
+  assert.deepEqual([linkNote(v, T).tone, linkNote(v, T).text], ['live', 'Connected']);
+  assert.equal(queueWords(v, T), null, 'the count is as old as the reading');
+  assert.deepEqual(linkState(v, T + 4 * MIN), { state: 'lost', since: T - 1000 }, 'the stream stopped too');
+  assert.deepEqual([tooOld(null, T), tooOld(T - 3 * MIN, T), tooOld(T - 3 * MIN - 1, T)], [false, false, true]);
+});

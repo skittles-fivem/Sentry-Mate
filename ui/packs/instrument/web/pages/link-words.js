@@ -34,10 +34,19 @@ export function signalWords(r) {
   return `${r.rssi_dbm} dBm${net ? ` ${net}` : ''}`;
 }
 
+/** Whether an answer the page read at `readAt` is too old to say how the connection is at `now` (a phone that slept, no way
+ *  to the server): its age is the page's, not the app's. */
+export const tooOld = (readAt, now) => readAt != null && now - readAt > QUIET_MS;
+export const CHECKING = { text: 'checking the connection', title: 'This page has not heard from the server for a while. It is asking again.' };
+
+/** When a reading last came in. */
+const readingMs = (link) => link.heard_ms ?? link.last.received_ms;
+
 /** The state at the server clock's `now` and since when: the answer's own, gone on by the clock since it was read. */
 export function linkState(link, now) {
   if (!link?.last) return { state: 'none', since: null };
-  const heard = link.heard_ms ?? link.last.received_ms;
+  // (the live stream's frames are the app's word too: `live_ms`)
+  const heard = Math.max(readingMs(link), link.live_ms ?? 0);
   if (HEARD.has(link.state) && now - heard > QUIET_MS) return { state: 'lost', since: heard };
   if (link.state === 'restarted' && now - link.state_since_ms > RESTARTED_MS) return { state: link.reasons?.[0] || 'ok', since: null };
   return { state: link.state, since: link.state_since_ms };
@@ -56,7 +65,9 @@ export function linkNote(link, now) {
   const last = link.last, signal = signalWords(last), ago = since == null ? '' : ` ${formatRelative(since, now)}`;
   const and = (text, more) => (more ? `${text} · ${more}` : text);
   switch (state) {
-    case 'ok': return { tone: 'live', text: and('Connected', signal), title: 'The SMO app is connected to this server.' };
+    // (its live stream alone says so: the last signal is an old one)
+    case 'ok': if (now - readingMs(link) > QUIET_MS) return { tone: 'live', text: 'Connected', title: 'The SMO app’s live stream comes in. Its readings of the connection stopped, so the signal is not known.' };
+      return { tone: 'live', text: and('Connected', signal), title: 'The SMO app is connected to this server.' };
     case 'weak': return { tone: 'warm', text: and('Weak signal', signal), title: 'The SMO app is connected over a weak signal: uploads and live values can stall.' };
     case 'no_internet': return { tone: 'warm', text: and('No internet', signal), title: 'The SMO app’s network has no internet, as Android says. On a phone’s hotspot the phone may have no service.' };
     case 'uploads_stuck': {
@@ -84,7 +95,7 @@ export function linkHelp(link, now, { logs = false } = {}) {
 /** "12 logs waiting" for a connected app with a queue: null for one or none, and where the note says it (stuck) or it is old. */
 export function queueWords(link, now) {
   const n = link?.last?.logs_waiting;
-  return n >= 2 && ['ok', 'weak', 'no_internet', 'can_quiet'].includes(linkState(link, now).state) ? `${n} logs waiting` : null;
+  return n >= 2 && now - readingMs(link) <= QUIET_MS && ['ok', 'weak', 'no_internet', 'can_quiet'].includes(linkState(link, now).state) ? `${n} logs waiting` : null;
 }
 
 /** The newest reading: "Last reading 2 min ago: -71 dBm Wi-Fi, internet, answer in 84 ms, 3 logs waiting"; null: none. */

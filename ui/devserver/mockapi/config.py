@@ -33,7 +33,8 @@ SCHEDULES = ("none", "ready", "empty", "older", "trouble", "offline", "no-ble", 
 # --link: how good the connection of car c1's SMO app is (resources/link.py)
 # --car-removal: how removing a car goes (resources/removal.py)
 CAR_REMOVAL = ("quick", "restart", "fail", "stuck")
-LINK = ("ok", "weak", "no-internet", "lost", "asleep", "off", "restarted", "rebooted", "can-quiet", "uploads-stuck", "none")
+LINK = ("ok", "weak", "no-internet", "lost", "asleep", "off", "restarted", "rebooted", "can-quiet", "uploads-stuck",
+        "live-only", "none")
 HEALTH_TEST = ("none", "done", "ongoing")
 GPS_FIT = ("none", "disagree", "running", "done", "history")
 CAN_IMPORT = ("none", "running")

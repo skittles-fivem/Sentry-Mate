@@ -109,7 +109,7 @@ async fn ok(c: &mut Client, path: &str) -> Value {
 async fn everyone_who_sees_the_car_reads_it_and_no_one_else() {
     let p = port().await;
     let mut admin = p.s.admin().await;
-    let none = json!({ "last": null, "heard_ms": null, "state": "none", "state_since_ms": null, "reasons": [],
+    let none = json!({ "last": null, "heard_ms": null, "live_ms": null, "state": "none", "state_since_ms": null, "reasons": [],
                        "rebooted": false, "recent": [], "outages": [] });
     assert_eq!(ok(&mut admin, C1).await, none);
 
@@ -165,6 +165,15 @@ async fn a_spell_offline_and_a_lost_app() {
     let o = json!([{ "start_ms": start, "end_ms": start + 10 * MIN, "why": "signal", "alive": true, "net": "wifi",
                      "rssi_dbm": -86 }]);
     assert_eq!(v["outages"], o);
+
+    // its live stream comes all the same: it is connected
+    let mut frame = logfmt::Frame { time_us: 0, bus: 0, id: 0x321, extended: false, len: 8, data: [0; 64] };
+    (frame.time_us, frame.data[0], frame.data[1]) = (p.s.app.now() * 1000, 0x6c, 0x01);
+    assert!(p._engine.live_can_open(1).is_some() && p._engine.live_can_frames(1, &[frame]));
+    let v = ok(&mut admin, C1).await;
+    assert_eq!((&v["state"], &v["state_since_ms"], &v["reasons"]), (&json!("ok"), &Value::Null, &json!([])), "{v}");
+    assert_eq!(v["heard_ms"], json!(start + 10 * MIN), "when a reading last came in stays told");
+    assert!(v["live_ms"].as_u64().is_some_and(|l| l >= now), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

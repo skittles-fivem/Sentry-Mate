@@ -1924,7 +1924,9 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             return None;
         }
         let ids: Vec<String> = vehicles.iter().map(|v| v.0.clone()).collect();
-        let want = if self.inv.backfilling(&ids) || !self.inv.checking.is_empty() {
+        // (a history to read again is not left until the next daily check)
+        let again = vehicles.iter().any(|(t, _, car)| self.inv.read_otherwise(t, *car));
+        let want = if again || self.inv.backfilling(&ids) || !self.inv.checking.is_empty() {
             now_ms
         } else {
             let pdf = self.invoice_pdf_next(now_ms).map_or(u64::MAX, |(t, _)| t.max(now_ms));
@@ -2023,6 +2025,12 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
                     }
                     return Ok(None);
                 }
+                // past the last page: refused rather than empty, or failing each time while the pages before it came
+                let fails = matches!(e, ApiError::BadAnswer | ApiError::Tesla { .. }) && self.inv.errors >= 3;
+                if page > self.inv.first_page.unwrap_or(0) && (refused || fails) {
+                    self.inv.note_ok();
+                    return Ok(Some((0, Vec::new(), 0)));
+                }
                 self.invoice_error(&e, now_ms)?;
                 return Ok(None);
             }
@@ -2050,7 +2058,6 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         let Some(access) = self.creds.access.clone() else { return Ok(()) };
         let vehicles = self.invoice_vehicles();
         let first = self.inv.first_page.unwrap_or(0);
-        let page_size = crate::invoices::PAGE_SIZE as usize;
         // 0. a vehicle matched to another car (or first matched) since its history was read, or read an older way
         // ([`crate::invoices::READ_AS`]): read it again, so its sessions carry the car (a backfill read before the match
         // left them with none, and they matched nothing) and are stored as they are read now
@@ -2058,7 +2065,9 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         for tid in self.inv.rematched(&now_matched) {
             tracing::info!(account = %self.id, vehicle = %tid, "tesla invoices: the vehicle's match or how sessions are read changed, reading its history again");
         }
-        // 1. the backfill: every page of each vehicle's history, once
+        // 1. the backfill: every page of each vehicle's history, once, up to an empty one (Tesla may give fewer records
+        // than asked for on every page). The same page twice is no end yet (page 0 and page 1 may both be the first),
+        // a third time it is
         if let Some((tid, _, car)) = vehicles.iter().find(|v| !self.inv.backfill.get(&v.0).is_some_and(|b| b.done)) {
             let tid = tid.clone();
             let car = *car;
@@ -2078,9 +2087,9 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             };
             let first = self.inv.first_page.unwrap_or(first);
             let b = self.inv.backfill.entry(tid).or_default();
-            let again = !keys.is_empty() && keys == b.last_page;
+            let again = keys == b.last_page && page > first + 1;
             b.found += fresh;
-            b.done = records < page_size || again || page.saturating_sub(first) + 1 >= crate::invoices::MAX_PAGES;
+            b.done = records == 0 || again || page.saturating_sub(first) + 1 >= crate::invoices::MAX_PAGES;
             b.last_page = keys;
             b.next_page = page + 1;
             if self.inv.backfill.values().all(|b| b.done) && self.inv.last_check_ms.is_none() {
@@ -2107,7 +2116,7 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
                 return Ok(());
             };
             let first = self.inv.first_page.unwrap_or(first);
-            if fresh == 0 || records < page_size || page.saturating_sub(first) + 1 >= crate::invoices::CHECK_PAGES {
+            if fresh == 0 || records == 0 || page.saturating_sub(first) + 1 >= crate::invoices::CHECK_PAGES {
                 self.inv.checking.remove(&tid);
             } else {
                 self.inv.checking.insert(tid, page + 1);

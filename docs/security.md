@@ -453,7 +453,7 @@ an admin turns it on** (the password asked again, an audit entry written): befor
   only: no public source names one for China, where Tesla's charging history is not open yet). Two reads, both
   `GET`, nothing else:
   - a page of a car's charging history: `/mobile-app/charging/history?vin=<the car's VIN>&deviceLanguage=en&
-    deviceCountry=US&operationName=getChargingHistoryV2&pageNo=N&pageSize=50`. The VIN goes to Tesla because Tesla
+    deviceCountry=US&operationName=getChargingHistoryV2&pageNo=N&pageSize=25`. The VIN goes to Tesla because Tesla
     asks for it by VIN; it is held in memory only (from the car list) and never kept or logged here;
   - an invoice's PDF: `/mobile-app/charging/invoice/<Tesla's id of it>` (with the same language, country and VIN).
   The records are the shape Tesla documents for its Fleet API's charging history (`sessionId`, `siteLocationName`,

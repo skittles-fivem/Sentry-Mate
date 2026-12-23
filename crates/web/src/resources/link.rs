@@ -3,7 +3,8 @@
 //! everyone who sees the car: a reading has a signal, times and counts, nothing private.
 //!
 //! - `GET /cars/{car}/link`: the newest reading, the state now and since when, the last day's signal, the last spells
-//!   offline.
+//!   offline. The car's live stream counts too: while its frames come the app is connected, also when its readings
+//!   stopped.
 //!
 //! Open pages hear of new readings by the live event `link` ([`cars`]). One that shows the state counts on from
 //! `heard_ms` by itself: that the readings stopped is no event.
@@ -13,6 +14,7 @@ use crate::{ApiResult, AppState, CarParam};
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
+use engine::Engine;
 use ingest::Links;
 use ingest::app_logs::Cars;
 use ingest::link::Reading;
@@ -36,9 +38,15 @@ fn reading(r: &Reading) -> Value {
 async fn link(State(app): State<AppState>, CarParam(car): CarParam) -> ApiResult<Json<Value>> {
     let links = app.service::<Links>()?;
     let keys = keys_of(&app, car).await?;
-    let v = app.blocking_reads(move |app| Ok(links.view(&keys, app.now())?)).await?;
+    let live = app.service::<Engine>().ok().and_then(|e| e.live_can_arrival(car)).map(|(at, _)| at);
+    let v = app
+        .blocking_reads(move |app| {
+            let now = app.now();
+            Ok(links.view(&keys, now)?.with_live(live, now))
+        })
+        .await?;
     Ok(Json(json!({
-        "last": v.last.as_ref().map(reading), "heard_ms": v.heard_ms,
+        "last": v.last.as_ref().map(reading), "heard_ms": v.heard_ms, "live_ms": live,
         "state": v.state, "state_since_ms": v.state_since_ms, "reasons": v.reasons, "rebooted": v.rebooted,
         "recent": v.recent, "outages": v.outages,
     })))

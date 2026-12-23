@@ -488,7 +488,9 @@ fn smo_rows(e: &Engine, now: u64) -> Vec<Row> {
         // (a log noted as later than now came while the server's clock was ahead: not told, as the contacts don't)
         let logs = contacts.into_iter().flat_map(|c| keys().map(|k| c.newest_log(k)));
         r.newest_log_ms = logs.fold(meta.arrived_ms(now), Option::max);
-        r.last_ok_ms = contact.max(r.newest_log_ms);
+        // (frames of its live stream are its word too, also when no request of its uploads came for long)
+        let live = e.live_can_arrival(id).map(|(at, _)| at);
+        r.last_ok_ms = contact.max(r.newest_log_ms).max(live);
         // logs left out are the errors, by why; a log the server recorded and lost, asked of the car again, is not an
         // error (and not a try): it is counted apart. These are totals that fall (a log worked on again or removed),
         // so a fall is no new work.

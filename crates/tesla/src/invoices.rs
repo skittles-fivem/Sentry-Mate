@@ -5,7 +5,7 @@
 //! source names one for China, where Tesla's charging history is not open yet):
 //!
 //! - **The charging history** of a vehicle, a page at a time: `/mobile-app/charging/history?vin=...&
-//!   deviceLanguage=en&deviceCountry=US&operationName=getChargingHistoryV2&pageNo=N&pageSize=50` (the route Tesla's
+//!   deviceLanguage=en&deviceCountry=US&operationName=getChargingHistoryV2&pageNo=N&pageSize=25` (the route Tesla's
 //!   app uses with an Owner API token). Its records are the shape Tesla documents for the Fleet API's
 //!   `/api/1/dx/charging/history`: `sessionId`, `vin`, `siteLocationName`, `chargeStartDateTime`,
 //!   `chargeStopDateTime`, `unlatchDateTime`, `countryCode`, `fees[]` (`feeType` `CHARGING` / `PARKING`, `currencyCode`,
@@ -22,10 +22,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Records asked per page.
-pub const PAGE_SIZE: u32 = 50;
+/// Records asked per page. Tesla may give fewer than asked: a short page is not the last one, an empty page is.
+pub const PAGE_SIZE: u32 = 25;
 /// Pages read at most per vehicle in one daily check (new sessions are few).
-pub const CHECK_PAGES: u32 = 5;
+pub const CHECK_PAGES: u32 = 10;
 /// The most pages of one vehicle's history read in a backfill (a lifetime of Supercharging is well under this).
 pub const MAX_PAGES: u32 = 400;
 /// A PDF that failed is tried again this much later; after [`PDF_TRIES`] times only every [`PDF_RETRY_LATE_MS`].
@@ -138,8 +138,9 @@ pub struct Backfill {
     pub read_as: u32,
 }
 
-/// How sessions are read now: a backfill read an older way ([`Backfill::read_as`]) is done again once.
-pub const READ_AS: u32 = 1;
+/// How sessions are read now: a backfill read an older way ([`Backfill::read_as`]) is done again once. 2: up to an
+/// empty page (before, a page shorter than asked ended it, and the older sessions were never read).
+pub const READ_AS: u32 = 2;
 
 impl Progress {
     /// Starts the backfill again for each vehicle (Tesla id, the car it is matched to now) whose history was read
@@ -148,14 +149,17 @@ impl Progress {
     pub fn rematched(&mut self, vehicles: &[(String, Option<model::CarId>)]) -> Vec<String> {
         let mut again = Vec::new();
         for (tid, car) in vehicles {
-            if let Some(b) = self.backfill.get(tid)
-                && (b.car != Some(*car) || b.read_as < READ_AS)
-            {
+            if self.read_otherwise(tid, *car) {
                 self.backfill.remove(tid);
                 again.push(tid.clone());
             }
         }
         again
+    }
+
+    /// Whether the history of the vehicle `tid` was read for another car than `car`, or an older way ([`READ_AS`]).
+    pub fn read_otherwise(&self, tid: &str, car: Option<model::CarId>) -> bool {
+        self.backfill.get(tid).is_some_and(|b| b.car != Some(car) || b.read_as < READ_AS)
     }
 
     /// Whether a backfill is not done for some vehicle of `vehicles` (Tesla ids).
@@ -249,8 +253,14 @@ fn round(v: f64, places: i32) -> f64 {
     (v * m).round() / m
 }
 
-/// The records of a history answer: `{ data: [...] }`, `{ response: { data: [...] } }` or `{ response: [...] }`.
+/// The records of a history answer: `{ data: [...] }`, `{ response: { data: [...] } }` or `{ response: [...] }`; a
+/// `data` of `null` holds none.
 fn records(v: &Value) -> Option<&Vec<Value>> {
+    static NONE: Vec<Value> = Vec::new();
+    let data = v.get("data").or_else(|| v.get("response").and_then(|r| r.get("data")));
+    if data.is_some_and(Value::is_null) {
+        return Some(&NONE);
+    }
     v.get("data")
         .and_then(Value::as_array)
         .or_else(|| v.get("response").and_then(|r| r.get("data")).and_then(Value::as_array))
@@ -597,7 +607,7 @@ mod tests {
     #[test]
     fn paths_carry_only_checked_values() {
         let vin = crate::FullVin::new("5YJ3E1EA0PF000001");
-        assert!(history_path(&vin, 3).unwrap().contains("&pageNo=3&pageSize=50"));
+        assert!(history_path(&vin, 3).unwrap().contains("&pageNo=3&pageSize=25"));
         assert!(history_path(&crate::FullVin::new("5YJ3E1EA0PF00000&"), 0).is_none());
         assert!(invoice_path("../x", None).is_none());
         assert_eq!(

@@ -60,8 +60,9 @@ and a move. Before the first reading nothing is written.
 
 ## What the server makes of it
 
-`GET /api/v1/cars/{car}/link` ([ui-api.md](ui-api.md)), for everyone who sees the car. The newest reading is the one with
-the latest `t`; a `t` after the server got the reading, or over 7 days before, is not believed: the time it came in counts.
+`GET /api/v1/cars/{car}/link` ([ui-api.md](ui-api.md)), for everyone who sees the car. The newest reading is the one
+that came in last (of one request, the one with the latest `t`): the app sends them oldest first, so a unit whose clock
+went back is not taken for one that still sleeps. A `t` after the server got the reading, or over 7 days before, is not believed: the time it came in counts.
 
 | `state` | When |
 |---|---|
@@ -74,6 +75,10 @@ the latest `t`; a `t` after the server got the reading, or over 7 days before, i
 | `weak` | Wi-Fi at -80 dBm or less, a mobile network at -115 dBm or less, or `level` 0. |
 | `can_quiet` | `can_age_ms` over 60 seconds. |
 | `ok` | None of these. |
+
+The car's live stream counts too. The app sends both, so while its frames came in within the last 3 minutes the app is
+never `lost`, `asleep` or `off`: it is `ok`, without a `state_since_ms`, and `heard_ms` still says when a reading last
+came in (`live_ms`: the newest frame). Frames up to 45 seconds after the last reading are the last ones of a unit that goes.
 
 The first that fits, in this order. `reasons` names each of `no_internet`, `uploads_stuck`, `weak` and `can_quiet` that
 the last reading shows, also when the app is lost.

@@ -10,7 +10,7 @@ from .helpers import NOW, Running, ServerCase
 PATH = "/api/v1/cars/c1/link"
 LAST = {"run", "seq", "t", "received_ms", "event", "up_s", "net", "rssi_dbm", "level", "internet", "rtt_ms", "can_age_ms",
         "logs_waiting", "last_upload_ms", "upload_error"}
-STATES = {"rebooted": "restarted"}
+STATES = {"rebooted": "restarted", "live-only": "ok"}
 
 
 class Link(ServerCase):
