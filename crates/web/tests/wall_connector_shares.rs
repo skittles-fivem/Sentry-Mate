@@ -473,6 +473,35 @@ async fn a_charge_that_warmed_the_car_has_its_share_of_the_session() {
     w.svc.stop();
 }
 
+/// A charge of the plug-in that only the Tesla API saw has the wall's power as what went into the pack, a little over its
+/// grid energy: the session is shared by the grid energies all the same, that charge's pack energy being worked out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_charge_only_the_api_saw_does_not_undo_the_shares_by_the_grid() {
+    let w = world().await;
+    let day = MIDNIGHT - 10 * H;
+    let put = |start: u64, pack: f64, grid: f64, km: f64, inputs: model::Inputs| {
+        w.charge_from_grid(start, 1, Some(pack), Some(grid));
+        let mut ch: Charge = w.db.get(w.car, start).unwrap().unwrap();
+        (ch.start_range_km, ch.end_range_km, ch.inputs) = (Some(200.0), Some(200.0 + km), inputs);
+        w.db.upsert(w.car, &[ch]).unwrap();
+    };
+    // (what a km of range takes, learnt: 0.15 kWh)
+    for i in 1..=4 {
+        put(day - i * 48 * H, 15.0, 16.5, 100.0, model::Inputs::SMO);
+    }
+    w.session(day, 5, 21.0);
+    put(day, 15.0, 16.0, 100.0, model::Inputs::SMO);
+    put(day + 3 * H, 4.1, 4.0, 10.0, model::Inputs::TESLA_API);
+    let mut admin = w.s.admin().await;
+    for (part, want) in [(day, 16.8), (day + 3 * H, 4.2)] {
+        let r = admin.get(&format!("/api/v1/cars/c{}/charges/{part}", w.car)).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let wall = r.json()["wall_connector"].clone();
+        assert!((wall["energy_kwh"].as_f64().unwrap() - want).abs() < 1e-6, "{want}: {wall}");
+    }
+    w.svc.stop();
+}
+
 /// A session from 22:00 to 05:00 is in the period (and the bucket) it starts in, whole, and not in the next one: two
 /// periods in a row add up to the two as one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

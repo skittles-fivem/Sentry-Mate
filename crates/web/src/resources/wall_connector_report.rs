@@ -741,7 +741,7 @@ pub(super) fn cost_within(
         .iter()
         .map(|a| {
             let s = &a.session;
-            let kwh = s.energy_kwh().unwrap_or(0.0) * share_of(s, &a.charges, ch.id);
+            let kwh = s.energy_kwh().unwrap_or(0.0) * share_of(e, s, &a.charges, ch.id);
             (s.start_ms, s.end_ms.unwrap_or(s.last_ms), kwh)
         })
         .collect();
@@ -763,7 +763,7 @@ fn cost(e: &Engine, a: &Attributed, all: &[Attributed], kwh: f64) -> Costs {
     for ch in &a.charges {
         match cost_within(e, ch, all, here) {
             Some(c) => costs.push(c),
-            None => *without.get_or_insert(0.0) += kwh * share_of(&a.session, &a.charges, ch.id),
+            None => *without.get_or_insert(0.0) += kwh * share_of(e, &a.session, &a.charges, ch.id),
         }
     }
     costs.extend(without.and_then(flat));

@@ -680,20 +680,29 @@ fn live_shown(
 /// by their energy from the grid where the car measured it of each (a top-up that warmed the car took energy and left
 /// next to none in the pack), else by their energy into the pack, each counted for the part of its time in the session
 /// (a charge may go on over two sessions), or by the time they share with it when the energy of one is not known.
-pub(super) fn share_of(s: &Session, charges: &[model::Charge], id: u64) -> f64 {
+pub(super) fn share_of(e: &Engine, s: &Session, charges: &[model::Charge], id: u64) -> f64 {
+    if let [only] = charges {
+        return if only.id == id { 1.0 } else { 0.0 };
+    }
     let in_session = |c: &model::Charge| s.overlap_ms(c.start_ms, c.end_ms).max(1) as f64;
-    let pack = |c: &model::Charge| c.energy_added_kwh.filter(|k| *k > 0.0);
+    // (both as the charge's page shows them: a charge the car's own data has no part of holds the wall's power as what
+    // went into the pack)
+    let known = |k: Option<f64>| k.filter(|k| *k > 0.0);
+    let pack: Vec<Option<f64>> =
+        charges.iter().map(|c| known(engine::query::charges::energy_into_pack(e, c))).collect();
     // (one that is less than what went into the pack is not all of the charge's)
-    let grid = |c: &model::Charge| c.energy_used_kwh.filter(|g| *g > 0.0 && *g >= c.energy_added_kwh.unwrap_or(0.0));
-    let of: &dyn Fn(&model::Charge) -> Option<f64> =
-        if charges.iter().all(|c| grid(c).is_some()) { &grid } else { &pack };
-    let known = charges.iter().all(|c| of(c).is_some());
-    let weight = |c: &model::Charge| match of(c) {
-        Some(k) if known => k * in_session(c) / c.end_ms.saturating_sub(c.start_ms).max(1) as f64,
-        _ => in_session(c),
+    let grid: Vec<Option<f64>> = charges
+        .iter()
+        .zip(&pack)
+        .map(|(c, p)| known(engine::query::charges::energy_from_grid(e, c)).filter(|g| *g >= p.unwrap_or(0.0)))
+        .collect();
+    let of = [grid, pack].into_iter().find(|v| v.iter().all(Option::is_some));
+    let weight = |(i, c): (usize, &model::Charge)| match of.as_ref().and_then(|v| v.get(i).copied().flatten()) {
+        Some(k) => k * in_session(c) / c.end_ms.saturating_sub(c.start_ms).max(1) as f64,
+        None => in_session(c),
     };
-    let all: f64 = charges.iter().map(weight).sum();
-    charges.iter().find(|c| c.id == id).map_or(0.0, |c| weight(c) / all)
+    let all: f64 = charges.iter().enumerate().map(weight).sum();
+    charges.iter().enumerate().find(|(_, c)| c.id == id).map_or(0.0, |x| weight(x) / all)
 }
 
 /// A charge's energy from the wall, for its detail: `{ connector, name, energy_kwh, efficiency, losses_kwh, cost,
@@ -715,7 +724,7 @@ pub fn wall_of_charge(app: &AppState, e: &Engine, ch: &model::Charge) -> Value {
     for a in rows.iter().filter(|a| a.car == Some(ch.car) && a.charges.iter().any(|x| x.id == ch.id)) {
         let of = by.entry(a.connector.id.clone()).or_insert_with(|| (a.connector.clone(), Vec::new(), 0.0));
         of.1.push(&a.session);
-        of.2 += a.session.energy_kwh().unwrap_or(0.0) * share_of(&a.session, &a.charges, ch.id);
+        of.2 += a.session.energy_kwh().unwrap_or(0.0) * share_of(e, &a.session, &a.charges, ch.id);
     }
     let best = by
         .values()

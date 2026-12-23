@@ -937,7 +937,7 @@ pub fn energy_into_pack(e: &Engine, ch: &Charge) -> Option<f64> {
 
 /// The energy a finished charge took from the grid, put right where the row's own is not the charge's
 /// ([`charge_mend::mended`]).
-pub(crate) fn energy_from_grid(e: &Engine, ch: &Charge) -> Option<f64> {
+pub fn energy_from_grid(e: &Engine, ch: &Charge) -> Option<f64> {
     charge_mend::mended(e, ch.car, ch).map_or(ch.energy_used_kwh, |m| m.0.energy_used_kwh)
 }
 
