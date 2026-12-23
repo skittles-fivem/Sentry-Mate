@@ -39,6 +39,7 @@ import { setpointOf, driveUnits, chargePins, whileDriving, chargeTarget } from '
 import { wallNowBlock, wallReadMs, wallOld } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
+import { countText } from './not-logged.js';
 import { usualMinute } from './usual-minute.js';
 import { stepDigits } from './axis-digits.js';
 import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panelsFor, changedKeys, lagSentence, logLagS, LIVE_FAST_MS } from './live-now.js';
@@ -1198,7 +1199,7 @@ export async function mount(ctx) {
   async function loadLastCharge() {
     const turn = ++lastTurn;
     try {
-      const pg = await ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, {}, { limit: 1 });
+      const pg = await ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, { not_logged: 'no' }, { limit: 1 });
       if (!ctx.alive() || turn !== lastTurn) return;
       lastWaits = false;
       lastCharge = historyRows(pg.items).find((c) => c.end_ms != null) || null;
@@ -1217,7 +1218,7 @@ export async function mount(ctx) {
     if (scheduleHint && scheduleFor === pid) return;
     learning = true;
     try {
-      const pg = await ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, { places: pid }, { limit: 20 });
+      const pg = await ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, { places: pid, not_logged: 'no' }, { limit: 20 });
       const mins = pg.items.map((c) => { const d = new Date(c.start_ms); const p = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d).split(':'); return +p[0] * 60 + +p[1]; });
       if (mins.length < 3 || !ctx.alive()) return;
       if (now.location?.place?.id !== pid) return;
@@ -1288,14 +1289,14 @@ export async function mount(ctx) {
     const fig = (v) => (blank ? null : v);
     // (only a charge the car's own logs saw, with its energy not worked out, was measured by the counters)
     const counted = inPeriod.filter((c) => hasKind(c, 'smo') && !c.energy_note).length;
-    const addedFrom = !inPeriod.length ? '' : counted === inPeriod.length ? ', from the pack’s counters' : counted ? ', only some of them measured by the pack’s counters' : ', not measured by the pack’s counters';
+    const addedFrom = !inPeriod.length ? '' : counted === inPeriod.length && !row.charges_not_logged ? ', from the pack’s counters' : counted ? ', only some of them measured by the pack’s counters' : ', not measured by the pack’s counters';
 
     const periodBtn = h('button', { class: 'btn btn--sm', type: 'button', onclick: (e) => openPeriodPicker(e.currentTarget), cover: 'overview.control.time_range', title: 'Choose the period (shared by every page)' }, icon('calendar', 'ico--sm'), p.preset === 'custom' ? 'Custom period' : p.label, icon('chev-d', 'ico--sm'));
     const summary = h('div', { class: 'window-figures' },
       metric('Distance driven', fig(row.distance_logged_km), 'distance', { cover: 'overview.stat.distance_logged', why: blank, explain: blank ? (noStats ? 'The period figures did not load; the charts below may still show data.' : 'Nothing was logged in this period, so it is not known whether the car moved.') : `${row.drives ?? 0} ${row.drives === 1 ? 'drive' : 'drives'} logged in the period${partNote}` }),
       metric('Net consumption', fig(row.net_wh_per_km), 'efficiency', { cover: 'overview.stat.consumption_net', explain: blank ? null : `Energy the pack gave while driving, regen taken off, per distance.${partNote}`, why: blank || 'No drive in the period' }),
       metric('Gross consumption', fig(row.gross_wh_per_km), 'efficiency', { cover: 'overview.stat.consumption_gross', explain: blank ? null : `Everything used, parked time included, from the pack’s own counters, per distance.${partNote}`, why: blank || 'No drive in the period' }),
-      metric('Energy added', fig(row.energy_added_kwh), 'energy', { why: blank, explain: blank ? null : `${row.charges ?? 0} ${row.charges === 1 ? 'charge' : 'charges'}${addedFrom}${partNote}` }));
+      metric('Energy added', fig(row.energy_added_kwh), 'energy', { why: blank, explain: blank ? null : `${row.charges ?? 0} ${row.charges === 1 ? 'charge' : 'charges'}${row.charges_not_logged ? ` (${countText(row.charges_not_logged)})` : ''}${addedFrom}${partNote}` }));
 
     const battEl = h('div', { class: 'chart chart--batt' });
     const packEl = h('div', { class: 'chart chart--pack' });

@@ -167,11 +167,16 @@ pub(crate) fn now_of(x: FleetEntry) -> Option<Now> {
 /// [`now_of`] of a car's whole fleet entry.
 pub(crate) fn entry(mut x: FleetEntry) -> FleetEntry {
     if let Some(n) = &mut x.summary.now {
-        // (its values are of different moments: each is looked at by itself)
-        timeline::guard::drop_out_of_bounds(&mut n.sample);
-        timeline::guard::drop_empty(&mut n.sample);
+        clean_now(n);
     }
     x
+}
+
+/// What [`now_of`] takes out of a stored Now.
+pub(crate) fn clean_now(n: &mut Now) {
+    // (its values are of different moments: each is looked at by itself)
+    timeline::guard::drop_out_of_bounds(&mut n.sample);
+    timeline::guard::drop_empty(&mut n.sample);
 }
 
 #[cfg(test)]

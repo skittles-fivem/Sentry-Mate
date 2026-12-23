@@ -69,6 +69,9 @@ pub struct Spell {
     /// The car drove during it with no log of it (the odometer moved): how much it lost while parked is not known.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub moved_unlogged: bool,
+    /// The charge no input logged that lies in it ([`super::not_logged`]): how much it lost is not known either.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub charge_not_logged: Option<String>,
     pub avg_power_w: Option<f64>,
     pub awake_avg_power_w: Option<f64>,
     pub battery_min_c: Option<f64>,
@@ -131,7 +134,7 @@ pub(crate) struct Busy {
     pub live: bool,
 }
 
-fn of_drive(d: &Drive, live: Option<u64>) -> Busy {
+pub(crate) fn of_drive(d: &Drive, live: Option<u64>) -> Busy {
     Busy {
         start: d.start_ms,
         end: d.end_ms,
@@ -149,7 +152,7 @@ fn of_drive(d: &Drive, live: Option<u64>) -> Busy {
     }
 }
 
-fn of_charge(ch: &Charge, live: Option<u64>) -> Busy {
+pub(crate) fn of_charge(ch: &Charge, live: Option<u64>) -> Busy {
     Busy {
         start: ch.start_ms,
         end: ch.end_ms,
@@ -168,12 +171,23 @@ fn of_charge(ch: &Charge, live: Option<u64>) -> Busy {
 }
 
 /// For each of `busy`, whether the car drove with no log of it between that drive or charge and the one after it (`next`
-/// after the last): the odometer moved more than [`MOVED_KM`] between two readings of it. A charge with no odometer
-/// that can be true lies somewhere in between, so all the stays between the two readings count as moved. After the
-/// last one of all, `now` is the odometer of the car's newest values and when it was read. Where a drive says nothing of
-/// its odometer, nothing is known to have moved.
+/// after the last): the odometer moved more than [`MOVED_KM`] ([`moved_km`]). Where a drive says nothing of its
+/// odometer, nothing is known to have moved.
 fn moved(odo: &Odometer, busy: &[Busy], next: Option<&Busy>, now: Option<(u64, f64)>) -> Vec<bool> {
-    let mut out = vec![false; busy.len()];
+    moved_km(odo, busy, next, now).into_iter().map(|km| km.is_some_and(|km| km > MOVED_KM)).collect()
+}
+
+/// For each of `busy`, what the odometer moved (km) between that drive or charge and the one after it (`next` after the
+/// last), where two readings tell. A charge with no odometer that can be true lies somewhere in between, so all the
+/// stays between the two readings have the whole of it. After the last one of all, `now` is the odometer of the car's
+/// newest values and when it was read.
+pub(crate) fn moved_km(
+    odo: &Odometer,
+    busy: &[Busy],
+    next: Option<&Busy>,
+    now: Option<(u64, f64)>,
+) -> Vec<Option<f64>> {
+    let mut out = vec![None; busy.len()];
     let all: Vec<&Busy> = busy.iter().chain(next).collect();
     let (Some(first), Some(end)) = (all.first(), all.last()) else { return out };
     // the last reading: after which of `all` the car stood at it, and its km (a charge first: the drive before it)
@@ -188,10 +202,8 @@ fn moved(odo: &Odometer, busy: &[Busy], next: Option<&Busy>, now: Option<(u64, f
                 (km, km)
             }
         };
-        if let (Some((i, km)), Some(to)) = (last, came)
-            && to - km > MOVED_KM
-        {
-            out[i..j].fill(true);
+        if let (Some((i, km)), Some(to)) = (last, came) {
+            out[i..j].fill(Some(to - km));
         }
         last = match left {
             Some(km) => Some((j, km)),
@@ -202,10 +214,8 @@ fn moved(odo: &Odometer, busy: &[Busy], next: Option<&Busy>, now: Option<(u64, f
     // (a charge last: the drive after it)
     let after = odo.drives_beside(end.start.saturating_add(1)).1;
     let after = after.or_else(|| now.filter(|_| next.is_none()).and_then(|(t, km)| odo.fitting(t, km)));
-    if let (Some((i, km)), Some(to)) = (last, after)
-        && to - km > MOVED_KM
-    {
-        out[i..].fill(true);
+    if let (Some((i, km)), Some(to)) = (last, after) {
+        out[i..].fill(Some(to - km));
     }
     out
 }
@@ -636,7 +646,9 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
     let now = crate::now_ms();
     let b = b.min(now);
     let (busy, next) = busy_around(e, c, a, b)?;
-    let states = super::timeline::states_once(e, car, a, b, &Shown::new(e, car, None)?)?;
+    let shown = Shown::new(e, car, None)?;
+    let states = super::timeline::states_once(e, car, a, b, &shown)?;
+    let charged = super::not_logged::Estimates::new(e, c, None, &shown)?;
     // where the last spell ends: now, or where the history of a car that an import alone knows, or a sold one's, ends
     let history_end = super::timeline::history_end(e, car)?;
     let last_end = history_end.map_or(now, |t| t.min(now));
@@ -718,8 +730,11 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
         let (energy, method) = rated.energy(first.as_ref(), last.as_ref(), range0, range1)?;
         // (driving with no log of it is no energy lost while parked)
         let moved_unlogged = moved[i];
-        let energy = energy.filter(|_| !moved_unlogged);
-        let lost = range0.zip(range1).map(|(r0, r1)| r0 - r1).filter(|_| !moved_unlogged);
+        // (nor is what a charge no input logged hides)
+        let charge_not_logged = charged.meeting(x, y).map(|id| id.to_string());
+        let known_loss = !moved_unlogged && charge_not_logged.is_none();
+        let energy = energy.filter(|_| known_loss);
+        let lost = range0.zip(range1).map(|(r0, r1)| r0 - r1).filter(|_| known_loss);
         // the time its figures were measured over: up to the drive or charge after it, else to the car's newest data
         let measured = match (n, heard) {
             (None, Some(t)) => y.min(t).saturating_sub(x),
@@ -770,6 +785,7 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
             energy_kwh: r(energy, 3),
             energy_method: method,
             moved_unlogged,
+            charge_not_logged,
             avg_power_w: r(energy.filter(|_| measured > 60_000).map(|k| k * 1000.0 / hours), 0),
             awake_avg_power_w: None,
             battery_min_c: None,

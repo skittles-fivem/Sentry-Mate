@@ -1626,14 +1626,16 @@ impl Engine {
 /// The holds of a GPS layout change's day of logs in place ([`Engine::redo_positions`]): one car's records
 /// ([`records::Hold::of`]), samples, Now and firmware notes held while its lock is held; turned off when dropped,
 /// what was not written dropped with them (as a kill would). One car at a time: `None` when another holds.
-struct DayHolds<'e> {
+pub(crate) struct DayHolds<'e> {
     e: &'e Engine,
-    records: records::Hold,
+    car: CarId,
+    /// (`None` once let go: as these drop)
+    records: Option<records::Hold>,
     _one: std::sync::MutexGuard<'e, ()>,
 }
 
 impl<'e> DayHolds<'e> {
-    fn new(e: &'e Engine, car: CarId) -> Option<DayHolds<'e>> {
+    pub(crate) fn new(e: &'e Engine, car: CarId) -> Option<DayHolds<'e>> {
         let one = e.inner.day_holding.try_lock().ok()?;
         // (a full rebuild's shadow holds on its own engine; this engine holds nothing else meanwhile)
         e.hold_car(Some(car));
@@ -1641,22 +1643,30 @@ impl<'e> DayHolds<'e> {
         e.smo_hold(true);
         e.now_hold(true);
         e.fw_hold(true);
-        Some(DayHolds { e, records, _one: one })
+        Some(DayHolds { e, car, records: Some(records), _one: one })
     }
 
     /// Writes what is held, in the order a log writes it (its samples, its Now, its firmware notes, its records).
-    fn write(&self) -> Result<()> {
+    pub(crate) fn write(&self) -> Result<()> {
         self.e.smo_write_held()?;
         self.e.now_write_held()?;
         self.e.fw_write_held()?;
-        self.records.write()
+        self.records.as_ref().map_or(Ok(()), records::Hold::write)
     }
 }
 
 impl Drop for DayHolds<'_> {
     fn drop(&mut self) {
         self.e.smo_hold(false);
-        self.e.now_hold(false);
+        {
+            // the Now and its values' times let go as one: a day left unwritten (the engine stopping) goes back to the
+            // stored Now with the stored times, and no read or live merge pairs one's values with the other's times
+            let l = self.e.now_lock(self.car);
+            let _now = lock(&l);
+            let _writing = self.e.now_writing(self.car).ok();
+            self.e.now_hold(false);
+            self.records = None;
+        }
         self.e.fw_hold(false);
         self.e.hold_car(None);
     }

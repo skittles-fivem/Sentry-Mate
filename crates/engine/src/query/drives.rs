@@ -385,11 +385,30 @@ impl Figures {
     }
 }
 
-/// A drive's top speed (km/h), where it can be one: an import read about once a minute may have met a short drive only
-/// while it was slow, and a top speed below the drive's average is none.
-fn top_speed(d: &Drive, duration_ms: u64) -> Option<f64> {
+/// The shortest drive (km) whose average speed is trusted over its top speed: a shorter one's distance is a step or two
+/// of the odometer over a few seconds.
+const AVERAGE_MIN_KM: f64 = 1.0;
+
+/// A drive's average and top speed (km/h), each where it can be one. An import may give an average above the top speed:
+/// on a very short drive ([`AVERAGE_MIN_KM`]) the average is the false one; on a longer one the top speed is, as an
+/// import read about once a minute may have met the drive only while it was slow. A top speed of 0 is none either.
+fn speeds(d: &Drive, duration_ms: u64) -> (Option<f64>, Option<f64>) {
     let average = d.distance_km.filter(|_| duration_ms > 0).map(|km| km / (duration_ms as f64 / 3_600_000.0));
-    d.speed_max_kmh.filter(|top| !d.source.is_imported() || average.is_none_or(|a| *top + 1.0 >= a))
+    let (Some(a), Some(top), true) = (average, d.speed_max_kmh, d.source.is_imported()) else {
+        return (average, d.speed_max_kmh);
+    };
+    if top + 1.0 >= a {
+        (average, d.speed_max_kmh)
+    } else if d.distance_km.is_some_and(|km| km < AVERAGE_MIN_KM) {
+        (None, Some(top).filter(|t| *t > 0.0))
+    } else {
+        (average, None)
+    }
+}
+
+/// A drive's top speed ([`speeds`]).
+fn top_speed(d: &Drive, duration_ms: u64) -> Option<f64> {
+    speeds(d, duration_ms).1
 }
 
 pub(crate) fn view(c: &Car, d: &Drive, x: &Ctx) -> DriveView {
@@ -434,7 +453,7 @@ pub(crate) fn view(c: &Car, d: &Drive, x: &Ctx) -> DriveView {
         start_odometer_km: r(d.start_odometer_km, 3),
         end_odometer_km: r(d.end_odometer_km, 3),
         distance_km,
-        speed_avg_kph: r(d.distance_km.filter(|_| duration > 0).map(|km| km / (duration as f64 / 3_600_000.0)), 1),
+        speed_avg_kph: r(speeds(d, duration).0, 1),
         speed_max_kph: r(top_speed(d, duration), 1),
         power_max_kw: r(d.power_max_kw, 1),
         power_min_kw: r(d.power_min_kw, 1),

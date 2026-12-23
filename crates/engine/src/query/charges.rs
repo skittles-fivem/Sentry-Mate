@@ -6,6 +6,7 @@
 //! across restarts, while what it was made from stays the same ([`FillDone`]).
 
 use super::charge_mend;
+use super::not_logged::Estimates;
 use super::now::kind_word;
 use super::system::Shown;
 use super::{
@@ -39,7 +40,8 @@ pub struct Position {
 pub struct Cost {
     pub amount: f64,
     pub currency: String,
-    /// `tariff`, `manual`, `free_supercharging`, `teslamate`.
+    /// `tariff`, `manual`, `free_supercharging`, `teslamate`, or `estimated` (as the other charges at the place cost:
+    /// [`super::not_logged`]).
     pub source: String,
     /// A Supercharger invoice's cost with its tax (its PDF gave it): the part before tax and the tax (`amount` is
     /// their sum). Left out otherwise.
@@ -76,6 +78,9 @@ pub struct ChargeFlags {
     /// newest values in a list sorted by start, with no detail page, no cost and none of the figures the row
     /// will have.
     pub provisional: bool,
+    /// An estimate: the battery rose while the car stood still and no input logged a charge ([`super::not_logged`]). Its
+    /// start and end are the window it lies in.
+    pub not_logged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -85,7 +90,8 @@ pub struct ChargeView {
     pub time_zone: String,
     pub start_ms: u64,
     pub end_ms: Option<u64>,
-    pub charging_ms: u64,
+    /// Null only for a charge no input logged ([`ChargeFlags::not_logged`]).
+    pub charging_ms: Option<u64>,
     /// How long the cable was in: null until the plug-in span is decoded (the charging time is no stand-in for it).
     pub plugged_ms: Option<u64>,
     /// `ac`, `dc` or null: as an input said, else as told from the rest of the charge ([`kind_of`]).
@@ -548,7 +554,7 @@ fn fallback_named(
 }
 
 /// Gives a charge view with no place and no address the name [`fallback_name`] finds.
-fn name_unnamed(e: &Engine, c: &Car, ch: &Charge, x: &Ctx, v: &mut ChargeView) -> QResult<()> {
+pub(crate) fn name_unnamed(e: &Engine, c: &Car, ch: &Charge, x: &Ctx, v: &mut ChargeView) -> QResult<()> {
     if v.place.is_none()
         && v.address.short.is_none()
         && let Some((name, from)) = fallback_named(e, c.id, ch, &x.towns)?
@@ -899,7 +905,7 @@ const KWH_FLAT_SOC: f64 = 5.0;
 /// ... and per % it did move (the most a % can take, with room for the largest packs and their losses).
 const KWH_PER_PCT_MAX: f64 = 1.5;
 /// Over this average power (kW) the energy cannot have come in the charge's time: no car charges faster.
-const POWER_PHYSICAL_KW: f64 = 350.0;
+pub(crate) const POWER_PHYSICAL_KW: f64 = 350.0;
 /// A charge shorter than this (ms) whose % did not move has no average power worth showing.
 const SHORT_FLAT_MS: u64 = 10 * 60_000;
 
@@ -997,7 +1003,7 @@ pub(crate) fn as_started(e: &Engine, ch: &Charge, x: &Ctx) -> QResult<Charge> {
     if ch.source.is_imported() { as_ended(e, ch, x) } else { Ok(ch.clone()) }
 }
 
-fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeView {
+pub(crate) fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeView {
     let live = x.live == Some(ch.id);
     let ms = ch.end_ms.saturating_sub(ch.start_ms);
     let place = ch.position.as_ref().and_then(|p| x.places.place_at(p.lat, p.lon));
@@ -1057,7 +1063,7 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
         time_zone: c.time_zone.clone(),
         start_ms: ch.start_ms,
         end_ms: (!live).then_some(ch.end_ms),
-        charging_ms: ms,
+        charging_ms: Some(ms),
         plugged_ms: None,
         kind: kind.kind.map(kind_word),
         kind_inferred: kind.why.is_some(),
@@ -1104,7 +1110,7 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
         from: super::Sources::of(ch.source, ch.inputs),
         value_sources: Default::default(),
         has_gaps: false,
-        flags: ChargeFlags { in_progress: live, gap_ms: 0, provisional: false },
+        flags: ChargeFlags { in_progress: live, ..ChargeFlags::default() },
         name_from: if ch.address.is_some() { NameFrom::Address } else { NameFrom::None },
     }
 }
@@ -1120,7 +1126,7 @@ pub(crate) fn provisional_view(c: &Car, p: &super::now::Provisional) -> ChargeVi
         time_zone: c.time_zone.clone(),
         start_ms: a.start_ms,
         end_ms: None,
-        charging_ms: p.at_ms.saturating_sub(a.start_ms),
+        charging_ms: Some(p.at_ms.saturating_sub(a.start_ms)),
         plugged_ms: None,
         kind: None,
         kind_inferred: false,
@@ -1159,7 +1165,7 @@ pub(crate) fn provisional_view(c: &Car, p: &super::now::Provisional) -> ChargeVi
         from: super::Sources::of(Source::Live, a.inputs),
         value_sources: Default::default(),
         has_gaps: false,
-        flags: ChargeFlags { in_progress: true, gap_ms: 0, provisional: true },
+        flags: ChargeFlags { in_progress: true, provisional: true, ..ChargeFlags::default() },
         name_from: NameFrom::None,
     }
 }
@@ -1395,6 +1401,8 @@ pub struct ChargesQuery {
     pub min_duration_min: Option<f64>,
     pub source: Option<String>,
     pub flags: Option<String>,
+    /// Only the charges no input logged (`true`), or none of them (`false`): [`super::not_logged`].
+    pub not_logged: Option<bool>,
     /// `start` (default), `energy`, `duration`, `cost`, `power_max`, `end_soc`.
     pub sort: Option<String>,
     pub dir: Option<String>,
@@ -1420,7 +1428,11 @@ pub struct Totals {
     pub dc_inlet_kwh: Option<f64>,
     pub cost_by_currency: Vec<Money>,
     pub unpriced: u64,
+    /// Over the charges whose time is known.
     pub avg_duration_ms: Option<u64>,
+    /// Of `count`, the charges no input logged ([`super::not_logged`]), and what of `cost_by_currency` is theirs.
+    pub charges_not_logged: u64,
+    pub cost_not_logged_by_currency: Vec<Money>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1491,8 +1503,19 @@ impl<'a> Filter<'a> {
         true
     }
 
+    /// [`Filter::row_may`] for the finished view of a charge no input logged: its kind is not told from its time.
+    fn view_may(&self, v: &ChargeView) -> bool {
+        let kinds = self.q.kind.as_deref().filter(|k| !k.is_empty());
+        let here = v.place.as_ref().and_then(|p| super::parse_place(&p.id));
+        kinds.is_none_or(|k| k.split(',').any(|w| w == v.kind.unwrap_or("unknown")))
+            && self.places.as_ref().is_none_or(|ps| here.is_some_and(|id| ps.contains(&id)))
+    }
+
     fn matches(&self, v: &ChargeView) -> bool {
         let q = self.q;
+        if q.not_logged.is_some_and(|want| v.flags.not_logged != want) {
+            return false;
+        }
         if let Some(k) = q.place_kind.as_deref().filter(|k| !k.is_empty()) {
             let have = v.place.as_ref().map_or("none", |p| p.kind);
             if have != k {
@@ -1525,7 +1548,8 @@ impl<'a> Filter<'a> {
                 _ => {}
             }
         }
-        if q.min_duration_min.is_some_and(|m| (v.charging_ms as f64) < m * 60_000.0) {
+        // (one whose time is not known is not known to be that long)
+        if q.min_duration_min.is_some_and(|m| v.charging_ms.is_none_or(|ms| (ms as f64) < m * 60_000.0)) {
             return false;
         }
         if !self.flags.is_empty()
@@ -1537,8 +1561,9 @@ impl<'a> Filter<'a> {
     }
 }
 
-/// Calls `f` with the view of each charge of `cars` that matches the filters (newest or oldest first per car). With
-/// [`Filter::gaps`] each is marked with its gaps, read a week of rows at a time ([`HoleWindow`]).
+/// Calls `f` with the view of each charge of `cars` that matches the filters (newest or oldest first per car, then the
+/// car's charges no input logged: [`super::not_logged`]). With [`Filter::gaps`] each is marked with its gaps, read a
+/// week of rows at a time ([`HoleWindow`]).
 fn each_view(
     e: &Engine,
     cars: &[CarId],
@@ -1569,6 +1594,14 @@ fn each_view(
             go = f(&c, &ch, v)?;
             Ok(go)
         })?;
+        if go && flt.q.not_logged != Some(false) {
+            for n in Estimates::new(e, &c, flt.source, &shown)?.between(a, b)? {
+                let v = n.view(e, &c, &x)?;
+                if go && flt.view_may(&v) && flt.matches(&v) {
+                    go = f(&c, &n.charge, v)?;
+                }
+            }
+        }
         if !go {
             break;
         }
@@ -1615,13 +1648,15 @@ impl HoleWindow {
 /// day of each other, so a page costs about the records of the days it shows.
 fn mark_gaps(e: &Engine, rows: &mut [ChargeView]) -> QResult<()> {
     let mut by_car: BTreeMap<CarId, Vec<usize>> = BTreeMap::new();
-    // (a provisional row's stretch is not in the records yet: it has no gaps to show)
-    for (i, v) in rows.iter().enumerate().filter(|(_, v)| !v.flags.provisional) {
+    // (a provisional row's stretch is not in the records yet, and a charge no input logged is a gap itself: neither has
+    // gaps to show)
+    for (i, v) in rows.iter().enumerate().filter(|(_, v)| !v.flags.provisional && !v.flags.not_logged) {
         by_car.entry(v.car.0).or_default().push(i);
     }
     for (car, mut idx) in by_car {
         let c = car_of(e, car)?;
-        let span = |v: &ChargeView| (v.start_ms, v.end_ms.unwrap_or(v.start_ms + v.charging_ms).max(v.start_ms + 1));
+        let end = |v: &ChargeView| v.end_ms.unwrap_or(v.start_ms + v.charging_ms.unwrap_or(0));
+        let span = |v: &ChargeView| (v.start_ms, end(v).max(v.start_ms + 1));
         idx.sort_by_key(|&i| span(&rows[i]));
         let mut k = 0;
         while k < idx.len() {
@@ -1656,6 +1691,9 @@ struct Acc {
     by_cur: BTreeMap<String, f64>,
     unpriced: u64,
     ms: u64,
+    timed: u64,
+    not_logged: u64,
+    not_logged_by_cur: BTreeMap<String, f64>,
 }
 
 impl Acc {
@@ -1674,7 +1712,16 @@ impl Acc {
             Some(c) => *self.by_cur.entry(c.currency.clone()).or_default() += c.amount,
             None => self.unpriced += 1,
         }
-        self.ms += v.charging_ms;
+        if let Some(ms) = v.charging_ms {
+            self.ms += ms;
+            self.timed += 1;
+        }
+        if v.flags.not_logged {
+            self.not_logged += 1;
+            if let Some(c) = &v.cost {
+                *self.not_logged_by_cur.entry(c.currency.clone()).or_default() += c.amount;
+            }
+        }
     }
 
     fn totals(self) -> Totals {
@@ -1690,7 +1737,9 @@ impl Acc {
             dc_inlet_kwh: None,
             cost_by_currency: money(self.by_cur),
             unpriced: self.unpriced,
-            avg_duration_ms: (self.count > 0).then(|| self.ms / self.count),
+            avg_duration_ms: (self.timed > 0).then(|| self.ms / self.timed),
+            charges_not_logged: self.not_logged,
+            cost_not_logged_by_currency: money(self.not_logged_by_cur),
         }
     }
 }
@@ -1784,11 +1833,12 @@ fn make_cursor(rank: &Rank, sig: &str) -> QResult<String> {
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw))
 }
 
-fn sort_key(sort: &str, v: &ChargeView) -> f64 {
-    let n = |x: Option<f64>| x.unwrap_or(f64::NEG_INFINITY);
+/// A row's sort key; a value that is not known comes last in either direction.
+fn sort_key(sort: &str, desc: bool, v: &ChargeView) -> f64 {
+    let n = |x: Option<f64>| x.unwrap_or(if desc { f64::NEG_INFINITY } else { f64::INFINITY });
     match sort {
         "energy" => n(v.energy_added_kwh),
-        "duration" => v.charging_ms as f64,
+        "duration" => n(v.charging_ms.map(|ms| ms as f64)),
         "cost" => n(v.cost.as_ref().map(|c| c.amount)),
         "power_max" => n(v.power_max_kw),
         "end_soc" => n(v.end_soc_pct),
@@ -1812,7 +1862,7 @@ pub fn charges(e: &Engine, cars: &[CarId], q: &ChargesQuery, paging: &Paging) ->
     let mut best = Best::new(limit, desc, after);
     each_view(e, cars, &flt, desc, |c, ch, v| {
         acc.add(&v);
-        best.offer((sort_key(sort, &v), c.id, ch.id), v);
+        best.offer((sort_key(sort, desc, &v), c.id, ch.id), v);
         Ok(true)
     })?;
     // each car's charge under way the history has no row of yet, ranked as any row on the page its start falls on
@@ -1823,7 +1873,7 @@ pub fn charges(e: &Engine, cars: &[CarId], q: &ChargesQuery, paging: &Paging) ->
         for &car in cars {
             if let Some(v) = provisional_row(e, car, &flt)? {
                 let id = timeline::charge_id(car, v.start_ms);
-                best.offer((sort_key(sort, &v), car, id), v);
+                best.offer((sort_key(sort, desc, &v), car, id), v);
             }
         }
     }
@@ -1954,26 +2004,13 @@ pub struct InvoiceRef {
 /// `/cars/{car}/charges/{charge}`. The charges before and after it are read from the db from it outwards.
 pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
     let c = car_of(e, car)?;
+    if super::not_logged::is_id(id) {
+        return not_logged(e, &c, id);
+    }
     let ch: Charge = e.row_read(e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_charge"))?);
     let x = ctx(e, &c)?;
     let shown = Shown::new(e, car, None)?;
-    let at = (ch.start_ms, ch.id);
-    let mut prev = None;
-    each::<Charge>(e, car, 0, ch.start_ms.saturating_add(1), None, &shown, true, |o| {
-        if (o.start_ms, o.id) < at {
-            prev = Some(o.id.to_string());
-            return Ok(false);
-        }
-        Ok(true)
-    })?;
-    let mut next = None;
-    each::<Charge>(e, car, ch.start_ms, u64::MAX, None, &shown, false, |o| {
-        if (o.start_ms, o.id) > at {
-            next = Some(o.id.to_string());
-            return Ok(false);
-        }
-        Ok(true)
-    })?;
+    let (prev, next) = charges_beside(e, &c, &shown, (ch.start_ms, ch.id))?;
     // the same gaps the lists mark (the records' and the chain's), so a charge reads alike in both
     let end = ch.end_ms.max(ch.start_ms + 1);
     let gaps = holes_in(&holes(e, &c, ch.start_ms, end)?, ch.start_ms, end);
@@ -1981,29 +2018,7 @@ pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
     let kept = cost_live(e, &c, &ch, live)?;
     let minutes = ch.end_ms.saturating_sub(ch.start_ms) as f64 / 60_000.0;
     let cost_breakdown = match &kept {
-        Some(k) if k.source == "manual" => Breakdown {
-            parts: vec![BreakdownPart {
-                rate: Some("Entered".into()),
-                per_kwh: if k.mode.as_deref() == Some("per_kwh") { k.entered } else { None },
-                per_minute: if k.mode.as_deref() == Some("per_minute") { k.entered } else { None },
-                kwh: r(
-                    match k.billed {
-                        Some(b) => Some(b.kwh),
-                        None => costs::typed_kwh(e, &ch, k.energy_basis.as_deref() == Some("grid"), live),
-                    },
-                    3,
-                ),
-                minutes: (k.mode.as_deref() == Some("per_minute")).then(|| (minutes * 10.0).round() / 10.0),
-                cost: k.amount,
-                from_kwh: None,
-                to_kwh: None,
-            }],
-            session_fee: None,
-            total: Some(k.amount),
-            gap_ms: 0,
-            cycle: None,
-            mode: k.mode.clone(),
-        },
+        Some(k) if k.source == "manual" => entered(k, |grid| costs::typed_kwh(e, &ch, grid, live), minutes),
         Some(k) => Breakdown {
             parts: k
                 .parts
@@ -2029,7 +2044,7 @@ pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
             }),
             mode: Some(k.source.clone()),
         },
-        None => Breakdown { parts: Vec::new(), session_fee: None, total: None, gap_ms: 0, mode: None, cycle: None },
+        None => no_parts(None),
     };
     let parts = e.invoice_parts_of(car, ch.id)?;
     // each session as far as it is this charge's (all of it but for a charge split in two rows)
@@ -2105,27 +2120,13 @@ pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
             applied: applied && counted.contains(&s.key.as_str()),
         })
         .collect();
-    let manual_cost = kept.as_ref().filter(|k| k.source == "manual").map(|k| ManualCost {
-        mode: k.mode.clone(),
-        amount: k.entered,
-        currency: k.currency.clone(),
-        energy_basis: k.energy_basis.clone(),
-        kwh_billed: k.billed.map(|b| b.kwh),
-    });
+    let manual_cost = manual_of(kept.as_ref());
     let fill = super::gapfill::Gaps::new(e, car, None)?;
     let mut v = filled_with(e, &c, &ch, &x, kept.as_ref(), &fill)?;
     v.has_gaps = !gaps.is_empty();
     v.flags.gap_ms = covered_ms(&gaps);
     let energy_grid_kept_kwh = r(if live { ch.energy_used_kwh } else { energy_from_grid(e, &ch) }, 3);
-    // the drives around it, as the timeline lists them: by their start, nothing that starts after now
-    let drive = |a: u64, b: u64, newest: bool| -> QResult<Option<String>> {
-        Ok(super::parked::first_of::<Drive>(e, car, a, b, &shown, newest)?.map(|d| d.id.to_string()))
-    };
-    let drive_before = drive(0, v.start_ms, true)?;
-    let drive_after = match v.end_ms {
-        Some(end) => drive(end, crate::now_ms().saturating_add(1), false)?,
-        None => None,
-    };
+    let (drive_before, drive_after) = drives_beside(e, car, &shown, v.start_ms, v.end_ms)?;
     Ok(ChargeDetail {
         charge: v,
         prev,
@@ -2137,6 +2138,121 @@ pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
         energy_grid_kept_kwh,
         gaps,
         invoices,
+    })
+}
+
+/// The ids of the shown charges before and after the one at `at` (its start and id), those no input logged too.
+fn charges_beside(e: &Engine, c: &Car, shown: &Shown, at: (u64, u64)) -> QResult<(Option<String>, Option<String>)> {
+    let (mut prev, mut next) = (None, None);
+    each::<Charge>(e, c.id, 0, at.0.saturating_add(1), None, shown, true, |o| {
+        prev = Some((o.start_ms, o.id)).filter(|x| *x < at);
+        Ok(prev.is_none())
+    })?;
+    each::<Charge>(e, c.id, at.0, u64::MAX, None, shown, false, |o| {
+        next = Some((o.start_ms, o.id)).filter(|x| *x > at);
+        Ok(next.is_none())
+    })?;
+    for x in Estimates::new(e, c, None, shown)?.windows().map(|w| (w.0, w.2)) {
+        if x < at {
+            prev = prev.max(Some(x));
+        } else if x > at {
+            next = Some(next.map_or(x, |n| n.min(x)));
+        }
+    }
+    let id = |x: Option<(u64, u64)>| x.map(|x| x.1.to_string());
+    Ok((id(prev), id(next)))
+}
+
+/// The drives around a charge, as the timeline lists them: by their start, nothing that starts after now.
+fn drives_beside(
+    e: &Engine,
+    car: CarId,
+    shown: &Shown,
+    start_ms: u64,
+    end_ms: Option<u64>,
+) -> QResult<(Option<String>, Option<String>)> {
+    let drive = |a: u64, b: u64, newest: bool| -> QResult<Option<String>> {
+        Ok(super::parked::first_of::<Drive>(e, car, a, b, shown, newest)?.map(|d| d.id.to_string()))
+    };
+    let after = match end_ms {
+        Some(end) => drive(end, crate::now_ms().saturating_add(1), false)?,
+        None => None,
+    };
+    Ok((drive(0, start_ms, true)?, after))
+}
+
+/// A cost with no parts to show.
+fn no_parts(k: Option<&CostEntry>) -> Breakdown {
+    Breakdown {
+        parts: Vec::new(),
+        session_fee: None,
+        total: k.map(|k| k.amount),
+        gap_ms: 0,
+        mode: k.map(|k| k.source.clone()),
+        cycle: None,
+    }
+}
+
+/// The one part of a typed cost, over the energy `kwh` gives (the grid's or the pack's).
+fn entered(k: &CostEntry, kwh: impl FnOnce(bool) -> Option<f64>, minutes: f64) -> Breakdown {
+    Breakdown {
+        parts: vec![BreakdownPart {
+            rate: Some("Entered".into()),
+            per_kwh: if k.mode.as_deref() == Some("per_kwh") { k.entered } else { None },
+            per_minute: if k.mode.as_deref() == Some("per_minute") { k.entered } else { None },
+            kwh: r(
+                match k.billed {
+                    Some(b) => Some(b.kwh),
+                    None => kwh(k.energy_basis.as_deref() == Some("grid")),
+                },
+                3,
+            ),
+            minutes: (k.mode.as_deref() == Some("per_minute")).then(|| (minutes * 10.0).round() / 10.0),
+            cost: k.amount,
+            from_kwh: None,
+            to_kwh: None,
+        }],
+        session_fee: None,
+        total: Some(k.amount),
+        gap_ms: 0,
+        cycle: None,
+        mode: k.mode.clone(),
+    }
+}
+
+/// A typed cost as it was entered; none of any other cost.
+fn manual_of(kept: Option<&CostEntry>) -> Option<ManualCost> {
+    kept.filter(|k| k.source == "manual").map(|k| ManualCost {
+        mode: k.mode.clone(),
+        amount: k.entered,
+        currency: k.currency.clone(),
+        energy_basis: k.energy_basis.clone(),
+        kwh_billed: k.billed.map(|b| b.kwh),
+    })
+}
+
+/// [`charge`] of a charge no input logged ([`super::not_logged`]).
+fn not_logged(e: &Engine, c: &Car, id: u64) -> QResult<ChargeDetail> {
+    let n = super::not_logged::by_id(e, c, id)?;
+    let shown = Shown::new(e, c.id, None)?;
+    let (start_ms, end_ms) = (n.charge.start_ms, n.charge.end_ms);
+    let (prev, next) = charges_beside(e, c, &shown, (start_ms, id))?;
+    let (drive_before, drive_after) = drives_beside(e, c.id, &shown, start_ms, Some(end_ms))?;
+    let cost_breakdown = match &n.cost {
+        Some(k) if n.typed() => entered(k, |grid| n.kwh(grid), 0.0),
+        k => no_parts(k.as_ref()),
+    };
+    Ok(ChargeDetail {
+        charge: n.view(e, c, &ctx(e, c)?)?,
+        prev,
+        next,
+        drive_before,
+        drive_after,
+        cost_breakdown,
+        manual_cost: manual_of(n.cost.as_ref()),
+        energy_grid_kept_kwh: r(n.charge.energy_used_kwh, 3),
+        gaps: Vec::new(),
+        invoices: Vec::new(),
     })
 }
 
@@ -2222,6 +2338,16 @@ fn sample_field(f: &str) -> Option<&'static str> {
 /// charger's output and `ac_*` the AC line at the inlet (each null on the other kind).
 pub fn curve(e: &Engine, car: CarId, id: u64, fields: &[&str], max_points: Option<usize>) -> QResult<Scoped<Curve>> {
     let c = car_of(e, car)?;
+    if super::not_logged::is_id(id) {
+        let kind = super::not_logged::by_id(e, &c, id)?.charge.kind.map(kind_word);
+        let mut values = BTreeMap::new();
+        for f in curve_asked(fields, max_points)?.0 {
+            let words = WORD_FIELDS.contains(&f);
+            let empty = if words { Column::Words(Vec::new()) } else { Column::Numbers(Vec::new()) };
+            values.insert(f.to_string(), empty);
+        }
+        return Ok(scoped(&c, Curve { charge: id.to_string(), kind, t_ms: Vec::new(), values, step_ms: 1000 }));
+    }
     let ch: Charge = e.row_read(e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_charge"))?);
     let (fields, max) = curve_asked(fields, max_points)?;
     Ok(scoped(&c, charge_curve(e, &ch, &fields, max)?))
@@ -2450,6 +2576,9 @@ pub struct ChargingStats {
     pub energy_added_kwh: f64,
     pub by_kind: BTreeMap<&'static str, KindStat>,
     pub cost_by_currency: Vec<Money>,
+    /// As in [`Totals`]: they count in the energy and the costs, and in nothing that needs a time, a power or a price.
+    pub charges_not_logged: u64,
+    pub cost_not_logged_by_currency: Vec<Money>,
     pub price_per_kwh: Prices,
     /// The cost of the charges priced by a Supercharger invoice (Tesla's, or TeslaFi's cost of the session), per
     /// currency.
@@ -2522,7 +2651,10 @@ pub fn charging_stats(e: &Engine, cars: &[CarId], q: &ChargesQuery) -> QResult<C
         acc.add(&v);
         let k = by_kind.entry(v.kind.unwrap_or("unknown")).or_insert(KindStat { kwh: 0.0, ms: 0 });
         k.kwh += v.energy_added_kwh.unwrap_or(0.0);
-        k.ms += v.charging_ms;
+        if v.flags.not_logged {
+            return Ok(true);
+        }
+        k.ms += v.charging_ms.unwrap_or(0);
         if let Some(cost) = &v.cost {
             priced += 1;
             // priced by a Supercharger invoice (Tesla's, or the cost TeslaFi lists for the session)
@@ -2617,6 +2749,8 @@ pub fn charging_stats(e: &Engine, cars: &[CarId], q: &ChargesQuery) -> QResult<C
         energy_added_kwh: totals.energy_added_kwh,
         by_kind,
         cost_by_currency: totals.cost_by_currency,
+        charges_not_logged: totals.charges_not_logged,
+        cost_not_logged_by_currency: totals.cost_not_logged_by_currency,
         price_per_kwh: Prices {
             all: p_all.list(),
             ac: p_ac.list(),
@@ -2687,6 +2821,9 @@ pub struct PlaceStat {
     pub sessions: u64,
     pub energy_added_kwh: f64,
     pub cost_by_currency: Vec<Money>,
+    /// How many of `sessions` no input logged, and their part of `cost_by_currency` ([`super::not_logged`]).
+    pub charges_not_logged: u64,
+    pub cost_not_logged_by_currency: Vec<Money>,
     /// Over the grid energy where known, else the energy into the pack, of the charges whose energy is known; null with
     /// more than one currency.
     pub price_per_kwh: Option<f64>,
@@ -2712,6 +2849,7 @@ struct Spot {
     /// those when several are as sure, so the label does not hang on which charge there is the oldest.
     named: NameFrom,
     cost: BTreeMap<String, f64>,
+    cost_not_logged: BTreeMap<String, f64>,
     /// The cost of the charges whose energy is known, and that energy: the price per kWh is over them alone.
     basis_cost: f64,
     basis_kwh: f64,
@@ -2763,12 +2901,15 @@ pub fn charging_places(
                 sessions: 0,
                 energy_added_kwh: 0.0,
                 cost_by_currency: Vec::new(),
+                charges_not_logged: 0,
+                cost_not_logged_by_currency: Vec::new(),
                 price_per_kwh: None,
                 place_price: None,
                 price_source: None,
                 cars: Vec::new(),
             },
             cost: BTreeMap::new(),
+            cost_not_logged: BTreeMap::new(),
             basis_cost: 0.0,
             basis_kwh: 0.0,
             cars: BTreeSet::new(),
@@ -2779,14 +2920,20 @@ pub fn charging_places(
             s.stat.label = label;
         }
         s.stat.sessions += 1;
+        s.stat.charges_not_logged += u64::from(v.flags.not_logged);
         s.stat.energy_added_kwh += v.energy_added_kwh.unwrap_or(0.0);
         s.cars.insert(c.id);
         if let Some(cost) = &v.cost {
             *s.cost.entry(cost.currency.clone()).or_default() += cost.amount;
+            if v.flags.not_logged {
+                *s.cost_not_logged.entry(cost.currency.clone()).or_default() += cost.amount;
+            }
             // (the energy its price is over: the kWh billed, the grid's it keeps or the pack's, which can be another
             // figure than the grid energy shown)
             let over = v.price_per_kwh.as_ref().and_then(|p| p.kwh);
-            if let Some(kwh) = over.or(v.energy_grid_kwh).or(v.energy_added_kwh).filter(|k| *k > 0.0) {
+            if !v.flags.not_logged
+                && let Some(kwh) = over.or(v.energy_grid_kwh).or(v.energy_added_kwh).filter(|k| *k > 0.0)
+            {
                 s.basis_cost += cost.amount;
                 s.basis_kwh += kwh;
             }
@@ -2800,6 +2947,7 @@ pub fn charging_places(
             st.price_per_kwh = r((s.cost.len() == 1 && s.basis_kwh > 0.0).then(|| s.basis_cost / s.basis_kwh), 4);
             st.energy_added_kwh = r(Some(st.energy_added_kwh), 3).unwrap_or(0.0);
             st.cost_by_currency = money(s.cost);
+            st.cost_not_logged_by_currency = money(s.cost_not_logged);
             st.cars = s.cars.into_iter().map(CarRef).collect();
             if let Some(id) = st.place.as_deref().and_then(super::parse_place) {
                 let zone = places.extra(id).and_then(|x| x.time_zone.as_deref());

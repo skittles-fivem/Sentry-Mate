@@ -33,6 +33,7 @@ import { firstReads, batteryReads, batteryOpts, historyReads, levelRead, project
 import { onRows } from '../shared/live.js';
 import { prefetchApi } from '../shared/prefetch.js';
 import { packCard } from './battery-pack.js';
+import { countText, NOT_LOGGED } from './not-logged.js';
 const clIdle = () => (document.documentElement.dataset.phone ? 'Slide a finger along the chart for its values.' : 'Point at the chart for the values at a time.');
 const LIFE_WORDS = { smo: 'SMO', smo_live: 'the live stream', tesla_api: 'the Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'local TeslaMate', import: 'imported history' };
 
@@ -470,7 +471,7 @@ export async function mount(ctx) {
         h('div', { class: 'life-col' },
           h('h3', { class: 'life-h' }, icon('bolt', 'ico--sm'), 'Charging', h('a', { class: 'panel-link', href: ctx.link('charges', { period: { preset: 'all' } }), cover: 'bh.charging.link_stats' }, 'Charges', icon('chev-r', 'ico--sm'))),
           kv([
-            ['Charging sessions', `${n0(t.charges)}  (AC ${n0(t.ac?.charges)}, DC ${n0(t.dc?.charges)}${t.unknown_kind?.charges ? `, ${n0(t.unknown_kind.charges)} of no known kind` : ''})`, { cover: 'bh.charging.count' }],
+            ['Charging sessions', `${n0(t.charges)}  (AC ${n0(t.ac?.charges)}, DC ${n0(t.dc?.charges)}${t.unknown_kind?.charges ? `, ${n0(t.unknown_kind.charges)} of no known kind` : ''}${t.charges_not_logged ? `; ${countText(t.charges_not_logged)}` : ''})`, { cover: 'bh.charging.count' }],
             ['Energy added to the pack (pack side)', format(t.energy_added_kwh, 'energy'), { cover: 'bh.charging.energy_added', title: 'What went into the pack, as the car counts it: more than the pack stores, since charging loses some in the cells' }],
             ['Energy from the grid', h('span', null, format(t.energy_grid_kwh, 'energy'), t.grid_coverage_pct != null && t.grid_coverage_pct < 100 ? h('span', { class: 'faint' }, ` (known for ${pct(t.grid_coverage_pct)} of charges: measured, billed, entered, imported or estimated)`) : null), { cover: 'bh.charging.energy_used' }],
             ['Charging efficiency', t.charging_efficiency_pct == null ? '— not measured' : pct(t.charging_efficiency_pct, 1), { cover: 'bh.charging.efficiency' }],
@@ -884,7 +885,8 @@ export async function mount(ctx) {
       { key: 'length', label: 'Length', num: true, cover: 'vd.col.period', render: (r) => h('span', { class: ['nowrap', r.duration_ms >= 12 * 3600000 && 'is-long'] }, formatDuration(r.duration_ms)), csv: column('Length (h)', (r) => (r.duration_ms == null ? null : Math.round(r.duration_ms / 36000) / 100)) },
       { key: 'standby', label: 'Asleep · awake', title: 'Time asleep (blue), awake and unknown (grey, no log)', cover: 'vd.col.standby', render: standbyCell,
         csv: column('Asleep (%)', (r) => (r.duration_ms ? Math.round(((r.asleep_ms || 0) / r.duration_ms) * 1000) / 10 : null)) },
-      { key: 'energy', label: 'Energy lost', num: true, cover: 'vd.col.energy', render: (r) => h('span', { class: 'cell-text cell-num' }, format(r.energy_kwh, 'energy'), r.moved_unlogged ? h('span', { class: 'sub', title: 'The odometer moved during this stay with no drive logged, so what the car lost while parked is not known' }, 'drove without a log') : r.energy_method && r.energy_method !== 'counter' ? h('span', { class: 'sub' }, ENERGY_METHOD[r.energy_method] || r.energy_method) : null), csv: column('Energy lost', 'energy_kwh', 'energy') },
+      { key: 'energy', label: 'Energy lost', num: true, cover: 'vd.col.energy', render: (r) => h('span', { class: 'cell-text cell-num' }, format(r.energy_kwh, 'energy'), r.charge_not_logged ? h('a', { class: 'sub link', href: state.buildUrl('charge', { car: cid, charge: r.charge_not_logged }), title: `${NOT_LOGGED} What the car lost while parked is not known.` }, 'estimated charge')
+        : r.moved_unlogged ? h('span', { class: 'sub', title: 'The odometer moved during this stay with no drive logged, so what the car lost while parked is not known' }, 'drove without a log') : r.energy_method && r.energy_method !== 'counter' ? h('span', { class: 'sub' }, ENERGY_METHOD[r.energy_method] || r.energy_method) : null), csv: column('Energy lost', 'energy_kwh', 'energy') },
       { key: 'power', label: 'Average power', num: true, cover: 'vd.col.avg_power', render: (r) => h('span', { class: 'cell-text cell-num' }, format(r.avg_power_w, 'power_w'), r.awake_avg_power_w != null ? h('span', { class: 'sub' }, `awake ${format(r.awake_avg_power_w, 'power_w')}`) : null, ratesUntilLast(r) ? h('span', { class: 'sub vd-measured' }, measuredText(r)) : null), csv: column('Average power (W)', 'avg_power_w') },
       { key: 'soc', label: 'Battery', num: true, cover: 'vd.col.soc_diff', render: (r) => h('span', { class: 'cell-text cell-num' }, signedPct(r.soc_start_pct, r.soc_end_pct), h('span', { class: 'sub' }, `${pct(r.soc_start_pct)} → ${pct(r.soc_end_pct)}`)), csv: column('Battery lost', (r) => (r.soc_start_pct == null || r.soc_end_pct == null ? null : Math.max(0, r.soc_start_pct - r.soc_end_pct)), 'percent', { digits: 2 }) },
       { key: 'range', label: 'Range lost', title: 'Range lost, and below it range lost per hour parked', num: true, cover: 'vd.col.range_loss', render: (r) => h('span', { class: 'cell-text cell-num' }, format(r.range_lost_km, 'range', { digits: 1 }),

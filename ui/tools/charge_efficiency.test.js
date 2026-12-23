@@ -83,6 +83,14 @@ test('the From the grid card counts measured, imported and billed figures apart'
   assert.equal(gridSummary({ energy_grid_known: 2 }, 5, sess), '2 sessions of 5: 2 measured');
 });
 
+test('a charge no input logged has no efficiency to show, and the grid card does not say the car reported it', async () => {
+  const { effWords, gridSummary } = await load();
+  const w = effWords({ kind: 'dc', energy_added_kwh: 12, energy_grid_kwh: 13, energy_grid_source: 'estimated', efficiency_pct: null, flags: { not_logged: true } });
+  assert.deepEqual([w.pct, w.text], [null, '—']);
+  assert.match(w.title, /No input logged this charge/);
+  assert.equal(gridSummary({ energy_grid_known: 1, energy_grid_estimated: 1, charges_not_logged: 1 }, 2, (k) => `${k} session`), '1 session of 2: 1 estimated');
+});
+
 test('an efficiency worked out or typical says so, and one too short to tell says that', async () => {
   const { effWords, effBasis } = await load();
   const worked = { kind: 'ac', energy_added_kwh: 9, energy_grid_kwh: 10, energy_grid_source: 'estimated', efficiency_pct: 90, efficiency_basis: 'estimated', losses_kwh: 1 };

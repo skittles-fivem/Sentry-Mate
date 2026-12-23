@@ -63,7 +63,8 @@ export function srcShort(row) {
   return [...new Set(list.map(shortOf))].join(' + ');
 }
 
-export const estimated = (row) => row?.energy_basis === 'estimated';
+// (not a charge no input logged: its page and its mark say what it is worked out from, which is no power reading)
+export const estimated = (row) => row?.energy_basis === 'estimated' && !row.flags?.not_logged;
 
 /**
  * The chip: one mark per input (SMO, Tesla API, import) and the words. Empty sources (an admin typed the

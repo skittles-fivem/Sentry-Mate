@@ -1,6 +1,6 @@
 //! Working on one log: its car, its decoding, the window of the timeline it changes, the car's Now.
 
-use crate::live::Spend;
+use crate::live::{NowRead, Spend};
 use crate::records::{self, CarMeta, DAY_MS, LogEntry, Outcome};
 use crate::{Engine, Error, Event, NewKeys, Result, Work, live_gps, lock, now_ms};
 use db::{Query, StateRow};
@@ -1287,6 +1287,8 @@ impl Engine {
         if kept.is_none() {
             from.clear();
         }
+        // (the times and inputs of the Now this merge replaces, for a read that does not wait for its write)
+        let before = NowRead { now: None, at: at.clone(), from: from.clone() };
         // (the newest second SMO's logs put a value of the Now in, before this merge: the values no API input sent
         // ([`overlay`] notes only theirs); with none noted and SMO alone, the Now's own second. Not the Now's: an API
         // input (TeslaMate local stamping each value with its own now, the Tesla API polled every half minute) moves
@@ -1464,6 +1466,7 @@ impl Engine {
             place,
         };
         let newer = kept.as_ref().is_none_or(|k| k.at_ms <= now.at_ms);
+        let _writing = self.inner.live.now_writing_over(car, NowRead { now: kept, ..before });
         // (each record of the Now's times written only when it changed: [`records::put_now_at`])
         let times_moved;
         if live {
@@ -1517,6 +1520,7 @@ impl Engine {
         if !filled {
             return Ok(NowMerged::NOTHING);
         }
+        let _writing = self.now_writing(car)?;
         if live {
             records::put_now_times_through(db, car, &at, &from)?;
             self.now_held_follows(&now);
@@ -1546,8 +1550,10 @@ impl Engine {
         let _now = lock(&l);
         let rebuilt_at = records::now_at(sdb, car)?;
         let Some(mut kept) = db.entry(car)?.and_then(|e| e.summary.now).filter(|k| k.at_ms > now.at_ms) else {
+            let rebuilt_from = records::now_from(sdb, car)?;
+            let _writing = self.now_writing(car)?;
             records::put_now_at(db, car, &rebuilt_at)?;
-            records::put_now_from(db, car, &records::now_from(sdb, car)?)?;
+            records::put_now_from(db, car, &rebuilt_from)?;
             db.set_now(now)?;
             return Ok(());
         };
@@ -1562,6 +1568,7 @@ impl Engine {
             }
         }
         if filled {
+            let _writing = self.now_writing(car)?;
             records::put_now_at(db, car, &at)?;
             db.set_now(kept)?;
         }
@@ -1632,6 +1639,7 @@ impl Engine {
         if n.sample.extra.usable_soc == was {
             return Ok(false);
         }
+        let _writing = self.now_writing(car)?;
         records::put_now_times_through(db, car, &at, &from)?;
         self.now_held_follows(&n);
         self.now_written(car);
@@ -1676,6 +1684,7 @@ impl Engine {
         n.driving = crate::live::drives(n.sample.gear, n.sample.speed_kmh, n.sample.charging);
         let places = self.places();
         n.place = n.sample.lat.zip(n.sample.lon).and_then(|(a, o)| places.place_at(a, o)).map(|p| p.id);
+        let _writing = self.now_writing(car)?;
         records::put_now_times_through(db, car, &at, &from)?;
         self.now_held_follows(&n);
         self.now_written(car);
@@ -1754,6 +1763,7 @@ impl Engine {
         n.at_ms = at_ms;
         n.driving = crate::live::drives(n.sample.gear, n.sample.speed_kmh, n.sample.charging);
         self.now_written(car);
+        let _writing = self.now_writing(car)?;
         // (the times only with the Now they are of)
         if db.set_now(n)? {
             records::put_now_times_through(db, car, &at, &from)?;
@@ -1767,10 +1777,11 @@ impl Engine {
     }
 
     /// Writes the cars' Now held ([`Engine::now_hold`]), as the last log's would have been, and holds on. Each car's
-    /// Now is taken out of the held ones and stored under the car's Now lock, so the live path ([`Engine::note_now_live`],
-    /// which takes that lock alone) reads either the held Now or the stored one, never the older stored one while the
-    /// held one is on its way (its merge written first would win over the held Now, and the values of the day's
-    /// newest Now would be lost while their times, held with the day's records, stayed).
+    /// Now is stored, then taken out of the held ones, under the car's Now lock, so the live path
+    /// ([`Engine::note_now_live`], which takes that lock alone) reads either the held Now or the stored one, never the
+    /// older stored one while the held one is on its way (its merge written first would win over the held Now, and the
+    /// values of the day's newest Now would be lost while their times, held with the day's records, stayed). One that
+    /// could not be stored stays held, beside its times, until the hold ends for both.
     pub(crate) fn now_write_held(&self) -> Result<()> {
         let cars: Vec<CarId> = match lock(&self.inner.now_held).as_ref() {
             Some(h) => h.keys().copied().collect(),
@@ -1779,10 +1790,15 @@ impl Engine {
         for car in cars {
             let l = self.now_lock(car);
             let _now = lock(&l);
-            let held = lock(&self.inner.now_held).as_mut().and_then(|h| h.remove(&car));
+            let _writing = self.now_writing(car)?;
+            let held = lock(&self.inner.now_held).as_ref().and_then(|h| h.get(&car).cloned());
             if let Some(now) = held {
                 self.now_written(car);
                 self.inner.db.set_now(now)?;
+                // (only once stored: the times held are this Now's, not those of the older one stored before it)
+                if let Some(h) = lock(&self.inner.now_held).as_mut() {
+                    h.remove(&car);
+                }
             }
         }
         Ok(())

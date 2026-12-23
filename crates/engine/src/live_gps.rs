@@ -189,6 +189,7 @@ impl Engine {
         put_api_position(&mut n.sample, &mut at, &mut from, api.as_ref());
         let places = self.places();
         n.place = n.sample.lat.zip(n.sample.lon).and_then(|(a, o)| places.place_at(a, o)).map(|p| p.id);
+        let _writing = self.now_writing(car)?;
         records::put_now_times_through(db, car, &at, &from)?;
         self.now_held_follows(&n);
         db.set_now(n)?;

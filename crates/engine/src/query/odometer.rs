@@ -344,27 +344,45 @@ pub(crate) fn of(e: &Engine, car: CarId, source: Option<SourceFilter>) -> QResul
     // (which side of an overlap shows and what an import fills are choices the car's version does not count)
     let key = crate::memo::key(&(format!("{source:?}"), shown.key(), gaps.key()));
     e.memo(car, "odometer", crate::memo::On::All, key, || {
-        let (mut all, mut drives) = (Vec::new(), Vec::new());
-        let (mut n, mut logged, mut unlogged) = (0usize, 0.0f64, 0usize);
+        let mut drives = Drives::default();
         each::<Drive>(e, car, 0, u64::MAX, source, &shown, false, |mut d| {
             gaps.odometers(&mut d)?;
-            drives.push(Step { start_ms: d.start_ms, id: d.id, distance_km: d.distance_km });
-            let start = (d.start_ms, d.start_odometer_km, logged, unlogged);
-            match d.distance_km {
-                Some(km) => logged += km.max(0.0),
-                None => unlogged += 1,
-            }
-            let end = (d.end_ms.max(d.start_ms), d.end_odometer_km, logged, unlogged);
-            for ((t, km, logged, unlogged), end) in [(start, false), (end, true)] {
-                if let Some(km) = km {
-                    all.push(Reading { t, km, drive: n, logged, unlogged, end });
-                }
-            }
-            n += 1;
+            drives.push(&d);
             Ok(true)
         })?;
-        Ok(Odometer::clean(all).with_drives(&drives))
+        Ok(drives.series())
     })
+}
+
+/// The shown drives a series is made from, given oldest first.
+#[derive(Default)]
+pub(crate) struct Drives {
+    readings: Vec<Reading>,
+    steps: Vec<Step>,
+    logged: f64,
+    unlogged: usize,
+}
+
+impl Drives {
+    pub(crate) fn push(&mut self, d: &Drive) {
+        let drive = self.steps.len();
+        self.steps.push(Step { start_ms: d.start_ms, id: d.id, distance_km: d.distance_km });
+        let start = (d.start_ms, d.start_odometer_km, self.logged, self.unlogged);
+        match d.distance_km {
+            Some(km) => self.logged += km.max(0.0),
+            None => self.unlogged += 1,
+        }
+        let end = (d.end_ms.max(d.start_ms), d.end_odometer_km, self.logged, self.unlogged);
+        for ((t, km, logged, unlogged), end) in [(start, false), (end, true)] {
+            if let Some(km) = km {
+                self.readings.push(Reading { t, km, drive, logged, unlogged, end });
+            }
+        }
+    }
+
+    pub(crate) fn series(self) -> Odometer {
+        Odometer::clean(self.readings).with_drives(&self.steps)
+    }
 }
 
 #[cfg(test)]

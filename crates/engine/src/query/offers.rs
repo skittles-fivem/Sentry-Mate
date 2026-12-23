@@ -239,7 +239,7 @@ fn row(kind: &'static str, a: u64, z: u64, o: &Offer, from: Sources, reference: 
         end: None,
         odometer_km: None,
         distance_km: None,
-        duration_ms: z.saturating_sub(a),
+        duration_ms: Some(z.saturating_sub(a)),
         soc_end_pct: None,
         soc_delta_pct: None,
         range_end_km: None,

@@ -372,6 +372,9 @@ pub struct StatRow {
     /// How many of the period's charges know their grid energy: what `energy_grid_kwh` is over.
     pub charges_with_grid: u64,
     pub charges: u64,
+    /// Of those, the charges no input logged ([`super::not_logged`]). They count in the energies too, and in the costs:
+    /// what one is worked out to cost with the estimates, a total typed on one with the costs.
+    pub charges_not_logged: u64,
     pub energy_per_charge_kwh: Option<f64>,
     pub cost_by_currency: Vec<Money>,
     pub price_per_kwh: Vec<PriceIn>,
@@ -379,7 +382,7 @@ pub struct StatRow {
     /// The charges with a cost (typed, a place's price, free Supercharging, an invoice, an import's).
     pub charges_priced: u64,
     /// The charges without one given an estimate: their place's price of their day, else the car's
-    /// `default_price_per_kwh`. Estimates are never added into `cost_by_currency`.
+    /// `default_price_per_kwh`; and the charges no input logged. Estimates are never added into `cost_by_currency`.
     pub charges_estimated: u64,
     pub cost_estimated_by_currency: Vec<Money>,
     /// The cost and the estimates together, per currency.
@@ -416,6 +419,7 @@ struct Acc {
     temp_w: f64,
     temp_ms: u64,
     charges: u64,
+    not_logged: u64,
     added: f64,
     grid: f64,
     with_grid: u64,
@@ -527,6 +531,26 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
         }
         Ok(true)
     })?;
+    // the charges no input logged (no price per kWh is learnt from them, and their place's price needs their hours)
+    for n in super::not_logged::Estimates::new(e, c, None, &shown)?.between(wa, wb)? {
+        let Some(i) = slot_of(slots, n.charge.start_ms) else { continue };
+        let v = n.view(e, c, &cx)?;
+        let g = &mut acc[i];
+        g.charges += 1;
+        g.not_logged += 1;
+        g.added += v.energy_added_kwh.unwrap_or(0.0);
+        if let Some(x) = v.energy_grid_kwh {
+            g.grid += x;
+            g.with_grid += 1;
+        }
+        let cost = n.cost.as_ref().map(|k| (k.currency.clone(), k.amount));
+        let typed = cost.is_some() && n.typed();
+        if let Some((cur, amount)) = cost.or_else(|| at_default(&v, default_price.as_ref())) {
+            let (count, sums) = if typed { (&mut g.priced, &mut g.cost) } else { (&mut g.estimated, &mut g.est) };
+            *count += 1;
+            *sums.entry(cur).or_default() += amount;
+        }
+    }
     // unknown time, cut at the periods' edges (no data since the newest state: unknown up to now)
     let still = still_unknown(e, car)?;
     unknown_spans(e, car, (wa, wb.min(crate::now_ms())), &shown, still, |mut x, y| {
@@ -615,6 +639,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
             energy_grid_kwh: r((g.charges == 0 || g.with_grid > 0).then_some(g.grid), 3),
             charges_with_grid: g.with_grid,
             charges: g.charges,
+            charges_not_logged: g.not_logged,
             energy_per_charge_kwh: r((g.charges > 0).then(|| g.added / g.charges as f64), 3),
             cost_by_currency: money(g.cost),
             price_per_kwh: price,
@@ -659,6 +684,11 @@ fn estimate(
     if let Some(c) = crate::costs::price_in(e, places, ch, &[], car_tz) {
         return Some((c.currency, c.amount));
     }
+    at_default(v, default)
+}
+
+/// The car's default price per kWh on the energy from the grid, else the energy added.
+fn at_default(v: &super::charges::ChargeView, default: Option<&super::fleet::PricePerKwh>) -> Option<(String, f64)> {
     let p = default?;
     let kwh = v.energy_grid_kwh.or(v.energy_added_kwh).filter(|k| *k > 0.0)?;
     Some((p.currency.clone(), cents(kwh * p.value)))
@@ -877,6 +907,8 @@ pub struct Totals {
     /// What the odometer moved between the drives with no log of it: the sum of the logbook's gaps.
     pub not_logged_km: Option<f64>,
     pub charges: u64,
+    /// Of those, the charges no input logged ([`super::not_logged`]): in the energies, not in the efficiencies.
+    pub charges_not_logged: u64,
     pub energy_added_kwh: f64,
     /// What the charges' own `energy_grid_kwh` add up to, whatever told it (measured, billed, typed, imported or
     /// estimated), as Statistics, Travel and the Charges list add them. Null when there are charges and none knows its.
@@ -961,6 +993,24 @@ pub fn totals(e: &Engine, car: CarId, source: Option<&str>) -> QResult<Scoped<To
         k.kwh += kwh;
         Ok(true)
     })?;
+    // the charges no input logged (in no efficiency: their energy from the grid is worked out from one)
+    let estimates = super::not_logged::Estimates::new(e, &c, src, &shown)?.between(0, u64::MAX)?;
+    for n in &estimates {
+        charges += 1;
+        if let Some(g) = n.grid() {
+            grid += g;
+            with_grid += 1;
+        }
+        let kwh = n.charge.energy_added_kwh.unwrap_or(0.0);
+        added += kwh;
+        let k = match n.charge.kind {
+            Some(model::ChargeKind::Ac) => &mut ac,
+            Some(model::ChargeKind::Dc) => &mut dc,
+            None => &mut unknown_kind,
+        };
+        k.charges += 1;
+        k.kwh += kwh;
+    }
     // as the updates list shows them: an update both imports have counts once (live and imported updates are not
     // settled against each other: every one of each counts)
     let updates = super::software::shown_updates(e, car, src)?.len() as u64;
@@ -980,6 +1030,7 @@ pub fn totals(e: &Engine, car: CarId, source: Option<&str>) -> QResult<Scoped<To
             driven_since_km: r(first.zip(last).map(|(f, l)| (l.0 - f).max(0.0)), 3),
             not_logged_km: r(first.map(|_| odo.between_drives(0, u64::MAX)), 3),
             charges,
+            charges_not_logged: estimates.len() as u64,
             energy_added_kwh: r(Some(added), 3).unwrap_or(0.0),
             energy_grid_kwh: r((charges == 0 || with_grid > 0).then_some(grid), 3),
             grid_coverage_pct: r((charges > 0).then(|| with_grid as f64 / charges as f64 * 100.0), 1),

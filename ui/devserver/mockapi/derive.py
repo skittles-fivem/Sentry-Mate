@@ -15,6 +15,7 @@ import math
 from . import placing
 from .rows import in_progress
 from .util import DAY, local_date, local_ms
+from .dataset.notlogged import with_estimates
 from . import sources as S
 
 # ------------------------------------------------------------------ caching
@@ -142,6 +143,8 @@ def _build_visits(app, h, now):
                 prev_drive = None
             elif cur is not None:
                 cur["unknown_ms"] += min(s.end, now) - s.start
+                if getattr(s, "estimate", None) is not None:
+                    cur["charges"].append(s.estimate.id)
             continue
         if cur is None:
             pid = placing.eff_pid(app, s.lat, s.lon, s.pid)
@@ -220,6 +223,8 @@ def _build_spells(h, now):
         elif s.kind == "gap" and cur is not None and not _moved(s):
             cur["unknown"].append((s.start, s.end))
             cur["end_ms"] = s.end
+            if getattr(s, "estimate", None) is not None:
+                cur["not_logged"] = s.estimate.id
         else:
             close()
     close()
@@ -291,6 +296,10 @@ def spell_row(app, h, sp, a, b, now):
     pl = placing.place_obj(app, pid)
     addr = pl["address"] if pl else placing.full_address(app, s0.lat, s0.lon, None)
     ow = sum(w for _, w in outs) or 1
+    est = sp.get("not_logged")  # a charge no input logged was in it: what the stay used is not known
+    lost = None if est else soc0 / 100 * full0 - soc1 / 100 * full1
+    if est:
+        kwh = awake_kwh = None
     return {
         "id": f"parked:{sp['start_ms']}", "car": car.id, "start_ms": x, "end_ms": y if y < now else None,
         "duration_ms": dur, "clipped": x > sp["start_ms"] or y < min(sp["end_ms"], now),
@@ -298,16 +307,16 @@ def spell_row(app, h, sp, a, b, now):
         "awake_vehicle_bus_only_ms": split["awake_vehicle_bus_only"], "unknown_ms": split["unknown"],
         "soc_start_pct": _r(soc0, 2), "soc_end_pct": _r(soc1, 2),
         "range_start_km": _r(soc0 / 100 * full0, 1), "range_end_km": _r(soc1 / 100 * full1, 1),
-        "range_lost_km": _r(soc0 / 100 * full0 - soc1 / 100 * full1, 1),
-        "range_lost_per_hour_km": _r((soc0 / 100 * full0 - soc1 / 100 * full1) / (dur / 3_600_000), 2)
-        if dur > 60_000 else None,
+        "range_lost_km": _r(lost, 1),
+        "range_lost_per_hour_km": _r(lost / (dur / 3_600_000), 2) if dur > 60_000 and lost is not None else None,
         "energy_kwh": _r(kwh, 3), "energy_method": "range" if tm else "counter",
-        "avg_power_w": _r(kwh * 1000 / (dur / 3_600_000), 1) if dur > 60_000 else None,
-        "awake_avg_power_w": _r(awake_kwh * 1000 / (awake_ms / 3_600_000), 1) if awake_ms > 60_000 else None,
+        "avg_power_w": _r(kwh * 1000 / (dur / 3_600_000), 1) if dur > 60_000 and not est else None,
+        "awake_avg_power_w": _r(awake_kwh * 1000 / (awake_ms / 3_600_000), 1)
+        if awake_ms > 60_000 and not est else None,
         "battery_min_c": None if tm or batt_min is None else _r(batt_min, 1),
         "outside_avg_c": _r(sum(o * w for o, w in outs) / ow, 1),
         "cold": bool(cold), "place": placing.ref(pl), "address": addr["short"],
-        "awake_reasons": reasons, **S.of_seg(s0),
+        "awake_reasons": reasons, **S.of_seg(s0), **({"charge_not_logged": est} if est else {}),
     }
 
 
@@ -324,8 +333,10 @@ def shown_drives(h, a, b, now, source="all"):
     return [d for d in h.drives if a <= d.start < b and d.start <= now and h.shown(d, source)]
 
 
-def shown_charges(h, a, b, now, source="all"):
-    return [c for c in h.charges if a <= c.start < b and c.start <= now and h.shown(c, source)]
+def shown_charges(h, a, b, now, source="all", estimates=False):
+    """The charges listed; with `estimates` the ones no input logged too (--not-logged)."""
+    return [c for c in (with_estimates(h) if estimates else h.charges)
+            if a <= c.start < b and c.start <= now and h.shown(c, source)]
 
 
 def is_live(s, now):

@@ -4,9 +4,10 @@ breakdown, the 1 Hz curve, manual costs, charging stats, stats per place and the
 
 from __future__ import annotations
 
-from .. import gapfill
+from .. import derive, gapfill
 from .. import sources as S
 from ..conventions import MAX_MS, nk, page
+from ..dataset.notlogged import is_estimate, with_estimates
 from ..dataset.segments import CURVE_FIELDS
 from ..errors import bad_input, invalid, not_found
 from .. import placing
@@ -37,8 +38,13 @@ def cached_charge_row(req, h, c):
     return dict(row)
 
 
-def _charges_of(req, h, a, b, source="all"):
-    return [c for c in h.charges if a <= c.start < b and c.start <= req.now and h.shown(c, source)]
+def _charges_of(req, h, a, b, source="all", estimates=False):
+    return derive.shown_charges(h, a, b, req.now, source, estimates)
+
+
+def _short(x, min_dur):
+    """Whether a row is left out by the shortest time (an estimate has none, so it never passes)."""
+    return min_dur is not None and (x["charging_ms"] is None or x["charging_ms"] < min_dur * MIN)
 
 
 def _place_ids(req, name="places"):
@@ -62,12 +68,15 @@ def _filtered(req, car_ids):
     min_dur = req.float_param("min_duration_min", None, 0, 1e6)
     source = S.canon(req.enum("source", S.FILTER_WORDS, "all"))
     flags = req.list_param("flags", ("gap", "in_progress"))
+    logged = req.enum("not_logged", ("yes", "no"))
     rows = []
     for cid in car_ids:
         h = req.ds.history(cid)
         if h is None:
             continue
-        for c in _charges_of(req, h, a, b, source):
+        for c in _charges_of(req, h, a, b, source, logged != "no"):
+            if logged == "yes" and not is_estimate(c):
+                continue
             # --provisional: the charge under way is filtered as the server's provisional row, its place, kind and
             # cost not known yet (charges.rs provisional_row): never by a place or a place kind, by a kind only when
             # that is unknown, and by the rest on its blanked values
@@ -76,9 +85,9 @@ def _filtered(req, car_ids):
                 continue
             if places and piece_pid(req.app, c) not in places:
                 continue
-            if kind and not prov and c.ckind != kind:
-                continue
             x = cached_charge_row(req, h, c)
+            if kind and not prov and (x["kind"] or "unknown") != kind:
+                continue
             if source != "all":  # one source alone: nothing filled from an import
                 x = gapfill.unfill(x)
             if prov:
@@ -87,7 +96,7 @@ def _filtered(req, car_ids):
                 pk = (x["place"] or {}).get("kind") or "none"
                 if pk != pkind:
                     continue
-            if min_dur is not None and x["charging_ms"] < min_dur * MIN:
+            if _short(x, min_dur):
                 continue
             if priced and (x["cost"] is not None) != (priced == "yes"):
                 continue
@@ -110,8 +119,20 @@ def _filtered(req, car_ids):
     return rows
 
 
+def not_logged_part(rows):
+    """What of these rows no input logged: their count, and their part of the cost."""
+    est = [x for x in rows if x["flags"]["not_logged"]]
+    by_cur = {}
+    for x in est:
+        if x["cost"]:
+            by_cur[x["cost"]["currency"]] = by_cur.get(x["cost"]["currency"], 0.0) + x["cost"]["amount"]
+    return {"charges_not_logged": len(est),
+            "cost_not_logged_by_currency": [{"currency": k, "amount": round(v, 2)} for k, v in sorted(by_cur.items())]}
+
+
 def totals(rows):
     by_cur = {}
+    timed = [x["charging_ms"] for x in rows if x["charging_ms"] is not None]
     for x in rows:
         if x["cost"]:
             by_cur[x["cost"]["currency"]] = by_cur.get(x["cost"]["currency"], 0.0) + x["cost"]["amount"]
@@ -129,7 +150,8 @@ def totals(rows):
         "dc_inlet_kwh": r(sum(x["dc_inlet_kwh"] or 0 for x in rows), 3),
         "cost_by_currency": [{"currency": k, "amount": round(v, 2)} for k, v in sorted(by_cur.items())],
         "unpriced": sum(1 for x in rows if x["cost"] is None),
-        "avg_duration_ms": int(sum(x["charging_ms"] for x in rows) / len(rows)) if rows else None,
+        "avg_duration_ms": int(sum(timed) / len(timed)) if timed else None,
+        **not_logged_part(rows),
     }
 
 
@@ -176,7 +198,7 @@ def _place_price(req, row):
 def get_charge(req):
     h, c = _charge(req)
     row = cached_charge_row(req, h, c)
-    vis = [x for x in h.charges if x.start <= req.now and h.shown(x)]
+    vis = [x for x in with_estimates(h) if x.start <= req.now and h.shown(x)]
     ids = [x.id for x in vis]
     i = ids.index(c.id) if c.id in ids else None
     row["prev"] = ids[i - 1] if i else None
@@ -195,7 +217,8 @@ def get_charge(req):
     kept = c.figures(req.now if in_progress(c, req.now) else None)["grid"]
     row["energy_grid_kept_kwh"] = r(kept, 3)
     row["invoices"] = invoices.refs(req.app, c.id, row["manual_cost"] is not None)
-    row["wall_connector"] = wall_connector.wall_of_charge(req.app, req.car, c, row, req.now)
+    row["wall_connector"] = None if is_estimate(c) else \
+        wall_connector.wall_of_charge(req.app, req.car, c, row, req.now)
     if req.method == "GET":
         row.update(_place_price(req, row))
     return row
@@ -217,6 +240,9 @@ def _curve(req, c):
         for f in fields:
             cols[f].append(None if v is None else v.get(f))
         t += step
+    if is_estimate(c):  # nothing was logged: no curve
+        return {"charge": c.id, "kind": None if c.few else c.ckind, "t_ms": [], "values": {f: [] for f in fields},
+                "step_ms": step}
     return {"charge": c.id, "kind": c.ckind, "t_ms": t_ms, "values": cols, "step_ms": step}
 
 
@@ -244,7 +270,7 @@ def get_curves(req):
 
 
 def put_cost(req):
-    h, c = _charge(req)
+    _, c = _charge(req)
     body = req.json()
     bad, rule = {}, {}
     for k in body:
@@ -262,6 +288,8 @@ def put_cost(req):
         raise bad_input(bad)
     if body["mode"] not in ("total", "per_kwh", "per_minute"):
         rule["mode"] = "Must be total, per_kwh or per_minute."
+    elif body["mode"] == "per_minute" and is_estimate(c):
+        rule["mode"] = "This charge was not logged, so its minutes are not known. Enter the total."
     if not 0 <= body["amount"] <= 100000:
         rule["amount"] = "Must be between 0 and 100000."
     if body["currency"] not in CURRENCIES:
@@ -293,7 +321,9 @@ def put_cost(req):
 
 
 def put_charger_type(req):
-    h, c = _charge(req)
+    _, c = _charge(req)
+    if is_estimate(c):
+        raise not_found("no_such_charge", "There is no such charge for this car.")
     body = req.json()
     if any(k != "type" for k in body):
         raise bad_input({k: "Unknown field." for k in body if k != "type"})
@@ -343,16 +373,19 @@ def _stats_rows(req):
     a, b = req.period()
     places = _place_ids(req)
     min_dur = req.float_param("min_duration_min", None, 0, 1e6)
+    logged = req.enum("not_logged", ("yes", "no"))
     rows = []
     for cid in car_ids:
         h = req.ds.history(cid)
         if h is None:
             continue
-        for c in _charges_of(req, h, a, b):
+        for c in _charges_of(req, h, a, b, estimates=logged != "no"):
+            if logged == "yes" and not is_estimate(c):
+                continue
             if places and piece_pid(req.app, c) not in places:
                 continue
             x = cached_charge_row(req, h, c)
-            if min_dur is not None and x["charging_ms"] < min_dur * MIN:
+            if _short(x, min_dur):
                 continue
             x["_tz"] = req.day_tz(h.car.id)
             rows.append(x)
@@ -360,15 +393,17 @@ def _stats_rows(req):
 
 
 def charging_stats(req):
-    car_ids, a, b, rows = _stats_rows(req)
+    car_ids, a, b, every = _stats_rows(req)
     by_kind = {k: {"kwh": 0.0, "ms": 0} for k in ("ac", "dc", "unknown")}
-    for x in rows:
+    for x in every:
         k = by_kind[x["kind"] if x["kind"] in by_kind else "unknown"]
         k["kwh"] += x["energy_added_kwh"] or 0
-        k["ms"] += x["charging_ms"]
+        k["ms"] += x["charging_ms"] or 0
     for k in by_kind.values():
         k["kwh"] = r(k["kwh"], 3)
-    t = totals(rows)
+    t = totals(every)
+    # an estimated charge has energy and a cost, but no time: it is in no price per kWh, hour, band or run
+    rows = [x for x in every if not x["flags"]["not_logged"]]
 
     def ppk(sel):
         priced = [x for x in sel if x["cost"] and x["price_per_kwh"]]
@@ -423,8 +458,8 @@ def charging_stats(req):
     runs = [z for z in runs if z["charges"] > 1]
     n = len(rows) or 1
     out = {
-        "cars": car_ids, "count": len(rows), "energy_added_kwh": t["energy_added_kwh"], "by_kind": by_kind,
-        "cost_by_currency": t["cost_by_currency"],
+        "cars": car_ids, "count": len(every), "energy_added_kwh": t["energy_added_kwh"], "by_kind": by_kind,
+        "cost_by_currency": t["cost_by_currency"], **not_logged_part(every),
         "price_per_kwh": {"all": ppk(rows), "ac": ppk([x for x in rows if x["kind"] == "ac"]),
                           "dc": ppk([x for x in rows if x["kind"] == "dc"]), "basis": "the energy billed (Supercharger invoices, or as entered), else grid energy where measured (AC), else the energy into the pack",
                           "priced": sum(1 for x in rows if x["cost"])},
@@ -452,13 +487,16 @@ def charging_places(req):
         key = pid or f"addr:{x['address']['short']}"
         g = groups.setdefault(key, {"place": pid, "label": (x["place"] or {}).get("name") or x["address"]["short"],
                                     "lat": x["position"]["lat"], "lon": x["position"]["lon"], "sessions": 0,
-                                    "energy_added_kwh": 0.0, "_cost": {}, "_basis_kwh": 0.0, "cars": set(),
-                                    "_key": key})
+                                    "energy_added_kwh": 0.0, "_cost": {}, "_priced": 0.0, "_basis_kwh": 0.0,
+                                    "cars": set(), "_key": key, "_rows": []})
         g["sessions"] += 1
+        g["_rows"].append(x)
         g["energy_added_kwh"] += x["energy_added_kwh"] or 0
         g["cars"].add(x["car"])
         if x["cost"]:
             g["_cost"][x["cost"]["currency"]] = g["_cost"].get(x["cost"]["currency"], 0.0) + x["cost"]["amount"]
+        if x["cost"] and not x["flags"]["not_logged"]:  # (an estimate is in no price per kWh)
+            g["_priced"] += x["cost"]["amount"]
             billed = (invoices.billed_kwh(req.app, x["id"])
                       if (x["price_per_kwh"] or {}).get("basis", "").startswith("billed") else None)
             g["_basis_kwh"] += billed or x["energy_grid_kwh"] or x["dc_inlet_kwh"] or x["energy_added_kwh"] or 0
@@ -469,8 +507,8 @@ def charging_places(req):
         total = sum(v for v in g["_cost"].values())
         out.append({"place": g["place"], "label": g["label"], "lat": g["lat"], "lon": g["lon"],
                     "sessions": g["sessions"], "energy_added_kwh": r(g["energy_added_kwh"], 3),
-                    "cost_by_currency": cbc,
-                    "price_per_kwh": round(total / g["_basis_kwh"], 4) if g["_basis_kwh"] and len(cbc) == 1 else None,
+                    "cost_by_currency": cbc, **not_logged_part(g["_rows"]),
+                    "price_per_kwh": round(g["_priced"] / g["_basis_kwh"], 4) if g["_basis_kwh"] and len(cbc) == 1 else None,
                     "place_price": placing.price_on(pl, req.now), "price_source": placing.source_on(pl, req.now),
                     "cars": sorted(g["cars"], key=lambda c: int(c[1:])), "_total": total, "_key": g["_key"]})
     # the group key last: two places may share a name and a figure, and a page must not skip one of them

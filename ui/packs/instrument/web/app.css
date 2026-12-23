@@ -1408,6 +1408,11 @@ p:where(.note:not([hidden])) + p:where(.note) { margin-top: round(0.5rem, var(--
 .two-lines, .cell-text > .two-lines { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; min-width: 0; white-space: normal; overflow: hidden; overflow-wrap: anywhere; }
 :root[data-phone] .two-lines { display: block; overflow: visible; }
 :root[data-phone] .vl-table .two-lines { display: -webkit-box; overflow: hidden; } /* (its rows are all of one height) */
+/* an estimated charge in a list (pages/not-logged.js): its date and its mark, then the window it happened in, which wraps under them */
+.tbl .nl-start > .nl-top { display: flex; align-items: center; gap: round(0.375rem, var(--e)); overflow: visible; }
+:root:not([data-phone]) .tbl td .cell-text.nl-start > .nl-top > a.main { min-width: 0; }
+.nl-top > .tag { flex: none; }
+.tbl .nl-start > .nl-window { white-space: normal; overflow: visible; }
 .tbl .cell-clip { max-width: round(22rem, var(--e)); }
 /* a column of long names or addresses (col-grow on its cells; the route of Drives, the place of Charges and Trip, the name
    of Places): it takes the room the other columns leave, and asks for no more than --min, so a long address cannot make the

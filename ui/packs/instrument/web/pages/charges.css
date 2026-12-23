@@ -182,6 +182,8 @@ a.charger-tag:hover { color: var(--live-ink); }
 /* (By energy over By cost: the place takes the spare room, so the other columns of both stand under each other) */
 :root:not([data-phone]) .places-table .tbl :is(th, td):first-child { width: 100%; }
 :root:not([data-phone]) .places-table .tbl :is(th, td):nth-child(3) { min-width: round(4.5rem, var(--e)); }
+/* (how many of the sessions are estimates, under their number: over two lines, so the column stays narrow) */
+.places-table .places-est > .sub { max-width: round(5.5rem, var(--e)); white-space: normal; overflow: visible; }
 @container charging-places (max-width: 30rem) { .places-table .cell-text { max-width: round(12rem, var(--e)); } }
 
 /* fast-charging curve */
@@ -287,7 +289,7 @@ a.charger-tag:hover { color: var(--live-ink); }
 :root[data-phone] .charges-table .eff { grid-template-columns: minmax(0, 1fr); gap: round(0.25rem, var(--e)); }
 :root[data-phone] .charges-table .eff-val { order: -1; white-space: normal; }
 :root[data-phone] .charges-table .eff-bar { width: round(3.5rem, var(--e)); max-width: 100%; }
-:root[data-phone] .places-table .cell-text { max-width: none; }
+:root[data-phone] .places-table :is(.cell-text, .places-est > .sub) { max-width: none; }
 :root[data-phone] .places-table .set-price { height: auto; min-height: var(--tap); padding-block: round(0.25rem, var(--e)); white-space: normal; text-align: left; }
 :root[data-phone] .places-table .set-price { margin-left: calc(-1 * round(0.625rem, var(--e)) - 1px); } /* (a button without a box: its icon starts at the card's text edge) */
 :root[data-phone] .charges-page .cost-link { min-height: var(--tap); }

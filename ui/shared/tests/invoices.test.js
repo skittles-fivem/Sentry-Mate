@@ -12,6 +12,7 @@ test('every cost source in words', () => {
   assert.equal(I.costSourceLabel('teslamate'), 'From TeslaMate');
   assert.equal(I.costSourceLabel('tesla_invoice'), 'From Tesla invoice');
   assert.equal(I.costSourceLabel('teslafi'), 'From TeslaFi');
+  assert.equal(I.costSourceLabel('estimated'), 'Estimated, as your other charges here cost');
   assert.equal(I.costSourceLabel(null), '');
   assert.equal(I.costSourceLabel('toString'), '', 'no inherited keys');
   assert.equal(I.costSourceLabel('something-new'), '');

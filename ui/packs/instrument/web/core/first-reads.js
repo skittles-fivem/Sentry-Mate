@@ -100,7 +100,8 @@ export function windowReads(ctx, p = ctx.period) {
     ctx.api.get(`${base}/statistics`, { period: 'all', ...qs }),
     ctx.api.get(`${base}/series`, { fields: `soc_pct,${rangeFields()},pack_v,pack_a`, ...qs, max_points: 720 }),
     ctx.api.get(`${base}/activity`, qs),
-    ctx.api.page(`${base}/charges`, { from_ms: from - CHARGE_LOOKBACK_MS, to_ms: to }, { limit: 12 }),
+    // (an estimated charge has no curve to draw)
+    ctx.api.page(`${base}/charges`, { from_ms: from - CHARGE_LOOKBACK_MS, to_ms: to, not_logged: 'no' }, { limit: 12 }),
     ctx.api.get(`${base}/charging-stats/curves`, { ...qs, ...CHART_CURVE, last: CURVES_SHOWN }),
   ], { from, to });
 }

@@ -1134,6 +1134,10 @@ pub(crate) struct Live {
     /// put in place, the input's data re-dated): a read of the store's made before a change never replaces what the
     /// change left ([`Live::api_fix_read`]). Taken with [`Live::api_fix`]'s lock held.
     api_fix_changes: Mutex<HashMap<CarId, u64>>,
+    /// Per car, the writes of its Now with its values' times: the Now from before the one under way is what a read
+    /// that waits no longer for it gives ([`Engine::now_read`]). Held for a moment only, nothing locked or read under
+    /// it.
+    now_writes: Mutex<HashMap<CarId, NowWrites>>,
     /// Per car and input, when its newest data arrived as the fast path saw it (the pipeline's records note it
     /// later): the Now's `received_ms` and its inputs' times.
     arrived: Mutex<HashMap<(CarId, Input), u64>>,
@@ -1257,10 +1261,34 @@ struct ApiFixKnown {
 }
 
 /// A car's stored Now with when each of its values was recorded and which input sent it ([`Engine::now_read`]).
+#[derive(Clone)]
 pub(crate) struct NowRead {
     pub(crate) now: Option<model::Now>,
     pub(crate) at: BTreeMap<String, u64>,
     pub(crate) from: BTreeMap<String, Input>,
+}
+
+/// The writes of a car's Now with its values' times ([`Live::now_writes`]).
+#[derive(Default)]
+struct NowWrites {
+    /// How many began since the start: a read made beside the writes tells by it whether one came in between.
+    begun: u64,
+    /// The whole Now as it was before the one under way (`None`: none is).
+    before: Option<Arc<NowRead>>,
+}
+
+/// A write of a car's Now and its values' times under way, until it drops ([`Engine::now_writing`]).
+pub(crate) struct NowWriting<'a> {
+    live: &'a Live,
+    car: CarId,
+}
+
+impl Drop for NowWriting<'_> {
+    fn drop(&mut self) {
+        // (let go once the lock is)
+        let before = lock(&self.live.now_writes).get_mut(&self.car).and_then(|w| w.before.take());
+        drop(before);
+    }
 }
 
 /// How long a read of a car's Now with its values' times waits for a merge writing them ([`Engine::now_read`]): a few
@@ -1346,6 +1374,25 @@ fn doing_of(s: &Sample, gear: Option<model::Gear>, charging: Option<bool>) -> Op
 }
 
 impl Live {
+    /// Notes that a write of the car's Now and its values' times begins, `before` the whole Now it replaces, until the
+    /// guard drops. Called with the car's Now lock held, before the first of its records is written; dropped with that
+    /// lock still held, once the last is.
+    pub(crate) fn now_writing_over(&self, car: CarId, before: NowRead) -> NowWriting<'_> {
+        let before = Some(Arc::new(before));
+        {
+            let mut writes = lock(&self.now_writes);
+            let w = writes.entry(car).or_default();
+            w.begun += 1;
+            w.before = before;
+        }
+        NowWriting { live: self, car }
+    }
+
+    /// The writes of the car's Now begun so far, and the whole Now from before the one under way.
+    fn now_writes_of(&self, car: CarId) -> (u64, Option<Arc<NowRead>>) {
+        lock(&self.now_writes).get(&car).map_or((0, None), |w| (w.begun, w.before.clone()))
+    }
+
     /// Counts a live merge's or send's wait for (or read of) the car's store or Now lock until the guard drops
     /// ([`Live::waiting_on`]).
     pub(crate) fn waiting_on_car(&self, car: CarId) -> WaitingOn<'_> {
@@ -1798,16 +1845,22 @@ impl Engine {
     /// The car's stored Now, its values' times and their inputs, all of one writing: a merge writes the times and the
     /// inputs first and the Now after them, so read in between, a value would be shown with the time or the input of
     /// the one that replaces it (an API's newer place with the time of SMO's last log's). Waits [`NOW_READ_WAIT`] at
-    /// most for whoever writes them, then reads them as they are.
+    /// most for whoever writes them, then gives the whole Now from before that write, never half of it. While a
+    /// rebuild's day holds the car's Now ([`Engine::now_hold`]), the held one: the times held are its values'.
     pub(crate) fn now_read(&self, car: CarId) -> Result<NowRead> {
         self.now_read_within(car, NOW_READ_WAIT)
+    }
+
+    /// [`Engine::now_read`], waiting for no write: the Now from before the one under way.
+    pub(crate) fn now_read_at_once(&self, car: CarId) -> Result<NowRead> {
+        self.now_read_within(car, Duration::ZERO)
     }
 
     /// [`Engine::now_read`], waiting `most` at most.
     fn now_read_within(&self, car: CarId, most: Duration) -> Result<NowRead> {
         let l = self.now_lock(car);
         let until = Instant::now() + most;
-        let _now = loop {
+        let held = loop {
             match l.try_lock() {
                 Ok(held) => break Some(held),
                 Err(std::sync::TryLockError::Poisoned(held)) => break Some(held.into_inner()),
@@ -1817,9 +1870,42 @@ impl Engine {
                 Err(std::sync::TryLockError::WouldBlock) => break None,
             }
         };
+        let mut read = if held.is_some() { self.now_read_kept(car)? } else { self.now_read_beside(car)? };
+        drop(held);
+        if let Some(n) = &mut read.now {
+            crate::query::possible::clean_now(n);
+        }
+        Ok(read)
+    }
+
+    /// The car's Now with its values' times as they are kept now ([`Engine::now_kept`]), its values as stored: whole
+    /// only under the car's Now lock.
+    fn now_read_kept(&self, car: CarId) -> Result<NowRead> {
         let db = &self.inner.db;
-        let now = db.entry(car)?.and_then(crate::query::possible::now_of);
-        Ok(NowRead { now, at: records::now_at(db, car)?, from: records::now_from(db, car)? })
+        Ok(NowRead { now: self.now_kept(car)?, at: records::now_at(db, car)?, from: records::now_from(db, car)? })
+    }
+
+    /// [`Engine::now_read_kept`] without the car's Now lock, whoever holds it: the whole Now from before the write
+    /// under way, or as it is kept while none is. Read again only when a whole write came and went during the read.
+    fn now_read_beside(&self, car: CarId) -> Result<NowRead> {
+        let (mut begun, mut before) = self.inner.live.now_writes_of(car);
+        loop {
+            if let Some(b) = before {
+                return Ok(NowRead::clone(&b));
+            }
+            let read = self.now_read_kept(car);
+            let after = self.inner.live.now_writes_of(car);
+            if after.0 == begun {
+                return read;
+            }
+            (begun, before) = after;
+        }
+    }
+
+    /// [`Live::now_writing_over`] the car's Now as it is kept now. Under the car's Now lock.
+    pub(crate) fn now_writing(&self, car: CarId) -> Result<NowWriting<'_>> {
+        let before = self.now_read_kept(car)?;
+        Ok(self.inner.live.now_writing_over(car, before))
     }
 
     /// Tells the test's hook ([`Live::now_write_hook`]) that the car's Now is about to be written (its Now lock held).
@@ -3563,6 +3649,94 @@ mod tests {
         let read = page.join().unwrap();
         assert_eq!((read.now.unwrap().sample.lat, read.at.get("lat")), (Some(10.4), Some(&(t - 20_000))));
         assert!(read.from.is_empty());
+    }
+
+    /// A read of the car's Now that waits no longer for the write under way gives the whole Now from before it: its
+    /// place with its own time and input, never with those of the one being written.
+    #[test]
+    fn a_read_that_gives_up_waiting_gives_the_whole_now_from_before_the_write() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
+        // (a made-up place)
+        e.note_now_from(car, &[fix(t, 10.5, -30.5)], Input::TeslaApi).unwrap();
+        let mut next = e.now_read(car).unwrap().now.unwrap();
+        next.sample.lat = Some(10.4);
+        let lat = |e: &Engine| {
+            let r = e.now_read_at_once(car).unwrap();
+            (r.now.unwrap().sample.lat, r.at.get("lat").copied(), r.from.get("lat").copied())
+        };
+        let old = (Some(10.5), Some(t), Some(Input::TeslaApi));
+        let new = (Some(10.4), Some(t + 20_000), None);
+        let l = e.now_lock(car);
+        let held = lock(&l);
+        // (the lock held with nothing being written: the Now as it is)
+        assert_eq!(lat(&e), old);
+        let writing = e.now_writing(car).unwrap();
+        let at = BTreeMap::from([("lat".to_string(), t + 20_000), ("lon".to_string(), t + 20_000)]);
+        records::put_now_times_through(e.db(), car, &at, &BTreeMap::new()).unwrap();
+        assert_eq!(lat(&e), old, "half way through the write");
+        e.db().set_now(next).unwrap();
+        assert_eq!(lat(&e), old, "the write not said to be done");
+        drop(writing);
+        assert_eq!(lat(&e), new, "written, the lock still held");
+        drop(held);
+        assert_eq!(lat(&e), new);
+        assert!(e.inner.live.now_writes_of(car).1.is_none(), "the old Now is let go");
+    }
+
+    /// While a rebuild's day holds the car's Now, a log merged into it alone moves its values' times where every
+    /// reader sees them: a read gives the held Now they are of, not the stored one, and each value goes with its own
+    /// time all through the hold's end, written or not.
+    #[test]
+    fn a_now_held_by_a_rebuild_s_day_is_read_with_its_own_times() {
+        for written in [true, false] {
+            let (_dir, e, car) = kit();
+            let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
+            // (made-up places)
+            e.note_now_from(car, &[fix(t, 10.5, -30.5)], Input::Smo).unwrap();
+            let lat = || {
+                let r = e.now_read(car).unwrap();
+                (r.now.unwrap().sample.lat, r.at.get("lat").copied())
+            };
+            assert_eq!(lat(), (Some(10.5), Some(t)));
+            let holds = crate::jobs::DayHolds::new(&e, car).expect("the day's holds");
+            e.note_now_from(car, &[fix(t + 10_000, 10.5001, -30.5001)], Input::Smo).unwrap();
+            let stored = e.db().entry(car).unwrap().and_then(|x| x.summary.now).unwrap();
+            assert_eq!(stored.sample.lat, Some(10.5), "the new Now is held, not stored");
+            let new = (Some(10.5001), Some(t + 10_000));
+            assert_eq!(lat(), new, "held");
+            let listed = crate::query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap();
+            let place = listed.location.and_then(|l| l.lat).unwrap();
+            assert_eq!((place.value, place.at_ms), (10.5001, t + 10_000), "as the page shows it");
+            if written {
+                holds.write().unwrap();
+                assert_eq!(lat(), new, "written, still held");
+            }
+            drop(holds);
+            assert_eq!(lat(), if written { new } else { (Some(10.5), Some(t)) }, "the hold ended ({written})");
+        }
+    }
+
+    /// A held Now that could not be stored stays held beside its times: a read never gives the stored Now with them,
+    /// and both go back to the stored ones when the hold ends.
+    #[test]
+    fn a_held_now_that_could_not_be_stored_stays_with_its_times() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
+        // (made-up places)
+        e.note_now_from(car, &[fix(t, 10.5, -30.5)], Input::Smo).unwrap();
+        let lat = || {
+            let r = e.now_read(car).unwrap();
+            (r.now.unwrap().sample.lat, r.at.get("lat").copied())
+        };
+        let holds = crate::jobs::DayHolds::new(&e, car).expect("the day's holds");
+        e.note_now_from(car, &[fix(t + 10_000, 10.5001, -30.5001)], Input::Smo).unwrap();
+        // (a number the store refuses, so its write fails)
+        lock(&e.inner.now_held).as_mut().unwrap().get_mut(&car).unwrap().sample.speed_kmh = Some(f64::INFINITY);
+        assert!(holds.write().is_err(), "the store refused the held Now");
+        assert_eq!(lat(), (Some(10.5001), Some(t + 10_000)), "still held, with its own time");
+        drop(holds);
+        assert_eq!(lat(), (Some(10.5), Some(t)), "the hold ended unwritten");
     }
 
     /// Background work that holds a car's Now lock (an input's data stored and merged into the Now, an API's position

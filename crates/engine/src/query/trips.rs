@@ -97,6 +97,10 @@ pub struct Trip {
     pub energy_kwh: TripEnergy,
     pub wh_per_km: TripWhKm,
     pub cost: TripCost,
+    /// Of the charges counted, those no input logged ([`super::not_logged`]; their time charging is not known), and
+    /// what of the cost is theirs.
+    pub charges_not_logged: u64,
+    pub cost_not_logged_by_currency: Vec<Money>,
     pub markers: Vec<Marker>,
     /// The drives and charges counted (by start in the period), oldest first.
     pub drives: Vec<String>,
@@ -194,21 +198,17 @@ pub fn trip(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Sco
         Ok(true)
     })?;
     let cx = super::charges::ctx(e, &c)?;
-    let mut charges: Vec<String> = Vec::new();
+    let mut charges: Vec<(u64, String)> = Vec::new();
     let mut kinds: HashMap<String, Option<&'static str>> = HashMap::new();
     let (mut ac, mut dc, mut unknown) = (0.0, 0.0, 0.0);
     let mut by_cur: BTreeMap<String, f64> = BTreeMap::new();
+    let mut not_logged_by_cur: BTreeMap<String, f64> = BTreeMap::new();
     let (mut priced, mut unpriced) = (0u64, 0u64);
     // a charge that started before the period and runs into it still counts for the time charging
     let from = a.saturating_sub(7 * DAY_MS);
     // (as the charges list shows them, with what the chosen import fills: a charge's place says what it cost)
     super::charges::prefill(e, car, from, end, &gaps)?;
-    each::<Charge>(e, car, from, end, None, &shown, false, |ch| {
-        let v = super::charges::view_filled(e, &c, &ch, &cx, &gaps)?;
-        kinds.insert(v.id.clone(), v.kind);
-        if ch.start_ms < a {
-            return Ok(true);
-        }
+    let mut count = |v: super::charges::ChargeView| {
         match v.kind {
             Some("dc") => dc += v.energy_added_kwh.unwrap_or(0.0),
             Some("ac") => ac += v.energy_added_kwh.unwrap_or(0.0),
@@ -218,6 +218,9 @@ pub fn trip(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Sco
             Some(k) => {
                 priced += 1;
                 *by_cur.entry(k.currency.clone()).or_default() += k.amount;
+                if v.flags.not_logged {
+                    *not_logged_by_cur.entry(k.currency.clone()).or_default() += k.amount;
+                }
             }
             None => unpriced += 1,
         }
@@ -231,10 +234,22 @@ pub fn trip(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Sco
             });
         }
         if listed(charges.len(), &mut truncated) {
-            charges.push(v.id);
+            charges.push((v.start_ms, v.id));
+        }
+    };
+    each::<Charge>(e, car, from, end, None, &shown, false, |ch| {
+        let v = super::charges::view_filled(e, &c, &ch, &cx, &gaps)?;
+        kinds.insert(v.id.clone(), v.kind);
+        if ch.start_ms >= a {
+            count(v);
         }
         Ok(true)
     })?;
+    let estimates = super::not_logged::Estimates::new(e, &c, None, &shown)?.between(a, end)?;
+    for n in &estimates {
+        count(n.view(e, &c, &cx)?);
+    }
+    charges.sort_by_key(|ch| ch.0);
     if let (Some(f), Some(l)) = (&first, &last) {
         markers.push(Marker { kind: "start", lat: f.start.lat, lon: f.start.lon, t_ms: f.start_ms, charge: None });
         markers.push(Marker {
@@ -337,9 +352,11 @@ pub fn trip(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Sco
                 gross: r(gross.filter(|_| km_e > 0.1).map(|g| g * 1000.0 / km_e), 1),
             },
             cost: TripCost { by_currency: money(by_cur), per_100km: per_100, priced, unpriced },
+            charges_not_logged: estimates.len() as u64,
+            cost_not_logged_by_currency: money(not_logged_by_cur),
             markers,
             drives,
-            charges,
+            charges: charges.into_iter().map(|ch| ch.1).collect(),
             truncated,
             value_sources,
         },

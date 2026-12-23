@@ -285,7 +285,7 @@ fn a_charge_under_way_shows_since_when_and_nothing_else_on_the_first_page_of_the
     let p = &page.items[0];
     assert_eq!(p.id, timeline::charge_id(k.car, start).to_string());
     assert!(p.flags.provisional && p.flags.in_progress && !p.has_gaps, "{:?}", p.flags);
-    assert_eq!((p.start_ms, p.end_ms, p.charging_ms), (start, None, at - start));
+    assert_eq!((p.start_ms, p.end_ms, p.charging_ms), (start, None, Some(at - start)));
     assert_eq!((p.energy_added_kwh, p.energy_grid_kwh, p.power_avg_kw, p.start_soc_pct), (None, None, None, None));
     assert!(p.cost.is_none() && p.place.is_none() && p.kind.is_none());
     // the totals count the history's rows alone

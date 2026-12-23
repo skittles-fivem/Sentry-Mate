@@ -3,7 +3,7 @@
 //! server's `thermal_feed`), and are no change of the Now's for every open Overview.
 
 use super::{QResult, car_of, r};
-use crate::{Engine, records};
+use crate::Engine;
 use model::CarId;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -78,10 +78,10 @@ pub struct ThermalStored {
 pub fn thermal_stored(e: &Engine, car: CarId) -> QResult<ThermalStored> {
     crate::live::live_reads(|| {
         let c = car_of(e, car)?;
-        let db = e.db();
-        let stored = db.entry(car)?.and_then(super::possible::now_of);
+        // (its values with their own times, of one read)
+        let crate::live::NowRead { now: stored, at, from } = e.now_read(car)?;
         Ok(ThermalStored {
-            at_ms: super::now::newest_can_ms(stored.as_ref(), &records::now_at(db, car)?, &records::now_from(db, car)?),
+            at_ms: super::now::newest_can_ms(stored.as_ref(), &at, &from),
             thermal: stored.and_then(|n| n.sample.extra.thermal).map(|t| *t).unwrap_or_default(),
             sold: super::fleet::is_sold(e, car),
             none: dbc::Profile::from_name(c.profile().dbc_name()) != dbc::Profile::Tesla3Y,

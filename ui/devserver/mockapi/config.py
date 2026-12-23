@@ -86,6 +86,7 @@ class Config:
     now_scene: str = "data"
     pack_bricks: int = 0
     provisional: bool = False
+    not_logged: bool = False
     car_pictures: str = "some"
     live_now: str = "none"
     can_import: str = "none"
@@ -206,6 +207,9 @@ def parse_args(argv=None) -> Config:
                     help="the history is behind: a drive or charge under way is served as the server serves one it has "
                          "no row of yet (flags.provisional, only its start, time and odometer distance; the Now's "
                          "drive.provisional)")
+    ap.add_argument("--not-logged", action="store_true",
+                    help="two past charges of car c1 were not logged: the server shows an estimate for each "
+                         "(flags.not_logged), one with the cost of its other charges at home, one with its energy alone")
     ap.add_argument("--car-pictures", choices=CAR_PICTURES, default="some",
                     help="the cars' top-down pictures and body colours: some (the default: car c2 has a made-up picture, "
                          "car c3 a body colour of its own over the paint it reports, car c1 neither, so its drawn car is "
@@ -244,6 +248,7 @@ def parse_args(argv=None) -> Config:
                   release_check=a.release_check, teslamate_trouble=a.teslamate_trouble,
                   full_rebuild=a.full_rebuild, drives=a.drives, health_test=a.health_test,
                   now_scene=a.now_scene, pack_bricks=a.pack_bricks, provisional=a.provisional,
+                  not_logged=a.not_logged,
                   car_pictures=a.car_pictures, live_now=a.live_now, can_import=a.can_import, link=a.link,
                   allocator=a.allocator, car_removal=a.car_removal)
 

@@ -23,12 +23,14 @@
 
 use crate::importer::imported_id_of;
 use crate::query::logbook::{self, OwnPurpose};
+use crate::query::not_logged;
 use crate::records::{self, CostEntry, NS};
 use crate::{Engine, Event, Result, now_ms};
 use db::{Db, Item, Query, StateRow, UpdateRow};
 use model::{Car, CarId, Charge, ChargePoint, Drive, Sample, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// What the keyed hash of a whole VIN is made for (its key is the vault's own for this).
 pub const VIN_TAG_PURPOSE: &[u8] = b"sentry-mate import vin tag v1";
@@ -173,6 +175,9 @@ pub struct Bundle {
     /// The updates the rows said waited to be installed (TeslaFi's).
     #[serde(default)]
     pub update_offers: Vec<crate::offers::Offer>,
+    /// The costs typed on estimated charges between the rows ([`not_logged`]).
+    #[serde(default)]
+    pub not_logged_costs: Vec<not_logged::Typed>,
 }
 
 impl Bundle {
@@ -191,6 +196,7 @@ impl Bundle {
             costs_before: Vec::new(),
             charger_types: Vec::new(),
             update_offers: Vec::new(),
+            not_logged_costs: Vec::new(),
         }
     }
 
@@ -227,6 +233,7 @@ impl Bundle {
             && o.costs_before.iter().all(|x| self.costs_before.contains(x))
             && o.charger_types.iter().all(|x| self.charger_types.contains(x))
             && o.update_offers.iter().all(|x| self.update_offers.contains(x))
+            && o.not_logged_costs.iter().all(|x| self.not_logged_costs.contains(x))
     }
 
     fn span(&self) -> Option<(u64, u64)> {
@@ -329,6 +336,7 @@ pub fn collect(db: &Db, car: CarId, source: Source, spans: &[(u64, u64)]) -> Res
     if source == Source::Teslafi {
         b.update_offers = crate::offers::imported_in(db, car, spans)?;
     }
+    b.not_logged_costs = not_logged::typed_in(db, car, source, spans)?;
     b.samples.sort_by_key(|p| p.t_ms);
     b.samples.dedup_by_key(|p| p.t_ms);
     b.points.sort_by_key(|p| p.t_ms);
@@ -352,6 +360,7 @@ pub(crate) fn refresh_owned(db: &Db, car: CarId, b: &mut Bundle) -> Result<()> {
     let drives: Vec<(u64, u64)> = b.drives.iter().map(|d| (d.id, d.start_ms)).collect();
     b.purposes = logbook::read_purposes(db, car, &drives)?;
     b.charger_types = crate::charger_types::on(db, car, b.source, &b.charges)?;
+    b.not_logged_costs = not_logged::typed_in(db, car, b.source, &b.spans)?;
     Ok(())
 }
 
@@ -375,6 +384,7 @@ pub(crate) fn detach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
     logbook::take_purposes(db, car, &drives)?;
     crate::charger_types::take(db, car, &b.charger_types)?;
     crate::offers::take_imported(db, car, &b.update_offers)?;
+    not_logged::take_typed(db, car, &b.not_logged_costs)?;
     Ok(())
 }
 
@@ -509,6 +519,7 @@ pub(crate) fn attach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
     logbook::put_purposes(db, car, &purposes)?;
     crate::charger_types::add(db, car, &b.charger_types)?;
     crate::offers::add_imported(db, car, &b.update_offers)?;
+    not_logged::add_typed(db, car, &b.not_logged_costs)?;
     Ok(())
 }
 
@@ -533,7 +544,7 @@ impl Moved {
             rows: b.rows(),
             drives: b.drives.len() as u64,
             charges: b.charges.len() as u64,
-            owner_entries: (typed + b.purposes.len()) as u64,
+            owner_entries: (typed + b.purposes.len() + b.not_logged_costs.len()) as u64,
             first_ms: span.map(|s| s.0),
             last_ms: span.map(|s| s.1),
         }
@@ -714,6 +725,38 @@ pub fn held_drive_spans(db: &Db) -> Result<Vec<(Source, u64, u64, String)>> {
     Ok(out)
 }
 
+/// The charges a held lot has (its start and end), and whose it may be.
+pub(crate) struct HeldCharges {
+    /// The car it was taken off, if any.
+    pub from_car: Option<CarId>,
+    /// The odometer of its first and its last row.
+    pub odo_km: Option<(f64, f64)>,
+    pub spans: Arc<Vec<(u64, u64)>>,
+}
+
+/// The charges of each held lot, its parts read again only once it changed.
+pub(crate) fn held_charge_spans(e: &Engine) -> Result<Vec<HeldCharges>> {
+    let mut out = Vec::new();
+    for h in held_all(e.db())?.into_iter().filter(|h| h.status != "assigned" && h.held.charges > 0) {
+        let (key, stamp) = (crate::memo::key(&h.id), crate::memo::key(&(h.parts, &h.held, h.at_ms)));
+        let spans = if let Some(kept) = e.stamped::<Vec<(u64, u64)>>(0, "held-charges", key, stamp) {
+            kept
+        } else {
+            let mut spans = Vec::new();
+            for n in 0..h.parts {
+                if let Some(b) = records::get::<Bundle>(e.db(), NS, &part_key(&h.id, n))? {
+                    spans.extend(b.charges.iter().map(|c| (c.start_ms, c.end_ms)));
+                }
+            }
+            let spans = Arc::new(spans);
+            e.keep_stamped(0, "held-charges", key, stamp, spans.clone());
+            spans
+        };
+        out.push(HeldCharges { from_car: h.from_car, odo_km: h.first_odo_km.zip(h.last_odo_km), spans });
+    }
+    Ok(out)
+}
+
 /// The lots an import holds.
 pub fn held_of_import(db: &Db, import: &str) -> Result<Vec<Held>> {
     Ok(held_all(db)?.into_iter().filter(|h| h.import.as_deref() == Some(import)).collect())
@@ -787,7 +830,8 @@ pub fn open_lot(db: &Db, source: Source, how: &HoldAs, fresh: bool) -> Result<St
 
 /// Adds rows to a lot.
 pub fn hold(db: &Db, id: &str, b: Bundle) -> Result<()> {
-    if b.is_empty() && b.costs.is_empty() && b.purposes.is_empty() && b.update_offers.is_empty() {
+    let entered = !(b.costs.is_empty() && b.purposes.is_empty() && b.not_logged_costs.is_empty());
+    if b.is_empty() && !entered && b.update_offers.is_empty() {
         return Ok(());
     }
     let _h = holding();
@@ -856,6 +900,7 @@ fn lot_with(db: &Db, source: Source, how: &HoldAs, b: &Bundle) -> Result<Option<
                 have.costs_before.extend(p.costs_before);
                 have.charger_types.extend(p.charger_types);
                 have.update_offers.extend(p.update_offers);
+                have.not_logged_costs.extend(p.not_logged_costs);
             }
         }
         if have.has_all(b) {

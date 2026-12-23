@@ -23,6 +23,7 @@ import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { when, ago, statePill, placeText, noPlaces, NO_PLACE, dateTime, date, joinParts, lastKnown } from '../core/fmt.js';
 import { srcText, srcTitle, isImported, hasKind } from '../core/source.js';
+import { notLogged, NOT_LOGGED } from './not-logged.js';
 import { firstReads, takeLeftList, timelineFilters, timelineStatesRead, timelineActivityRead, timelineOverlapsRead, timelineQuery, timelineList, TIMELINE_PAGE as PAGE } from '../core/first-reads.js';
 
 export const id = 'timeline';
@@ -100,6 +101,11 @@ export function timelineRow(r, { car, tz, compact = false }) {
     title = [h('span', null, out === 'ongoing' ? 'Service mode test, going on' : out === 'aborted' ? 'Service mode test, aborted' : 'Service mode test')];
     bits.push(...seg, r.flags?.nfp_before_kwh != null && r.flags?.nfp_after_kwh != null ? `full pack ${format(r.flags.nfp_before_kwh, 'energy')} → ${format(r.flags.nfp_after_kwh, 'energy')}` : null,
       r.flags?.service_health_pct != null ? `${formatNumber(r.flags.service_health_pct, { maximumFractionDigits: 1 })}% in Service mode` : null);
+  } else if (r.kind === 'charge' && notLogged(r)) {
+    // no input logged it: worked out from how far the battery rose, some time in the row's window
+    title = [h('span', { title: NOT_LOGGED }, 'Estimated charge at '), placeLink(r.start) || h('span', null, 'an unknown spot')];
+    bits.push(r.energy_delta_kwh != null ? `about ${format(r.energy_delta_kwh, 'energy')} added` : null, 'some time in this window', r.range_delta_km != null ? `${sign(r.range_delta_km, 'range')} range` : null,
+      r.cost ? `${format(r.cost, 'money')}${r.cost.source === 'estimated' ? ' (estimated)' : ''}` : null);
   } else if (r.kind === 'charge') {
     title = [h('span', null, 'Charging at '), placeLink(r.start) || h('span', null, 'an unknown spot')];
     bits.push(r.flags?.health_test ? 'part of the battery health test' : null, r.energy_delta_kwh != null ? `${format(r.energy_delta_kwh, 'energy')} added${est ? ' (estimated)' : ''}` : null, r.range_delta_km != null ? `${sign(r.range_delta_km, 'range')} range` : null,
@@ -151,6 +157,8 @@ export function timelineRow(r, { car, tz, compact = false }) {
   // an update offered or gone is seen at a moment, or between two, and one installed between two readings is shown at
   // the second: a moment has one time and no length
   const moment = ['update', 'update_offered', 'update_gone'].includes(r.kind) && end === r.start_ms;
+  // (nor has an estimated charge a length: its window is when it may have been)
+  const noLength = moment || r.detected_by === 'fingerprint' || (r.kind === 'charge' && notLogged(r));
   const t0 = formatTime(r.start_ms, tz), t1 = moment ? null : end ? formatTime(end, tz) : 'now';
   // where the entry's data came from is its hover title, not a line of its own
   return h('div', { class: ['tl-item', isImported(r) && !hasKind(r, 'smo') && !hasKind(r, 'tesla_api') && 'is-imported'], dataset: { state: k.state, kind: r.kind }, title: srcTitle(r) || null },
@@ -163,7 +171,7 @@ export function timelineRow(r, { car, tz, compact = false }) {
         h('span', { class: 'tl-what' }, title)),
       detail.length ? h('span', { class: 'detail' }, detail) : null,
       awake ? h('span', { class: 'detail tl-awake' }, `Kept awake by ${awake.join(', ')}`) : null),
-    h('span', { class: 'tl-dur' }, moment || r.detected_by === 'fingerprint' ? '' : r.duration_ms != null ? formatDuration(r.duration_ms) : end ? formatDuration(end - r.start_ms) : ''),
+    h('span', { class: 'tl-dur' }, noLength ? '' : r.duration_ms != null ? formatDuration(r.duration_ms) : end ? formatDuration(end - r.start_ms) : ''),
     detailHref ? h('a', { class: 'row-chev', href: detailHref, 'aria-label': `Open the ${k.word.toLowerCase()}` }, icon('chev-r')) : h('span', { class: 'row-chev' }));
 }
 

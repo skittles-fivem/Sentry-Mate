@@ -17,6 +17,7 @@ export const COST_SOURCE_LABELS = Object.freeze({
   teslamate: 'From TeslaMate',
   tesla_invoice: 'From Tesla invoice',
   teslafi: 'From TeslaFi',
+  estimated: 'Estimated, as your other charges here cost',
 });
 
 /** The cost source in words ("From Tesla invoice"); '' for none or an unknown source. */

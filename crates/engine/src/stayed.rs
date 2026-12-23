@@ -370,10 +370,14 @@ pub(crate) fn settle_imported(e: &Engine, car: CarId, from: u64, to: u64) -> QRe
 
 impl Engine {
     /// Queues [`settle`], and the pricing after it, where the window `[from, to)` just written lets a charge have a
-    /// position or its odometer, or takes a position off.
+    /// position or its odometer, or takes a position off; and where it meets a charge no input logged that has a typed
+    /// cost: what came may be that charge ([`crate::query::not_logged::hand_over`]).
     pub(crate) fn stayed_soon(&self, car: CarId, from: u64, to: u64) -> Result<()> {
         for Due { charge: c, .. } in due(self, car, from, to)? {
             self.place_costs_in(car, c.start_ms, c.start_ms + 1);
+        }
+        for (a, b) in crate::query::not_logged::typed_windows(self.db(), car, from, to)? {
+            self.place_costs_in(car, a, b);
         }
         Ok(())
     }

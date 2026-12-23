@@ -9,7 +9,7 @@
 //! A cost typed in ([`set_manual`]) is never repriced. A charge matched to a Supercharger invoice
 //! ([`crate::invoices`]) costs what the invoice says, over any price; a typed cost still wins over it.
 
-use crate::query::{CarRef, QueryError};
+use crate::query::{CarRef, QueryError, not_logged};
 use crate::records::{self, CostEntry, CostPart};
 use crate::{Engine, Result, now_ms};
 use model::{CarId, Charge, ChargePoint, Source};
@@ -1168,7 +1168,8 @@ pub fn set_manual(
 
 /// [`set_manual`] with the kWh the charger billed, as the receipt says (`None`: not known). A rate per kWh is then
 /// over them, and a charge whose grid side the car did not measure shows them as its energy from the grid, with the
-/// efficiency over them ([`crate::query::charges`]). Kept with the cost, and taken off with it.
+/// efficiency over them ([`crate::query::charges`]). Kept with the cost, and taken off with it. One typed on a charge no
+/// input logged is kept by its window ([`crate::query::not_logged`]).
 #[allow(clippy::too_many_arguments)]
 pub fn set_manual_billed(
     e: &Engine,
@@ -1181,22 +1182,35 @@ pub fn set_manual_billed(
     kwh_billed: Option<f64>,
 ) -> Result<CostEntry, QueryError> {
     let db = &e.inner.db;
-    let ch: Charge = db.get(car, charge)?.ok_or(QueryError::NotFound("no_such_charge"))?;
+    let estimate = estimate_of(e, car, charge)?;
+    let ch: Charge = match &estimate {
+        Some(n) => n.charge.clone(),
+        None => db.get(car, charge)?.ok_or(QueryError::NotFound("no_such_charge"))?,
+    };
     if !amount.is_finite() || amount < 0.0 {
         return Err(QueryError::invalid("amount", "a cost is a number of 0 or more"));
     }
     if kwh_billed.is_some_and(|k| !k.is_finite() || k <= 0.0) {
         return Err(QueryError::invalid("kwh_billed", "the kWh billed are a number above 0"));
     }
-    let grid_basis = grid_basis && crate::query::charges::energy_from_grid(e, &ch).is_some();
+    if estimate.is_some() && mode == Mode::PerMinute {
+        let why = "This charge was not logged, so its minutes are not known. Enter the total.";
+        return Err(QueryError::invalid("mode", why));
+    }
+    let grid = match &estimate {
+        Some(n) => n.charge.energy_used_kwh,
+        None => crate::query::charges::energy_from_grid(e, &ch),
+    };
+    let grid_basis = grid_basis && grid.is_some();
     let minutes = ch.end_ms.saturating_sub(ch.start_ms) as f64 / 60_000.0;
     let total = match mode {
         Mode::Total => amount,
         // (with no energy there is nothing to multiply: a cost of 0.00 would be kept as if it were typed)
         Mode::PerKwh => {
-            let kwh = match kwh_billed {
-                Some(kwh) => Some(kwh),
-                None => {
+            let kwh = match (kwh_billed, &estimate) {
+                (Some(kwh), _) => Some(kwh),
+                (None, Some(n)) => n.kwh(grid_basis).filter(some_energy),
+                (None, None) => {
                     let c = crate::query::car_of(e, car)?;
                     let live = crate::query::charges::ctx(e, &c)?.live == Some(ch.id);
                     typed_kwh(e, &ch, grid_basis, live).filter(some_energy)
@@ -1240,10 +1254,14 @@ pub fn set_manual_billed(
             tax_unread: None,
         }),
     };
-    if let Some(before) = records::cost(db, car, charge, ch.start_ms)?.filter(|k| k.source != "manual") {
-        put_replaced(e, car, charge, Some(&before))?;
+    if let Some(n) = &estimate {
+        not_logged::put_typed(db, car, n, c.clone())?;
+    } else {
+        if let Some(before) = records::cost(db, car, charge, ch.start_ms)?.filter(|k| k.source != "manual") {
+            put_replaced(e, car, charge, Some(&before))?;
+        }
+        records::put_cost(db, car, charge, ch.start_ms, Some(c.clone()))?;
     }
-    records::put_cost(db, car, charge, ch.start_ms, Some(c.clone()))?;
     e.emit(crate::Event::Rows {
         car,
         kinds: vec!["charges"],
@@ -1253,6 +1271,14 @@ pub fn set_manual_billed(
     Ok(c)
 }
 
+/// The estimate with this id; `None` for the id of a stored charge.
+fn estimate_of(e: &Engine, car: CarId, charge: u64) -> Result<Option<not_logged::NotLogged>, QueryError> {
+    if !not_logged::is_id(charge) {
+        return Ok(None);
+    }
+    Ok(Some(not_logged::by_id(e, &crate::query::car_of(e, car)?, charge)?))
+}
+
 /// Takes a typed cost off (`DELETE .../cost`), and answers whether there was one: a charge without one is left as it
 /// is (its kept cost stays put). The charge gets back the cost it kept before the typed one; without one (typed while
 /// it was going on), a charge that has ended is priced at its place's price as it is now, and an imported one shows
@@ -1260,6 +1286,15 @@ pub fn set_manual_billed(
 /// Where a late log joined the charge of others, the costs typed on those do not take its place.
 pub fn clear_manual(e: &Engine, car: CarId, charge: u64) -> Result<bool, QueryError> {
     let db = &e.inner.db;
+    if let Some(n) = estimate_of(e, car, charge)? {
+        if !n.typed() {
+            return Ok(false);
+        }
+        not_logged::clear_typed(db, car, &n)?;
+        let (from_ms, to_ms) = (n.charge.start_ms, n.charge.end_ms);
+        e.emit(crate::Event::Rows { car, kinds: vec!["charges"], from_ms, to_ms });
+        return Ok(true);
+    }
     let ch: Charge = db.get(car, charge)?.ok_or(QueryError::NotFound("no_such_charge"))?;
     if records::cost(db, car, charge, ch.start_ms)?.is_none_or(|k| k.source != "manual") {
         return Ok(false);
@@ -1286,6 +1321,8 @@ pub fn clear_manual(e: &Engine, car: CarId, charge: u64) -> Result<bool, QueryEr
         from_ms: ch.start_ms,
         to_ms: ch.end_ms.max(ch.start_ms + 1),
     });
+    // (one typed on the estimate it took the place of is not to come back on it)
+    not_logged::forget_typed(db, car, &ch)?;
     // (an imported one with no cost of its own gets its place's price)
     e.place_costs_in(car, ch.start_ms, ch.start_ms + 1);
     Ok(true)
@@ -1307,7 +1344,7 @@ fn replaced(e: &Engine, car: CarId, charge: u64) -> Result<Option<CostEntry>> {
     records::get(&e.inner.db, records::NS, &replaced_key(car, charge))
 }
 
-fn put_replaced(e: &Engine, car: CarId, charge: u64, c: Option<&CostEntry>) -> Result<()> {
+pub(crate) fn put_replaced(e: &Engine, car: CarId, charge: u64, c: Option<&CostEntry>) -> Result<()> {
     let key = replaced_key(car, charge);
     match c {
         Some(c) => records::put(&e.inner.db, records::NS, &key, c),

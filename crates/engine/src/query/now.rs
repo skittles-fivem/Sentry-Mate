@@ -1215,12 +1215,18 @@ fn api_current(m: &tesla::ApiMeta, at: u64) -> bool {
 /// Puts into a stored Now what the Now page shows where its values alone would mislead: a car in P stands still
 /// ([`crate::pipeline::stands_in_park`]), the cable, the charge status, the charge port and service mode by the newest
 /// word of any input ([`agreed`]), and the charge limit, climate, keep climate, Sentry and someone in the car of the
-/// Tesla API's current reading where the car sent none or its word gave way.
-fn put_agreed(e: &Engine, car: CarId, n: &mut Now, off_can: &model::OffCanNow) -> QResult<()> {
-    let db = e.db();
-    let (mut times, mut from) = (records::now_at(db, car)?, records::now_from(db, car)?);
+/// Tesla API's current reading where the car sent none or its word gave way. `times` and `from`: when each of its
+/// values was recorded and which input sent it, of the same read as the Now ([`Engine::now_read`]).
+fn put_agreed(
+    e: &Engine,
+    car: CarId,
+    n: &mut Now,
+    mut times: std::collections::BTreeMap<String, u64>,
+    mut from: std::collections::BTreeMap<String, model::Input>,
+    off_can: &model::OffCanNow,
+) -> QResult<()> {
     crate::pipeline::stands_in_park(&mut n.sample, &mut times, &mut from);
-    let api = records::api_meta(db, car, model::Input::TeslaApi)?.meta;
+    let api = records::api_meta(e.db(), car, model::Input::TeslaApi)?.meta;
     let at = n.at_ms;
     let t = |f: &str| {
         let origin = from.get(f).map_or(model::Origin::Smo, |i| model::Origin::from(*i));
@@ -1299,7 +1305,8 @@ pub fn published_now(e: &Engine, car: CarId) -> QResult<Option<Now>> {
 /// [`published_now`], and whether the software version could not be read (the newest update's read gave nothing,
 /// or failed): the version is then left out, not guessed ([`HeldReads::version_unread`]).
 fn published_now_read(e: &Engine, car: CarId) -> QResult<(Option<Now>, bool)> {
-    let Some(mut n) = e.db().entry(car)?.and_then(super::possible::now_of) else { return Ok((None, false)) };
+    let crate::live::NowRead { now, at, from } = e.now_read(car)?;
+    let Some(mut n) = now else { return Ok((None, false)) };
     n.sample.odometer_km = possible_odometer(n.sample.odometer_km);
     // (the coolant's raw 0 a Now stored by an older server may hold, as [`now_view`] leaves it out)
     let x = &mut n.sample.extra;
@@ -1307,7 +1314,7 @@ fn published_now_read(e: &Engine, car: CarId) -> QResult<(Option<Now>, bool)> {
         *c = c.filter(|c| *c >= timeline::COOLANT_MIN_C);
     }
     let off_can = off_can_now(e, car, now_ms())?;
-    put_agreed(e, car, &mut n, &off_can)?;
+    put_agreed(e, car, &mut n, at, from, &off_can)?;
     // (a figure that can't be worked out now is left out, not the whole Now)
     n.range_estimated_km = estimated_range_km(e, car, &n.sample, n.at_ms).ok().flatten();
     n.healthy = super::system::healthy(e, car).ok();
@@ -2046,16 +2053,18 @@ fn word_needs_spans(n: &Now) -> bool {
 }
 
 /// The values of a stored Now the list of cars shows, and what the live stream goes over, as [`now_view`] has them:
-/// the rest of the view is left out.
-fn listed_view(e: &Engine, car: CarId, n: &Now) -> QResult<NowView> {
-    let db = e.db();
+/// the rest of the view is left out. Of one read of the Now with its values' times, which waits for no write (the list
+/// is of many cars): also whether that Now is `n`, the one the list has.
+fn listed_view(e: &Engine, car: CarId, n: &Now) -> QResult<(NowView, bool)> {
+    let crate::live::NowRead { now, at: mut times, mut from } = e.now_read_at_once(car)?;
+    let same = now.as_ref() == Some(n);
+    let n = now.as_ref().unwrap_or(n);
     let mut s = n.sample.clone();
     s.odometer_km = possible_odometer(s.odometer_km);
-    let (mut times, mut from) = (records::now_at(db, car)?, records::now_from(db, car)?);
     crate::pipeline::stands_in_park(&mut s, &mut times, &mut from);
     let origin = |f: &str| from.get(f).map_or(model::Origin::Smo, |i| model::Origin::from(*i));
     let t = |f: &str| At(value_time(&times, f, n.at_ms), origin(f));
-    let api = records::api_meta(db, car, model::Input::TeslaApi)?.meta;
+    let api = records::api_meta(e.db(), car, model::Input::TeslaApi)?.meta;
     let m = Some(&api).filter(|m| api_current(m, n.at_ms));
     let Agreed { plugged, status, charging_now, .. } = agreed(&mut s, drives_now(n), n.at_ms, &t, m);
     let line = on_line(charging_now, plugged.as_ref().map(|p| p.value));
@@ -2063,7 +2072,7 @@ fn listed_view(e: &Engine, car: CarId, n: &Now) -> QResult<NowView> {
     // (SMO's newest data: what the stream's word of a drive or charge that ended is held against)
     let smo_last = newest_can_ms(Some(n), &times, &from);
     let inputs = smo_last.map(|t| InputNow { input: model::Origin::Smo.into(), last_ms: Some(t), received_ms: None });
-    Ok(NowView {
+    let view = NowView {
         car: CarRef(car),
         at_ms: Some(n.at_ms),
         inputs: inputs.into_iter().collect(),
@@ -2079,7 +2088,8 @@ fn listed_view(e: &Engine, car: CarId, n: &Now) -> QResult<NowView> {
         },
         live_basis: LiveBasis { s, ..LiveBasis::default() },
         ..NowView::default()
-    })
+    };
+    Ok((view, same))
 }
 
 /// The car's stored Now `n` for the list: its values, its state word, and since when, once asked for (`since`), all
@@ -2113,10 +2123,11 @@ fn listed_read(
         let (view, spans) = match &kept {
             Some(k) => (k.view.clone(), k.spans.clone()),
             None => {
-                let view = listed_view(e, car, n);
+                // (of another Now than the list's, one written meanwhile or held by a rebuild's day: shown, not kept)
+                let (view, same) = listed_view(e, car, n).unwrap_or_default();
                 let spans = if word_needs_spans(n) { newest_spans(e, car) } else { Ok(Vec::new()) };
-                whole = view.is_ok() && spans.is_ok();
-                (std::sync::Arc::new(view.unwrap_or_default()), std::sync::Arc::new(spans.unwrap_or_default()))
+                whole = same && spans.is_ok();
+                (std::sync::Arc::new(view), std::sync::Arc::new(spans.unwrap_or_default()))
             }
         };
         let state = state_word_with(Some(n), &spans);

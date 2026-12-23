@@ -1392,7 +1392,8 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
     let c = car_of(e, car)?;
     let s = super::fleet::settings_of(e, car)?;
     let shown = Shown::new(e, car, None)?;
-    let now = e.db().entry(car)?.and_then(super::possible::now_of);
+    // (its values with their own times, of one read)
+    let crate::live::NowRead { now, at: now_at, from: now_from } = e.now_read(car)?;
     let smp = now.as_ref().map(|n| n.sample.clone()).unwrap_or_default();
     let (start, swap) = pack_start(e, &c, &s, &shown)?;
     let since = swap.map_or(0, |w| w.at_ms);
@@ -1436,6 +1437,15 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
         }
         Ok(true)
     })?;
+    // (and what the charges no input logged added)
+    for n in super::not_logged::Estimates::new(e, &c, None, &shown)?.between(0, u64::MAX)? {
+        let k = n.charge.energy_added_kwh.unwrap_or(0.0);
+        match n.charge.kind {
+            Some(ChargeKind::Ac) => ac += k,
+            Some(ChargeKind::Dc) => dc += k,
+            None => unknown_kind += k,
+        }
+    }
     let (mut drive_kwh, mut drives_n) = (0.0, 0u64);
     let drive_rated = rated_of_drives(e, &c)?.0;
     each_row::<Drive>(e, car, 0, u64::MAX, None, &shown, true, |d| {
@@ -1495,12 +1505,11 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
     let from_energy = usable.zip(rated).filter(|(_, w)| *w > 0.0).map(|(u, w)| u * 1000.0 / w);
     // the current range at 100 %: the car's own range over its charge level of the same moment, else the usable energy
     // at the factor
-    let (times, from) = (records::now_at(e.db(), car)?, records::now_from(e.db(), car)?);
     let level = if smp.car_soc().is_some() { "soc" } else { "extra.soc_estimate" };
     let both = ["range_km", level];
     // (the local TeslaMate sends each only when it changes: its two are the car's now, however old either is)
-    let as_changed = both.iter().all(|f| from.get(*f) == Some(&model::Input::TeslamateLocal));
-    let at = both.map(|f| times.get(f).copied().filter(|_| !as_changed));
+    let as_changed = both.iter().all(|f| now_from.get(*f) == Some(&model::Input::TeslamateLocal));
+    let at = both.map(|f| now_at.get(f).copied().filter(|_| !as_changed));
     let full_now = smp
         .range_km
         .zip(smp.car_soc().or(smp.extra.soc_estimate))

@@ -26,6 +26,8 @@
 //!   again, once: the first run over every car that finds a place with rates notes it is done ([`FREE_RATES`]).
 //! - **Logged charges without a position** first get the place the car stood at before and after them
 //!   ([`crate::stayed`]).
+//! - **A cost typed on a charge no input logged** goes to the real charge that turned up in its place
+//!   ([`crate::query::not_logged`]).
 //! - **A price per minute an import did not get to store** (the server killed between its writes): the place is
 //!   finished and its charges, at 0 until then, priced at it ([`crate::importer::finish_cut_places`]).
 //! - **One charge that can't be read** (a damaged day of its curve) is passed over, the others are priced.
@@ -233,6 +235,13 @@ impl CarJob<'_> {
         for (from_ms, to_ms) in logged.into_iter().chain(imported) {
             e.emit(crate::Event::Rows { car, kinds: vec!["charges"], from_ms, to_ms });
             (from, to) = (from.min(from_ms), to.max(to_ms));
+        }
+        if crate::query::not_logged::any_typed(e.db(), car)? {
+            let l = e.car_lock(car);
+            let Some(_held) = e.lock_live_with(car, &l, || !e.is_stopping()) else { return Err(stopped().into()) };
+            for (a, b) in crate::query::not_logged::hand_over(e, car)? {
+                self.span = (self.span.0.min(a), self.span.1.max(b));
+            }
         }
         self.sweep(from, to)?;
         let c = crate::query::car_of(e, car)?;

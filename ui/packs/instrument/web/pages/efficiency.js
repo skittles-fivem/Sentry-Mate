@@ -586,7 +586,7 @@ export async function mount(ctx) {
   }
 
   async function paintCharges() {
-    const items = await ctx.api.list(`${base}/charges`, { ...ctx.params, sort: 'start', dir: 'asc' }, { limit: 200, max: 3000 }).all();
+    const items = await ctx.api.list(`${base}/charges`, { ...ctx.params, not_logged: 'no', sort: 'start', dir: 'asc' }, { limit: 200, max: 3000 }).all();
     if (!ctx.alive()) return;
     const list = items.filter((c) => c.start_ms != null).sort((a, b) => a.start_ms - b.start_ms);
     const withT = list.filter((c) => c.outside_avg_c != null);

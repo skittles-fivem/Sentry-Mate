@@ -33,6 +33,8 @@ const EXAMPLES: usize = 8;
 pub struct Counts {
     pub drives: u64,
     pub charges: u64,
+    /// How many of `charges` no input logged ([`super::not_logged`]).
+    pub charges_not_logged: u64,
     pub visits: u64,
 }
 
@@ -451,6 +453,15 @@ pub fn counts(e: &Engine, cars: &[CarId]) -> QResult<ByPlace> {
             x.0.visits += n.visits;
             x.1 = x.1.max(*last);
         }
+        // (not kept: a log on its way takes one away with no row changed)
+        let its = super::car_of(e, car)?;
+        for n in super::not_logged::Estimates::new(e, &its, None, &Shown::new(e, car, None)?)?.between(0, u64::MAX)? {
+            if let Some(id) = n.charge.place {
+                let x = &mut by.entry(id).or_default().0;
+                x.charges += 1;
+                x.charges_not_logged += 1;
+            }
+        }
         if let Some((id, arrived)) = c.open {
             let until = stays_until(e, car)?;
             let x = by.entry(id).or_default();
@@ -550,6 +561,10 @@ pub fn price_for_charge(
     let Some(p) = super::parse_place(place).and_then(|n| pl.get(n)) else { return Ok(None) };
     // a shown charge that stands at the place is itself what makes it theirs: no count over their cars' history then
     let here = || -> QResult<bool> {
+        if super::not_logged::is_id(id) {
+            let at = super::not_logged::by_id(e, &super::car_of(e, car)?, id)?.charge.place;
+            return Ok(who.cars.contains(&car) && at == Some(p.id));
+        }
         let Some(ch) = e.db().get::<Charge>(car, id)?.map(|ch| e.row_read(ch)) else { return Ok(false) };
         let at = ch.position.as_ref().and_then(|x| pl.place_at(x.lat, x.lon)).map(|x| x.id);
         Ok(who.cars.contains(&car)

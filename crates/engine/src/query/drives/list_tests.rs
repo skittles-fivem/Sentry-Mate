@@ -646,4 +646,11 @@ fn a_top_speed_below_the_average_is_none() {
     assert_eq!(top_speed(&d(90.0, Source::Teslafi), 10 * MIN), Some(90.0));
     assert_eq!(top_speed(&d(20.0, Source::Live), 10 * MIN), Some(20.0));
     assert_eq!(top_speed(&d(20.0, Source::Teslafi), 0), Some(20.0));
+    // 80 m in 10 seconds: the average (29 km/h) is the false one, and a top speed of 0 is none
+    let short = |top: f64, source: Source| speeds(&Drive { distance_km: Some(0.08), ..d(top, source) }, 10_000);
+    assert_eq!(short(5.0, Source::Teslamate), (None, Some(5.0)));
+    assert_eq!(short(0.0, Source::Teslamate), (None, None));
+    assert_eq!(short(40.0, Source::Teslamate).1, Some(40.0));
+    assert!(short(40.0, Source::Teslamate).0.is_some());
+    assert!(short(5.0, Source::Live).0.is_some());
 }

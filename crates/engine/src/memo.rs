@@ -23,6 +23,9 @@ pub(crate) enum On {
     /// The car's charges and charge points (and its record), and the places and settings: not its samples, drives
     /// or states, so a car streaming live keeps what rests on its charges alone.
     Charges,
+    /// The car's rows of drives and charges and its imported rows and points (and its record), and the places and
+    /// settings: not its live samples.
+    Rows,
 }
 
 /// When a value was made: the car's version, and what its damaged files were ([`db::Db::damage_key`]).
@@ -33,6 +36,7 @@ fn key_of(v: Version, on: On, damage: u64) -> At {
         On::Imported => (0, v.imported, 0, damage),
         On::All => (v.live, v.imported, v.shared, damage),
         On::Charges => (v.charges, 0, v.shared, damage),
+        On::Rows => (v.rows, v.imported, v.shared, damage),
     }
 }
 
