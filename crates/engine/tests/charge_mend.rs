@@ -711,6 +711,156 @@ async fn an_ac_grid_energy_goes_only_where_no_heating_explains_it() {
     }
 }
 
+impl Kit {
+    /// A reading a minute of `kw` over the first hour of a charge, and none after it.
+    fn first_hour(&self, ch: &Charge, kw: f64) {
+        self.power(&Charge { end_ms: ch.start_ms + 60 * MIN, ..ch.clone() }, kw);
+    }
+
+    /// Fifty hours of which one was read: 5 kWh in, 20 km of range lost by the end, and 250 kWh said from the grid.
+    fn drained(&self, n: u64) -> Charge {
+        let ch = self.charge(Source::Teslamate, n, 50 * 60, -20.0, Some(5.0), Some(250.0));
+        self.put(&ch);
+        self.first_hour(&ch, 4.5);
+        ch
+    }
+}
+
+/// TeslaMate goes on counting its last power through hours it read nothing in. The energy added then does not go with
+/// the range or % either, and that is no reason to keep the grid energy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grid_energy_counted_through_hours_nothing_was_read_in_goes() {
+    let k = kit();
+    k.measured();
+    let drained = k.drained(10);
+    // thirty hours, one read: 40.5 kWh by the 270 km gained (54 %), of which the row has 15; with a curve, and with none
+    let long = |n: u64| k.charge(Source::Teslamate, n, 30 * 60, 270.0, Some(15.0), Some(130.0));
+    let (missed, bare) = (long(13), long(15));
+    // the row has 2 of the 24 kWh the range took, and the whole curve says 26
+    let curved = k.charge(Source::Teslamate, 17, 20 * 60, 160.0, Some(2.0), Some(200.0));
+    // ten hours of heating, read throughout
+    let heating = k.charge(Source::Teslamate, 19, 10 * 60, 20.0, Some(3.0), Some(30.0));
+    for ch in [&missed, &bare, &curved, &heating] {
+        k.put(ch);
+    }
+    k.first_hour(&missed, 5.0);
+    k.power(&curved, 1.3);
+    k.power(&heating, 3.0);
+    k.db.set_now(model::Now { car: k.car, at_ms: T0 + 25 * DAY, ..model::Now::default() }).unwrap();
+    let e = k.open();
+    let v = seen(&e, &drained);
+    assert_eq!((v.energy_added_kwh, grid(&v)), (Some(5.0), (None, None, true)), "{v:#?}");
+    let v = seen(&e, &missed);
+    assert_eq!((v.energy_added_kwh, grid(&v)), (Some(40.5), (None, None, true)), "{v:#?}");
+    assert!(v.energy_note.is_some());
+    let v = seen(&e, &bare);
+    assert_eq!((v.energy_added_kwh, grid(&v)), (Some(15.0), (Some(130.0), Some("measured"), false)), "{v:#?}");
+    let v = seen(&e, &curved);
+    assert_eq!((v.energy_added_kwh, grid(&v)), (Some(2.0), (Some(26.0), Some("estimated"), false)), "{v:#?}");
+    let v = seen(&e, &heating);
+    assert_eq!((v.energy_added_kwh, grid(&v)), (Some(3.0), (Some(30.0), Some("measured"), false)), "{v:#?}");
+    // what was worked out from the range is no reading of the pack
+    let period = query::Period::new(Some(T0 + 12 * DAY), Some(T0 + 14 * DAY));
+    let rows = query::battery::capacity(&e, k.car, &period, None, None, &query::Paging::first(10)).unwrap().body.items;
+    assert!(rows.is_empty(), "{rows:#?}");
+    // nothing stored is changed
+    assert_eq!(k.db.get::<Charge>(k.car, missed.id).unwrap(), Some(missed));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grid_energies_far_over_what_went_in_make_no_usual_efficiency() {
+    let k = kit();
+    for n in [10, 13, 16] {
+        k.drained(n);
+    }
+    let mut blind = k.charge(Source::Teslamate, 19, 30, 0.0, None, Some(5.0));
+    (blind.start_range_km, blind.end_range_km) = (None, None);
+    k.put(&blind);
+    let e = k.open();
+    assert_eq!(eff(&seen(&e, &blind)).0, None);
+}
+
+/// The other way round: a cost over what went into the pack, as its curve showed the row's grid energy to be wrong.
+/// While the day of its curve is damaged nothing shows that, and the cost stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cost_over_the_packs_energy_stays_while_the_curve_cannot_be_read() {
+    let k = kit();
+    k.measured();
+    // thirty hours, one read: 40.5 kWh by the range gained, and 130 said from the grid
+    let ch = k.charge(Source::Teslamate, 10, 30 * 60, 270.0, Some(15.0), Some(130.0));
+    k.put(&ch);
+    k.first_hour(&ch, 5.0);
+    k.db.settle(k.car, u64::MAX).unwrap();
+    let e = k.open();
+    e.start().unwrap();
+    one_euro_a_kwh(&e, k.car);
+    e.idle().await;
+    assert_eq!(cost_over(&e, &ch), (Some(40.5), Some(40.5)));
+    let costs_kept = || k.db.kv().get("engine", &format!("car/{}/costs/2026-01", k.car)).unwrap().unwrap();
+    let kept = costs_kept();
+    assert!(e.stop_writers(std::time::Duration::from_secs(30)));
+    drop(e);
+
+    let folder = k.dir.path().join(format!("data/db/cars/{}/seg/charge.teslamate", k.car));
+    let whole: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .filter(|p| p.is_file())
+        .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+        .collect();
+    assert!(!whole.is_empty(), "{}", folder.display());
+    for (p, bytes) in &whole {
+        std::fs::write(p, &bytes[..bytes.len() / 2]).unwrap();
+    }
+    let read = || k.db.read_points::<ChargePoint>(k.car, ch.source, ch.start_ms, ch.end_ms + 1);
+    assert!(read().is_err(), "the day is damaged");
+    let e = k.open();
+    e.start().unwrap();
+    e.idle().await;
+    assert_eq!(seen(&e, &ch).energy_grid_kwh, Some(130.0), "nothing tells it is impossible");
+    assert_eq!(cost_over(&e, &ch), (Some(40.5), Some(40.5)));
+    assert!(costs_kept() == kept, "nothing is written");
+    assert!(e.stop_writers(std::time::Duration::from_secs(30)));
+    drop(e);
+
+    for (p, bytes) in &whole {
+        std::fs::write(p, bytes).unwrap();
+    }
+    assert_eq!(read().unwrap().len(), 61);
+    let e = k.open();
+    e.start().unwrap();
+    e.idle().await;
+    assert_eq!(seen(&e, &ch).energy_grid_kwh, None);
+    assert_eq!(cost_over(&e, &ch), (Some(40.5), Some(40.5)));
+    assert!(costs_kept() == kept, "nothing changed");
+}
+
+/// A cost a server before kept over such a grid energy is priced again at the next start; a typed one stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cost_kept_over_hours_nothing_was_read_in_is_put_right_at_the_next_start() {
+    let k = kit();
+    k.measured();
+    let (priced, typed) = (k.drained(10), k.drained(14));
+    // (first as nothing tells what went in: priced over the 250 kWh, as a server before priced it)
+    for ch in [&priced, &typed] {
+        k.put(&Charge { end_soc: None, end_range_km: None, ..ch.clone() });
+    }
+    let e = k.open();
+    e.start().unwrap();
+    one_euro_a_kwh(&e, k.car);
+    e.idle().await;
+    assert_eq!(seen(&e, &priced).cost.map(|c| c.amount), Some(250.0));
+    costs::set_manual(&e, k.car, typed.id, Mode::Total, 12.0, "EUR", false).unwrap();
+    drop(e);
+    k.put(&priced);
+    k.put(&typed);
+    let e = k.open();
+    e.start().unwrap();
+    e.idle().await;
+    assert_eq!(seen(&e, &priced).cost.map(|c| c.amount), Some(5.0), "over what went into the pack");
+    assert_eq!(seen(&e, &typed).cost.map(|c| c.amount), Some(12.0));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_teslafi_grid_energy_under_what_went_in_gives_way_to_its_volts_and_amps_or_to_none() {
     let k = kit();

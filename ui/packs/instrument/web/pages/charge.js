@@ -310,12 +310,14 @@ export async function mount(ctx) {
     : manual.mode === 'per_minute' ? ` · ${rateText(manual.amount, 'price_time', cost.currency)} × ${formatNumber(manualMin, { maximumFractionDigits: 1 })} min`
       : manual.mode === 'per_kwh' ? ` · ${rateText(manual.amount, 'price_energy', cost.currency)} × ${format(manualKwh, 'energy')} (${basisWords(manualBasis)})`
         : !manual.amount ? ' · entered as free' : manual.kwh_billed != null ? ` · one amount for ${format(manual.kwh_billed, 'energy')} billed, as entered` : ' · one amount, as entered';
+  // (the invoice's line under the cost says why there is no tax: said once)
+  const taxWhySaid = !!cost?.tax_note && (c.invoices || []).some((i) => i.tax == null && i.tax_note === cost.tax_note);
   const costHead = h('div', { class: 'cost-now', cover: ['cd.stat.cost', 'web.charge-cost.current-cost'] },
     h('span', { class: 'metric-label' }, 'Cost'),
     h('span', { class: 'cost-amount' }, cost ? costText(c) : 'No cost yet'),
     h('span', { class: 'explain' }, cost ? [COST_SOURCE[cost.source] || cost.source,
       isManual ? manualWhy : c.price_per_kwh?.value != null ? ` · ${format(c.price_per_kwh.value, 'price_energy', { currency: cost.currency })} ${PRICE_BASIS[c.price_per_kwh.basis] || PRICE_BASIS.pack}` : '',
-      !isManual ? taxText(cost) : '']
+      !isManual ? taxText(cost, taxWhySaid) : '']
       : price ? 'The place has a price, but it gave no figure for this charge.' : placeErr ? `The price of ${c.place.name} could not be loaded: ${placeErr.message}` : c.place ? `${c.place.name} has no price yet: add one on Places, or enter the cost of this charge here.` : 'Not at a saved place with a price: enter the cost of this charge here, or save the spot as a place with a price.'),
     cost?.source === 'manual' ? tag('Entered by hand', 'warm') : null);
   const invoices = invoiceFacts(c);
@@ -350,7 +352,7 @@ export async function mount(ctx) {
     ],
     csv: { filename: csvFilename(car.name, 'charge', day, 'cost'), columns: [{ label: 'Rate', value: (p) => p.rate }, { label: `Per kWh (${cur})`, value: (p) => p.per_kwh }, { label: `Per minute (${cur})`, value: (p) => p.per_minute }, { label: 'Energy (kWh)', value: (p) => p.kwh }, { label: 'Minutes', value: (p) => p.minutes }, { label: `Cost (${cur})`, value: (p) => p.cost }] },
     empty: () => emptyState({ title: 'No parts', text: noParts }),
-    note: cost?.source === 'tesla_invoice' || cost?.source === 'teslafi' ? `The fees on the ${invoiceSourceLabel(cost.source === 'teslafi' ? 'teslafi' : 'tesla')}${cost.tax != null ? ' and its tax, as billed, tax included' : cost.tax_note ? `, before tax (${taxNoteWords(cost.tax_note)})` : ', as billed'}.`
+    note: cost?.source === 'tesla_invoice' || cost?.source === 'teslafi' ? `The fees on the ${invoiceSourceLabel(cost.source === 'teslafi' ? 'teslafi' : 'tesla')}${cost.tax != null ? ' and its tax, as billed, tax included' : taxWhySaid ? ', before tax' : cost.tax_note ? `, before tax (${taxNoteWords(cost.tax_note)})` : ', as billed'}.`
       : cost?.source === 'tariff' ? `Each rate of the place price for the time it applied${placeErr ? '' : `, in ${place?.time_zone ? "the place's" : "the car's"} time zone (${zoneName(t0, priceTz)})`}${bd.gap_ms ? `; ${formatDuration(bd.gap_ms)} without data is priced at the rate around it` : ''}.${cycleNote}` : null,
   });
 
@@ -373,8 +375,9 @@ export async function mount(ctx) {
       sub: [`${formatDate(t0, tz, { weekday: 'long', month: 'long' })}, ${formatTime(t0, tz)} – ${live ? 'now' : formatTime(t1, tz)} ${zone}`, format(c.energy_added_kwh, 'energy'), formatDuration(c.charging_ms), srcMark(c, { estimated: true })],
       actions: [
         back,
-        c.prev ? h('a', { class: 'btn btn--icon', href: state.buildUrl('charge', { car: cid, charge: c.prev }), 'aria-label': 'Previous charge', title: 'Previous charge' }, icon('chev-l')) : null,
-        c.next ? h('a', { class: 'btn btn--icon', href: state.buildUrl('charge', { car: cid, charge: c.next }), 'aria-label': 'Next charge', title: 'Next charge' }, icon('chev-r')) : null,
+        c.prev || c.next ? h('span', { class: 'page-steps' },
+          c.prev ? h('a', { class: 'btn btn--icon', href: state.buildUrl('charge', { car: cid, charge: c.prev }), 'aria-label': 'Previous charge', title: 'Previous charge' }, icon('chev-l')) : null,
+          c.next ? h('a', { class: 'btn btn--icon', href: state.buildUrl('charge', { car: cid, charge: c.next }), 'aria-label': 'Next charge', title: 'Next charge' }, icon('chev-r')) : null) : null,
         driveBefore ? h('a', { class: 'btn', href: state.buildUrl('drive', { car: cid, drive: driveBefore }) }, icon('route'), 'Drive before') : null,
         driveAfter ? h('a', { class: 'btn', href: state.buildUrl('drive', { car: cid, drive: driveAfter }) }, icon('route'), 'Drive after') : null,
         h('a', { class: 'btn', href: state.buildUrl('timeline', { car: cid, period: dayRange(day, day, tz) }) }, icon('timeline'), 'That day'),
@@ -524,6 +527,7 @@ export async function mount(ctx) {
     for (let k = 1; k < idx.length; k++) { const v = col('power_kw')[idx[k]]; const dt = (t[idx[k]] - t[idx[k - 1]]) / 3.6e6; if (v != null && dt < 0.05) kwh += v * dt; }
     const zoomed = a > xMin + 1 || b < xMax - 1;
     resetBtn.hidden = !zoomed;
+    selBox.toggleAttribute('data-zoomed', zoomed);
     // the whole session shows the charge's own figures (as in Figures); a zoomed part is worked out from the curve
     replace(selBox, h('span', { class: 'selection-title' }, zoomed ? `Selection ${formatTime(a * 1000, tz)} – ${formatTime(b * 1000, tz)}` : 'The whole session'),
       metric('Duration', zoomed ? (b - a) * 1000 : c.charging_ms, 'duration', { size: 'sm', explain: zoomed ? null : 'charging time' }),
@@ -680,11 +684,11 @@ const PRICE_BASIS = {
   pack: 'over the energy added to the pack',
 };
 
-/* the cost's tax as the head says it: included, or the cost is before tax and why */
-function taxText(cost) {
+/* the cost's tax as the head says it: included, or the cost is before tax and why (said: the invoice's line says why) */
+function taxText(cost, said) {
   const x = taxOf(cost);
   if (!x) return '';
-  return x.included ? ` · tax included (${formatMoney(x.tax, cost.currency)} on ${formatMoney(x.before_tax, cost.currency)})` : ` · before tax (${x.why})`;
+  return x.included ? ` · tax included (${formatMoney(x.tax, cost.currency)} on ${formatMoney(x.before_tax, cost.currency)})` : said ? ' · before tax' : ` · before tax (${x.why})`;
 }
 
 /* ---------- Supercharger invoices matched to the charge: the source, the site, the fees and the PDF */
@@ -709,7 +713,7 @@ function invoiceFacts(c) {
       cover: n === 0 ? 'inv.charge.pdf' : null,
     }, icon('download', 'ico--sm'), pdfs.length > 1 ? `Invoice (PDF) ${n + 1}` : 'Invoice (PDF)')))
       : h('span', { hidden: true, cover: 'inv.charge.pdf' }, list.length ? 'The invoice (PDF) is not downloaded yet.' : ''),
-    list.length && !pdfs.length && list.some((i) => i.source === 'tesla') ? h('p', { class: 'note' }, 'The invoice (PDF) is not downloaded yet.') : null);
+    list.length && !pdfs.length && list.some((i) => i.source === 'tesla') && !list.some((i) => i.tax == null && i.tax_note === 'no_pdf') ? h('p', { class: 'note' }, 'The invoice (PDF) is not downloaded yet.') : null);
 }
 
 /* ---------- the cost editor: a total, a price per kWh or per minute, the currency, the energy basis and

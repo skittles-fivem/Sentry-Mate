@@ -1107,6 +1107,61 @@ async fn a_damaged_day_stops_no_other_charge() {
     assert_eq!(told, [1]);
 }
 
+/// Held rows given to a car, stopped part way by a damaged day of it: those on the car by then are priced at once, and
+/// the lot can be given again once the day reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_rows_given_only_in_part_are_priced() {
+    use engine::rehome::{self, Bundle, HoldAs};
+    let d = data();
+    let (first, second) = (d.charge(TM, 1, T0 + DAY), d.charge(TM, 2, T0 + 40 * DAY));
+    let points = |ch: &Charge, from: u64| -> Vec<ChargePoint> {
+        (from..=ch.end_ms)
+            .step_by(MIN as usize)
+            .map(|t_ms| ChargePoint { t_ms, power_kw: Some(11.0), ..ChargePoint::default() })
+            .collect()
+    };
+    // the car has a part of the second one's curve already, in a day that cannot be read
+    d.db.write_points(d.car, TM, second.start_ms, second.end_ms + 1, &points(&second, second.start_ms + H)).unwrap();
+    d.db.settle(d.car, u64::MAX).unwrap();
+    let folder = d.dir.path().join(format!("data/db/cars/{}/seg/charge.teslamate", d.car));
+    let whole: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .filter(|p| p.is_file())
+        .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+        .collect();
+    assert!(!whole.is_empty(), "{}", folder.display());
+    for (p, bytes) in &whole {
+        std::fs::write(p, &bytes[..bytes.len() / 2]).unwrap();
+    }
+    let e = d.start().await;
+    home(&e, d.car, Some(flat(0.30)));
+    e.idle().await;
+
+    let lot = rehome::open_lot(&d.db, TM, &HoldAs::default(), false).unwrap();
+    for ch in [&first, &second] {
+        let mut b = Bundle::new(TM);
+        b.spans = vec![(ch.start_ms, ch.end_ms)];
+        b.charges = vec![ch.clone()];
+        b.points = points(ch, ch.start_ms);
+        rehome::hold(&d.db, &lot, b).unwrap();
+    }
+    assert!(rehome::assign(&e, &lot, d.car).is_err(), "the second one's curve has nowhere to go");
+    e.idle().await;
+    assert_eq!(rehome::held(&d.db, &lot).unwrap().unwrap().status, "waiting");
+    assert_eq!(d.kept(&first), cost(6.6, "tariff"), "22 kWh at 0.30");
+    assert_eq!(d.kept(&second), cost(6.6, "tariff"), "its row was on the car before its curve failed");
+
+    for (p, bytes) in &whole {
+        std::fs::write(p, bytes).unwrap();
+    }
+    assert_eq!(rehome::assign(&e, &lot, d.car).unwrap().moved.charges, 2);
+    e.idle().await;
+    assert_eq!((d.kept(&first), d.kept(&second)), (cost(6.6, "tariff"), cost(6.6, "tariff")));
+    let read = d.db.read_points::<ChargePoint>(d.car, TM, second.start_ms, second.end_ms + 1).unwrap();
+    assert_eq!(read.len(), 121);
+}
+
 /// The entry of a place's new invoice price counts the charges that got a cost from it, not one of before its day.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invoice_prices_entry_counts_only_the_charges_priced() {

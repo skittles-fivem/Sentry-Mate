@@ -12,6 +12,8 @@
 // - An update known only between two readings (TeslaFi's history, a live input's version change: between_ms on a row
 //   not found from fingerprints) is dated by the first reading of the new version (changed_ms) and says "between X
 //   and Y"; how long it took is not known. Every date on the page goes by changed_ms, as the list's order does.
+// - A fingerprint update whose old and new fingerprints were seen days apart is dated by another source's row of the
+//   same install (dated_by); how long it took is shown where that is TeslaMate's.
 // - Live: an update that starts or ends ("rows" events with kind "updates") loads the lists again.
 // - Tesla updates installed: an update found from the modules' firmware fingerprints (detected_by
 //   "fingerprint") has its own card (#fingerprint-updates): which fields changed (old hex -> new hex), between
@@ -100,6 +102,8 @@ const NAMED = {
 const whenOf = (u) => u.changed_ms ?? u.start_ms;
 // known only between two readings of a version (not of fingerprints): the last of the old one, the first of the new one
 const readBetween = (r) => (r.detected_by !== 'fingerprint' && r.between_ms ? r.between_ms : null);
+// a fingerprint update another source dates (dated_by), its fingerprints read too seldom to say when it came
+const datedBy = (r) => (r.dated_by ? OTHER_WHO[r.dated_by] || 'Another source' : null);
 const moduleNames = (list) => (list || []).map((m) => MODULES[m] || m);
 const iso = (ms) => (ms == null ? '' : new Date(ms).toISOString());
 
@@ -127,7 +131,7 @@ export async function mount(ctx) {
     sub: [period.label, `times in ${tz.replace(/_/g, ' ')}`],
     purpose: 'Which version each car runs and when it changed. A version is shown only when someone said what it is; otherwise the page says the software changed and which modules changed.',
     actions: [
-      h('button', { class: 'btn', type: 'button', cover: 'updates.filter.car', onclick: openCarSwitcher, title: 'Show another car on this page' },
+      h('button', { class: 'btn head-car', type: 'button', cover: 'updates.filter.car', onclick: openCarSwitcher, title: 'Show another car on this page' },
         icon('car', 'ico--sm'), h('span', { class: 'name-cut' }, car.name), icon('chev-d', 'ico--sm')),
       h('button', { class: 'btn btn--ghost', type: 'button', title: 'Every car with the version it runs, in one list (further down this page)',
         onclick: () => fleetTable.el.scrollIntoView({ behavior: 'smooth', block: 'start' }) }, icon('fleet', 'ico--sm'), 'Versions of every car'),
@@ -254,11 +258,12 @@ export async function mount(ctx) {
       render: (r) => (r.end_ms == null
         ? h('span', { class: 'cell-text' }, pill('Installing', { tone: 'warm' }), h('span', { class: 'sub' }, `${formatDuration(r.duration_ms)} so far`))
         // (found from fingerprints: the row runs from the last look at the old ones to the first at the new, no install time)
-        : r.readings_gap || r.detected_by === 'fingerprint' ? h('span', { class: 'cell-text', title: r.readings_gap ? 'No fingerprint readings for a day or more before the new ones: when it was installed in there is not known' : 'Found from the firmware fingerprints: it was installed some time between the last reading of the old ones and the first of the new ones' }, h('span', { class: 'faint' }, 'not known'), h('span', { class: 'sub' }, `seen ${formatTime(r.end_ms, tz)}`))
+        : r.dated_by && r.duration_ms == null ? h('span', { class: 'cell-text', title: `${datedBy(r)} first had this version then: how long the install took is not known` }, h('span', { class: 'faint' }, 'not known'), h('span', { class: 'sub' }, `seen ${formatTime(r.end_ms, tz)}`))
+        : !r.dated_by && (r.readings_gap || r.detected_by === 'fingerprint') ? h('span', { class: 'cell-text', title: r.readings_gap ? 'No fingerprint readings for a day or more before the new ones: when it was installed in there is not known' : 'Found from the firmware fingerprints: it was installed some time between the last reading of the old ones and the first of the new ones' }, h('span', { class: 'faint' }, 'not known'), h('span', { class: 'sub' }, `seen ${formatTime(r.end_ms, tz)}`))
           // (known from what a source said the version was: when it was installed between two readings is not said)
           : r.duration_ms == null ? h('span', { class: 'cell-text', title: readBetween(r) ? betweenTitle(r) : 'Only the first reading of this version is known, not the install' }, h('span', { class: 'faint' }, 'not known'), h('span', { class: 'sub' }, `seen ${formatTime(r.end_ms, tz)}`))
             : h('span', { class: 'cell-text' }, formatDuration(r.duration_ms), h('span', { class: 'sub' }, `ended ${formatTime(r.end_ms, tz)}`))),
-      csv: { label: 'Took (minutes)', value: (r) => (r.duration_ms == null || r.detected_by === 'fingerprint' ? '' : Math.round(r.duration_ms / 6000) / 10) },
+      csv: { label: 'Took (minutes)', value: (r) => (r.duration_ms == null || (r.detected_by === 'fingerprint' && !r.dated_by) ? '' : Math.round(r.duration_ms / 6000) / 10) },
     },
     {
       key: 'since', label: 'After the previous', num: true, cover: 'updates.table.since_previous', title: 'From the end of the update before to when this one came (the date it is listed by), to the minute.',
@@ -347,7 +352,7 @@ export async function mount(ctx) {
     },
     { key: 'named', label: 'Last named version', hidden: true, csv: { label: 'Last named version', value: (r) => r.version || '' } },
     {
-      key: 'changed', label: 'Software changed since', cover: 'summary.flag.software_update',
+      key: 'changed', label: 'Changed since', cover: 'summary.flag.software_update',
       title: 'The module builds changed after the last known version; the version it runs now has no name yet.',
       render: (r) => (r.build_changed_since != null ? h('span', { class: 'warn' }, formatDateTime(r.build_changed_since, tz, { now: ctx.api.now() })) : h('span', { class: 'faint' }, 'no change')),
       csv: { label: 'Software changed since (UTC)', value: (r) => iso(r.build_changed_since) },
@@ -389,10 +394,13 @@ export async function mount(ctx) {
     const failed = {};
     const side = (name) => (e) => { if (e?.name !== 'AbortError') failed[name] = true; return null; };
     const p = `cars/${enc(cid)}/drives`;
+    // (dated by another source: around its install; around the last look at the old ones and its first reading of the new)
+    const from = r.dated_by && r.duration_ms != null ? r.start_ms : r.between_ms?.[0] ?? r.start_ms;
+    const to = r.dated_by ? r.end_ms : r.between_ms?.[1] ?? r.end_ms ?? r.start_ms;
     const [b, a] = await Promise.all([
       // (two: a drive under way the history has no row of yet, which has no page to link to, may come first)
-      ctx.api.get(p, { to_ms: r.between_ms?.[0] ?? r.start_ms, sort: 'start', dir: 'desc', limit: 2, summary: 0 }).then((x) => historyRows(x.items)[0] || null).catch(side('before')),
-      ctx.api.get(p, { from_ms: r.between_ms?.[1] ?? r.end_ms ?? r.start_ms, sort: 'start', dir: 'asc', limit: 1, summary: 0 }).then((x) => historyRows(x.items)[0] || null).catch(side('after')),
+      ctx.api.get(p, { to_ms: from, sort: 'start', dir: 'desc', limit: 2, summary: 0 }).then((x) => historyRows(x.items)[0] || null).catch(side('before')),
+      ctx.api.get(p, { from_ms: to, sort: 'start', dir: 'asc', limit: 1, summary: 0 }).then((x) => historyRows(x.items)[0] || null).catch(side('after')),
     ]);
     if (b && a) driveCache.set(r.id, { before: b, after: a, failed });
     return { before: b, after: a, failed };
@@ -412,7 +420,9 @@ export async function mount(ctx) {
           after ? ['the drive of ', driveLink(after)] : failed.after ? 'a drive that could not be read' : 'now (no drive since)', '.'))
         : null;
     const seen = h('p', { class: 'sw-fp-between' }, icon('clock', 'ico--sm'),
-      h('span', null, r.readings_gap
+      h('span', null, r.dated_by
+        ? `${datedBy(r)} ${r.duration_ms != null ? 'has this install' : 'first had this version'} ${at(r.start_ms)}. The old fingerprints were last seen ${at(r.between_ms[0])}, the new ones first seen ${at(r.between_ms[1])}.`
+        : r.readings_gap
         ? `Installed between ${at(r.between_ms[0])} and ${at(r.between_ms[1])} (no readings in between): the old fingerprints were last seen then, the new ones first seen then.`
         : `Old fingerprints last seen ${at(r.between_ms?.[0] ?? r.start_ms)}, new ones first seen ${at(r.between_ms?.[1] ?? r.end_ms)}.`));
     const byMod = new Map();

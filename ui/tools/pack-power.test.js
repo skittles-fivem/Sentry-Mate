@@ -47,7 +47,7 @@ test('instrument: a charging car\'s power reads as its size into the pack', { sk
     await page.goto(`${server.origin}/cars/c2`);
     await page.waitForFunction(() => /into the pack/.test(document.body.innerText), null, { timeout: 30000 });
     const text = (await page.evaluate(() => document.body.innerText)).replace(/\s+/g, ' ');
-    const m = /Power ([−-]?[\d.]+) kW into the pack/.exec(text);
+    const m = /Power into the pack ([−-]?[\d.]+) kW/.exec(text);
     assert.ok(m, `the card says the power into the pack: ${text.slice(0, 2000)}`);
     assert.equal(m[1], '1.5', 'its size, no minus sign');
   } finally {

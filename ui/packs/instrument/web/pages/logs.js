@@ -45,6 +45,8 @@ export async function mount(ctx) {
   const n0 = (v) => format(v ?? 0, 'count');
   const at = (ms) => dateTime(ms, tz, { weekday: false });
 
+  // a file's name goes on over two lines at a "_", a "-" or its ending, not in the middle of a number
+  const breaks = (name) => String(name ?? '').split(/(?<=[_-])|(?<!\.\w{1,5})(?=\.\w{1,5}(?:\.(?:gz|xz|zst))?$)/).flatMap((part, i) => (i ? [h('wbr'), part] : [part]));
   const line = (ms, mark, main, sub = null) => h('li', { class: 'lg-row' },
     h('span', { class: 'lg-time' }, at(ms)), mark ? h('span', { class: 'lg-mark' }, mark) : null,
     h('span', { class: 'lg-text' }, h('span', { class: 'lg-main' }, main), sub ? h('span', { class: 'lg-sub' }, sub) : null));
@@ -123,7 +125,7 @@ export async function mount(ctx) {
       return {
         sum: !t.count ? 'This car’s CAN Bridge has sent no log yet.'
           : [h('span', null, `${n0(t.count)} ${t.count === 1 ? 'log' : 'logs'}, ${format(t.bytes, 'bytes')}`), t.failed ? tag(`${n0(t.failed)} failed the check`, 'danger') : null],
-        lines: pg.items.map((r) => line(r.start_ms, tag(...pick(RESULTS, r.result)), h('span', null, String(r.name ?? '').split(/(?<=_)/).flatMap((part, i) => (i ? [h('wbr'), part] : [part]))), r.size_bytes == null ? null : `${format(r.size_bytes, 'bytes')}${r.trimmed ? ', trimmed' : ''}`)),
+        lines: pg.items.map((r) => line(r.start_ms, tag(...pick(RESULTS, r.result)), h('span', null, breaks(r.name)), r.size_bytes == null ? null : `${format(r.size_bytes, 'bytes')}${r.trimmed ? ', trimmed' : ''}`)),
       };
     },
   });
@@ -150,7 +152,7 @@ export async function mount(ctx) {
         sum: o.files.length ? [h('span', null, 'Last received ', agoEl(o.last_received_ms, tz)), o.more ? tag('Waiting to send more', 'warm') : null]
           : o.paired ? 'Nothing has come yet. The Sentry USB sends its logs from a newer build on.'
             : h('span', null, o.repair ? 'Nothing has come yet. The Sentry USB must be paired with this car again; its logs come in all the same. ' : 'No Sentry USB is paired with this car. ', h('a', { class: 'link', href: state.buildUrl('settings-car-control', { query: { car: cid } }) }, 'Controls: Car control')),
-        lines: o.files.slice(0, NEWEST).map((f) => line(f.last_ms, null, h('a', { class: 'link', href: state.buildUrl('pi-logs', { car: cid, query: { file: f.name } }), title: 'Open this file' }, fileTitle(f.name)), [hasWords(f.name) ? `${f.name}, ` : null, format(f.bytes, 'bytes')])),
+        lines: o.files.slice(0, NEWEST).map((f) => line(f.last_ms, null, h('a', { class: 'link', href: state.buildUrl('pi-logs', { car: cid, query: { file: f.name } }), title: 'Open this file' }, hasWords(f.name) ? fileTitle(f.name) : breaks(f.name)), [hasWords(f.name) ? `${f.name}, ` : null, format(f.bytes, 'bytes')])),
       };
     },
   });
@@ -161,7 +163,7 @@ export async function mount(ctx) {
       const pg = await ctx.api.get('audit', { limit: NEWEST }, opts);
       return {
         sum: pg.items.length ? 'The newest entries:' : 'Nothing is in it yet.',
-        lines: pg.items.map((e) => line(e.at_ms, null, e.summary || actionLabel(e.action), e.account)),
+        lines: pg.items.map((e) => line(e.at_ms, null, e.summary ? String(e.summary).split(' ').flatMap((w, i) => [i ? ' ' : null, w.includes('_') ? breaks(w) : w]) : actionLabel(e.action), e.account)),
       };
     },
   });

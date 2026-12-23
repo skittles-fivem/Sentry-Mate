@@ -551,7 +551,7 @@ async function mountCar(ctx) {
       h('div', { class: 'seg sc-cars', role: 'group', 'aria-label': 'Whose settings' },
         shown.map((x) => h('a', { class: 'seg-btn', href: state.buildUrl('settings-cars', { car: x.id }), 'aria-pressed': String(x.id === cid), 'aria-current': x.id === cid ? 'page' : null }, h('span', { class: 'name-cut' }, x.name)))),
       h('div', { class: 'row' },
-        h('button', { class: 'btn btn--sm', type: 'button', onclick: () => openCarSwitcher() }, icon('search', 'ico--sm'), S.cars?.next || (S.cars?.total ?? 0) > shown.length ? `Find another car (${S.cars?.total ?? 'more'})` : 'Find a car'),
+        h('button', { class: 'btn btn--sm', type: 'button', onclick: openCarSwitcher }, icon('search', 'ico--sm'), S.cars?.next || (S.cars?.total ?? 0) > shown.length ? `Find another car (${S.cars?.total ?? 'more'})` : 'Find a car'),
         document.documentElement.dataset.phone ? null : h('span', { class: 'faint' }, 'or press ', SWITCH_KEYS.map((k) => h('span', { class: 'kbd' }, k)), ' anywhere. The switcher keeps this page.')));
 
     const name = field({ label: 'Name', name: 'sc-name', path: 'name', value: c.name, hint: 'Shown in every list, the sidebar and the tab title. 1 to 64 characters.', attrs: { maxlength: '64', disabled: ro, autocomplete: 'off' } });

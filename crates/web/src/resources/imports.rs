@@ -2846,7 +2846,7 @@ async fn holds(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRe
 
 /// `POST /import-holds/{hold}` `{ match: car | "new" | "ignore" | "wait" }`: gives the lot's rows a car (a new one,
 /// named as the rows are, with `new`), leaves them aside (`ignore`: kept, not shown in any car) or takes them back to
-/// wait (`wait`). A car's rows that moved are rebuilt with it.
+/// wait (`wait`).
 async fn assign_hold(
     State(app): State<AppState>,
     Admin(v): Admin,
@@ -2900,14 +2900,6 @@ async fn assign_hold(
                 let m = engine::rehome::assign(&e2, &h2, car).map_err(assign_failed)?;
                 if teslafi {
                     look_again(all, &e2);
-                }
-                if let Err(x) = e2.rebuild_because(
-                    engine::Scope::car(car),
-                    engine::jobs::What::WHOLE,
-                    engine::versions::Cause::import_moved(),
-                    true,
-                ) {
-                    tracing::warn!("rebuild after a move: {x}");
                 }
                 Some(m)
             }
@@ -2983,9 +2975,9 @@ fn none_hidden(app: &AppState, e: &Engine, v: &crate::ctx::Viewer, ids: &[String
 /// for many lots at once. The checks are all or none (a lot that is not there, or went to a car already, stops it
 /// before anything changes); with `suggested: true`, so is a lot whose rows do not now fit `match` alone (`409
 /// not_suggested`, the fit weighed again as `GET /import-holds` weighs it, naming no car). One car takes them all (one
-/// new car, named as the first lot's rows are, with `new`), rebuilt once; one audit entry tells the count. An admin
+/// new car, named as the first lot's rows are, with `new`); one audit entry tells the count. An admin
 /// of some cars gets `403 not_allowed` for rows whose odometer fits only a car it does not see. A lot that fails while
-/// the rows move stops the rest: those moved are kept, told in the audit log and on their imports, the car rebuilt
+/// the rows move stops the rest: those moved are kept, told in the audit log and on their imports
 /// (the lot that failed may have put some of its rows on it: given that car again they are not doubled), and the
 /// answer is `500 partly_moved` with `count` (no rollback: the store has no transaction). Only for `ignore` and
 /// `wait`, one write a lot, does a first lot that fails change nothing (`500 server_error`). Once a lot is done, a
@@ -3105,17 +3097,9 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
                 total.add(&h.held);
             }
         }
-        // a lot that failed may have put some of its rows on the car before it stopped: rebuilt too
-        if let Some(c) = car
-            && (done > 0 || failed.is_some())
-            && let Err(x) = e2.rebuild_because(
-                engine::Scope::car(c),
-                engine::jobs::What::WHOLE,
-                engine::versions::Cause::import_moved(),
-                true,
-            )
-        {
-            tracing::warn!("rebuild after a move: {x}");
+        // a lot that failed may have put some of its rows on the car before it stopped: priced too
+        if car.is_some() && failed.is_some() {
+            e2.place_costs_soon();
         }
         // each import the lots came from lists them as they are now, and the moves, saved once. Lots are done by now:
         // an import that can't be saved stops nothing (the next is still saved), its error is told with the count
@@ -3242,7 +3226,7 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
 /// import's kept files are read again (nothing is read into a car) and rows an earlier server put on the wrong car
 /// are moved to the right one, or to wait for a car; without the files, a car's own odometer tells which imported
 /// drives can't be its own. Nothing is deleted; each move is in the audit log (`import-rows-moved`, in the server's
-/// name) and on the import; each car that lost or got rows is rebuilt.
+/// name) and on the import; the cars' logged history stays as it is.
 pub fn spawn_rehome(app: &AppState) -> tokio::task::JoinHandle<()> {
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
@@ -3250,7 +3234,7 @@ pub fn spawn_rehome(app: &AppState) -> tokio::task::JoinHandle<()> {
         if crate::moving::data_moved(&app) {
             return;
         }
-        // it moves rows between cars and asks for their rebuilds: it holds a writer of the history throughout (a stop
+        // it moves rows between cars: it holds a writer of the history throughout (a stop
         // waits for it, and it ends before its next import), none once the history is stopping (the next start does it)
         let Ok(Some(_writer)) = app.history_writer() else { return };
         if let Err(e) = rehome(&app) {
@@ -3293,7 +3277,7 @@ pub fn spawn_rehome(app: &AppState) -> tokio::task::JoinHandle<()> {
         // rebuild of another car)
         let later = left.map(|left| {
             let app = app.clone();
-            tokio::task::spawn_blocking(move || set_foreign_aside_later(&app, left, false))
+            tokio::task::spawn_blocking(move || set_foreign_aside_later(&app, left))
         });
         // (last: it waits for a rebuild of its car; the imports it compares with are put right by now)
         if let Err(e) = super::teslafi::repair_live_times(&app) {
@@ -4024,7 +4008,6 @@ fn rehome(app: &AppState) -> ApiResult<()> {
             tracing::warn!("audit: {x}");
         }
     };
-    let mut touched: std::collections::BTreeSet<model::CarId> = std::collections::BTreeSet::new();
     // a move off a car that was cut off is finished before any other of that car begins; where it can't be now (a
     // rebuild of the car is under way, its TeslaFi times are being repaired), the car's rows are left for the next start
     let mut cut_off: std::collections::BTreeSet<model::CarId> = std::collections::BTreeSet::new();
@@ -4042,10 +4025,7 @@ fn rehome(app: &AppState) -> ApiResult<()> {
             engine::rehome::finish_move(&e, car).map(Some)
         });
         match finished {
-            Ok(None) => {}
-            Ok(Some(true)) => {
-                touched.insert(car);
-            }
+            Ok(None | Some(true)) => {}
             Ok(Some(false)) => {
                 cut_off.insert(car);
             }
@@ -4063,7 +4043,7 @@ fn rehome(app: &AppState) -> ApiResult<()> {
         .cloned()
         .collect();
     // (the history stopping ends it before its next import: each import's pass is saved once done, so the next start
-    // does the rest; the cars moved so far are still asked for their rebuild below, marked for the next start)
+    // does the rest)
     let mut stopped = false;
     for j in todo {
         if e.is_stopping() {
@@ -4101,7 +4081,6 @@ fn rehome(app: &AppState) -> ApiResult<()> {
         };
         let views: Vec<Value> = moves.iter().map(|m| move_view(&e, m, "rehomed")).collect();
         for m in &moves {
-            touched.extend(m.from_car.into_iter().chain(m.to_car));
             audit(&move_said(&e, m, &format!("the import {} matched them to the wrong car", j.name)));
         }
         // the import's cars as the rows tell them now, each with the match it had (by its VIN prefix), else as a
@@ -4149,7 +4128,6 @@ fn rehome(app: &AppState) -> ApiResult<()> {
             match engine::rehome::rehome_strays(&e, car) {
                 Ok(moves) => {
                     for m in &moves {
-                        touched.insert(car);
                         audit(&move_said(&e, m, "their odometer reads above the car's own later drives"));
                     }
                 }
@@ -4158,16 +4136,6 @@ fn rehome(app: &AppState) -> ApiResult<()> {
         }
         if looked && !stopped {
             let _ = engine::rehome::mark_done(e.db(), "strays-v1");
-        }
-    }
-    for car in touched {
-        if let Err(x) = e.rebuild_because(
-            engine::Scope::car(car),
-            engine::jobs::What::WHOLE,
-            engine::versions::Cause::import_moved(),
-            false,
-        ) {
-            tracing::warn!("car {car}: rebuild after its rows moved: {x}");
         }
     }
     Ok(())
@@ -4190,17 +4158,11 @@ struct Looked {
 }
 
 /// Moves the rows of `cars` that their own odometer shows to be another car's ([`engine::foreign`]) to wait for a car,
-/// and on to theirs where that is sure; each car that lost or got rows is rebuilt. No TeslaFi or TeslaMate import
-/// starts meanwhile (the caller's own, or held off by it). A car being made again is left as it is.
-fn set_aside_of(
-    app: &AppState,
-    all: &Imports,
-    e: &Engine,
-    cars: impl IntoIterator<Item = model::CarId>,
-    settle: bool,
-) -> Looked {
+/// and on to theirs where that is sure. No logged history is made again for it ([`engine::rehome::move_rows`]). No
+/// TeslaFi or TeslaMate import starts meanwhile (the caller's own, or held off by it). A car being made again is left
+/// as it is.
+fn set_aside_of(app: &AppState, all: &Imports, e: &Engine, cars: impl IntoIterator<Item = model::CarId>) -> Looked {
     let mut looked = Looked { ok: true, waits: Vec::new() };
-    let mut touched: std::collections::BTreeSet<model::CarId> = std::collections::BTreeSet::new();
     for car in cars {
         if e.is_stopping() {
             looked.ok = false;
@@ -4211,9 +4173,7 @@ fn set_aside_of(
             if look == engine::foreign::Look::Waits {
                 return Ok(None);
             }
-            if engine::rehome::finish_move(e, car)? {
-                touched.insert(car);
-            }
+            engine::rehome::finish_move(e, car)?;
             let moves = engine::foreign::set_aside(e, car)?;
             // (one that began meanwhile ended it early)
             if engine::foreign::under_rebuild(e, car)? {
@@ -4230,15 +4190,10 @@ fn set_aside_of(
             Err(x) => {
                 tracing::warn!("car {car}: looking for another car's rows on it: {x}");
                 looked.ok = false;
-                // (some may have moved before it failed: the rebuild that was noted for them)
-                if let Err(x) = e.ask_again(car) {
-                    tracing::warn!("car {car}: rebuild after its rows moved: {x}");
-                }
                 continue;
             }
         };
         for m in &moves {
-            touched.insert(car);
             audit_move(app, &move_said(e, m, "their odometer reads above the car's own later drives and charges"));
             let Some(lot) = &m.held else { continue };
             // (one change of lots at a time: an admin may be giving it a car)
@@ -4251,7 +4206,6 @@ fn set_aside_of(
             match given {
                 Ok(None) => {}
                 Ok(Some(m)) => {
-                    touched.extend(m.to_car);
                     audit_move(app, &move_said(e, &m, "their odometer fits its own"));
                     look_again(all, e);
                     remember_soon(app, all);
@@ -4259,16 +4213,6 @@ fn set_aside_of(
                 // (it waits for an admin)
                 Err(x) => tracing::warn!("lot {lot}: giving it the car its odometer fits: {x}"),
             }
-        }
-    }
-    for car in touched {
-        if let Err(x) = e.rebuild_because(
-            engine::Scope::car(car),
-            engine::jobs::What::WHOLE,
-            engine::versions::Cause::import_moved(),
-            settle,
-        ) {
-            tracing::warn!("car {car}: rebuild after its rows moved: {x}");
         }
     }
     looked
@@ -4288,14 +4232,14 @@ fn check_imported(
     // (the server stopping: the next start looks)
     let Ok(Some(_writer)) = app.history_writer() else { return };
     let cars = cars.into_iter().filter(|c| e.db().car(*c).is_ok_and(|c| c.is_some()));
-    let looked = set_aside_of(app, all, e, cars, true);
+    let looked = set_aside_of(app, all, e, cars);
     let ok = looked.ok && was;
     if !looked.waits.is_empty() {
         let left = StillToLook { cars: looked.waits, ok, brought };
         let app = app.clone();
         tokio::task::spawn_blocking(move || {
             let Ok(Some(_writer)) = app.history_writer() else { return };
-            set_foreign_aside_later(&app, left, true);
+            set_foreign_aside_later(&app, left);
         });
     } else if ok
         && all.brought.load(Ordering::SeqCst) == brought
@@ -4321,7 +4265,7 @@ const LOOK_FIRST: std::time::Duration = std::time::Duration::from_millis(250);
 /// Looks at the cars a rebuild held off once it is done, however long that takes: looked at again after longer and
 /// longer waits, the imports let in between them. A rebuild asked for that no job is there for is asked for again, so
 /// none is waited for that nobody does. A stop ends it: the pass is not noted done, and the next start looks.
-fn set_foreign_aside_later(app: &AppState, left: StillToLook, settle: bool) {
+fn set_foreign_aside_later(app: &AppState, left: StillToLook) {
     let (Ok(all), Ok(e)) = (imports(app), app.service::<Engine>()) else { return };
     let StillToLook { mut cars, mut ok, brought } = left;
     let mut wait = LOOK_FIRST;
@@ -4344,7 +4288,7 @@ fn set_foreign_aside_later(app: &AppState, left: StillToLook, settle: bool) {
         // (one removed meanwhile is not waited for)
         cars.retain(|c| !matches!(e.db().car(*c), Ok(None)));
         let n = cars.len();
-        let Some(looked) = foreign_round(app, &all, &e, cars, settle) else { return };
+        let Some(looked) = foreign_round(app, &all, &e, cars) else { return };
         ok &= looked.ok;
         cars = looked.waits;
         wait = if cars.len() < n { LOOK_FIRST } else { (wait * 2).min(REPAIR_LATER) };
@@ -4363,7 +4307,7 @@ fn set_foreign_aside_later(app: &AppState, left: StillToLook, settle: bool) {
 
 /// One look at `cars` for other cars' rows, the imports held off from the first car that has some to the end of it.
 /// `None`: the server is stopping.
-fn foreign_round(app: &AppState, all: &Imports, e: &Engine, cars: Vec<model::CarId>, settle: bool) -> Option<Looked> {
+fn foreign_round(app: &AppState, all: &Imports, e: &Engine, cars: Vec<model::CarId>) -> Option<Looked> {
     let mut looked = Looked { ok: true, waits: Vec::new() };
     let mut held_off = None;
     for car in cars {
@@ -4387,7 +4331,7 @@ fn foreign_round(app: &AppState, all: &Imports, e: &Engine, cars: Vec<model::Car
         if held_off.is_none() {
             held_off = Some(hold_imports_off(all, e)?);
         }
-        let one = set_aside_of(app, all, e, [car], settle);
+        let one = set_aside_of(app, all, e, [car]);
         looked.ok &= one.ok;
         looked.waits.extend(one.waits);
     }
@@ -4411,7 +4355,7 @@ fn set_foreign_aside(app: &AppState) -> ApiResult<Option<StillToLook>> {
         return Ok(None);
     }
     let brought = all.brought.load(Ordering::SeqCst);
-    let Some(looked) = foreign_round(app, &all, &e, cars, false) else { return Ok(None) };
+    let Some(looked) = foreign_round(app, &all, &e, cars) else { return Ok(None) };
     // (an import running beside it looks at its own cars at its end: the next start notes it)
     let st = all.lock();
     let running = st.live.keys().chain(st.discarded.iter()).any(|id| st.jobs.get(id).is_none_or(|j| !j.is_can()));

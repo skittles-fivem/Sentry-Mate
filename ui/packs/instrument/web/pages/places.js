@@ -264,13 +264,26 @@ async function mountList(ctx, q) {
     actions: [newBtn],
   });
 
-  const intro = h('section', { class: 'panel panel-pad pl-intro', 'aria-label': 'What places do', cover: 'faq.geofence-purpose' },
+  const introItems = [
     h('div', { class: 'pl-intro-item' }, icon('pin'), h('div', null, h('h2', null, 'Your own names'),
       h('p', null, 'A street address can be wrong, or change from one parking spot to the next. A place gives a spot one name of your choosing. Every drive, charge and stop inside its circle shows that name, including history recorded before the place existed.'))),
     h('div', { class: 'pl-intro-item' }, icon('bolt'), h('div', null, h('h2', null, 'Charging prices'),
       h('p', null, 'A place can have a price per kWh or per minute, time-of-use rates and a session fee. A charge that ends there gets its cost from that price by itself.'))),
     h('div', { class: 'pl-intro-item' }, icon('info'), h('div', null, h('h2', null, 'One place per point'),
-      h('p', null, 'Where circles overlap, the place with the nearest centre wins. The editor shows which places overlap and what a change would rename before you save.'))));
+      h('p', null, 'Where circles overlap, the place with the nearest centre wins. The editor shows which places overlap and what a change would rename before you save.')))];
+  const intro = h('section', { class: 'panel panel-pad pl-intro', 'aria-label': 'What places do', cover: 'faq.geofence-purpose' });
+  // on a phone the three are folded away, so the search and the list start on the first screen
+  let introFold = null;
+  const paintIntro = () => {
+    const phone = !!document.documentElement.dataset.phone;
+    if (phone === introFold) return;
+    introFold = phone;
+    replace(intro, phone ? h('details', { class: 'pl-how' }, h('summary', null, icon('info', 'ico--sm'), 'How places work', icon('chev-d', 'ico--sm')), introItems) : introItems);
+  };
+  paintIntro();
+  const phoneWatch = new MutationObserver(paintIntro);
+  phoneWatch.observe(document.documentElement, { attributes: true, attributeFilter: ['data-phone'] });
+  ctx.onCleanup(() => phoneWatch.disconnect());
 
   // a stale or mistyped editor link lands here with ?missing=<id>
   const missingBox = h('div', { class: 'pl-banner', role: 'status', hidden: !q.missing, cover: 'web.geofences.form.not-found' },
@@ -289,7 +302,7 @@ async function mountList(ctx, q) {
 
   /* ---------- filters */
   const searchIn = h('input', { class: 'input', type: 'search', value: f.search, placeholder: 'Name or address', 'aria-label': 'Search places by name or address' });
-  const kindSeg = h('span', { class: 'seg', role: 'group', 'aria-label': 'Kind of place' },
+  const kindSeg = h('span', { class: 'seg seg--grid', role: 'group', 'aria-label': 'Kind of place' },
     [['', 'All kinds'], ...KINDS.map(([k, l]) => [k, l])].map(([v, l]) => h('button', {
       class: 'seg-btn', type: 'button', 'aria-pressed': String(f.kind === v),
       onclick: (e) => { f.kind = v; for (const b of kindSeg.children) b.setAttribute('aria-pressed', String(b === e.currentTarget)); apply(); },
@@ -321,7 +334,7 @@ async function mountList(ctx, q) {
     if (!nd) drives = h('span', { class: 'faint' }, 'No drives');
     else if (per.length === 1 && split >= nd) drives = h('a', { class: 'link', href: drivesHref(per[0].car, p.id), title: `${per[0].name}’s drives that start or end here, all time` }, plural(nd, 'drive', 'drives'), h('span', { class: 'faint' }, ` (${per[0].name})`));
     else if (per.length) {
-      drives = h('span', null, `${plural(nd, 'drive', 'drives')}: `, per.slice(0, 3).map((x, i) => [i ? h('span', { class: 'faint' }, ', ') : null,
+      drives = h('span', { class: 'pl-hist-cars' }, `${plural(nd, 'drive', 'drives')}: `, per.slice(0, 3).map((x, i) => [i ? h('span', { class: 'faint' }, ', ') : null,
         h('a', { class: 'link', href: drivesHref(x.car, p.id), title: `${x.name}’s drives that start or end here, all time` }, `${x.name} ${formatNumber(x.drives)}`)]),
         per.length > 3 ? h('span', { class: 'faint' }, ` +${per.length - 3} more in the editor`) : null,
         split < nd ? h('span', { class: 'faint' }, `, ${formatNumber(nd - split)} of a car not read`) : null);
@@ -329,24 +342,27 @@ async function mountList(ctx, q) {
     return h('span', { class: 'pl-hist' }, charges, drives, h('span', { class: nv ? 'sub' : 'sub faint' }, nv ? plural(nv, 'stop', 'stops') : 'No stops'));
   };
   const table = dataTable(ctx, {
-    title: 'Saved places', icon: 'pin', path: 'places', params: params(), limit: 50, csvName: 'places',
+    title: 'Saved places', icon: 'pin', path: 'places', params: params(), limit: 50, csvName: 'places', cls: 'pl-saved',
     sort: { key: 'name', dir: 'asc' },
     note: 'Sorted by name, A to Z, until you pick another column. Counts cover the cars your account sees. Open a place to edit it.',
     noteCover: 'web.geofences.list.order',
     columns: [
       { key: 'name', label: 'Name', sort: 'name', firstDir: 'asc', cover: 'web.geofences.list.col-name', cls: 'col-name',
         title: 'The name, its kind and the street address of the centre',
-        render: (p) => h('span', { class: 'cell-text' }, h('a', { class: 'pl-name', href: editUrl(p.id), title: `${p.name}: ${format(p.radius_m, 'length')} radius around ${posText(p.lat, p.lon)}` }, p.name),
-          h('span', { class: 'sub' }, h('span', { class: ['pl-kind', `pl-kind--${p.kind}`] }, icon(KIND_ICON[p.kind] || 'pin', 'ico--sm'), kindLabel(p.kind)),
-            (p.address?.short || p.address?.locality) ? ` · ${p.address.short || p.address.locality}` : null)) },
+        render: (p) => {
+          const at = p.address?.short || p.address?.locality;
+          return h('span', { class: 'cell-text' }, h('a', { class: 'pl-name', href: editUrl(p.id), title: `${p.name}: ${format(p.radius_m, 'length')} radius around ${posText(p.lat, p.lon)}` }, h('span', { class: 'two-lines' }, p.name)),
+            h('span', { class: 'sub', title: at || null }, h('span', { class: 'two-lines' },
+              h('span', null, h('span', { class: ['pl-kind', `pl-kind--${p.kind}`] }, icon(KIND_ICON[p.kind] || 'pin', 'ico--sm'), kindLabel(p.kind)), at ? ` · ${at}` : null))));
+        } },
       { key: 'circle', label: 'Circle', cls: 'col-circle', cover: ['web.geofences.list.col-position', 'web.geofences.list.col-radius'],
         title: `The radius (${unitLabel('length')}) and the centre (latitude, longitude)`,
         render: (p) => h('span', { class: 'cell-text' }, h('span', null, `${format(p.radius_m, 'length')} radius`), h('span', { class: 'sub mono' }, posText(p.lat, p.lon))) },
       { key: 'history', label: 'History, all time', sort: 'visits', firstDir: 'desc', cls: 'col-hist',
         title: 'Charges (every car), drives that start or end here (by car) and stops inside the circle, all time. Sorting puts the most stops first.',
         render: historyCell },
-      { key: 'last', label: 'Last visit', sort: 'last_visit', firstDir: 'desc', render: (p) => (p.last_visit_ms ? h('span', { class: 'cell-text' }, h('span', null, ago(p.last_visit_ms)), h('span', { class: 'sub' }, wrapAtTime(dateTime(p.last_visit_ms, shownZone(p.time_zone || ctx.tz)) + zoneTail(p.last_visit_ms, shownZone(p.time_zone || ctx.tz), shownZone(ctx.tz))))) : h('span', { class: 'faint' }, 'Not visited')) },
-      { key: 'price', label: 'Price', title: 'The charging price here; a charge that ends here gets its cost from it', render: priceCell },
+      { key: 'last', label: 'Last visit', cls: 'col-last', sort: 'last_visit', firstDir: 'desc', render: (p) => (p.last_visit_ms ? h('span', { class: 'cell-text' }, h('span', null, ago(p.last_visit_ms)), h('span', { class: 'sub' }, wrapAtTime(dateTime(p.last_visit_ms, shownZone(p.time_zone || ctx.tz)) + zoneTail(p.last_visit_ms, shownZone(p.time_zone || ctx.tz), shownZone(ctx.tz))))) : h('span', { class: 'faint' }, 'Not visited')) },
+      { key: 'price', label: 'Price', cls: 'col-price', title: 'The charging price here; a charge that ends here gets its cost from it', render: priceCell },
       { key: 'actions', label: 'Change', cls: 'col-actions pl-sticky', cover: ['web.geofences.list.edit', 'web.geofences.list.delete'],
         render: (p) => h('span', { class: 'pl-actions' },
           h('a', { class: 'btn btn--sm', href: editUrl(p.id), cover: 'web.geofences.list.edit' }, admin ? 'Edit' : 'View'),

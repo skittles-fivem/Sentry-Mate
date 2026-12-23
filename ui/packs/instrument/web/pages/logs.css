@@ -9,18 +9,28 @@
 .lg-link > * { min-width: 0; max-width: 100%; }
 .lg-link .tag { max-width: 100%; text-transform: none; letter-spacing: 0; overflow: hidden; }
 .lg-list { margin: 0 0 round(1rem, var(--e)); padding: 0; list-style: none; border-top: 1px solid var(--line); }
-.lg-row { display: grid; grid-template-columns: round(8.5rem, var(--e)) auto minmax(0, 1fr); align-items: start; column-gap: round(0.75rem, var(--e)); padding: round(0.5rem, var(--e)) 0; border-bottom: 1px solid var(--line); font-size: max(0.8125rem, var(--fs-floor)); }
+/* (the text of a card starts at one edge, with a short mark before it or none; a card without any mark has no column for them) */
+.lg-row { display: grid; grid-template-columns: round(8.5rem, var(--e)) minmax(round(5rem, var(--e)), auto) minmax(0, 1fr); align-items: start; column-gap: round(0.75rem, var(--e)); padding: round(0.5rem, var(--e)) 0; border-bottom: 1px solid var(--line); font-size: max(0.8125rem, var(--fs-floor)); }
 .lg-time { color: var(--text-2); font-variant-numeric: tabular-nums; }
-:root:not([data-phone]) .lg-mark { min-width: round(5rem, var(--e)); } /* (what follows it starts at one edge, whatever the word) */
 .lg-mark { display: flex; align-items: center; height: 1lh; }
 .lg-text { grid-column: 3; min-width: 0; display: flex; flex-direction: column; }
-.lg-row > .lg-time + .lg-text { grid-column: 2 / -1; }
 /* (an app's text: whatever turns the writing direction in it ends with its cell) */
 .lg-main, .lg-sub { unicode-bidi: isolate; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* (a sentence or a file's name goes on over up to three lines: its end is what tells one from the next) */
 .lg-main { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; white-space: normal; overflow-wrap: anywhere; }
 .lg-sub { color: var(--text-3); font-size: max(0.75rem, var(--fs-floor)); }
 .lg-foot { display: flex; flex-wrap: wrap; gap: round(0.5rem, var(--e)); margin-top: auto; padding-top: round(0.75rem, var(--e)); }
-@container page (max-width: 64rem) { .lg { grid-template-columns: minmax(0, 1fr); } }
+@container page (max-width: 100rem) { .lg-row { grid-template-columns: round(7rem, var(--e)) minmax(round(5rem, var(--e)), auto) minmax(0, 1fr); } }
+/* (one card across: room for the whole time again) */
+@container page (max-width: 64rem) {
+  .lg { grid-template-columns: minmax(0, 1fr); }
+  .lg-row { grid-template-columns: round(8.5rem, var(--e)) minmax(round(5rem, var(--e)), auto) minmax(0, 1fr); }
+}
+/* (by the kind of log, not by its lines: a card of two lists has one edge, and nothing moves as the marks come) */
+:root:not([data-phone]) :is(.lg-log--usb, .lg-log--audit) .lg-list > .lg-row { grid-template-columns: round(8.5rem, var(--e)) minmax(0, 1fr); }
+:root:not([data-phone]) :is(.lg-log--usb, .lg-log--audit) .lg-text { grid-column: 2; }
+@container page (min-width: 64.01rem) and (max-width: 100rem) {
+  :root:not([data-phone]) :is(.lg-log--usb, .lg-log--audit) .lg-list > .lg-row { grid-template-columns: round(7rem, var(--e)) minmax(0, 1fr); }
+}
 :root[data-phone] .lg-row { grid-template-columns: auto minmax(0, 1fr); row-gap: round(0.25rem, var(--e)); }
 :root[data-phone] .lg-row > .lg-text { grid-column: 1 / -1; }

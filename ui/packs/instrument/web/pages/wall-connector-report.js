@@ -188,9 +188,13 @@ export async function mount(ctx) {
     const cum = keys.map((_, k) => bs.map((b) => keys.slice(0, k + 1).reduce((a, key) => a + (b.by_car[key] || 0), 0)));
     const box = h('div', { class: 'wcr-chart', role: 'img', 'aria-label': `Energy from the Wall Connector per ${rep.group}, stacked by car` });
     const peakBox = h('div', { class: 'wcr-chart wcr-chart--peak', role: 'img', 'aria-label': `Peak power per ${rep.group}` });
-    const read = h('p', { class: 'wcr-readout', 'aria-live': 'polite' }, 'Point at a bar for its day.');
-    const readPeak = h('p', { class: 'wcr-readout', 'aria-live': 'polite' }, 'Point at a bar for its peak power.');
-    const tempHint = `Point at a ${rep.group} for its highest temperatures.`;
+    // (a finger does not point)
+    const touch = !!document.documentElement.dataset.phone;
+    const dayHint = touch ? `Slide a finger along the chart for a ${rep.group}.` : 'Point at a bar for its day.';
+    const peakHint = touch ? 'Slide a finger along the chart for the peak power.' : 'Point at a bar for its peak power.';
+    const tempHint = touch ? 'Slide a finger along the chart for the highest temperatures.' : `Point at a ${rep.group} for its highest temperatures.`;
+    const read = h('p', { class: 'wcr-readout', 'aria-live': 'polite' }, dayHint);
+    const readPeak = h('p', { class: 'wcr-readout', 'aria-live': 'polite' }, peakHint);
     const tempBox = h('div', { class: 'wcr-chart wcr-chart--peak wcr-chart--temp', role: 'img', 'aria-label': `Hottest handle and electronics per ${rep.group}` });
     const readTemp = h('p', { class: 'wcr-readout', 'aria-live': 'polite' }, tempHint);
     const anyTemp = bs.some((b) => TEMPS.some(([k]) => b[k] != null));
@@ -201,7 +205,8 @@ export async function mount(ctx) {
     const legend = h('div', { class: 'legend', role: 'group', 'aria-label': 'Cars in the chart' },
       keys.map((k) => h('span', { class: 'legend-chip wcr-chip' }, h('i', { class: 'legend-swatch', vars: { '--c': `var(${colorOf(k)})` } }), h('span', { class: 'name-cut' }, nameOf(k)))));
     const draw = (...inside) => replace(chartSlot, panel({ title: `Energy per ${rep.group}`, icon: 'stats', cls: 'wcr-chart-panel',
-      side: h('span', { class: 'wcr-filter' }, h('span', { class: 'faint' }, 'kWh from the wall, by car. One bar per'), groupSeg) }, ...inside));
+      side: h('span', { class: 'wcr-filter' }, h('span', { class: 'faint' }, 'kWh from the wall, by car.'),
+        h('span', { class: 'wcr-per' }, h('span', { class: 'faint' }, 'One bar per'), groupSeg)) }, ...inside));
     draw(bs.length && keys.length ? [legend, box, read, h('h3', { class: 'wcr-sub' }, `Peak power (${unitLabel('power')})`), peakBox, readPeak, ...temps]
       : emptyState({ icon: 'stats', title: 'Nothing to draw', text: 'No session in this period.' }));
     if (!bs.length || !keys.length) { ctx.ready(); return; }
@@ -233,7 +238,7 @@ export async function mount(ctx) {
           series: [{}, ...order.map((k) => { const col = cssVar(colorOf(keys[k])); return { label: nameOf(keys[k]), stroke: col, fill: hexA(col, 0.85), width: 0, paths: bars, points: { show: false } }; })],
           hooks: { setCursor: [(u) => {
             const i = u.cursor.idx;
-            if (i == null || u.cursor.left < 0) { read.textContent = 'Point at a bar for its day.'; return; }
+            if (i == null || u.cursor.left < 0) { read.textContent = dayHint; return; }
             const b = bs[i];
             replace(read, h('b', null, label(i)), h('span', { class: 'wcr-read-item' }, `${format(b.energy_kwh, 'energy')} in all`),
               ...keys.filter((k) => b.by_car[k]).map((k) => h('span', { class: 'wcr-read-item' }, h('i', { class: 'wcr-swatch', vars: { '--c': `var(${colorOf(k)})` } }), `${nameOf(k)} ${format(b.by_car[k], 'energy')}`)));
@@ -251,7 +256,7 @@ export async function mount(ctx) {
           series: [{}, { label: 'Peak power', stroke: col, fill: hexA(col, 0.8), width: 0, paths: bars, points: { show: false } }],
           hooks: { setCursor: [(u) => {
             const i = u.cursor.idx;
-            if (i == null || u.cursor.left < 0) { readPeak.textContent = 'Point at a bar for its peak power.'; return; }
+            if (i == null || u.cursor.left < 0) { readPeak.textContent = peakHint; return; }
             replace(readPeak, h('b', null, label(i)), h('span', { class: 'wcr-read-item' }, bs[i].power_peak_kw ? `${format(bs[i].power_peak_kw, 'power')} at most` : 'no session'));
           }] },
         };

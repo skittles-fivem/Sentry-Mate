@@ -344,10 +344,10 @@ async function mountCar(ctx) {
     sub: [period.label, readAtEl, `times in ${tz.replace(/_/g, ' ')}`],
     purpose: 'Whether this car’s data is arriving, complete and trusted, with the fix for anything that is not; what is recorded; and how much room it takes.',
     actions: [
-      h('button', { class: 'btn', type: 'button', cover: 'dbinfo.filter.car', onclick: openCarSwitcher,
+      h('button', { class: 'btn head-car', type: 'button', cover: 'dbinfo.filter.car', onclick: openCarSwitcher,
         title: 'Show another car. Everything on this page is about one car; the server’s storage is on Server and storage.' },
       icon('car', 'ico--sm'), h('span', { class: 'name-cut' }, car.name), icon('chev-d', 'ico--sm')),
-      h('button', { class: 'btn', type: 'button', onclick: (e) => openPeriodPicker(e.currentTarget), title: 'The period of the gaps, dropped frames, unknown time and the signal chart. Totals are all-time.' },
+      h('button', { class: 'btn head-period', type: 'button', onclick: (e) => openPeriodPicker(e.currentTarget), title: 'The period of the gaps, dropped frames, unknown time and the signal chart. Totals are all-time.' },
         icon('calendar', 'ico--sm'), period.label, icon('chev-d', 'ico--sm')),
       reloadBtn,
       h('a', { class: 'btn btn--ghost', href: state.buildUrl('health') }, icon('server', 'ico--sm'), 'Server and storage'),
@@ -633,7 +633,7 @@ async function mountCar(ctx) {
     columns: [
       { key: 'start', label: 'From', render: (g) => h('a', { class: 'main', href: timelineAt(cid, g.start_ms, g.end_ms ?? ctx.api.now()), title: 'Open the timeline at this gap' }, when(ctx, g.start_ms)), csv: { label: 'From (UTC)', value: (g) => iso(g.start_ms) } },
       { key: 'dur', label: 'Lasted', num: true, render: (g) => (g.end_ms == null ? pill('Still open', { tone: 'warm' }) : formatDuration(g.end_ms - g.start_ms)), csv: { label: 'Lasted (minutes)', value: (g) => (g.end_ms == null ? '' : Math.round((g.end_ms - g.start_ms) / 600) / 100) } },
-      { key: 'cause', label: 'Cause', render: (g) => { const c = GAP_CAUSES[g.cause] || [g.cause, '']; return h('span', { class: 'cell-text', title: c[1] }, h('span', null, c[0]), g.gap_reason && g.gap_reason !== g.cause ? h('span', { class: 'sub hl-cause' }, SPAN_REASONS[g.gap_reason] || g.gap_reason) : null, c[1] ? h('span', { class: 'sub hl-phone-only' }, c[1]) : null); }, csv: { label: 'Cause', value: (g) => [(GAP_CAUSES[g.cause] || [g.cause])[0], g.gap_reason ? SPAN_REASONS[g.gap_reason] || g.gap_reason : null].filter(Boolean).join(': ') } },
+      { key: 'cause', label: 'Cause', cls: 'card-wide', render: (g) => { const c = GAP_CAUSES[g.cause] || [g.cause, '']; return h('span', { class: 'cell-text', title: c[1] }, h('span', null, c[0]), g.gap_reason && g.gap_reason !== g.cause ? h('span', { class: 'sub hl-cause' }, SPAN_REASONS[g.gap_reason] || g.gap_reason) : null, c[1] ? h('span', { class: 'sub hl-phone-only' }, c[1]) : null); }, csv: { label: 'Cause', value: (g) => [(GAP_CAUSES[g.cause] || [g.cause])[0], g.gap_reason ? SPAN_REASONS[g.gap_reason] || g.gap_reason : null].filter(Boolean).join(': ') } },
       { key: 'jump', label: 'Odometer moved', num: true, render: (g) => q(g.odometer_jump_km, 'distance', { why: 'not known' }), csv: column('Odometer moved', 'odometer_jump_km', 'distance') },
       { key: 'where', label: 'Where', render: (g) => h('span', { class: 'cell-text' }, g.from_place?.name || 'Unknown place', g.to_place && g.to_place.id !== g.from_place?.id ? h('span', { class: 'sub' }, `to ${g.to_place.name}`) : null), csv: { label: 'Where', value: (g) => g.from_place?.name || '' } },
       { key: 'source', label: 'Data from', render: (g) => srcMark(g, { short: true }) || DASH, csv: { label: 'Data from', value: (g) => srcText(g) } },
@@ -1247,7 +1247,7 @@ async function mountSystem(ctx) {
     columns: [
       { key: 'status', label: 'Status', num: true, sort: true, render: (r) => h('span', { class: 'mono' }, String(r.status)) },
       { key: 'code', label: 'Code', sort: true, render: (r) => h('span', { class: 'mono' }, r.code) },
-      { key: 'text', label: 'When', render: (r) => h('span', { class: 'hl-wrap' }, r.text) },
+      { key: 'text', label: 'When', cls: 'card-wide', render: (r) => h('span', { class: 'hl-wrap' }, r.text) },
     ],
   });
   errTable.el.append(tryOut);

@@ -46,10 +46,12 @@ test('a lithium 12 V battery: four cells, imbalance, temperature in the person\'
       return { under: b.top >= stats.bottom, over: document.documentElement.scrollWidth - innerWidth, least: Math.min(...words.map((e) => parseFloat(getComputedStyle(e).fontSize))), cut: words.filter((e) => e.scrollWidth > e.clientWidth + 1).map((e) => e.textContent) };
     });
     assert.ok(look.under && look.over <= 0 && !look.cut.length && look.least >= (phone ? 14 : 12), JSON.stringify(look));
-    // both lists stand in the same columns: every figure of the second one under a cell of the first
-    const lefts = await page.locator('.lv-cells dl').evaluateAll((l) => l.map((d) => [...d.children].map((e) => Math.round(e.getBoundingClientRect().left))));
-    assert.equal(lefts.length, 2);
-    for (const x of lefts[1]) assert.ok(lefts[0].some((y) => Math.abs(x - y) <= 1), JSON.stringify(lefts));
+    // a computer: both lists stand in the same columns, every figure of the second one under a cell of the first; a phone:
+    // the four cells on one line and the three others on the next
+    const spots = await page.locator('.lv-cells dl').evaluateAll((l) => l.map((d) => [...d.children].map((e) => { const r = e.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top)]; })));
+    assert.equal(spots.length, 2);
+    for (const list of spots) assert.equal(new Set(list.map(([, top]) => top)).size, 1, JSON.stringify(spots));
+    if (!phone) for (const [x] of spots[1]) assert.ok(spots[0].some(([y]) => Math.abs(x - y) <= 1), JSON.stringify(spots));
     await unit('f');
     await open(page, `${origin}/cars/c1`);
     assert.equal(sp((await rows(page))[5][1]), '49.1 °F');

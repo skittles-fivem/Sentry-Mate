@@ -26,7 +26,8 @@
 .tv-filters .filter-bar { margin-bottom: round(0.75rem, var(--e)); }
 .tv-filters .filter { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); color: var(--text-3); }
 .tv-filters .select { max-width: round(14rem, var(--e)); }
-.tv-filters .note { display: flex; align-items: center; gap: round(0.375rem, var(--e)); }
+.tv-filters .note { display: flex; align-items: flex-start; gap: round(0.375rem, var(--e)); }
+.tv-filters .note > .ico { flex: none; height: 1lh; } /* (beside the first line) */
 .tv-pick-btn.is-on { border-color: var(--live-line); background: var(--live-soft); }
 .tv-pick-text { max-width: round(16rem, var(--e)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tv-pick-pop { width: round(21rem, var(--e)); }
@@ -84,6 +85,7 @@
 .tv-page .is-clickable { cursor: pointer; }
 
 .tv-summary { display: flex; flex-direction: column; gap: round(1.125rem, var(--e)); }
+.tv-summary > .panel-head { margin-bottom: 0; } /* (the column's gap is there) */
 .tv-group + .tv-group { padding-top: round(1rem, var(--e)); border-top: 1px solid var(--line); }
 .tv-group-title { margin: 0 0 round(0.75rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); }
 .tv-fig-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: round(1rem, var(--e)) round(1.25rem, var(--e)); }
@@ -98,6 +100,30 @@
 .tv-tbl .tbl-bar { flex-wrap: wrap; }
 .tv-tbl td, .tv-tbl th { white-space: nowrap; }
 .tv-tbl td.tv-wrap { white-space: normal; }
+/* names of cities, cars and the like take more lines where the table is narrow, so no table is wider than its box */
+:root:not([data-phone]) .tv-tbl td.tv-words { min-width: round(6.5rem, var(--e)); white-space: normal; }
+:root:not([data-phone]) .tv-tbl td.tv-who { min-width: round(4.5rem, var(--e)); }
+.tv-places .col-grow { --min: round(8rem, var(--e)); } /* (with more it is wider than its box) */
+:root:not([data-phone]) .tv-page td.tv-words .cell-text > * { white-space: normal; }
+.tv-page .tv-city-btn { align-self: flex-start; white-space: normal; }
+/* a narrower table: the region and the country go under the city */
+.tv-cities, .tv-places { container: travel-list / inline-size; }
+.tv-page .tv-tbl :is(.tv-where, .tv-hood-in) { display: none; }
+@container travel-list (max-width: 80rem) {
+  :root:not([data-phone]) .tv-tbl :is(.tv-area, .tv-hood) { display: none; }
+  /* (nine columns were too many: the neighbourhood is in the place's own line) */
+  :root:not([data-phone]) .tv-page .tv-tbl .tv-hood-in { display: inline; }
+  :root:not([data-phone]) .tv-places td.tv-words:not(.tv-who) { min-width: round(10rem, var(--e)); }
+  .tv-places .tbl .col-grow { --min: round(10rem, var(--e)); }
+  :root:not([data-phone]) .tv-page .tv-tbl .tv-where { display: block; white-space: normal; }
+  /* (their headings are gone, so the order is picked in the bar, as on a phone; the title never gives way to it) */
+  :root:not([data-phone]) :is(.tv-cities, .tv-places) .tbl-sort-pick { display: block; height: round(1.75rem, var(--e)); padding: 0 round(1.75rem, var(--e)) 0 round(0.5rem, var(--e)); border-radius: round(0.5rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); max-width: round(16rem, var(--e)); }
+  :root:not([data-phone]) :is(.tv-cities, .tv-places) .tbl-bar { row-gap: round(0.5rem, var(--e)); }
+  :root:not([data-phone]) :is(.tv-cities, .tv-places) .tbl-bar > .panel-title { min-width: max-content; }
+  :root:not([data-phone]) :is(.tv-cities, .tv-places) .tbl-bar > .tbl-csv { margin-left: auto; }
+}
+/* (two short names on one line, where the city or the place has room to spare) */
+@container travel-list (min-width: 68rem) { :root:not([data-phone]) .tv-tbl td.tv-who { min-width: round(6.25rem, var(--e)); } }
 .tv-col-filters { display: inline-flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)); }
 .tv-find { width: round(9rem, var(--e)); }
 
@@ -106,14 +132,15 @@
 .tv-rank-head .tv-group-title { margin: 0; }
 .tv-rank { --rc: var(--live); --rc-ink: var(--live-ink); }
 .tv-rank[data-tone="region"] { --rc: var(--warm); --rc-ink: var(--warm-ink); }
-.tv-bars { display: flex; flex-direction: column; gap: round(0.4375rem, var(--e)); margin: 0; padding: 0; list-style: none; }
-/* (the rank's column holds two digits at the text floor too: a phone at a small Interface size) */
-.tv-bars li { display: grid; grid-template-columns: max(round(1.25rem, var(--e)), round(up, calc(1.3 * var(--fs-floor)), 1px)) minmax(round(5rem, var(--e)), round(9rem, var(--e))) minmax(0, 1fr) auto; align-items: center; gap: round(0.625rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); }
+/* one grid for the whole list: every bar's track is of one length, whatever the figure after it
+   (the rank's column holds two digits at the text floor too: a phone at a small Interface size) */
+.tv-bars { display: grid; grid-template-columns: max(round(1.25rem, var(--e)), round(up, calc(1.3 * var(--fs-floor)), 1px)) minmax(round(5rem, var(--e)), round(9rem, var(--e))) minmax(0, 1fr) auto; gap: round(0.4375rem, var(--e)) round(0.625rem, var(--e)); margin: 0; padding: 0; list-style: none; }
+.tv-bars li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; font-size: max(0.8125rem, var(--fs-floor)); }
 .tv-bar-rank { color: var(--text-3); text-align: right; font-variant-numeric: tabular-nums; }
 .tv-bar-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tv-bar { position: relative; height: round(0.625rem, var(--e)); border-radius: 99px; background: var(--glass-2); overflow: hidden; }
 .tv-bar > i { position: absolute; inset: 0 auto 0 0; width: var(--w); border-radius: inherit; background: var(--rc); }
-.tv-bar-val { white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 600; color: var(--rc-ink); }
+.tv-bar-val { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; color: var(--rc-ink); }
 .tv-bars li[data-tier="2"] .tv-bar > i { background: color-mix(in srgb, var(--rc) 60%, transparent); }
 .tv-bars li[data-tier="2"] .tv-bar-val { color: color-mix(in srgb, var(--rc-ink) 75%, var(--text-2)); }
 .tv-bars li[data-tier="3"] .tv-bar > i { background: color-mix(in srgb, var(--rc) 32%, transparent); }
@@ -139,7 +166,7 @@
   .tv-map-box { min-height: round(24rem, var(--e)); }
   .tv-legend { max-width: round(11rem, var(--e)); }
   .tv-hover { display: none; }
-  .tv-bars li { grid-template-columns: max(round(1.25rem, var(--e)), round(up, calc(1.3 * var(--fs-floor)), 1px)) minmax(round(4rem, var(--e)), round(7rem, var(--e))) minmax(0, 1fr) auto; }
+  .tv-bars { grid-template-columns: max(round(1.25rem, var(--e)), round(up, calc(1.3 * var(--fs-floor)), 1px)) minmax(round(4rem, var(--e)), round(7rem, var(--e))) minmax(0, 1fr) auto; }
 }
 
 /* ------------------------------------------------------------ phone (<html data-phone>) */
@@ -147,18 +174,19 @@
 :root[data-phone] .tv-filters .filter-bar > * { min-width: 0; max-width: none; }
 :root[data-phone] .tv-filters .filter-bar > :is(.field--search, .filter, .tv-city-chip) { grid-column: 1 / -1; }
 :root[data-phone] .tv-filters .filter-bar > .btn { justify-content: flex-start; }
+:root[data-phone] .tv-filters .filter-bar > .tv-pick-btn { grid-column: 1 / -1; width: auto; }
 :root[data-phone] .tv-filters .filter-bar > .btn > .ico:last-child { margin-left: auto; }
-/* (one list to a row: "Every country" is not cut beside "Every region") */
-:root[data-phone] .tv-filters .filter { display: grid; grid-template-columns: auto minmax(0, 1fr); }
-:root[data-phone] .tv-filters .filter > .select { grid-column: 2; min-width: 0; }
+/* (one list to a row: "Every country" is not cut beside "Every region"; as wide as the search, so without their icon) */
+:root[data-phone] .tv-filters .filter { display: grid; grid-template-columns: minmax(0, 1fr); }
+:root[data-phone] .tv-filters .filter > .ico { display: none; }
+:root[data-phone] .tv-filters .filter > .select { min-width: 0; }
 :root[data-phone] .tv-filters .select, :root[data-phone] .tv-filters .filter > .select { width: 100%; max-width: none; }
 :root[data-phone] .tv-filters .filter-bar > .select { width: 100%; }
 :root[data-phone] .tv-pick-text { max-width: none; flex: 0 1 auto; min-width: 0; }
 :root[data-phone] .tv-pick-pop { width: auto; }
-:root[data-phone] .tv-pick-list { max-height: round(down, 40dvh, var(--e)); }
+:root[data-phone] .tv-pick-list { max-height: round(down, 40svh, var(--e)); }
 :root[data-phone] .tv-city-chip { height: auto; min-height: var(--tap); flex-wrap: wrap; }
 :root[data-phone] .tv-city-chip .btn--icon { width: var(--tap); height: var(--tap); margin-left: auto; }
-:root[data-phone] .tv-filters .note { align-items: flex-start; }
 :root[data-phone] .tv-car { height: var(--tap); }
 :root[data-phone] .tv-cars-label { flex-basis: 100%; }
 /* the map has its own height and the legend stands under it, whole. A tap on a dot shows its details over the foot of the
@@ -178,14 +206,26 @@
 :root[data-phone] .tv-hover-btns > .btn { flex: 1 1 auto; justify-content: center; }
 :root[data-phone] .tv-map-head > .btn { flex: 0 1 auto; }
 :root[data-phone] .tv-map-head > .panel-title { flex: 1 0 100%; }
-:root[data-phone="short"] .tv-map-box > .tv-map { height: max(round(down, 60dvh, var(--e)), round(17rem, var(--e))); }
+:root[data-phone="short"] .tv-map-box > .tv-map { height: max(round(down, 60svh, var(--e)), round(17rem, var(--e))); }
 /* the summary: two columns of figures */
 :root[data-phone] .tv-fig-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: round(1rem, var(--e)) round(1rem, var(--e)); }
-:root[data-phone] .tv-fig-grid .metric-value { font-size: 1.25rem; }
+:root[data-phone] .tv-fig-grid .metric-value { font-size: 1.125rem; } /* (a date with its year on one line) */
+/* the city's list and the button share a row */
+:root[data-phone] .tv-days-slot .tbl-bar > .select { flex: 1 1 round(8rem, var(--e)); width: auto; min-width: 0; }
+:root[data-phone] .tv-page .tv-days-slot .tbl-bar > .panel-title { flex: 1 1 calc(100% - round(8rem, var(--e))); }
+:root[data-phone] .tv-page .tv-days-slot .tbl-bar > .tbl-csv { order: 1; }
 /* tables as cards: names and links wrap and are big enough to tap */
 :root[data-phone] .tv-page .cell-text > * { white-space: normal; overflow-wrap: anywhere; }
 :root[data-phone] .tv-page a.sub { display: inline-flex; min-height: var(--tap); }
-:root[data-phone] .tv-page .tv-city-btn { min-width: var(--tap); }
+:root[data-phone] .tv-page .tv-city-btn { min-width: var(--tap); margin-block: round(-0.75rem, var(--e)); } /* (as tall as a finger, in the room of its words) */
+/* a city's card: the four counts share a row, the rest stands two to a row */
+:root[data-phone] .tv-cities .tbl:not(.tbl--keep) > tbody > tr:not(.tbl-empty, .tbl-skel) { grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.4fr); gap: round(0.5rem, var(--e)); padding-block: round(0.625rem, var(--e)); }
+:root[data-phone] .tv-cities .tbl > tbody > tr > td { grid-column: span 2; }
+:root[data-phone] .tv-cities .tbl > tbody > tr > td.tv-n { grid-column: span 1; }
+:root[data-phone] .tv-cities .tbl > tbody > tr > td.tv-words { grid-column: 1 / -1; }
+@container page (max-width: 20rem) {
+  :root[data-phone] .tv-cities .tbl > tbody > tr > td.tv-n { grid-column: span 2; }
+}
 :root[data-phone] .tv-tbl td, :root[data-phone] .tv-tbl th { white-space: normal; }
 :root[data-phone] .tv-page .tv-wrap { min-width: 0; }
 :root[data-phone] .tv-page .select--sm { height: var(--tap); max-width: 100%; }

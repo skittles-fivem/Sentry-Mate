@@ -10,9 +10,11 @@
 .drive-soc b { font-family: var(--font-display); font-weight: 500; font-size: 1.375rem; }
 .drive-soc span { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); }
 .drive-soc .bar { grid-column: 1 / -1; order: 1; height: round(0.5rem, var(--e)); } /* (a row of its own: between the two texts it was a dot) */
-.drive-odo { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: round(0.375rem, var(--e)) round(1rem, var(--e)); margin: round(1rem, var(--e)) 0 0; padding-top: round(0.875rem, var(--e)); border-top: 1px solid var(--line); font-size: max(0.8125rem, var(--fs-floor)); }
+.drive-soc .drive-soc-how { grid-column: 1 / -1; order: 2; text-align: center; }
+.drive-odo { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: round(0.375rem, var(--e)) round(1rem, var(--e)); margin: round(1rem, var(--e)) 0 0; padding-top: round(0.875rem, var(--e)); border-top: 1px solid var(--line); font-size: max(0.8125rem, var(--fs-floor)); }
 .drive-odo dt { color: var(--text-3); }
 .drive-odo dd { margin: 0; text-align: right; }
+.drive-odo dd > .src { vertical-align: middle; } /* (level with its name) */
 .route-colour { background: var(--surface-ctrl); backdrop-filter: blur(round(0.75rem, var(--e))); }
 /* (an end with no address under its name is as high as one with: the pins A and B keep their distance) */
 .drive-layout .route-end { min-height: round(2.375rem, var(--e)); }
@@ -20,20 +22,21 @@
 .hover-marker::before { display: none; }
 
 .charts-panel { padding: round(1.125rem, var(--e)) round(1.25rem, var(--e)) round(0.875rem, var(--e)); margin-bottom: var(--gap); }
-.charts-panel .panel-head .row { justify-content: flex-end; }
+:root:not([data-phone]) .charts-panel .panel-head .row { justify-content: flex-end; }
 .selection { display: flex; flex-wrap: wrap; gap: round(0.75rem, var(--e)) round(1.75rem, var(--e)); padding: round(0.25rem, var(--e)) 0 round(0.875rem, var(--e)); border-bottom: 1px solid var(--line); }
 .selection-title { flex-basis: 100%; font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); }
 .drive-charts .chart { height: round(8.5rem, var(--e)); }
 .drive-charts .chart-block[data-series="soc"] .chart, .drive-charts .chart-block[data-series="range"] .chart { height: round(6.5rem, var(--e)); }
 .drive-charts .chart-block[data-series="tyres"] .chart { height: round(9rem, var(--e)); }
-.drive-lower { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: var(--gap); }
+.drive-lower { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); }
+.drive-lower .hbars, :root[data-phone] .drive-lower .hbars { grid-template-columns: max-content minmax(0, 1fr) max-content; }
 .export-extras { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)) round(1rem, var(--e)); margin-top: round(0.875rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); }
 
 @container page (max-width: 85.375rem) {
   .drive-layout { grid-template-columns: minmax(0, 7fr) minmax(round(19rem, var(--e)), 5fr); }
 }
 @container page (max-width: 76rem) {
-  .drive-layout, .drive-lower { grid-template-columns: minmax(0, 1fr); }
+  .drive-layout { grid-template-columns: minmax(0, 1fr); }
   .drive-layout > .map-panel { min-height: round(26rem, var(--e)); }
 }
 @container page (min-width: 140rem) {
@@ -47,6 +50,11 @@
 .chart-note { margin: round(0.125rem, var(--e)) 0 round(0.25rem, var(--e)) round(4rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); }
 .drive-charts .chart-block[data-series="hvac"] .chart, .drive-charts .chart-block[data-series="heat"] .chart { height: round(6rem, var(--e)); }
 .drive-lower .panel .note + .row { margin-top: round(0.75rem, var(--e)); }
+/* on a computer the export is one strip: its words, its buttons and what goes in the file */
+:root:not([data-phone]) .export-panel { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)) round(1.5rem, var(--e)); }
+:root:not([data-phone]) .export-panel > .panel-head { flex: 1 1 100%; margin-bottom: 0; }
+:root:not([data-phone]) .export-panel > .note { flex: 1 1 round(20rem, var(--e)); }
+:root:not([data-phone]) .drive-lower .export-panel > :is(.row, .export-extras) { margin-top: 0; }
 .drive-lower .hbars + .note { margin-top: round(0.75rem, var(--e)); }
 
 /* ------------------------------------------------------------ phone (<html data-phone>) */
@@ -65,4 +73,7 @@
 :root[data-phone] .drive-page .zoom-hint { display: none; } /* (no hover and no double click there) */
 :root[data-phone] .drive-page .selection { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: round(0.75rem, var(--e)) round(1.25rem, var(--e)); }
 :root[data-phone] .drive-page .selection-title { grid-column: 1 / -1; }
-:root[data-phone] .export-extras .check { flex: 0 1 auto; }
+/* (the whole drive's figures stand in Figures already: here only those of a zoomed part) */
+:root[data-phone] .drive-page .selection:not([data-zoomed]) { display: none; }
+:root[data-phone] .export-extras { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+:root[data-phone] .export-extras > .faint { grid-column: 1 / -1; }

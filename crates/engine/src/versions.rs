@@ -195,7 +195,8 @@ pub const CHANGES_DOC: &str = "docs/rebuilds.md";
 /// Why a rebuild (or a check again) runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cause {
-    /// `server_update`, `owner`, `gps_layout`, `source_order`, `preferred_key`, `import_moved`, `key_moved`, ...
+    /// `server_update`, `owner`, `gps_layout`, `source_order`, `preferred_key`, `key_moved`, ...
+    /// (`import_moved`: servers before, for a car imported rows moved to or from.)
     pub code: String,
     /// In words ("Server updated: positions are worked out differently ...").
     pub text: String,
@@ -235,11 +236,6 @@ impl Cause {
     /// A full rebuild ended with the car half switched to its new history.
     pub fn switch_unfinished() -> Cause {
         Cause::new("switch_unfinished", "The car's switch to its new history was not finished: it is made again")
-    }
-
-    /// Imported rows moved to or from the car.
-    pub fn import_moved() -> Cause {
-        Cause::new("import_moved", "Imported rows moved to or from the car")
     }
 
     /// Imported TeslaFi rows an older server read as UTC dated again where the car was

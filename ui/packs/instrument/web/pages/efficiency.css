@@ -42,6 +42,17 @@
 .ef-factor .metric { margin-bottom: round(1rem, var(--e)); }
 .ef-factor-tbl tr.is-mine .ef-rowhead { color: var(--live-ink); }
 .efficiency-page .ef-rowhead { font-weight: 600; white-space: nowrap; }
+.ef-factor-tbl .ef-rowhead { display: block; }
+.ef-factor-tbl .sub { white-space: normal; }
+/* (the headings take two lines, so the source under a kind has room for its words; the figures stand beside the kind) */
+:root:not([data-phone]) .ef-factor-tbl th { white-space: normal; }
+:root:not([data-phone]) .ef-factor-tbl td { vertical-align: top; }
+:root:not([data-phone]) .ef-factor-tbl :is(th, td).is-num { width: round(6.5rem, var(--e)); }
+/* (the count's button ends under its heading, its own padding past it) */
+:root:not([data-phone]) .ef-bytemp-tbl .tbl td > .btn--ghost { margin-inline-end: round(-0.625rem, var(--e)); }
+/* a table inside a card begins and ends with the card's own text */
+.efficiency-page .panel-pad .tbl :is(th, td):first-child { padding-left: 0; }
+.efficiency-page .panel-pad .tbl :is(th, td):last-child { padding-right: 0; }
 .ef-factor .note { margin-bottom: round(0.625rem, var(--e)); }
 
 /* by temperature */
@@ -73,6 +84,7 @@
 .tp-col + .tp-col { border-left: 1px solid var(--line); padding-left: round(1.5rem, var(--e)); }
 .tp-col-h { display: flex; align-items: center; gap: round(0.5rem, var(--e)); margin: 0; font-size: max(0.875rem, var(--fs-floor)); font-weight: 600; }
 .tp-col-figs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: round(0.75rem, var(--e)); align-items: start; }
+.tp-avg .metric-value { font-weight: 600; }
 .tp-cov { display: grid; grid-template-columns: auto minmax(round(3rem, var(--e)), 1fr) auto auto; align-items: center; gap: round(0.5rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); }
 .tp-missing { display: flex; flex-wrap: wrap; gap: round(0.375rem, var(--e)) round(1.5rem, var(--e)); margin-bottom: round(0.75rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); }
 .tp-miss { display: inline-flex; align-items: center; gap: round(0.4375rem, var(--e)); flex-wrap: wrap; }
@@ -86,6 +98,9 @@
 .tp-top { display: flex; align-items: center; flex-wrap: wrap; gap: round(0.375rem, var(--e)) round(0.75rem, var(--e)); margin-bottom: round(0.5rem, var(--e)); }
 .tp-top .legend { margin: 0; }
 .tp-figs { font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); }
+/* (the charges' figures fill a line, and what the dots say has the next one) */
+.tp-chg .tp-figs { flex: 1 1 100%; }
+.tp-chg .ef-readout { margin-left: 0; text-align: left; }
 .tp-hist-chart { --chart-h: round(15rem, var(--e)); margin-bottom: round(0.75rem, var(--e)); }
 .tp-chg-chart, .tp-day-chart { --chart-h: round(13rem, var(--e)); margin-bottom: round(0.75rem, var(--e)); }
 .tp-chg-chart .u-over.is-link { cursor: pointer; }
@@ -121,17 +136,23 @@
 
 /* phone (<html data-phone>): filter controls wrap at full width, the three figures of a temperature
    line on one baseline, the small tables as labelled cards (cardLabels), readouts left-aligned */
-:root[data-phone] .ef-filter-row > .filter { flex: 1 1 100%; }
-:root[data-phone] .ef-filter-row .seg { flex-wrap: wrap; }
+:root[data-phone] .ef-filter-row > * { flex: 1 1 100%; }
+:root[data-phone] .ef-filters .filter { display: flex; flex-flow: column nowrap; align-items: stretch; }
+:root[data-phone] .ef-cars-pop > summary { width: 100%; }
+:root[data-phone] .ef-filter-row .seg { display: flex; flex-wrap: wrap; }
+:root[data-phone] .ef-filter-row .seg-btn { flex: 1 1 auto; justify-content: center; }
+:root[data-phone] .efficiency-page .panel-pad .tbl:not(.tbl--keep) > tbody > tr { padding-inline: 0; }
 :root[data-phone] .efficiency-page .panel-side { justify-content: flex-start; }
 :root[data-phone] .ef-cars-menu { max-width: calc(100vw - 2 * var(--gutter)); }
+:root[data-phone] .tp-miss { display: block; } /* (a paragraph each: what is in brackets goes on after the name) */
+:root[data-phone] .tp-miss > :is(.k-asleep, .k-unknown) { margin-right: round(0.4375rem, var(--e)); }
 :root[data-phone] .tp-cov { grid-template-columns: minmax(round(3rem, var(--e)), 1fr) auto auto; }
 :root[data-phone] .tp-cov > :first-child { grid-column: 1 / -1; }
 :root[data-phone] .ef-readout { margin-left: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 :root[data-phone] .efficiency-page .tbl:not(.tbl--keep) .ef-rowhead { white-space: normal; }
 :root[data-phone] .ef-whcell { justify-content: flex-start; }
-:root[data-phone] .efficiency-page .tbl td > .btn--ghost { padding-inline: 0; margin-block: round(-0.75rem, var(--e)); } /* (level with the plain values beside it) */
-:root[data-phone="short"] .tp-hist-chart { --chart-h: min(round(15rem, var(--e)), 60dvh); }
+:root[data-phone] .efficiency-page .tbl td > .btn--ghost { padding-inline: 0; --LH: inherit; margin-block: calc(-1 * round(calc((var(--tap) - 1lh) / 2), 1px)); } /* (level with the plain values beside it) */
+:root[data-phone="short"] .tp-hist-chart { --chart-h: min(round(15rem, var(--e)), 60svh); }
 .efficiency-page .tbl .ef-rowhead .legend-swatch { min-height: 0; } /* (not the line's height a table gives what stands in a cell) */
 :root[data-phone] .tp-cols { grid-template-columns: minmax(0, 1fr); }
 :root[data-phone] .tp-col + .tp-col { border-left: 0; padding-left: 0; border-top: 1px solid var(--line); padding-top: round(1rem, var(--e)); }

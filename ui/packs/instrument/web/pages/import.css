@@ -62,6 +62,8 @@
 .im-status p { color: var(--text-2); flex: 1 1 round(14rem, var(--e)); }
 .im-name { overflow-wrap: anywhere; white-space: normal; }
 :root:not([data-phone]) .tbl .im-name { display: block; min-width: round(14rem, var(--e)); } /* (or the other columns squeeze it to a few letters a line) */
+:root:not([data-phone]) .im-top .tbl .im-name { min-width: round(9rem, var(--e)); }
+:root:not([data-phone]) .im-top .tbl td.im-date { white-space: nowrap; }
 .im .kv dd { white-space: normal; }
 .im-stages { list-style: none; margin: round(1.125rem, var(--e)) 0 0; padding: 0; display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); }
 .im-stage { display: flex; flex-direction: column; gap: round(0.3125rem, var(--e)); padding: round(0.75rem, var(--e)) round(0.875rem, var(--e)); border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--surface-sunken); }
@@ -117,13 +119,29 @@
 .im-facts li > .ico { flex: none; color: var(--live-ink); height: 1lh; margin-top: 0; }
 .im-facts b { color: var(--text); }
 .im-overlap .tbl-panel { box-shadow: none; background: none; border: 0; padding: 0; }
+/* (a table without a box of its own: its text starts and ends where the panel's does) */
+.im-overlap .tbl-panel > :is(.tbl-bar, .tbl-note, .tbl-foot), :root[data-phone] .im-overlap .tbl:not(.tbl--keep) > tbody > tr { padding-inline: 0; }
+.im-overlap .tbl :is(th, td):first-child { padding-left: 0; }
+.im-overlap .tbl :is(th, td):last-child { padding-right: 0; }
 .im-seg .seg-btn { white-space: nowrap; }
 
 @container page (max-width: 85.375rem) {
   .im-facts { grid-template-columns: minmax(0, 1fr); }
 }
-@container page (max-width: 76rem) {
+/* (the list of imports is wider than its half of a window narrower than this) */
+.im-go-in { display: none; }
+@container page (max-width: 108rem) {
   .im-top, .im-two { grid-template-columns: minmax(0, 1fr); }
+  /* the spans with two histories: the switch in two rows, the way to the Timeline under the length, so no column is out of sight */
+  :root:not([data-phone]) .im-overlap .im-seg { flex-direction: column; align-items: stretch; }
+  :root:not([data-phone]) .im-overlap .im-go { display: none; }
+  :root:not([data-phone]) .im-overlap .tbl :is(th, td):has(+ .im-go) { padding-right: 0; } /* (the last one shown ends at the panel's text) */
+  :root:not([data-phone]) .im-overlap .im-go-in { display: inline-flex; align-items: center; }
+}
+/* (one card across: its figures in two columns, the passes side by side) */
+@container page (min-width: 76rem) and (max-width: 108rem) {
+  .im-progress .kv { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: round(2rem, var(--e)); }
+  .im-progress .im-stages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @container page (min-width: 140rem) {
   .im-top { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); }
@@ -160,12 +178,21 @@
 .im-overlap .cell-text .sub, .im-overlap .im-shown .sub { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); --LH: round(1rem, 2px); }
 .im-overlap .im-sides { --LH: round(1.25rem, 2px); }
 
-/* a phone: the trail as tall as a finger, the steps in two columns, wide cells across the card, key and value stacked */
+:root:not([data-phone]) .im-overlap td.is-num .cell-text { align-items: flex-end; }
+/* (no empty half beside the last one, where they stand two across: a wider upright screen has more in a row) */
+@container page (max-width: 28rem) {
+  :root[data-phone="tall"] .im-figs > .metric:last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+
+/* a phone: the trail as tall as a finger, the steps in two columns, wide cells across the card */
 :root[data-phone] .im-trail a { min-height: var(--tap); display: inline-flex; align-items: center; }
 :root[data-phone] .im-steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: round(0.5rem, var(--e)) round(0.75rem, var(--e)); }
 :root[data-phone] .im-steps { margin-left: 0; clip-path: none; }
 :root[data-phone] .im-step::before { content: none; }
-:root[data-phone] .im-drop { padding: round(1rem, var(--e)); column-gap: round(0.75rem, var(--e)); }
+:root[data-phone] .im-drop { padding: round(1rem, var(--e)); column-gap: round(0.75rem, var(--e)); row-gap: round(0.625rem, var(--e)); }
+:root[data-phone] .im-drop-ic { grid-row: 1; }
+:root[data-phone] .im-drop-main { align-self: center; }
+:root[data-phone] .im-drop-sub { grid-column: 1 / -1; }
 :root[data-phone] .im-select, :root[data-phone] .im-bulk-car { min-width: 0; width: 100%; }
 :root[data-phone] .im-goes .select { flex: 1 1 100%; }
 :root[data-phone] .im .tbl:not(.tbl--keep) > tbody > tr > td.im-wide { grid-column: 1 / -1; }
@@ -174,13 +201,12 @@
 :root[data-phone] .im-seg .seg-btn { flex: 1 1 auto; justify-content: center; white-space: normal; }
 :root[data-phone] .im .seg { flex-wrap: wrap; max-width: 100%; }
 :root[data-phone] .im-tdesc { max-width: none; }
-:root[data-phone="tall"] .im .kv-row { flex-direction: column; align-items: flex-start; gap: round(0.125rem, var(--e)); }
-:root[data-phone="tall"] .im .kv dd { margin: 0; text-align: left; white-space: normal; }
 :root[data-phone] .im-tf-fields { grid-template-columns: minmax(0, 1fr); }
 
 /* an import's rows moved to another car, and the rows that wait for one */
 .im-moved-list { list-style: none; margin: 0; padding: 0; display: grid; gap: round(0.375rem, var(--e)); }
 .im-moved-list li { display: flex; align-items: flex-start; gap: round(0.5rem, var(--e)); font-size: max(0.875rem, var(--fs-floor)); line-height: 1.25rem; }
+.im-moved-list li > .ico { flex: none; height: 1lh; margin-top: 0; }
 .im-moved-list b { overflow-wrap: anywhere; }
 .im-holds { display: grid; gap: round(0.5rem, var(--e)); }
 
@@ -226,5 +252,6 @@
 :root[data-phone] .im-bulk > .btn, :root[data-phone] .im-bulk-all { flex: 1 1 100%; min-width: 0; }
 :root[data-phone] .im-bulk .btn { white-space: normal; text-align: left; }
 :root[data-phone] .im-bulk-all .select { flex: 1 1 10rem; }
-:root[data-phone] .im-grp-head .im-goes { flex: 1 1 100%; flex-wrap: wrap; }
+:root[data-phone] .im-grp-head .im-goes { flex: 1 1 100%; }
+:root[data-phone] .im-grp-head .im-goes > .select { flex: 1 1 0; width: auto; } /* (Apply beside it) */
 :root[data-phone] .im-grp-body { padding-left: 0; }

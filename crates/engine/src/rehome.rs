@@ -866,10 +866,10 @@ fn lot_with(db: &Db, source: Source, how: &HoldAs, b: &Bundle) -> Result<Option<
 }
 
 /// Moves the rows of `source` that start in `spans` (inclusive) from `from` to `to`, what the owner entered on them
-/// with them. The rows are stored at their new place before they are taken off the old one. The cars they go from and to
-/// are noted as to be made again first: the caller asks for it once all is moved, and the next start does should the
-/// server be killed before ([`Engine::note_whole_asked`]). A move off `from` that was cut off is finished first: its
-/// note would be lost to this one's.
+/// with them. The rows are stored at their new place before they are taken off the old one. No logged history is made
+/// again for it: none of it is worked out from imported rows, and a rebuild in place would have it away for hours. What
+/// is shown over the rows' time is read again, and priced ([`crate::place_costs`]). A move off `from` that was cut off
+/// is finished first: its note would be lost to this one's.
 pub fn move_rows(e: &Engine, from: CarId, to: &Dest, source: Source, spans: &[(u64, u64)]) -> Result<Option<Move>> {
     let db = e.db();
     if move_cut_off(db, from)? {
@@ -884,10 +884,6 @@ pub fn move_rows(e: &Engine, from: CarId, to: &Dest, source: Source, spans: &[(u
         return Ok(None);
     }
     let moved = Moved::of(&b);
-    e.note_whole_asked(from)?;
-    if let Dest::Car(c) = to {
-        e.note_whole_asked(*c)?;
-    }
     let (to_car, lot) = match to {
         Dest::Car(c) => {
             attach(db, *c, &b)?;
@@ -914,17 +910,19 @@ pub fn move_rows(e: &Engine, from: CarId, to: &Dest, source: Source, spans: &[(u
     if lot.is_some() {
         db.kv().delete(NS, &moving_key(from))?;
     }
-    let (a, z) = b.span().unwrap_or((0, u64::MAX));
+    let span = b.span().unwrap_or((0, u64::MAX));
     for c in std::iter::once(from).chain(to_car) {
-        e.emit(Event::Rows {
-            car: c,
-            kinds: vec!["drives", "charges", "updates", "visits", "states"],
-            from_ms: a,
-            to_ms: z.saturating_add(1),
-        });
-        e.place_costs_in(c, a, z.saturating_add(1));
+        changed(e, c, span);
     }
     Ok(Some(Move { from_car: Some(from), to_car, held: lot, moved, at_ms: now_ms() }))
+}
+
+/// Imported rows of the car in `(a, z)` came or went: the pages are told, and the charges shown now that have no cost
+/// get their place's price (a logged or imported one may show in place of one gone).
+fn changed(e: &Engine, car: CarId, (a, z): (u64, u64)) {
+    let to_ms = z.saturating_add(1);
+    e.emit(Event::Rows { car, kinds: vec!["drives", "charges", "updates", "visits", "states"], from_ms: a, to_ms });
+    e.place_costs_in(car, a, to_ms);
 }
 
 /// The lot whose rows are being taken off a car ([`move_rows`]).
@@ -938,7 +936,7 @@ pub fn move_cut_off(db: &Db, car: CarId) -> Result<bool> {
 }
 
 /// Takes off `car` what is left of the rows a move to a lot was cut off at: all of them are in the lot. Whether there
-/// was such a move (the caller asks for the car to be made again).
+/// was such a move.
 pub fn finish_move(e: &Engine, car: CarId) -> Result<bool> {
     if !move_cut_off(e.db(), car)? {
         return Ok(false);
@@ -953,7 +951,6 @@ fn finish_cut_off(e: &Engine, car: CarId) -> Result<bool> {
     let Some(id) = records::get::<String>(db, NS, &moving_key(car))? else { return Ok(false) };
     // (given a car meanwhile: its rows may be this car's again)
     if let Some(h) = held(db, &id)?.filter(|h| h.status != "assigned" && h.from_car == Some(car)) {
-        e.note_whole_asked(car)?;
         let mut parts = Vec::new();
         for n in 0..h.parts {
             parts.extend(records::get::<Bundle>(db, NS, &part_key(&id, n))?);
@@ -972,18 +969,22 @@ fn finish_cut_off(e: &Engine, car: CarId) -> Result<bool> {
             db.write_points::<ChargePoint>(car, h.source, a, z, &left)?;
         }
         for b in &mut parts {
+            let span = b.span();
             b.spans.clear();
             detach(db, car, b)?;
+            if let Some(span) = span {
+                changed(e, car, span);
+            }
         }
     }
     db.kv().delete(NS, &moving_key(car))?;
     Ok(true)
 }
 
-/// Puts a held lot's rows on `car` (the lot is then `assigned`, its parts gone to the car). The car is noted as to be
-/// made again first, as [`move_rows`] notes it. Refused with [`OTHER_ROWS_THERE`], nothing changed, where it would
-/// replace other rows of the car ([`in_the_way`]); the same rows there already (given before, or by an assignment that
-/// was cut off) are no hindrance.
+/// Puts a held lot's rows on `car` (the lot is then `assigned`, its parts gone to the car); its logged history stays as
+/// it is, as in [`move_rows`]. Refused with [`OTHER_ROWS_THERE`], nothing changed, where it would replace other rows of
+/// the car ([`in_the_way`]); the same rows there already (given before, or by an assignment that was cut off) are no
+/// hindrance. Where it fails part way, the lot can be given again, and the rows on the car by then are told and priced.
 pub fn assign(e: &Engine, id: &str, car: CarId) -> Result<Move> {
     let db = e.db();
     if db.car(car)?.is_none() {
@@ -1000,29 +1001,31 @@ pub fn assign(e: &Engine, id: &str, car: CarId) -> Result<Move> {
     if in_the_way(db, id, car)? {
         return Err(crate::Error::Other(OTHER_ROWS_THERE.into()));
     }
-    e.note_whole_asked(car)?;
     let mut moved = Moved::default();
     let mut all = Bundle::new(h.source);
-    for n in 0..h.parts {
-        let Some(part) = records::get::<Bundle>(db, NS, &part_key(id, n))? else { continue };
-        attach(db, car, &part)?;
-        moved.add(&Moved::of(&part));
-        all.spans.extend(part.spans.iter().copied());
+    let mut begun = false;
+    let mut give = || -> Result<()> {
+        for n in 0..h.parts {
+            let Some(part) = records::get::<Bundle>(db, NS, &part_key(id, n))? else { continue };
+            // (before it is attached: one that fails half way has left rows on the car too)
+            begun = true;
+            all.spans.extend(part.spans.iter().copied());
+            attach(db, car, &part)?;
+            moved.add(&Moved::of(&part));
+        }
+        for n in 0..h.parts {
+            db.kv().delete(NS, &part_key(id, n))?;
+        }
+        h.status = "assigned".into();
+        h.to_car = Some(car);
+        records::put(db, NS, &meta_key(id), &h)
+    };
+    let given = give();
+    // (cut off by a failure: what is on the car by then is shown and priced all the same)
+    if begun || given.is_ok() {
+        changed(e, car, all.span().unwrap_or((0, u64::MAX)));
     }
-    for n in 0..h.parts {
-        db.kv().delete(NS, &part_key(id, n))?;
-    }
-    h.status = "assigned".into();
-    h.to_car = Some(car);
-    records::put(db, NS, &meta_key(id), &h)?;
-    let (a, z) = all.span().unwrap_or((0, u64::MAX));
-    e.emit(Event::Rows {
-        car,
-        kinds: vec!["drives", "charges", "updates", "visits", "states"],
-        from_ms: a,
-        to_ms: z.saturating_add(1),
-    });
-    e.place_costs_in(car, a, z.saturating_add(1));
+    given?;
     e.warm(Some(car));
     Ok(Move { from_car: None, to_car: Some(car), held: Some(id.to_string()), moved, at_ms: now_ms() })
 }

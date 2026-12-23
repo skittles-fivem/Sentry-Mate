@@ -20,7 +20,7 @@
 .st-pick-actions { display: flex; justify-content: space-between; gap: round(0.5rem, var(--e)); margin-top: round(0.875rem, var(--e)); padding-top: round(0.75rem, var(--e)); border-top: 1px solid var(--line); }
 
 /* totals */
-.st-totals { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(13.5rem, var(--e))), 1fr)); gap: round(1.25rem, var(--e)) round(1.5rem, var(--e)); }
+.st-totals { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(17rem, var(--e))), 1fr)); gap: round(1.25rem, var(--e)) round(1.5rem, var(--e)); }
 .st-totals .metric { min-width: 0; }
 .st-totals .metric-value { overflow-wrap: anywhere; white-space: normal; }
 .st-totals .explain { --LH: round(calc(1.4 * 1em), 2px); }
@@ -81,7 +81,9 @@
   .st-mile-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @container page (max-width: 50rem) {
-  .st-totals { grid-template-columns: minmax(0, 1fr); }
+  .st-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .st-totals > .metric:first-child { grid-column: 1 / -1; }
+  .st-totals .st-money > span { white-space: normal; } /* (a cost of many digits wraps in its column) */
   .st-pick-pop { width: min(round(21rem, var(--e)), calc(100vw - round(2rem, var(--e)))); }
 }
 .st-mileage .st-mile-fail { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)); margin: 0 0 round(0.75rem, var(--e)); }
@@ -90,5 +92,6 @@
 
 /* phone (<html data-phone>): links in the cards and the milestones big enough to tap */
 :root[data-phone] .stats-page .tbl a.st-car, :root[data-phone] .stats-page .tbl a.st-count { min-height: var(--tap); min-width: var(--tap); }
-:root[data-phone] .stats-page .tbl a.st-count { display: flex; align-items: center; width: fit-content; margin-block: round(-0.75rem, var(--e)); } /* (level with the plain values beside them) */
-:root[data-phone] .st-stone .link { display: inline-flex; align-items: center; width: fit-content; min-height: var(--tap); margin-top: 0; }
+:root[data-phone] .stats-page .tbl a.st-count { display: flex; align-items: center; width: fit-content; margin-block: calc(-1 * round(calc((var(--tap) - 1lh) / 2), 1px)); } /* (level with the plain values beside them) */
+:root[data-phone="tall"] .st-filter { display: flex; flex: 1 1 100%; } /* (its buttons share the whole line) */
+:root[data-phone] .st-stone .link { display: inline-flex; align-items: center; width: fit-content; min-height: var(--tap); margin-block: round(-0.5rem, var(--e)) round(-0.75rem, var(--e)); } /* (its room is in the card's own) */

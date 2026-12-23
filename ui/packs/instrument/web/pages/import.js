@@ -33,7 +33,7 @@ import { dataTable } from '../core/table.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { confirmDialog } from '../core/dialog.js';
-import { dateTime, date, time, dur, num, agoEl, DASH } from '../core/fmt.js';
+import { dateTime, wrapAtTime, date, time, dur, num, agoEl, DASH } from '../core/fmt.js';
 import { moveSummary, waiting, HOLD_ACTIONS, holdSaid, holdGroups, holdRuns, lotsOf, stillPicked, stillOpen, suggestedByCar, lotTotals, chunks, groupSaid, counted as nOf } from '../shared/rehome.js';
 import { downloadCsv, csvFilename } from '../shared/csv.js';
 import { srcMark } from '../core/source.js';
@@ -340,7 +340,7 @@ export async function mount(ctx) {
     onchange: () => { const fs = [...(fileInput.files || [])]; fileInput.value = ''; if (fs.length) chose(fs); } });
   const drop = h('label', { class: 'im-drop' }, fileInput,
     h('span', { class: 'im-drop-ic' }, icon('upload')),
-    h('span', { class: 'im-drop-main' }, 'Choose the file or files, or drop them here'),
+    h('span', { class: 'im-drop-main' }, document.documentElement.dataset.phone ? 'Choose the file or files' : 'Choose the file or files, or drop them here'),
     h('span', { class: 'im-drop-sub' }, 'The .sql file of a TeslaMate database backup, as it is or compressed (.gz, .xz); TeslaFi\'s data download (TeslaFi, Settings, Account, Advanced, "Download TeslaFi Data": one CSV per month, several months at once, or a .zip of them), which become one import; or the .zip of Sentry Six Manager\'s CAN export bundle. A TeslaMate backup or a CAN export goes up on its own. Up to 64 GB a file.'));
   ctx.on(drop, 'dragover', (e) => { e.preventDefault(); drop.classList.add('im-drop--over'); });
   ctx.on(drop, 'dragleave', () => drop.classList.remove('im-drop--over'));
@@ -689,7 +689,7 @@ export async function mount(ctx) {
         h('span', null, h('b', null, `${resumedText(j.resumes)}.`), running ? ' It went on by itself and skips the logs it stored before. It goes on by itself after up to 3 restarts; at the next one it stops.'
           : j.status === 'done' ? ' It went on by itself and finished.' : ' It went on by itself.')) : null);
   }
-  const progressPanel = panel({ title: 'Progress', icon: 'pulse', side: h('span', { class: 'im-age' }) }, progBox);
+  const progressPanel = panel({ title: 'Progress', icon: 'pulse', cls: 'im-progress', side: h('span', { class: 'im-age' }) }, progBox);
 
   /* ---------------------------------------------------------------- matching the cars */
   // The matches are read and sent one at a time, each once the one before it is answered. Side by side, the server
@@ -987,7 +987,7 @@ export async function mount(ctx) {
         render: (c) => (S.report?.imported ? cnt(c.imported) : c.read == null ? gap() : h('span', { class: 'faint', title: 'From the check: what the import would store' }, num(less(c.read, rowsOf(c.skipped))), ' to import')) },
       { key: 'skipped', label: 'Skipped', num: true, sort: true, value: (c) => rowsOf(c.skipped),
         render: (c) => (c.skipped == null ? gap() : rowsOf(c.skipped) ? h('span', { class: 'warn' }, num(rowsOf(c.skipped))) : h('span', { class: 'faint' }, '0')) },
-      { key: 'why', label: 'Why skipped', render: (c) => {
+      { key: 'why', label: 'Why skipped', cls: 'card-wide', render: (c) => {
         const e = Object.entries(c.skipped || {}).filter(([, n]) => n);
         return e.length ? h('span', { class: 'im-whys' }, e.map(([k, n]) => h('span', { class: 'im-badval', title: reasonWords(k)[1] }, reasonWords(k)[0], ` ${num(n)}`))) : c.skipped ? h('span', { class: 'faint' }, 'none') : gap();
       } },
@@ -1248,6 +1248,7 @@ export async function mount(ctx) {
       ? h('a', { class: 'link', href: buildUrl('timeline', { car: car.id }) }, S.cars.length > 1 ? `Timeline of ${car.name}` : 'Timeline')
       : 'Timeline of each car');
   }
+  const seeIt = (o, cls = null) => h('a', { class: ['link', 'nowrap', cls], href: buildUrl('timeline', { car: o.car, period: { from: o.start_ms, to: o.end_ms } }) }, 'Timeline', icon('chev-r', 'ico--sm'));
   const overlapTable = dataTable(ctx, {
     title: 'Spans with two histories', icon: 'timeline', rows: [], csvName: 'import-overlaps', label: 'Spans where two histories overlap',
     note: 'Where an import and a live input (SMO, the Tesla API, TeslaFi) both recorded the same time, only one side is shown on Drives, Charges, Timeline, Statistics and Travel: live at first, since SMO measures. Where TeslaMate\'s and TeslaFi\'s imports both cover a time, one import is shown: at first the one with more there. Neither side is deleted; switch a span to show the other.',
@@ -1256,7 +1257,7 @@ export async function mount(ctx) {
       { key: 'car', label: 'Car', sort: true, value: (o) => carName(o.car), render: (o) => h('b', null, carName(o.car)), csv: (o) => carName(o.car) },
       { key: 'start_ms', label: 'From', sort: true, render: (o) => stamp(o.start_ms, zoneOf(o)), csv: { label: 'From (ISO 8601, car\'s time zone)', value: (o) => toIsoZoned(o.start_ms, zoneOf(o)) } },
       { key: 'end_ms', label: 'To', sort: true, render: (o) => stamp(o.end_ms, zoneOf(o)), csv: { label: 'To (ISO 8601, car\'s time zone)', value: (o) => toIsoZoned(o.end_ms, zoneOf(o)) } },
-      { key: 'len', label: 'Length', num: true, sort: true, value: (o) => o.end_ms - o.start_ms, render: (o) => dur(o.end_ms - o.start_ms), csv: { label: 'Length (s)', value: (o) => Math.round((o.end_ms - o.start_ms) / 1000) } },
+      { key: 'len', label: 'Length', num: true, sort: true, value: (o) => o.end_ms - o.start_ms, render: (o) => h('span', { class: 'cell-text' }, h('span', null, dur(o.end_ms - o.start_ms)), seeIt(o, 'im-go-in')), csv: { label: 'Length (s)', value: (o) => Math.round((o.end_ms - o.start_ms) / 1000) } },
       { key: 'kind', label: 'Between', sort: true, value: (o) => kindOf(o), render: (o) => h('span', { class: 'cell-text' }, h('span', null, kindOf(o) === 'imports' ? 'Two imports' : 'Live and imported'), h('span', { class: 'sub' }, kindOf(o) === 'imports' ? 'TeslaMate and TeslaFi' : `${liveName(o)} and ${importName(o)}`)),
         csv: { label: 'Between', value: (o) => (kindOf(o) === 'imports' ? 'imports' : 'live') } },
       { key: 'counts', label: 'Each side has', cls: 'im-wide', render: (o) => h('span', { class: 'im-sides' }, sidesOf(o).map(([v, l, n]) => h('span', { class: ['im-side', isShown(o, v) && 'is-shown'] }, h('b', null, l.replace(/ \(.*\)$/, '')), ` ${side(n)}`))),
@@ -1266,7 +1267,7 @@ export async function mount(ctx) {
           sidesOf(o).map(([v, l]) => h('button', { class: 'seg-btn', type: 'button', 'aria-pressed': String(isShown(o, v)), onclick: () => flip(o, v) }, l)))
           : h('b', null, shownWord(o)),
         h('span', { class: 'sub' }, o.default_source && !isShown(o, o.default_source) ? `Switched; at first ${shownWord(o, o.default_source)}` : o.default_reason ? `At first: ${REASON[o.default_reason] || o.default_reason}` : 'At first: live, as SMO measures')) },
-      { key: 'go', label: 'See it', csv: false, render: (o) => h('a', { class: 'link nowrap', href: buildUrl('timeline', { car: o.car, period: { from: o.start_ms, to: o.end_ms } }) }, 'Timeline', icon('chev-r', 'ico--sm')) },
+      { key: 'go', label: 'See it', cls: 'im-go', csv: false, render: (o) => seeIt(o) },
     ],
     empty: () => (S.overlapErr
       ? emptyState({ icon: 'warn', warn: true, title: 'Overlaps could not be read', text: `${errorWords(S.overlapErr).text} Reload the page to try again.` })
@@ -1295,8 +1296,8 @@ export async function mount(ctx) {
       { key: 'name', label: 'File', sort: true, render: (j) => h('div', null, h('span', { class: 'mono im-name' }, j.name), j.id === S.job?.id ? h('div', null, tag('chosen', 'live')) : null), csv: (j) => j.name },
       { key: 'status', label: 'State', sort: true, render: (j) => { const st = h('span', { class: ['im-st', `im-st--${STATUS[j.status]?.tone || 'plain'}`] }, STATUS[j.status]?.label || j.status); return stateSub(j) ? h('span', { class: 'cell-text im-state' }, st, h('span', { class: 'sub' }, stateSub(j))) : st; }, csv: { label: 'State', value: (j) => [STATUS[j.status]?.label || j.status, stateSub(j)].filter(Boolean).join(': ') } },
       { key: 'bytes_total', label: 'Size', num: true, sort: true, render: (j) => bytes(j.bytes_total), csv: { label: 'Size (bytes)', value: (j) => j.bytes_total } },
-      { key: 'started_ms', label: 'Started', sort: true, render: (j) => dateTime(j.started_ms, tz), csv: { label: `Started (ISO 8601, ${tz})`, value: (j) => toIsoZoned(j.started_ms, tz) } },
-      { key: 'finished_ms', label: 'Finished', sort: true, render: (j) => (j.finished_ms ? agoEl(j.finished_ms, tz) : h('span', { class: 'faint' }, UNFINISHED.includes(j.status) ? 'not yet' : DASH)), csv: { label: `Finished (ISO 8601, ${tz}; empty if not yet)`, value: (j) => toIsoZoned(j.finished_ms, tz) } },
+      { key: 'started_ms', label: 'Started', cls: 'im-date', sort: true, render: (j) => wrapAtTime(dateTime(j.started_ms, tz)), csv: { label: `Started (ISO 8601, ${tz})`, value: (j) => toIsoZoned(j.started_ms, tz) } },
+      { key: 'finished_ms', label: 'Finished', cls: 'im-date', sort: true, render: (j) => (j.finished_ms ? agoEl(j.finished_ms, tz) : h('span', { class: 'faint' }, UNFINISHED.includes(j.status) ? 'not yet' : DASH)), csv: { label: `Finished (ISO 8601, ${tz}; empty if not yet)`, value: (j) => toIsoZoned(j.finished_ms, tz) } },
     ],
     empty: () => emptyState({ icon: 'logs', title: 'No imports yet', text: 'Each file you upload is listed here with its state.' }),
   });

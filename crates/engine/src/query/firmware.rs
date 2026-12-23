@@ -410,7 +410,7 @@ struct Known {
     /// Every update row that is not from fingerprints: when it came ([`super::software::changed_ms`]) and its version
     /// (empty: none).
     rows: Vec<(u64, String)>,
-    /// When the modules' builds changed.
+    /// When the modules' builds changed ([`super::software::HistoryUpdates::build_ms`]).
     builds: Vec<u64>,
 }
 
@@ -453,7 +453,7 @@ impl Known {
                 });
             }
         }
-        Ok(Known { said, rows, builds: h.events.iter().map(|ev| ev.to_ms).collect() })
+        Ok(Known { said, rows, builds: h.events.iter().map(|ev| hist.build_ms(ev)).collect() })
     }
 
     /// Whether something happened in `(after, before)` (`before` included with `inclusive`) that says the version
@@ -533,7 +533,7 @@ fn version_rows(e: &Engine, car: CarId, h: &History) -> QResult<Vec<HistoryRow>>
     vs.sort_by(|a, b| (a.start, &a.id).cmp(&(b.start, &b.id)));
     // an input saying the version the row before says, or an import saying again what an import said, with no build
     // change between: the same stretch
-    let builds: Vec<u64> = h.events.iter().map(|ev| ev.to_ms).collect();
+    let builds: Vec<u64> = h.events.iter().map(|ev| hist.build_ms(ev)).collect();
     let mut kept: Vec<V> = Vec::with_capacity(vs.len());
     for v in vs {
         match kept.last_mut() {

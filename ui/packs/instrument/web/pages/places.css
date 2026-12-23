@@ -168,23 +168,44 @@
 /* ------------------------------------------------------------ phone (<html data-phone>) */
 :root[data-phone] .places-page .pl-trail a { display: inline-flex; align-items: center; min-height: var(--tap); }
 :root[data-phone] .places-page .filter-bar .field--search { width: 100%; }
-:root[data-phone] .places-page .filter-bar .seg { flex-wrap: wrap; width: 100%; }
-:root[data-phone] .places-page .filter-bar .seg-btn { flex: 1 1 auto; }
+/* what places do, folded away: one line as tall as a finger */
+:root[data-phone] .pl-intro { display: block; padding-block: 0; }
+.pl-how > summary { display: flex; align-items: center; gap: round(0.5rem, var(--e)); min-height: var(--tap); list-style: none; cursor: pointer; font-weight: 500; }
+.pl-how > summary::-webkit-details-marker { display: none; }
+.pl-how > summary > .ico { color: var(--text-3); }
+.pl-how > summary > .ico:first-child { color: var(--live-ink); }
+.pl-how > summary > .ico:last-child { margin-left: auto; }
+.pl-how[open] > summary > .ico:last-child { transform: rotate(180deg); }
+.pl-how > .pl-intro-item { margin-block: round(0.25rem, var(--e)) round(1rem, var(--e)); }
 :root[data-phone] .pl-banner { flex-wrap: wrap; }
-/* the list as cards: the name heads the card, its actions run across the foot */
+/* the list as cards: the name heads the card, its history is one wrapping line, the circle and the price stand side by side
+   (one over the other where the position would not fit beside a price), its actions run across the foot */
+:root[data-phone] .pl-saved .tbl:not(.tbl--keep) > tbody > tr:not(.tbl-empty, .tbl-skel) { grid-template-columns: minmax(round(10.5rem, var(--e)), max-content) minmax(0, 1fr); padding-block: round(0.625rem, var(--e)); } /* (room for any position: the prices of all cards start at one edge) */
+:root[data-phone] .pl-saved .tbl td:is(.col-hist, .col-last) { grid-column: 1 / -1; }
+:root[data-phone] .pl-saved .tbl td.col-hist { order: 1; }
+:root[data-phone] .pl-saved .tbl td:is(.col-circle, .col-price) { order: 2; }
+:root[data-phone] .pl-saved .tbl td.col-last { order: 3; }
+:root[data-phone] .pl-saved .tbl td.col-actions { order: 4; }
+:root[data-phone] .pl-saved .col-last > .cell-text { flex-flow: row wrap; align-items: baseline; column-gap: round(0.5rem, var(--e)); }
+@container page (max-width: 20rem) {
+  :root[data-phone] .pl-saved .tbl td:is(.col-circle, .col-price) { grid-column: 1 / -1; }
+}
 :root[data-phone] .places-page .cell-text > *, :root[data-phone] .pl-hist { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
-:root[data-phone] .places-page a.pl-name { display: inline-flex; align-items: center; min-height: var(--tap); font-size: max(1rem, var(--fs-floor)); }
-:root[data-phone] .places-page .pl-hist a.link { display: inline-block; --LH: var(--tap); }
-:root[data-phone] .places-page .pl-hist { gap: 0; }
+:root[data-phone] .places-page a.pl-name { display: inline-flex; align-items: center; min-height: var(--tap); margin-block: round(-0.75rem, var(--e)); font-size: max(1rem, var(--fs-floor)); }
+:root[data-phone] .places-page .pl-hist > *, :root[data-phone] .places-page .pl-hist a.link { display: inline-block; --LH: var(--tap); }
+:root[data-phone] .places-page .pl-hist > .pl-hist-cars { order: 1; flex-basis: 100%; } /* (the short facts share the first line) */
+/* (nothing to press in the line over it: no finger's room between the two) */
+:root[data-phone] .places-page .pl-hist:not(:has(> a.link)) > .pl-hist-cars { margin-top: round(-1.25rem, var(--e)); }
+/* (each of its lines is as tall as a finger, a plain one too: the room between them and the parts around is in there) */
+:root[data-phone] .places-page .pl-hist { flex-flow: row wrap; align-items: center; gap: 0 round(0.875rem, var(--e)); margin-block: round(-0.5rem, var(--e)); }
 :root[data-phone] .places-page .tbl:not(.tbl--keep) > tbody > tr > td.col-actions { grid-column: 1 / -1; width: auto; position: static; box-shadow: none; background: none; }
 :root[data-phone] .places-page .tbl:not(.tbl--keep) > tbody > tr > td.col-actions::before { display: none; }
 :root[data-phone] .places-page .pl-actions { display: flex; gap: round(0.5rem, var(--e)); }
 :root[data-phone] .places-page .pl-actions > .btn { flex: 1 1 0; justify-content: center; }
 :root[data-phone] .places-page .tbl td .mono { font-family: inherit; font-size: max(0.875rem, var(--fs-floor)); font-variant-numeric: tabular-nums; letter-spacing: 0; }
-:root[data-phone] .places-page .tbl:not(.tbl--keep) > tbody > tr > td.col-circle { grid-column: 1 / -1; }
 :root[data-phone] .places-page .col-circle .mono { white-space: nowrap; }
 /* maps: fit the width; in landscape no taller than most of the screen */
-:root[data-phone="short"] .pl-map-panel, :root[data-phone="short"] .pl-edit-map { min-height: min(round(18rem, var(--e)), 60dvh); height: 60dvh; }
+:root[data-phone="short"] .pl-map-panel, :root[data-phone="short"] .pl-edit-map { min-height: min(round(18rem, var(--e)), 60svh); height: 60svh; }
 :root[data-phone] .pl-map-card { max-width: round(14rem, var(--e)); }
 /* the editor: one column of fields; rates stack */
 :root[data-phone] .pl-row, :root[data-phone] .pl-row--price { grid-template-columns: minmax(0, 1fr); }

@@ -139,7 +139,7 @@ export function openFit({ canvas = null, url = null, width = null, height = null
   if (canvas) showCanvas(canvas); else setImage(url);
   function showCanvas(c) {
     c.toBlob((b) => {
-      if (!b) return;
+      if (!b || (work && c !== work)) return; // (turned again meanwhile: the pictures may be made in any order)
       if (blobUrl) URL.revokeObjectURL(blobUrl);
       blobUrl = URL.createObjectURL(b);
       setImage(blobUrl);

@@ -491,6 +491,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   /* solid, so the page never shows through behind the tab labels */
   background: var(--bg-1);
   border-top: 1px solid var(--line);
+  min-height: calc(var(--dock-h) + 1px); justify-content: flex-end; /* (its bars may be built a moment after the first paint: their room is there) */
 }
 /* shown on every page with a period from its first paint (the router sets data-has-period as it starts), so the dock
    never grows over the page once it is there */

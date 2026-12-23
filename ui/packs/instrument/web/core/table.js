@@ -9,7 +9,7 @@
 // back to the page and when the page is built again live (see takeLeftList in first-reads.js).
 
 import * as state from '../shared/state.js';
-import { h, replace, replaceChanged, cover, holdScroll } from '../shared/dom.js';
+import { h, replace, cover, holdScroll } from '../shared/dom.js';
 import { downloadCsv, csvFilename } from '../shared/csv.js';
 import { scrollBox } from '../shared/scrollbox.js';
 import { formatNumber, compareText } from '../shared/i18n.js';
@@ -96,7 +96,7 @@ export function dataTable(ctx, opts) {
   let drawn = new Map();
 
   const count = h('span', { class: 'tbl-count', 'aria-live': 'polite' });
-  // on a phone the rows are cards without the header, so the order is picked here (app.css shows it there)
+  // on a phone the rows are cards without the header, so the order is picked here (app.css shows it there, and travel.css where a narrow list leaves headings out)
   const sortable = columns.filter((c) => c.sort);
   const sortPick = sortable.length ? h('select', { class: 'select tbl-sort-pick', 'aria-label': 'Order of the rows', onchange: (e) => {
     const [key, dir] = e.target.value.split(':');
@@ -296,7 +296,12 @@ export function dataTable(ctx, opts) {
   function setCsv() {
     if (!csv) { replace(csvSlot); return; }
     if (csv === true && opts.path) {
-      replaceChanged(csvSlot, csvButton({ href: ctx.api.csvUrl(opts.path, { ...params, ...sortParams() }), filename: csvFilename(ctx.car?.name || 'sentry-mate', opts.csvName || opts.title || 'list') }));
+      const href = ctx.api.csvUrl(opts.path, { ...params, ...sortParams() }), filename = csvFilename(ctx.car?.name || 'sentry-mate', opts.csvName || opts.title || 'list');
+      const a = csvSlot.querySelector(':scope > a.csv-btn');
+      if (!a) { replace(csvSlot, csvButton({ href, filename })); return; }
+      // (a live list's period moves on: only the address changes, so nothing is measured again)
+      if (a.getAttribute('href') !== href) a.setAttribute('href', href);
+      if (a.download !== filename) a.download = filename;
     } else {
       // a column's csv: false (left out), a function (the value), or a shared/csv.js column() (units in the header)
       const cols = csv.columns || columns.filter((c) => c.csv !== false)

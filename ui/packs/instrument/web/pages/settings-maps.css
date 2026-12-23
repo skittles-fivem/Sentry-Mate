@@ -7,6 +7,9 @@
 .settings-stack :is(.setting-note, .saving-note) .ico { vertical-align: round(-0.125em, var(--e)); }
 .switch-row--inline { justify-content: flex-start; margin: 0; padding: 0; }
 .saving-note { margin: 0; }
+/* (the sign hangs beside the words, so their lines start at one edge) */
+.saving-note > span:has(> .ico:first-child) { display: block; position: relative; padding-left: calc(round(0.875rem, var(--e)) + round(0.375rem, var(--e))); } /* (the sign and its gap, as on the other tabs) */
+.saving-note > span > .ico:first-child { position: absolute; left: 0; top: 0; height: 1lh; }
 .seg[aria-disabled="true"] { opacity: 0.6; }
 .seg[aria-disabled="true"] .seg-btn { cursor: default; }
 
@@ -33,5 +36,5 @@
 :root[data-phone] .settings-stack .setting-control > :is(.btn, .switch-row, .switch-row--inline, .panel-link, .link-btn) { align-self: flex-start; }
 :root[data-phone] .settings-stack .setting-control .form-row { max-width: none; }
 :root[data-phone] .settings-stack .seg:not(.seg--stack) { display: flex; flex-wrap: wrap; width: 100%; max-width: 100%; }
-:root[data-phone] .settings-stack .seg:not(.seg--stack) .seg-btn { flex: 1 1 auto; justify-content: center; }
+:root[data-phone] .settings-stack .seg:not(.seg--stack) .seg-btn { flex: 1 1 0; min-width: min-content; justify-content: center; }
 :root[data-phone] .settings-stack .setting-note .panel-link { display: flex; width: fit-content; margin-left: 0; }

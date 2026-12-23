@@ -96,6 +96,28 @@ test('Software: a TeslaFi row says between which dates it was installed, not how
   assert.doesNotMatch(await cell('2025.28.3', 'Started').innerText(), /between/);
 }));
 
+test('Software: an install the fingerprints found weeks late shows the date another source gave', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
+  await page.route((u) => u.pathname === '/api/v1/cars/c1/updates', async (route) => {
+    const res = await route.fetch(), json = await res.json();
+    const at = LAST + 8 * DAY;
+    json.items = [{
+      ...json.items[0], id: '9003', car: 'c1', detected_by: 'fingerprint', version: '2025.32.7', version_source: 'teslamate', version_others: [], named_by: 'auto',
+      changed_modules: ['bms'], changes: [{ module: 'bms', module_name: 'Battery', field: 'BMS_appCrc', old: '0a11', new: '0b22' }],
+      start_ms: at, end_ms: at + 25 * MIN, changed_ms: at, duration_ms: 25 * MIN, since_previous_ms: null, until_ms: null,
+      between_ms: [LAST, SEEN], readings_gap: true, dated_by: 'teslamate', charges: 0, full_pack_kwh: null,
+    }];
+    json.next = null;
+    await route.fulfill({ response: res, json });
+  });
+  await page.goto(`${server.origin}/cars/c1/software?preset=all`);
+  await ready(page, 'software');
+  const row = page.locator('.sw-table tbody tr', { hasText: '2025.32.7' }).first();
+  await row.waitFor();
+  assert.match(await row.locator('td[data-label="Started"]').innerText(), /Oct 5, 2026/);
+  assert.match(await row.locator('td[data-label="Took"]').innerText(), /25\s*min/);
+  assert.match(await page.locator('#fingerprint-updates').innerText(), /TeslaMate's history has this install .*Oct 5, 2026[\s\S]*first seen .*Nov 6, 2026/);
+}));
+
 test('Timeline: an update known only between two readings is a moment that says so', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
   const src = { source: 'teslafi', sources: ['teslafi'], source_label: 'TeslaFi', ref: null };
   const items = [{

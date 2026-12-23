@@ -42,6 +42,7 @@
 .k-band, .k-limit, .k-warranty { display: inline-block; width: round(0.75rem, var(--e)); height: round(0.75rem, var(--e)); border-radius: round(0.1875rem, var(--e)); vertical-align: round(-0.0625rem, var(--e)); }
 .k-band { background: var(--live-soft); box-shadow: inset 0 0 0 1px var(--live-line); }
 .k-limit { width: round(0.1875rem, var(--e)); height: round(0.875rem, var(--e)); background: var(--warm); }
+.soc-key .k-limit { margin-inline: round(0.25rem, var(--e)) round(0.3125rem, var(--e)); } /* (as wide as the square key: the words after both line up) */
 .k-warranty { width: round(0.1875rem, var(--e)); height: round(0.875rem, var(--e)); background: var(--text); }
 
 /* capacity and health */
@@ -124,6 +125,8 @@
 .chart--pr { --chart-h: round(9.5rem, var(--e)); }
 .chart-block:last-of-type .chart--pr { --chart-h: round(11rem, var(--e)); }
 .pr-label .name { min-width: round(11rem, var(--e)); }
+/* (the readout has a line of its own under every one of the three, so their charts stand as far under their names) */
+:root:not([data-phone]) .pr-label .val { flex: 1 1 100%; margin-left: 0; text-align: left; }
 
 /* parked drain */
 .vd-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: round(1rem, var(--e)) round(1.5rem, var(--e)); padding: round(1.125rem, var(--e)) round(1.25rem, var(--e)); margin-bottom: var(--gap); border-radius: var(--radius); background: var(--glass); border: 1px solid var(--line); }
@@ -143,16 +146,26 @@
 .sb-unknown { background: repeating-linear-gradient(135deg, var(--st-unknown) 0 round(0.125rem, var(--e)), transparent round(0.125rem, var(--e)) round(0.25rem, var(--e))); }
 .vd-table .standby .sub { white-space: normal; max-width: round(9.5rem, var(--e)); overflow: visible; }
 .vd-table .cell-text > .vd-measured { white-space: normal; max-width: round(6rem, var(--e)); overflow: visible; }
+/* figures side by side share their lines: a name of two lines moves the value beside it too */
+:is(.cap-figs, .vd-summary) > .metric { display: grid; grid-row: span 3; grid-template-rows: subgrid; row-gap: round(0.25rem, var(--e)); }
+:is(.cap-figs, .vd-summary) > .metric > .metric-value { align-self: start; }
 .vd-side { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; }
 /* its own CSV button stands after the count, as in every table */
 .vd-table .tbl-bar > .tbl-count { order: 1; }
 .vd-table .tbl-bar > .vd-csv { order: 2; }
-.vd-table .tbl-bar > .tbl-csv:empty { display: none; }
 .why-cell { display: flex; flex-wrap: wrap; gap: round(0.25rem, var(--e)); min-width: round(6rem, var(--e)); max-width: round(10rem, var(--e)); }
 .why-cell .tag { height: auto; min-height: round(1.375rem, var(--e)); padding-block: round(0.125rem, var(--e)); white-space: normal; --LH: round(calc(1.25 * 1em), 2px); }
 .tag--cold { color: var(--power-ink); background: var(--glass-3); }
 
 /* tiers */
+/* (Now and Range, both short, stand one over the other beside Capacity; the lifetime totals go across under them) */
+@container page (min-width: 85.376rem) and (max-width: 107.99rem) {
+  .bat-nowp { grid-column: 1 / span 5; grid-row: 1; }
+  .bat-range { grid-column: 1 / span 5; grid-row: 2; }
+  .bat-cap { grid-column: 6 / span 7; grid-row: 1 / span 2; }
+  .bat-life { grid-column: 1 / -1; }
+  .range-figs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 @container page (min-width: 140rem) {
   .bat-nowp { grid-column: span 3; }
   .bat-cap { grid-column: span 5; }
@@ -179,7 +192,10 @@
   .vd-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @container page (max-width: 50rem) {
-  .life-cols, .cap-figs, .cl-shares, .range-figs { grid-template-columns: 1fr; }
+  .life-cols, .cl-shares, .range-figs { grid-template-columns: 1fr; }
+  .cap-figs > :last-child { grid-column: 1 / -1; }
+  .cl-shares .metric { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: round(0.125rem, var(--e)) round(0.75rem, var(--e)); }
+  .cl-shares .explain { grid-column: 1 / -1; }
   .bat-soc-val { font-size: 3rem; }
 }
 @container page (max-width: 36rem) { .cl-foot, .cl-shares { grid-template-columns: minmax(0, 1fr); } .cl-stats { display: block; overflow-x: auto; } }
@@ -197,10 +213,12 @@
 :root[data-phone] .why-cell { min-width: 0; max-width: none; }
 :root[data-phone] .cl-stats { display: table; }
 :root[data-phone] .cl-stats th, :root[data-phone] .cl-stats td { padding-inline: round(0.375rem, var(--e)); }
-:root[data-phone] .cl-stats tbody th { white-space: normal; }
+/* (a name's second line starts under its words, not under the colour mark) */
+:root[data-phone] .cl-stats tbody th { white-space: normal; --mark-w: calc(round(0.875rem, var(--e)) + round(0.5rem, var(--e))); padding-left: calc(round(0.375rem, var(--e)) + var(--mark-w)); text-indent: calc(-1 * var(--mark-w)); }
+:root[data-phone] .vd-table .tbl-bar > .tbl-count { order: -2; } /* (the title, the count, then the button at the edge) */
 :root[data-phone] .pr-label .name { min-width: 0; }
-:root[data-phone="short"] .chart--cl { --chart-h: min(round(17rem, var(--e)), round(down, 60dvh, var(--e))); }
-:root[data-phone="short"] .chart--cap { --chart-h: min(round(18rem, var(--e)), round(down, 60dvh, var(--e))); }
+:root[data-phone="short"] .chart--cl { --chart-h: min(round(17rem, var(--e)), round(down, 60svh, var(--e))); }
+:root[data-phone="short"] .chart--cap { --chart-h: min(round(18rem, var(--e)), round(down, 60svh, var(--e))); }
 :root[data-phone="tall"] .soc-scale:has(.shi.is-near-end) .s100 { display: none; } /* the end of the track is 100%; its label would run into a band's top near it */
 
 /* the Pack card (pages/battery-pack.js): a top-down map of the pack as its real layout, a tile per brick. It is the last

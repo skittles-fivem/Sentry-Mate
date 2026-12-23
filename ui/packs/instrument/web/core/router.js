@@ -749,7 +749,14 @@ async function mount(s, { keepScroll = false, live = false, wall = false, retrie
   const shown = () => { if (st) st.commit(); first?.commit(); };
   const info = pageInfo(id);
   // the dock's period bar is there from the first paint on a page with a period (core/frame.js fills it in)
-  if (!live) document.documentElement.toggleAttribute('data-has-period', showsPeriod(info, s.car));
+  if (!live) {
+    const withPeriod = showsPeriod(info, s.car);
+    document.documentElement.toggleAttribute('data-has-period', withPeriod);
+    if (!BARE.has(id)) {
+      const zone = getAccountZone() || (zoneHeard ? fallbackZone : null);
+      frame.opening(info?.parent || id, withPeriod ? resolvePeriod(s.period ?? { preset: info.period }, { now: api.now(), tz: zone || fallbackZone, fallback: info.period }) : null, zone);
+    }
+  }
   // the first page of a visit waits for the notices bar (at most NOTICES_MS) before it shows its skeleton and itself:
   // a bar that came in after them would push the whole page down
   const noticesIn = firstMount && !BARE.has(id) ? Promise.race([noticesLoaded, new Promise((r) => { setTimeout(r, NOTICES_MS); })]) : null;

@@ -180,7 +180,7 @@ export async function mount(ctx) {
     sub: [chemEl, asOfEl],
     purpose: 'Health, capacity and range describe the whole life of the car. Charge level, projected range and parked drain follow the period.',
     actions: [
-      h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: ['bh.filter.car', 'cl.filter.car', 'pr.section.per_car', 'vd.section.per_car'], title: 'Show another car on this page' }, icon('car'), 'Switch car'),
+      h('button', { class: 'btn head-car', type: 'button', onclick: openCarSwitcher, cover: ['bh.filter.car', 'cl.filter.car', 'pr.section.per_car', 'vd.section.per_car'], title: 'Show another car on this page' }, icon('car'), 'Switch car'),
       h('a', { class: 'btn', href: state.buildUrl('statistics', { query: { cars: state.isSold(car) ? 'all' : 'current' } }), title: 'Distance, energy and cost of several cars side by side' }, icon('stats'), 'Compare cars'),
     ],
   }), ['cl.filter.time_range', 'pr.filter.time_range', 'vd.filter.time_range']); // the period is the top bar's picker
@@ -797,8 +797,8 @@ export async function mount(ctx) {
     const xs = ts.map((t) => t / 1000);
     const slept = (d.state || []).map((st) => st === 'asleep');
     for (const cfg of charts) for (const s of [...cfg.left, ...cfg.right.series]) s.data = carry(s.data, slept);
-    // (a phone has no pointer to find the values with: the empty line, there all the same, says how)
-    const noValue = document.documentElement.dataset.phone ? 'Slide a finger along the chart for its values.' : '';
+    // (the line of the readout is there all the same: with no value in it, it says how to find one)
+    const noValue = document.documentElement.dataset.phone ? 'Slide a finger along the chart for its values.' : 'Point at the chart for its values.';
     const blocks = charts.map((cfg, k) => {
       const el = h('div', { class: 'chart chart--pr' });
       const vals = h('span', { class: 'val' }, noValue);

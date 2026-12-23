@@ -44,7 +44,7 @@ const placeCell = (p, cover) => {
 
 /** One end of a drive: its place, with the address behind the name when it says something more. */
 const endLine = (p, arrow = null) => h('span', { class: 'route two-lines' }, arrow ? h('span', { class: 'tl-arrow' }, arrow) : null, placeCell(p),
-  placeDetail(p) ? h('span', { class: 'faint' }, ` · ${placeDetail(p)}`) : null);
+  placeDetail(p) ? h('span', { class: 'faint' }, `, ${placeDetail(p)}`) : null); // (a comma stays with the name: no line starts or ends with a loose mark)
 /** Both ends in full, for the cell's title. */
 const routeTitle = (d) => ['From', 'To'].map((w, i) => { const p = i ? d.end : d.start; return p && (!i || d.end_ms != null) ? `${w} ${[placeLabel(p), placeDetail(p)].filter(Boolean).join(', ')}` : null; }).filter(Boolean).join('\n');
 /** Whether the drive's own logs lost frames: null then (how many is not known), 0 when none; an import never says. */
@@ -230,6 +230,7 @@ export async function mount(ctx) {
     setVars(bar, { '--w': `${Math.max(4, Math.min(100, v / 2)).toFixed(1)}%` }); // (half the bar is as rated, the whole twice as good)
     return h('span', { class: 'eff' }, bar, h('span', { class: 'eff-val' }, format(v, 'percent')));
   };
+  const outsideCls = (d) => ['temp-cell', d.outside_avg_c != null && (d.outside_avg_c < 5 ? 'is-cold' : d.outside_avg_c > 25 ? 'is-warm' : null)];
   // pick drives to see them together as a trip (the period from the first start to the last end)
   const picked = new Map();
   const pickText = h('span', { class: 'pick-text', 'aria-live': 'polite' });
@@ -269,7 +270,7 @@ export async function mount(ctx) {
       h('input', { type: 'checkbox', checked: picked.has(d.id), 'aria-label': `Pick the drive of ${formatDate(d.start_ms, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(d.start_ms, tz)}`,
         onchange: (e) => { if (e.target.checked) picked.set(d.id, d); else picked.delete(d.id); paintPicks(); } })) },
     // the end under the start, with the flags: a cold battery, missing data, still driving
-    { key: 'start', label: 'Start', sort: 'start', firstDir: 'desc', cover: ['drives.table.date', 'drives.table.reduced_range'], title: 'Start, then end. A thermometer marks a cold battery, a warning sign missing data.', render: (d) => h('span', { class: 'cell-text' },
+    { key: 'start', label: 'Start', cls: 'col-start', sort: 'start', firstDir: 'desc', cover: ['drives.table.date', 'drives.table.reduced_range'], title: 'Start, then end. A thermometer marks a cold battery, a warning sign missing data.', render: (d) => h('span', { class: 'cell-text' },
       // a drive under way the history has no row of yet (flags.provisional) has no page to open yet
       d.flags?.provisional ? h('span', { class: 'main', title: 'Under way: its page opens once the car’s logs are worked on' }, `${formatDate(d.start_ms, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(d.start_ms, tz)}`)
         : h('a', { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }) }, `${formatDate(d.start_ms, tz, { year: 'auto', now: ctx.api.now() })}, ${formatTime(d.start_ms, tz)}`),
@@ -281,11 +282,14 @@ export async function mount(ctx) {
     { key: 'route', label: 'Route', cls: 'col-route col-grow', cover: ['drives.table.start', 'drives.table.destination', 'drives.table.link.geofence_start', 'drives.table.link.geofence_end'], render: (d) => h('span', { class: 'cell-text', title: routeTitle(d) },
       endLine(d.start), d.end && d.end_ms != null ? endLine(d.end, '→ ') : h('span', { class: 'route' }, h('span', { class: 'tl-arrow' }, '→ '), d.end_ms == null ? 'driving now' : '…')), csv: (d) => `${placeLabel(d.start)} → ${placeLabel(d.end)}` },
     { key: 'duration', label: 'Time', cls: 'col-time', num: true, sort: 'duration', cover: 'drives.table.duration', render: (d) => formatDuration(d.duration_ms) },
-    // a narrow table has no Time column: the time goes under the distance
+    // a narrow table and a phone's card have no Time column: the time goes under the distance
     { key: 'distance', label: 'Distance', num: true, sort: 'distance', cover: 'drives.table.distance', render: (d) => h('span', { class: 'cell-text cell-num' },
       h('span', { class: 'main' }, format(d.distance_km, 'distance')), h('span', { class: 'sub dist-time' }, formatDuration(d.duration_ms))) },
-    { key: 'soc', label: 'Battery', num: true, cover: ['drives.table.soc_start', 'drives.table.soc_end'], render: (d) => h('span', { class: 'nowrap', title: d.outside_avg_c != null ? `Outside ${format(d.outside_avg_c, 'temperature')}` : null }, `${format(d.start_soc_pct, 'percent')} → ${format(d.end_soc_pct, 'percent')}`) },
-    { key: 'outside', label: 'Outside', cls: 'col-outside', num: true, cover: 'drives.table.outside_temp', render: (d) => h('span', { class: ['temp-cell', d.outside_avg_c != null && (d.outside_avg_c < 5 ? 'is-cold' : d.outside_avg_c > 25 ? 'is-warm' : null)] }, format(d.outside_avg_c, 'temperature')) },
+    { key: 'soc', label: 'Battery', num: true, cover: ['drives.table.soc_start', 'drives.table.soc_end'], render: (d) => h('span', { class: 'cell-text cell-num', title: d.outside_avg_c != null ? `Outside ${format(d.outside_avg_c, 'temperature')}` : null },
+      h('span', null, `${format(d.start_soc_pct, 'percent')} → ${format(d.end_soc_pct, 'percent')}`),
+      // a phone's card has no Outside cell: the temperature goes under the battery
+      d.outside_avg_c != null ? h('span', { class: ['sub', 'soc-out', ...outsideCls(d)] }, `out ${format(d.outside_avg_c, 'temperature')}`) : null) },
+    { key: 'outside', label: 'Outside', cls: 'col-outside', num: true, cover: 'drives.table.outside_temp', render: (d) => h('span', { class: outsideCls(d) }, format(d.outside_avg_c, 'temperature')) },
     { key: 'speed_max', label: 'Speed', cls: 'col-speed', num: true, sort: 'speed_max', cover: ['drives.table.speed_avg', 'drives.table.speed_max'], title: 'Average speed, then the top speed (the order sorts by the top speed)', render: (d) => h('span', { class: 'cell-text cell-num' },
       h('span', { class: 'main' }, format(d.speed_avg_kph, 'speed')), h('span', { class: 'sub' }, d.speed_max_kph != null ? `top ${format(d.speed_max_kph, 'speed')}` : '')) },
     { key: 'energy', label: 'Energy', num: true, sort: 'energy', cover: ['drives.table.energy', 'drives.table.power_max'], title: 'Energy from the pack, regen taken off; the peak power in each value’s title', render: (d) => h('span', { class: 'nowrap', title: d.power_max_kw != null ? `Peak power ${format(d.power_max_kw, 'power')}` : null }, d.energy_basis === 'estimated' ? h('span', { class: 'est-mark', title: 'Estimated: from the Tesla API\'s power readings (or an import), not measured at the pack' }, '≈ ') : null, format(d.energy_kwh, 'energy')) },
@@ -533,7 +537,7 @@ export async function mount(ctx) {
 
   replace(root,
     cover(pageHead({ eyebrow: car.name, title: 'Drives', sub: [period.label, `times in ${tz.replace(/_/g, ' ')}`],
-      actions: [h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: ['drives.filter.car', 'ds.filter.car'] }, icon('car'), 'Switch car'), h('a', { class: 'btn', href: ctx.link('trip') }, icon('flag'), 'This period as a trip')] }), ['drives.filter.time_range', 'ds.filter.time_range']), // the period is the top bar's picker
+      actions: [h('button', { class: 'btn head-car', type: 'button', onclick: openCarSwitcher, cover: ['drives.filter.car', 'ds.filter.car'] }, icon('car'), 'Switch car'), h('a', { class: 'btn', href: ctx.link('trip') }, icon('flag'), 'This period as a trip')] }), ['drives.filter.time_range', 'ds.filter.time_range']), // the period is the top bar's picker
     filters, summary, table.el, patterns, incomplete.el, exclPop);
   paintSummary(null, 'loading');
 

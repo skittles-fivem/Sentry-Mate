@@ -1,6 +1,7 @@
 /* Software (pages/software.js): the version now, the period's figures, the update history and the
    versions of every car. */
 
+.sw-page { display: flow-root; } /* (the last panel's margin stays inside: Safari let it in and out as the page's height was rounded, a jump of 12 px at the end) */
 .sw-page > .panel, .sw-page > .sw-summary { margin-bottom: var(--gap); }
 
 .sw-summary { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--gap); }
@@ -77,7 +78,7 @@
 .sw-fp-named, .sw-fp-between, .sw-fp-sub, .sw-fp-ro { margin: 0; }
 .sw-fp-named { font-size: max(0.8125rem, var(--fs-floor)); }
 .sw-fp-between { display: flex; align-items: flex-start; gap: round(0.5rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); --LH: round(calc(1.5 * 1em), 2px); }
-.sw-fp-between .ico { flex: none; color: var(--text-3); }
+.sw-fp-between .ico { flex: none; height: 1lh; margin-top: 0; color: var(--text-3); }
 .sw-fp-between > span { min-width: 0; overflow-wrap: anywhere; }
 .sw-fp-sub { margin-top: round(0.25rem, var(--e)); }
 .sw-fp-changes { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); }
@@ -151,18 +152,27 @@
 :root[data-phone] .sw-page .tbl:not(.tbl--keep) .cell-text > * { white-space: normal; }
 :root[data-phone] .sw-page .tbl:not(.tbl--keep) .is-num .cell-text { align-items: flex-start; }
 :root[data-phone] .sw-page .sw-ver { flex-wrap: wrap; overflow-wrap: normal; row-gap: round(0.25rem, var(--e)); }
-:root[data-phone] .sw-page .tbl:not(.tbl--keep) td > a.link, :root[data-phone] .sw-page .tbl .cell-text > a.link { display: inline-flex; align-items: center; min-height: var(--tap); min-width: var(--tap); }
+:root[data-phone] .sw-page .tbl:not(.tbl--keep) td > a.link, :root[data-phone] .sw-page .tbl .cell-text > a.link { display: inline-flex; align-items: center; min-height: var(--tap); min-width: var(--tap); margin-block: round(calc((1lh - var(--tap)) / 2), var(--e)); }
 :root[data-phone] .sw-page .q-u { font-size: max(0.86em, var(--fs-floor)); }
 :root[data-phone] .sw-fp-input { max-width: none; }
+/* a fingerprint under its name in every row, whatever fits beside it */
+:root[data-phone] :is(.sw-fp-row, .sw-fw-val) { flex-direction: column; flex-wrap: nowrap; align-items: flex-start; }
 :root[data-phone] .sw-fp-hexes { margin-left: 0; }
+/* the button at the right of the version's own line, what named it under both */
+:root[data-phone] .sw-fp-ver { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+:root[data-phone] .sw-fp-ver > :not(.sw-fp-edit) { justify-self: start; }
+:root[data-phone] .sw-fp-edit { grid-area: 1 / 2; margin-left: 0; }
 :root[data-phone] .sw-fp-list { grid-template-columns: minmax(0, 1fr); }
 :root[data-phone] .sw-figs .metric-value, :root[data-phone] .sw-figs .metric-value .q { white-space: normal; }
+:root[data-phone] .sw-figs .figures > .metric:has(> .explain) { grid-column: 1 / -1; } /* (a sentence takes the whole line) */
 :root[data-phone] .sw-fh-top { padding-left: round(1rem, var(--e)); padding-right: round(1rem, var(--e)); }
 :root[data-phone] .sw-fh-seg { align-self: stretch; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :root[data-phone] .sw-fh-seg .seg-btn { width: auto; height: auto; min-height: var(--tap); white-space: normal; }
 :root[data-phone] .sw-fh-seg .seg-btn:first-child { grid-column: 1 / -1; }
 :root[data-phone] .sw-fh-lane { grid-template-columns: minmax(0, 1fr); gap: round(0.25rem, var(--e)); }
-:root[data-phone] .sw-fh-lane-name { flex-direction: row; flex-wrap: wrap; justify-content: space-between; gap: round(0.125rem, var(--e)) round(0.5rem, var(--e)); }
+:root[data-phone] .sw-fh-lane-name { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: baseline; gap: round(0.125rem, var(--e)) round(1rem, var(--e)); } /* (the versions end at one edge) */
+/* (the head's two buttons are as wide as their words need, side by side: half each was too little for the longer one) */
+:root[data-phone="tall"] .sw-page .page-actions:has(> .btn:not(.btn--icon, .head-car, .head-period, [hidden]) ~ .btn:not(.btn--icon, .head-car, .head-period, [hidden])) > .btn:not(.btn--icon) { flex-basis: auto; }
 :root[data-phone] .sw-fh-track { height: round(2rem, var(--e)); }
 :root[data-phone] .sw-fh-axis { margin-left: 0; }
 .sw-reload-note { margin: round(0.75rem, var(--e)) 0 0; }

@@ -90,7 +90,7 @@ function paint() {
   const soldN = q ? 0 : Math.max(soldOther.length, (soldAll ?? 0) - (sold.length - soldOther.length));
   const soldUnlisted = soldN - soldOther.length;
   const soldBtn = soldN ? h('button', { class: 'sw-sold-toggle', type: 'button', 'aria-expanded': String(showSold),
-    onclick: () => { showSold = !showSold; paint(); input.focus(); } }, icon('chev-d', showSold ? 'ico--sm sw-rot' : 'ico--sm'), `Sold cars (${soldN})`) : null;
+    onclick: () => { showSold = !showSold; paint(); focusSheet(dlg, input, list, byKeys); } }, icon('chev-d', showSold ? 'ico--sm sw-rot' : 'ico--sm'), `Sold cars (${soldN})`) : null;
   const soldMore = showSold && soldUnlisted > 0 ? h('p', { class: 'sw-more sw-sold-more' },
     soldOther.length ? `${soldUnlisted} more sold ${soldUnlisted === 1 ? 'car is' : 'cars are'} further down the list. ` : `${soldUnlisted === 1 ? 'It is' : 'They are'} further down the list than the cars shown here. `,
     'Type the name, or ', h('a', { href: state.buildUrl('fleet', { query: { sold: '1' } }), onclick: () => dlg.close() }, 'see the sold cars on Fleet'), '.') : null;
@@ -136,7 +136,10 @@ function build() {
   foot = h('div', { class: 'sw-foot' },
     h('span', { class: 'sw-keys' }, h('span', { class: 'kbd' }, '↑'), h('span', { class: 'kbd' }, '↓'), ' choose', h('span', { class: 'sw-sep' }, '·'), h('span', { class: 'kbd' }, 'Enter'), ' open this page for the car'),
     h('a', { class: 'sw-all', href: '/', onclick: () => dlg.close() }, icon('fleet', 'ico--sm'), 'All cars'));
-  dlg = h('dialog', { class: 'switcher', 'aria-label': 'Switch car' }, h('div', { class: 'sw-search' }, icon('car'), input), list, foot);
+  dlg = h('dialog', { class: 'switcher', 'aria-label': 'Switch car' },
+    h('div', { class: 'sw-search' }, icon('car'), input,
+      h('button', { class: 'btn btn--ghost btn--icon btn--sm', type: 'button', 'aria-label': 'Close the list of cars', onclick: () => dlg.close() }, icon('x'))),
+    list, foot);
   dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
   dlg.addEventListener('close', () => { clearTimeout(timer); asking?.abort(); enter = false; });
   document.body.append(dlg);
@@ -159,21 +162,39 @@ export function carLink(a, page) {
     const to = a.dataset.needsCar;
     if (!to || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
-    openCarSwitcher();
+    openCarSwitcher(e);
     wanted = to;
   });
 }
 
-/** Open the car switcher. */
-export function openCarSwitcher() {
+/** Whether a button was pressed by a key: its click then counts no presses (a screen reader's tap may look the same). */
+export const pressedByKey = (e) => e?.type === 'click' && e.detail === 0;
+
+/**
+ * Show a sheet with a search box and a list, the focus on the box. Opened with a finger on a phone the list has it: the
+ * box would bring the keyboard up over half of the choices. keys: opened by a key, so the box has it there too.
+ */
+export function focusSheet(sheet, box, choices, keys = false) {
+  const byFinger = !keys && !!document.documentElement.dataset.phone && matchMedia('(pointer: coarse)').matches;
+  // (before it opens: showModal() gives the focus to the first field unless another part asks for it)
+  choices.toggleAttribute('autofocus', byFinger);
+  if (byFinger) choices.tabIndex = -1; else choices.removeAttribute('tabindex');
+  if (!sheet.open) sheet.showModal();
+  if (byFinger) choices.focus({ preventScroll: true }); else box.focus();
+}
+
+let byKeys = false;
+/** Open the car switcher. by: the click that asked for it, or { keys: true } when a key did. */
+export function openCarSwitcher(by = null) {
+  const keys = by?.keys === true || pressedByKey(by);
   if (!dlg) build();
+  byKeys = keys;
   wanted = null;
   input.value = '';
   showSold = false;
   outdated();
   replace(list, h('p', { class: 'sw-more' }, 'Loading the cars …'));
-  if (!dlg.open) dlg.showModal();
-  input.focus();
+  focusSheet(dlg, input, list, keys);
   load();
 }
 

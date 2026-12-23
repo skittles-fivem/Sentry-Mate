@@ -191,7 +191,10 @@ function connRow(onLink, onOpen, opens) {
   const kinds = h('span', { class: 'co-kinds', hidden: true });
   ok.el.append(kinds);
   let kindsKey = '';
-  const up = cell('co-up', 'Uptime 24 h / 7 d');
+  const up = cell('co-up', 'Fine 24 h / 7 d');
+  // (on cards the label, the figure and this line read as one: fine, so much, of the time; in the list the heading says it)
+  const upOf = h('span', { class: 'co-of' });
+  up.el.append(upOf);
   const sp = spark();
   // (a day with nothing in it says so: an empty strip looks like a chart that failed to load)
   const spFrom = h('span', null, '24 h ago'), spTo = h('span', null, 'now');
@@ -248,7 +251,8 @@ function connRow(onLink, onOpen, opens) {
     setAttr(ok.el, 'title', `Last 24 h: ${n0(d.ok)} of ${n0(d.count)} worked, ${errs(d.errors)}${d.expected ? `, ${n0(d.expected)} asked of the car again (not errors)` : ''}. Last 7 days: ${n0(w.ok)} of ${n0(w.count)}, ${errs(w.errors)}${w.expected ? `, ${n0(w.expected)} asked of the car again` : ''}.`);
     const u = c.uptime || {};
     setText(up.v, u.day_pct == null && u.week_pct == null ? DASH : `${pct(u.day_pct)} / ${pct(u.week_pct)}`);
-    setText(up.s, u.week_pct == null ? 'Off all week' : 'time without a problem');
+    setText(up.s, u.week_pct == null ? 'Off all week' : '');
+    setText(upOf, u.week_pct == null ? '' : 'of the time');
     setAttr(up.el, 'title', 'The share of the last 24 h and 7 days not inside a problem.');
     sp.paint(c);
     const quiet = !(c.hourly || []).some((x) => x.count || x.errors);
@@ -347,7 +351,7 @@ export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null,
 
   const rows = new Map();
   const head = h('div', { class: 'co-headrow', 'aria-hidden': 'true' },
-    ['Status', 'Connection', 'Last contact', 'Today', 'Worked 24 h / 7 d', 'Uptime 24 h / 7 d', 'Last 24 h'].map((t) => h('span', null, t)));
+    ['Status', 'Connection', 'Last contact', 'Today', 'Worked 24 h / 7 d', 'Time without a problem, 24 h / 7 d', 'Last 24 h'].map((t) => h('span', null, t)));
   const list = h('div', { class: 'co-list', cover: 'conn.overview.rows' });
 
   const probs = new Map();

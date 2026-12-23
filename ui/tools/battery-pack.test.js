@@ -136,19 +136,18 @@ for (const width of [1440, 1100, 800, 2800]) {
     try {
       const { page, context, errors } = await open(browser, server.origin, 'c1', { viewport: { width, height: 1000 } });
       const rows = await page.evaluate(() => {
-        const grid = document.querySelector('.bat-grid');
-        const right = grid.getBoundingClientRect().right;
-        const byTop = new Map();
-        for (const p of grid.children) {
-          const r = p.getBoundingClientRect();
-          if (!r.width) continue;
-          const key = Math.round(r.top);
-          if (!byTop.has(key)) byTop.set(key, []);
-          byTop.get(key).push({ cls: p.className, right: r.right });
-        }
-        return { right, rows: [...byTop.values()].map((row) => ({ cls: row.map((x) => x.cls.split(' ').find((c) => c.startsWith('bat-'))), edge: Math.max(...row.map((x) => x.right)) })) };
+        const grid = document.querySelector('.bat-grid').getBoundingClientRect();
+        const cards = [...document.querySelectorAll('.bat-grid > *')].map((p) => ({ cls: p.className, r: p.getBoundingClientRect() })).filter((p) => p.r.width);
+        // a row: a card and every card that stands beside some of its height (Capacity stands beside two, one over the other)
+        return { left: grid.left, right: grid.right, rows: cards.map(({ r }) => {
+          const row = cards.filter((q) => Math.min(q.r.bottom, r.bottom) - Math.max(q.r.top, r.top) > 1);
+          return { cls: row.map((x) => x.cls.split(' ').find((c) => c.startsWith('bat-'))), start: Math.min(...row.map((x) => x.r.left)), edge: Math.max(...row.map((x) => x.r.right)) };
+        }) };
       });
-      for (const row of rows.rows) assert.ok(Math.abs(row.edge - rows.right) <= 2, `a row of ${row.cls.join(', ')} stops ${Math.round(rows.right - row.edge)} px short of the grid edge`);
+      for (const row of rows.rows) {
+        assert.ok(Math.abs(row.edge - rows.right) <= 2, `a row of ${row.cls.join(', ')} stops ${Math.round(rows.right - row.edge)} px short of the grid edge`);
+        assert.ok(Math.abs(row.start - rows.left) <= 2, `a row of ${row.cls.join(', ')} starts ${Math.round(row.start - rows.left)} px after the grid edge`);
+      }
       const last = rows.rows[rows.rows.length - 1];
       assert.deepEqual(last.cls, ['bat-pack'], 'the Pack card is a full row of its own');
       assert.deepEqual(errors, []);

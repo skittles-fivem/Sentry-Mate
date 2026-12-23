@@ -29,8 +29,8 @@ pub struct SignalRow {
     /// `None` when the car sent that it has no reading (`available` is false then).
     pub value: Option<f64>,
     /// Whether the last value sent is a reading: false where the DBC, or Sentry Mate's own reading of the signal,
-    /// says that raw value means "not available" ([`timeline::NoReading`]). Always true for a `named` signal, whose
-    /// value name says it.
+    /// says that raw value means "not available", or where it is a temperature none can be ([`timeline::NoReading`]).
+    /// Always true for a `named` signal, whose value name says it.
     pub available: bool,
     pub unit: Option<String>,
     /// The value's name, for a signal with named values.

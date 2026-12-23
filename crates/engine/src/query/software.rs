@@ -13,7 +13,9 @@
 //! the build hash after it (`2026.44.25 0123456789ab`), kept as imported, never shown. The update another source
 //! gave for the same install is then not listed again ([`shown_updates`]): one install, one row, and a version said
 //! again with no other between is the same install. A row known only between two readings (TeslaFi's, a live input's)
-//! is dated by the first one of the new version ([`changed_ms`]). Typing is never needed; the version the car's
+//! is dated by the first one of the new version ([`changed_ms`]). A fingerprint update whose old and new fingerprints
+//! were seen more than a day apart says little of when it came: another source's row of the same install dates it
+//! ([`Dated`]). Typing is never needed; the version the car's
 //! settings hold (`software_version_typed`) is used only while the newest update has no name, when no update was ever
 //! named or it is newer than the last named one ([`before_unnamed`]).
 //!
@@ -202,6 +204,11 @@ pub struct UpdateView {
     /// in there, when is not known (its `start_ms` and `end_ms` are where the new set was first seen, and
     /// `duration_ms` is null).
     pub readings_gap: bool,
+    /// A fingerprint update dated by another source's row of the same install ([`Dated`]), as `between_ms` is more
+    /// than a day long or a `readings_gap`: which source (the words of `version_source`). Left out of the JSON
+    /// where its own readings date it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dated_by: Option<&'static str>,
     /// Charges that started while the car ran this version.
     pub charges: u64,
     /// The rated range at 100 % at the end of those charges (their median).
@@ -291,6 +298,75 @@ pub(crate) struct Naming<'a> {
     typed: std::cell::OnceCell<TypedAll>,
     order: std::cell::OnceCell<model::SourceOrder>,
     memo: std::cell::RefCell<std::collections::HashMap<(u64, bool), Named>>,
+    dates: std::cell::OnceCell<std::collections::HashMap<u64, Dated>>,
+}
+
+/// When an install the fingerprints found came, as another source's row of it says ([`dated_by_others`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Dated {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    /// The source (the words of `version_source`).
+    pub by: &'static str,
+    /// The install's own times (TeslaMate's), not the first reading of the new version.
+    pub install: bool,
+}
+
+/// A fingerprint update whose old and new sets were seen further apart than this is dated by another source.
+const WIDE_MS: u64 = 86_400_000;
+
+/// When the install of `ev` came by the other sources' `rows`, where its own window says little: across a gap in the
+/// readings it is placed at the window's end, else at its start, either of them weeks off maybe. The version is the
+/// one the other source's row of this install says (never one an owner typed: that names it, and dates nothing), and
+/// the first row of that version in the window counts, with no other version between: TeslaMate writes a row for each
+/// try. TeslaMate's own install times, unless another source read the new version before them. `None`: no such row,
+/// none before the new fingerprints were seen, or one that says the version the car ran before the window too.
+fn dated_by_others(rows: &[UpdateRow], ev: &crate::firmware::FwEvent) -> Option<Dated> {
+    let (from, to) = (ev.from_ms, ev.to_ms);
+    if !ev.gap && to.saturating_sub(from) <= WIDE_MS {
+        return None;
+    }
+    let said = |u: &UpdateRow| Some(version_part(&u.update.version).to_string()).filter(|v| valid_version(v));
+    let version = import_named(rows, from, to).into_iter().next().map(|(v, _)| v).or_else(|| {
+        let live = folded(rows, from, to, false).into_iter().filter(|u| said(u).is_some());
+        live.min_by_key(|u| end_of(&u.update).abs_diff(to)).and_then(said)
+    })?;
+    let mut order: Vec<&UpdateRow> = rows.iter().filter(|u| !crate::firmware::is_fingerprint(u.id)).collect();
+    order.sort_by_key(|u| by_change(u));
+    let this = |u: &UpdateRow| {
+        other_source(u) && same_install(&u.update, from, to) && version_part(&u.update.version) == version
+    };
+    let newest = order.iter().rposition(|u| this(u))?;
+    let mut first: Option<&UpdateRow> = None;
+    let mut exact: Option<&UpdateRow> = None;
+    for &u in order[..=newest].iter().rev() {
+        if version_part(&u.update.version) != version {
+            break;
+        }
+        if changed_ms(&u.update).saturating_add(SAME_INSTALL_SLACK_MS) < from {
+            // (the car ran it before: these rows only say it again)
+            return None;
+        }
+        if this(u) {
+            first = Some(u);
+            if u.update.source == model::Source::Teslamate {
+                exact = Some(u);
+            }
+        }
+    }
+    let first = first?;
+    let read = changed_ms(&first.update);
+    let (u, start, end) = match exact.filter(|x| x.update.start_ms <= read.saturating_add(SAME_INSTALL_SLACK_MS)) {
+        Some(x) => (x, x.update.start_ms, end_of(&x.update)),
+        None => (first, read, read),
+    };
+    if start >= to {
+        return None;
+    }
+    let start_ms = start.max(from);
+    let end_ms = end.min(to).max(start_ms);
+    let whole = (start_ms, end_ms) == (start, end) && u.update.end_ms.is_some();
+    Some(Dated { start_ms, end_ms, by: row_source(u), install: whole && u.update.source == model::Source::Teslamate })
 }
 
 impl<'a> Naming<'a> {
@@ -311,17 +387,36 @@ impl<'a> Naming<'a> {
             typed: std::cell::OnceCell::new(),
             order: std::cell::OnceCell::new(),
             memo: std::cell::RefCell::new(std::collections::HashMap::new()),
+            dates: std::cell::OnceCell::new(),
         })
     }
 
+    /// When the install of the fingerprint update `id` came, where another source dates it ([`dated_by_others`]).
+    pub(crate) fn dated(&self, id: u64) -> Option<Dated> {
+        let all = self.dates.get_or_init(|| {
+            self.events.iter().filter_map(|ev| Some((ev.id, dated_by_others(&self.rows, ev)?))).collect()
+        });
+        all.get(&id).copied()
+    }
+
+    /// The order of the lists ([`by_change`]), a fingerprint update another source dates at that time.
+    fn placed(&self, u: &UpdateRow) -> (u64, u64) {
+        self.dated(u.id).map_or_else(|| by_change(u), |d| (d.start_ms, u.id))
+    }
+
     /// A car's update rows as the lists show them ([`shown_updates`]), oldest first by when the version changed
-    /// ([`changed_ms`]).
+    /// ([`changed_ms`]). With every source, a fingerprint update another source dates has that one's times.
     pub(crate) fn shown(&self, filter: Option<super::SourceFilter>) -> QResult<Vec<UpdateRow>> {
         let none = TypedAll::new();
         let typed = if settles(filter) { self.typed()? } else { &none };
         let mut rows = listed_from(self.e, self.car, typed, self.rows.clone(), filter, None)?;
         if filter.is_none() {
             rows = joined(&self.events, rows, true);
+            for u in &mut rows {
+                if let Some(d) = self.dated(u.id) {
+                    (u.update.start_ms, u.update.end_ms) = (d.start_ms, Some(d.end_ms));
+                }
+            }
         }
         if settles(filter) {
             rows = self.without_repeats(rows)?;
@@ -344,7 +439,7 @@ impl<'a> Naming<'a> {
         }
         let ids: std::collections::HashSet<u64> = rows.iter().map(|u| u.id).collect();
         let mut order: Vec<&UpdateRow> = self.rows.iter().collect();
-        order.sort_by_key(|u| by_change(u));
+        order.sort_by_key(|u| self.placed(u));
         // each run's rows that are shown, oldest first
         let mut runs: Vec<Vec<&UpdateRow>> = Vec::new();
         let mut said: Option<String> = None;
@@ -546,6 +641,12 @@ pub(crate) struct HistoryUpdates<'a> {
 }
 
 impl HistoryUpdates<'_> {
+    /// When the build of a fingerprint update came: as the lists date it by another source, else when the new
+    /// fingerprints were first seen.
+    pub(crate) fn build_ms(&self, ev: &crate::firmware::FwEvent) -> u64 {
+        self.naming.dated(ev.id).map_or(ev.to_ms, |d| d.start_ms)
+    }
+
     /// The version a row shows there and where it came from: an import's row the lists leave out for a live input's
     /// change an owner typed a version on shows that version (`owner`), else the row's own ([`Naming::version`]).
     pub(crate) fn version(&self, u: &UpdateRow) -> QResult<(Option<String>, Option<&'static str>)> {
@@ -1076,6 +1177,8 @@ fn view(n: &Naming, c: &Car, all: &[UpdateRow], i: usize, shown: &Shown, days: &
     };
     let site = up.source.site();
     let fw = n.event(u.id).cloned();
+    // (one source alone shows the row's own times)
+    let dated = n.dated(u.id).filter(|d| (up.start_ms, up.end_ms) == (d.start_ms, Some(d.end_ms)));
     let named_by = match (&fw, version_source) {
         (Some(_), Some("owner")) => Some("owner"),
         (Some(_), Some(_)) => Some("auto"),
@@ -1088,8 +1191,8 @@ fn view(n: &Naming, c: &Car, all: &[UpdateRow], i: usize, shown: &Shown, days: &
         end_ms: up.end_ms,
         changed_ms: changed,
         until_ms: until,
-        // between two readings, or across a gap in them, how long it took is not known
-        duration_ms: (!readings && !fw.as_ref().is_some_and(|f| f.gap))
+        // between two readings, or across a gap in them, how long it took is not known, unless TeslaMate says it
+        duration_ms: (!readings && dated.map_or(!fw.as_ref().is_some_and(|f| f.gap), |d| d.install))
             .then_some(up.end_ms.unwrap_or(now).saturating_sub(up.start_ms)),
         since_previous_ms: prev_end.map(|p| changed.saturating_sub(p)),
         version,
@@ -1113,6 +1216,7 @@ fn view(n: &Naming, c: &Car, all: &[UpdateRow], i: usize, shown: &Shown, days: &
             None => (readings && changed > up.start_ms).then_some([up.start_ms, changed]),
         },
         readings_gap: fw.as_ref().is_some_and(|f| f.gap),
+        dated_by: dated.map(|d| d.by),
         charges,
         full_range_km: r(full_range, 1),
         // (an install still going on has not begun its stretch yet)
@@ -1349,10 +1453,13 @@ pub fn set_version(e: &Engine, car: CarId, id: u64, version: Option<&str>) -> QR
     Ok(UpdateOne { update: view(&naming, &c, &all, i, &shown, &days)?, time_zone: c.time_zone.clone() })
 }
 
-/// The update's start and end, for the change's live event.
+/// The update's start and end, for the change's live event: with the time the lists show it at, where another source
+/// dates it ([`Dated`]).
 pub fn update_span(e: &Engine, car: CarId, id: u64) -> QResult<(u64, u64)> {
     let u: UpdateRow = e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_update"))?;
-    Ok((u.update.start_ms, u.update.end_ms.unwrap_or(u.update.start_ms)))
+    let (start, end) = (u.update.start_ms, u.update.end_ms.unwrap_or(u.update.start_ms));
+    let dated = if crate::firmware::is_fingerprint(id) { Naming::new(e, car)?.dated(id) } else { None };
+    Ok(dated.map_or((start, end), |d| (start.min(d.start_ms), end.max(d.end_ms))))
 }
 
 // ---------------------------------------------------------------- /fleet/versions

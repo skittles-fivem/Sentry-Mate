@@ -489,14 +489,13 @@ pub fn look(e: &Engine, car: CarId) -> Result<Look> {
 
 /// Moves the car's rows that are another car's ([`foreign`]) to lots of their own, to wait for a car. Refused while the
 /// car's TeslaFi rows are being dated again; once a rebuild of the car is under way ([`under_rebuild`]) no more are
-/// moved, and the caller looks again later. The caller holds imports off, and asks for the car to be made again.
+/// moved, and the caller looks again later. The caller holds imports off.
 pub fn set_aside(e: &Engine, car: CarId) -> Result<Vec<Move>> {
     let _times = e.teslafi_utc_hold_off(car)?;
     let mut out = Vec::new();
     for f in foreign(e, car)? {
         e.stop_point()?;
-        // (its rows may have been going while they were read; one only asked for has taken none yet, and the first move
-        // here asks for one itself)
+        // (its rows may have been going while they were read; one only asked for has taken none yet)
         if under_rebuild(e, car)? {
             break;
         }

@@ -29,13 +29,23 @@ export function periodPicker() {
   return root;
 }
 
-/** Show the period of the page now (resolved, in tz), or hide the picker (null). */
+/** Show the period of the page now (resolved, in tz), or hide the picker (null). tz null: whose days they are is not
+ *  known yet, so the picker names the period and cannot be pressed. */
 export function setPeriodShown(period, tz) {
   if (!root) return;
   root.hidden = !period;
-  cur = period ? { period, tz } : null;
-  if (!period) { if (pop.matches(':popover-open')) pop.hidePopover(); return; }
+  cur = period && tz ? { period, tz } : null;
+  if (!cur && pop.matches(':popover-open')) pop.hidePopover();
+  if (!period) return;
   const label = period.preset === 'custom' ? 'Custom' : presetLabel(period.preset);
+  btn.disabled = !tz;
+  if (!tz) {
+    btn.querySelector('.period-label').textContent = label;
+    btn.querySelector('.period-sub').textContent = '';
+    btn.title = '';
+    prevBtn.disabled = nextBtn.disabled = true;
+    return;
+  }
   const now = api.now();
   const span = period.from_ms != null ? formatDateRange(period.from_ms, Math.max(period.from_ms, (period.to_ms ?? now) - 1), tz, { year: true }) : 'Since the first data';
   btn.querySelector('.period-label').textContent = period.preset === 'custom' ? span : label;

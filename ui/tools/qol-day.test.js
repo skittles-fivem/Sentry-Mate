@@ -283,7 +283,7 @@ test('"Charges" on a charge goes back to the list it was opened from, of one car
 
 /* ------------------------------------------------------------------ charts under a finger */
 
-test('Battery\'s range charts on a phone say how to read them; with a mouse the line stays empty', RUN, async () => {
+test('Battery\'s range charts on a phone say how to read them, for a finger and for a mouse', RUN, async () => {
   const val = (page) => page.locator('.pr-label .val').first(), hint = 'Slide a finger along the chart for its values.';
   await withPage(PHONE, async (page) => {
     await open(page, '/cars/c1/battery?preset=30d', 'battery');
@@ -299,7 +299,7 @@ test('Battery\'s range charts on a phone say how to read them; with a mouse the 
   await withPage(DESKTOP, async (page) => {
     await open(page, '/cars/c1/battery?preset=30d', 'battery');
     await val(page).waitFor({ state: 'attached', timeout: 20000 });
-    assert.equal(await val(page).textContent(), '');
+    assert.equal(await val(page).textContent(), 'Point at the chart for its values.');
   });
 });
 

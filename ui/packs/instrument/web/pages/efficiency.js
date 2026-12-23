@@ -21,7 +21,7 @@ import { format, convert, shapeValues, toMetric, unitLabel, getUnits } from '../
 import { formatDateTime, formatDate, shapeTimes, getAccountZone, zoneOwner } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
-import { pageHead, panel, metric, csvButton, note, tag } from '../core/page.js';
+import { pageHead, panel, metric, csvButton, note, tag, byTouch } from '../core/page.js';
 import { carColors } from '../core/fmt.js';
 import { dataTable, cardLabels } from '../core/table.js';
 import { emptyState, errorState } from '../core/states.js';
@@ -81,7 +81,7 @@ export async function mount(ctx) {
     eyebrow: car.name, title: 'Efficiency and temperatures',
     sub: [period.label, `Times and days in ${zoneOwner()} (${tz})`],
     purpose: 'How much energy driving takes, how the weather changes it, and the temperatures the car saw. Energy is measured by the pack; the drives it was not read on are marked as estimated.',
-    actions: [h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: 'tp.filter.car', title: 'Show another car on this page' }, icon('car'), 'Switch car')],
+    actions: [h('button', { class: 'btn head-car', type: 'button', onclick: openCarSwitcher, cover: 'tp.filter.car', title: 'Show another car on this page' }, icon('car'), 'Switch car')],
   }), ['ef.filter.time_range', 'tp.filter.time_range']); // the period is the top bar's picker
 
   const segMin = segment(DIST_CHOICES.map((v) => [v, `${v} ${dUnit}`]), opt.minD, (v) => { opt.minD = v; ctx.setQuery({ min_d: v === 1 ? null : String(v), group: null }); opt.group = null; refreshEfficiency(); }, 'Minimum drive distance');
@@ -244,12 +244,11 @@ export async function mount(ctx) {
       metric(`Energy per ${unitLabel('range')} of ${word} range`, mine, 'efficiency', { cover: 'ef.stat.current_factor', why: 'Not worked out yet: needs a drive or charge with energy and range readings',
         explain: owner ? 'Typed by the owner in Car settings; it replaces the worked-out value.' : `${imported ? 'From an import. ' : ''}What one ${unitLabel('range')} of ${word} range on the car’s display stands for. Your preference is ${rangeWord} range${noIdeal && word !== rangeWord ? '; this car gives no ideal range, so the rated figure is shown' : noIdealFactor ? '; no reading gives an ideal factor a car can have (150 to 450 Wh/mi), so the rated figure is shown' : ''}.` }),
       h('div', { class: 'tbl-scroll' }, h('table', { class: 'tbl ef-factor-tbl', 'aria-label': 'Energy factor by range kind' },
-        h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Range kind'), h('th', { scope: 'col', class: 'is-num' }, `Energy per ${unitLabel('range')}`), h('th', { scope: 'col', class: 'is-num' }, 'Readings behind it'), h('th', { scope: 'col' }, 'Worked out from'))),
+        h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Range kind'), h('th', { scope: 'col', class: 'is-num' }, `Energy per ${unitLabel('range')}`), h('th', { scope: 'col', class: 'is-num' }, 'Readings behind it'))),
         h('tbody', null, rows.map((r) => h('tr', { cover: r.cover, class: r.mine ? 'is-mine' : null },
-          h('td', { class: 'ef-rowhead' }, r.kind, r.mine && !r.same ? h('span', { class: 'faint' }, ' (yours)') : null),
+          h('td', null, h('span', { class: 'ef-rowhead' }, r.kind, r.mine && !r.same ? h('span', { class: 'faint' }, ' (yours)') : null), h('span', { class: 'sub' }, r.source)),
           h('td', { class: 'is-num', cover: r.vc, title: r.value == null ? 'Not shown: no reading gives a factor a car can have (150 to 450 Wh/mi). A range read in the wrong unit, or a signal that is not the range it is named for, is left out.' : null }, format(r.value, 'efficiency', { digits: 1 })),
-          h('td', { class: 'is-num', cover: r.cc }, r.readings == null ? '—' : n0(r.readings)),
-          h('td', { class: 'card-wide' }, r.source)))))),
+          h('td', { class: 'is-num', cover: r.cc }, r.readings == null ? '—' : n0(r.readings))))))),
       note(`A cross-check only: the car uses this to turn energy into the range it shows. Consumption above is measured, so it never depends on it.${given ? '' : ' Each reading is one second where the pack energy and the range were both read'}${given ? '' : `${f.as_of_ms ? `; last reading ${formatDateTime(f.as_of_ms, tz, { now: now() })}` : ''}.`}`),
       h('a', { class: 'panel-link', href: state.buildUrl('settings-cars', { car: cid }) }, 'Type a value in Car settings', icon('chev-r', 'ico--sm')));
     factorSlot.querySelectorAll('table.tbl').forEach(cardLabels);
@@ -443,7 +442,7 @@ export async function mount(ctx) {
         h('td', { class: 'is-num' }, format(r.e?.parked_kwh, 'energy')))))));
     cardLabels(tbl.querySelector('table'));
     const chartEl = h('div', { class: 'chart ef-compare-chart' });
-    const readout = h('span', { class: 'faint ef-readout' }, 'Point at the chart for each car’s day.');
+    const readout = h('span', { class: 'faint ef-readout' }, carsHint());
     const series = (cmp.error ? [] : cmp.series || []).map((s) => ({ ...s, color: rows.find((r) => r.id === s.car)?.color || '--text-3' })).filter((s) => rows.some((r) => r.id === s.car));
     const xsSet = new Set(); series.forEach((s) => (s.t_ms || []).forEach((t) => xsSet.add(t)));
     const xsMs = [...xsSet].sort((a, b) => a - b);
@@ -470,7 +469,7 @@ export async function mount(ctx) {
         series: [{}, ...series.map((s) => ({ label: s.name, stroke: cssVar(s.color), width: rpx(2), spanGaps: false, points: { show: true, size: rpx(5), fill: cssVar(s.color) } }))],
         hooks: { setCursor: [(u) => {
           const i = u.cursor.idx;
-          if (i == null || u.cursor.left < 0) { readout.textContent = 'Point at the chart for each car’s day.'; return; }
+          if (i == null || u.cursor.left < 0) { readout.textContent = carsHint(); return; }
           readout.textContent = `${formatDate(xsMs[i], tz, { now: now() })}: ${series.map((s, k) => `${s.name} ${format(cols[k][i] == null ? null : toMetric(cols[k][i], 'efficiency'), 'efficiency')}`).join(' · ')}`;
         }] },
       };
@@ -491,7 +490,7 @@ export async function mount(ctx) {
         h('h3', { class: 'tp-col-h' }, h('i', { class: 'legend-swatch', vars: { '--c': `var(${SERIES[key].color})` } }), label),
         h('div', { class: 'tp-col-figs' },
           metric('Lowest', t.min_c, 'temperature', { size: 'sm', cover: cv.min, why: none ? why : 'No reading' }),
-          metric('Average', t.avg_c, 'temperature', { cover: cv.avg, why: none ? why : 'No reading', explain: none ? null : 'Mean of daily means' }),
+          metric('Average', t.avg_c, 'temperature', { size: 'sm', cls: 'tp-avg', cover: cv.avg, why: none ? why : 'No reading' }),
           metric('Highest', t.max_c, 'temperature', { size: 'sm', cover: cv.max, why: none ? why : 'No reading' })),
         h('div', { class: 'tp-cov', cover: cv.cov, title: 'Share of the period with readings: the car reads temperatures only while awake' },
           h('span', { class: 'metric-label' }, 'Readings cover'),
@@ -535,18 +534,18 @@ export async function mount(ctx) {
     const chips = keys.map((k, idx) => {
       const s = SERIES[k];
       const b = h('button', { class: 'legend-chip', type: 'button', 'aria-pressed': String(!off.has(k)), title: 'Show or hide this line', cover: s.cover },
-        h('i', { class: ['legend-swatch', k === 'setpoint' && 'is-dashed'], vars: { '--c': `var(${s.color})` } }), h('span', null, s.label),
+        h('i', { class: ['legend-swatch', k === 'setpoint' && 'is-dashed'], vars: { '--c': `var(${s.color})` } }), h('span', null, s.short || s.label),
         // the room of the widest value it can show, so pointing at the chart resizes no chip
         steady(h('b', { class: 'legend-val' }, '—'), ['—', ...shapeValues(raw[k], 'temperature').map((x) => format(x, 'temperature'))]));
       b.addEventListener('click', () => { const vis = b.getAttribute('aria-pressed') !== 'true'; b.setAttribute('aria-pressed', String(vis)); if (vis) off.delete(k); else off.add(k); plot.p?.u?.setSeries(idx + 1, { show: vis }); });
       return b;
     });
-    const at = h('span', { class: 'faint ef-readout' }, 'Point at the chart for the values at a time.');
-    const atBox = steady(at, ['Point at the chart for the values at a time.', ...shapeTimes(ts, tz, (i) => st[i]).map((i) => `${formatDateTime(ts[i], tz, { now: now() })}${st[i] && st[i] !== 'driving' && st[i] !== 'parked' && st[i] !== 'charging' ? ` · ${st[i]}` : ''}`)]);
+    const at = h('span', { class: 'faint ef-readout' }, timeHint());
+    const atBox = steady(at, [timeHint(), ...shapeTimes(ts, tz, (i) => st[i]).map((i) => `${formatDateTime(ts[i], tz, { now: now() })}${st[i] && st[i] !== 'driving' && st[i] !== 'parked' && st[i] !== 'charging' ? ` · ${st[i]}` : ''}`)]);
     const tUnit = unitLabel('temperature');
     const bw = bucketWords(bms);
     const statsTbl = h('div', { class: 'tbl-scroll' }, h('table', { class: 'tbl tp-stats', 'aria-label': `Lines in the chart, from ${bw} averages: lowest, average, highest and last` },
-      h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Line'), [`Lowest ${bw} average`, `Average of ${bw} averages`, `Highest ${bw} average`, `Last ${bw} average`].map((l) => h('th', { scope: 'col', class: 'is-num' }, l)))),
+      h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Line'), [`Lowest ${bw} average`, `Mean ${bw} average`, `Highest ${bw} average`, `Last ${bw} average`].map((l) => h('th', { scope: 'col', class: 'is-num' }, l)))),
       h('tbody', null, keys.map((k) => { const sv = stat(raw[k]); const last = [...raw[k]].reverse().find((x) => x != null);
         return h('tr', null, h('td', { class: 'ef-rowhead' }, h('i', { class: ['legend-swatch', k === 'setpoint' && 'is-dashed'], vars: { '--c': `var(${SERIES[k].color})` } }), SERIES[k].label),
           sv ? [h('td', { class: 'is-num' }, format(sv.min, 'temperature')), h('td', { class: 'is-num' }, format(sv.mean, 'temperature')), h('td', { class: 'is-num' }, format(sv.max, 'temperature')), h('td', { class: 'is-num' }, format(last, 'temperature'))]
@@ -576,7 +575,7 @@ export async function mount(ctx) {
           drawClear: [stateShade(ts, st, bms)],
           setCursor: [(u) => {
             const i = u.cursor.idx;
-            if (i == null || u.cursor.left < 0) { chips.forEach((ch) => { ch.querySelector('.legend-val').textContent = '—'; }); at.textContent = 'Point at the chart for the values at a time.'; return; }
+            if (i == null || u.cursor.left < 0) { chips.forEach((ch) => { ch.querySelector('.legend-val').textContent = '—'; }); at.textContent = timeHint(); return; }
             keys.forEach((k, j) => { chips[j].querySelector('.legend-val').textContent = format(raw[k][i], 'temperature'); });
             at.textContent = `${formatDateTime(ts[i], tz, { now: now() })}${st[i] && st[i] !== 'driving' && st[i] !== 'parked' && st[i] !== 'charging' ? ` · ${st[i]}` : ''}`;
           }],
@@ -599,7 +598,7 @@ export async function mount(ctx) {
     }
     const sv = withT.map((c) => c.outside_avg_c);
     const mean = sv.reduce((s, x) => s + x, 0) / sv.length;
-    const link = h('span', { class: 'ef-readout' }, h('span', { class: 'faint' }, 'Point at a dot (or tap it); click it, or tap it again, to open that charge.'));
+    const link = h('span', { class: 'ef-readout' }, h('span', { class: 'faint' }, dotHint()));
     const plotEl = h('div', { class: 'chart tp-chg-chart', cover: 'tp.chart.charging_outside' });
     replace(tChgSlot,
       h('div', { class: 'tp-top' },
@@ -624,7 +623,7 @@ export async function mount(ctx) {
         series: [{}, { label: 'Outside at charge', stroke: col, width: 0, paths: () => null, points: { show: true, size: rpx(7), width: rpx(1), fill: hexA(col, 0.8), stroke: col } }],
         hooks: { setCursor: [(u) => {
           const i = u.cursor.idx;
-          if (i == null || u.cursor.left < 0 || Math.abs(u.valToPos(xs[i], 'x') - u.cursor.left) > rpx(24)) { hover = null; replace(link, h('span', { class: 'faint' }, 'Point at a dot (or tap it); click it, or tap it again, to open that charge.')); u.over.classList.remove('is-link'); return; }
+          if (i == null || u.cursor.left < 0 || Math.abs(u.valToPos(xs[i], 'x') - u.cursor.left) > rpx(24)) { hover = null; replace(link, h('span', { class: 'faint' }, dotHint())); u.over.classList.remove('is-link'); return; }
           hover = i;
           u.over.classList.add('is-link');
           const ch = withT[i];
@@ -644,7 +643,7 @@ export async function mount(ctx) {
       replace(tDaySlot, h('div', { cover: ['tp.chart.daily_envelope', 'tp.chart.daily_coverage'] }, emptyState({ icon: 'calendar', title: 'No day with an outside reading', text: 'The car was asleep or not logged the whole period. Choose a longer period in the period picker.' })), help);
       return;
     }
-    const readout = h('span', { class: 'faint ef-readout' }, 'Point at a day for its figures.');
+    const readout = h('span', { class: 'faint ef-readout' }, dayHint());
     const plotEl = h('div', { class: 'chart tp-day-chart', cover: ['tp.chart.daily_envelope', 'tp.chart.daily_coverage'] });
     replace(tDaySlot, h('div', { class: 'tp-top' }, h('span', { class: 'tp-figs' }, `${n0(days.length)} days`), readout), plotEl, help);
     // each day sits in the middle of its part inside the plot, so today (still running) and a first day
@@ -693,7 +692,7 @@ export async function mount(ctx) {
           }],
           setCursor: [(u) => {
             const i = u.cursor.idx;
-            if (i == null || u.cursor.left < 0) { readout.textContent = 'Point at a day for its figures.'; return; }
+            if (i == null || u.cursor.left < 0) { readout.textContent = dayHint(); return; }
             const x = days[i];
             readout.textContent = x.max_c == null ? `${formatDate(x.t_ms, tz, { now: now() })}: no reading (awake ${pct(x.coverage_pct, 0)})`
               : `${formatDate(x.t_ms, tz, { now: now() })}: ${format(x.min_c, 'temperature')} to ${format(x.max_c, 'temperature')}, most ${format(x.p15_c, 'temperature')} to ${format(x.p85_c, 'temperature')} · awake ${pct(x.coverage_pct, 0)}`;
@@ -731,11 +730,16 @@ export async function mount(ctx) {
   }
 }
 
+const carsHint = () => `${byTouch() ? 'Tap' : 'Point at'} the chart for each car’s day.`;
+const timeHint = () => `${byTouch() ? 'Tap' : 'Point at'} the chart for the values at a time.`;
+const dayHint = () => `${byTouch() ? 'Tap' : 'Point at'} a day for its figures.`;
+const dotHint = () => (byTouch() ? 'Tap a dot; tap it again to open the charge.' : 'Point at a dot; click it to open the charge.');
+
 const SERIES = {
   outside: { label: 'Outside', color: '--warm', cover: 'tp.chart.outside' },
   cabin: { label: 'Cabin', color: '--live', cover: 'tp.chart.inside' },
   battery: { label: 'Battery', color: '--c-regen', cover: null },
-  setpoint: { label: 'Set point (climate on)', color: '--c-elev', cover: 'tp.chart.setpoint' },
+  setpoint: { label: 'Set point (climate on)', short: 'Set point', color: '--c-elev', cover: 'tp.chart.setpoint' },
 };
 
 function bucketWords(ms) {

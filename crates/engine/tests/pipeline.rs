@@ -3215,7 +3215,7 @@ fn a_whole_rebuild_asked_for_with_no_writer_after_the_stop_ended_puts_no_mark() 
         let r = k.engine.rebuild_because(
             engine::Scope::car(car),
             engine::jobs::What::WHOLE,
-            engine::versions::Cause::import_moved(),
+            engine::versions::Cause::preferred_key(),
             false,
         );
         assert!(r.is_err(), "a rebuild job was started once the engine had stopped: {r:?}");
@@ -3303,7 +3303,7 @@ fn a_whole_rebuild_asked_for_before_a_kill_is_left_to_the_full_rebuild_that_come
                         assert!(std::time::Instant::now() < until, "never at its decoding");
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                     }
-                    let cause = engine::versions::Cause::import_moved();
+                    let cause = engine::versions::Cause::preferred_key();
                     let job = e.rebuild_because(Scope::car(car), engine::jobs::What::WHOLE, cause, true).unwrap();
                     asked = Some(job.id);
                     e.full_rebuild_hold_at(None);

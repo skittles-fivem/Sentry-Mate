@@ -30,13 +30,14 @@
 .charges-table .col-place { --min: round(10rem, var(--e)); } /* (it takes the room the other columns leave: app.css, col-grow) */
 .place-link:hover, .cost-link:hover { color: var(--live-ink); }
 .cost-link { display: inline-flex; align-items: center; gap: round(0.25rem, var(--e)); }
+:root:not([data-phone]) .charges-table a.cost-link { display: inline-flex; flex-direction: row; } /* (as .main it would be a block or a column: the pen's room would push the price in from its rate, or down) */
 .cost-link .ico { color: var(--text-3); }
 .cost-link.is-missing { color: var(--text-3); }
 /* a narrower table: power goes, the battery levels take the range's line under the energy added, the
    efficiency keeps its number only; narrower still the AC or DC pill goes under the charging time */
 .charges-table { container: charges-list / inline-size; }
 .charges-table .car-name { display: block; max-width: round(8rem, var(--e)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.charges-table :is(.added-soc, .dur-kind) { display: none; }
+.charges-table :is(.added-soc, .dur-kind, .kind-power) { display: none; }
 @container charges-list (max-width: 80rem) {
   :root:not([data-phone]) .charges-table :is(.col-power, .col-soc, .added-range) { display: none; }
   :root:not([data-phone]) .charges-table .tbl .col-cost { padding-right: round(1.25rem, var(--e)); } /* (the last one now) */
@@ -48,7 +49,7 @@
   :root:not([data-phone]) .charges-table .col-kind { display: none; }
   :root:not([data-phone]) .charges-table .dur-kind { display: flex; justify-content: flex-end; }
 }
-/* the kind of charger: its own column, under the place where the table is narrow */
+/* the kind of charger: its own column; beside the place where the table is narrower, under it where it is narrower still */
 .charger-tag { display: inline-flex; width: fit-content; align-items: center; height: round(1.375rem, var(--e)); padding: 0 round(0.5rem, var(--e)); border-radius: round(0.375rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; white-space: nowrap; color: var(--text-2); background: var(--glass); box-shadow: inset 0 0 0 1px var(--line-2); }
 .charger-tag--supercharger { color: var(--power-ink); background: var(--glass-3); box-shadow: none; }
 .charger-tag--home { color: var(--warm-ink); background: var(--warm-soft); box-shadow: none; }
@@ -58,14 +59,17 @@ a.charger-tag:hover { color: var(--live-ink); }
   :root:not([data-phone]) .charges-table .col-charger { display: none; }
   :root:not([data-phone]) .charges-table .place-charger { display: block; }
 }
+@container charges-list (66rem < width <= 80rem) {
+  :root:not([data-phone]) .charges-table .col-place > .cell-text { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: round(0.625rem, var(--e)); align-content: center; }
+  :root:not([data-phone]) .charges-table .place-charger { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
+  :root:not([data-phone]) .charges-table .place-charger:nth-child(2) { grid-row: 1; } /* (no address: one row, no gap under it) */
+}
 /* the pen only on the row's hover or keyboard focus (always on a phone, where there is no hover) */
 .charges-table .cost-pen { opacity: 0; }
 :root:not([data-phone]) .charges-table .cost-pen { order: -1; } /* (unseen, it would hold the price off the column's edge) */
 .charges-table tr:hover .cost-pen, .charges-table .cost-link:focus-visible .cost-pen { opacity: 1; }
 :root[data-phone] .charges-table .cost-pen { opacity: 1; }
 @media (hover: none) { .charges-table .cost-pen { opacity: 1; } }
-/* (the pen before the price: a price and its rate under it end at one right edge) */
-:root:not([data-phone]) .charges-table .cost-pen { order: -1; }
 .kind-pill { display: inline-flex; width: fit-content; align-items: center; height: round(1.375rem, var(--e)); padding: 0 round(0.5rem, var(--e)); border-radius: round(0.375rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; letter-spacing: 0.04em; }
 .kind-pill--ac { color: var(--warm-ink); background: var(--warm-soft); }
 .kind-pill--dc { color: var(--power-ink); background: var(--glass-3); }
@@ -197,7 +201,10 @@ a.charger-tag:hover { color: var(--live-ink); }
   .places-map { height: round(30rem, var(--e)); }
 }
 @container page (max-width: 85.375rem) {
-  .charges-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: round(1rem, var(--e)); }
+  /* (three figures over two: six tracks, so both rows are as wide as the card) */
+  .charges-metrics { grid-template-columns: repeat(6, minmax(0, 1fr)); row-gap: round(1rem, var(--e)); }
+  .charges-metrics .metric { grid-column: span 2; }
+  .charges-metrics .metric:nth-child(n + 4) { grid-column: span 3; }
   .charges-metrics .metric:nth-child(4) { padding-left: 0; border-left: 0; }
   .stats-grid { grid-template-columns: minmax(0, 1fr); }
   .habit-lists { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -209,7 +216,10 @@ a.charger-tag:hover { color: var(--live-ink); }
 @container page (max-width: 50rem) {
   .charges-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: round(1rem, var(--e)); }
   .charges-metrics .metric { padding: 0; border-left: 0; }
-  .habit-lists, .habit-figures { grid-template-columns: minmax(0, 1fr); }
+  .charges-metrics .metric:nth-child(n) { grid-column: auto; }
+  .habit-lists { grid-template-columns: minmax(0, 1fr); }
+  .habit-figures { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: round(1rem, var(--e)); }
+  :is(.charges-metrics, .habit-figures) > .metric:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .socmap, .socmap-axis { grid-template-columns: round(3.75rem, var(--e)) repeat(var(--n), minmax(0, 1fr)); }
   .socmap-y { padding-right: round(0.25rem, var(--e)); }
 }
@@ -248,12 +258,44 @@ a.charger-tag:hover { color: var(--live-ink); }
 :root[data-phone] .charges-page .tbl:not(.tbl--keep) .cell-num { align-items: flex-start; }
 :root[data-phone] .charges-page .tbl:not(.tbl--keep) .cell-text > * { white-space: normal; overflow: visible; }
 :root[data-phone] .charges-page .tbl:not(.tbl--keep) td:has(> .flag-icons:empty) { display: none; }
+/* the list as cards: the car (of several), the place with its charger, the start and the end on one line, then the figures,
+   three to a row where they fit. By order: the columns stay as they are for the table and the CSV */
+:root[data-phone] .charges-table .tbl:not(.tbl--keep) > tbody > tr:not(.tbl-empty, .tbl-skel) {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(round(5.625rem, var(--e)), calc(6.5 * var(--fs-floor)))), 1fr));
+  gap: round(0.5rem, var(--e)) round(0.625rem, var(--e)); padding-block: round(0.625rem, var(--e));
+}
+:root[data-phone] .charges-table .tbl td:is(.col-charger, .col-kind, .col-power) { display: none; } /* (beside the place and under the time) */
+:root[data-phone] .charges-table .tbl td:is(.col-car, .col-place, .col-start) { grid-column: 1 / -1; }
+:root[data-phone] .charges-table .tbl td.col-car { order: -3; }
+:root[data-phone] .charges-table .tbl td.col-place { order: -2; font-size: max(0.9375rem, var(--fs-floor)); }
+:root[data-phone] .charges-table .tbl td.col-start { order: -1; font-size: inherit; }
+:root[data-phone] .charges-table .tbl td:is(.col-grid, .col-eff, .col-cost) { order: 1; }
+:root[data-phone] .charges-table .tbl:not(.tbl--keep) > tbody > tr > td[data-label]:is(.col-place, .col-start)::before { display: none; }
+:root[data-phone] .charges-table .car-name { max-width: none; white-space: normal; }
+:root[data-phone] .charges-table .col-place > .cell-text { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: round(0.625rem, var(--e)); }
+:root[data-phone] .charges-table .tbl .col-place .main { font-size: inherit; }
+:root[data-phone] .charges-table .col-place .sub:not(.place-charger) { grid-column: 1 / -1; }
+:root[data-phone] .charges-table .place-charger { display: block; grid-column: 2; grid-row: 1; }
+:root[data-phone] .charges-table .place-charger:not(:has(.charger-tag)) { display: none; } /* (a dash with no name over it says nothing) */
+:root[data-phone] .charges-table a.charger-tag { position: relative; }
+:root[data-phone] .charges-table a.charger-tag::after { content: ""; position: absolute; inset: calc((100% - var(--tap)) / 2) 0; } /* (as tall as a finger, in the room of a tag) */
+:root[data-phone] .charges-table .col-start > .cell-text { flex-flow: row wrap; align-items: center; column-gap: round(0.375rem, var(--e)); }
+:root[data-phone] .charges-table .tbl .col-start a.main { min-height: 0; padding-block: round(0.25rem, var(--e)); margin-block: round(-0.25rem, var(--e)); }
+:root[data-phone] .charges-table .dur-kind { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.125rem, var(--e)) round(0.375rem, var(--e)); }
+:root[data-phone] .charges-table .kind-power { display: inline; }
+:root[data-phone] .charges-table .soc-bar { order: 1; max-width: 100%; }
+:root[data-phone] .charges-table .eff { grid-template-columns: minmax(0, 1fr); gap: round(0.25rem, var(--e)); }
+:root[data-phone] .charges-table .eff-val { order: -1; white-space: normal; }
+:root[data-phone] .charges-table .eff-bar { width: round(3.5rem, var(--e)); max-width: 100%; }
 :root[data-phone] .places-table .cell-text { max-width: none; }
 :root[data-phone] .places-table .set-price { height: auto; min-height: var(--tap); padding-block: round(0.25rem, var(--e)); white-space: normal; text-align: left; }
+:root[data-phone] .places-table .set-price { margin-left: calc(-1 * round(0.625rem, var(--e)) - 1px); } /* (a button without a box: its icon starts at the card's text edge) */
 :root[data-phone] .charges-page .cost-link { min-height: var(--tap); }
 :root[data-phone] .charges-page .stats-scope { min-width: 0; flex: 1 0 100%; }
-:root[data-phone] .charges-page .chart-side { flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-start; }
-:root[data-phone] .charges-page .chart-read { flex: 1 1 100%; text-align: left; }
+/* (a chart's name and its button share a line, the readout has the next one) */
+:root[data-phone] .charges-page .chart-side { display: contents; }
+:root[data-phone] .charges-page .chart-title { flex: 1 1 0; min-width: 0; }
+:root[data-phone] .charges-page .chart-read { order: 2; flex: 1 1 100%; text-align: left; }
 :root[data-phone="tall"] .charges-page .filter-bar > .pick-btn { grid-column: 1 / -1; }
 :root[data-phone] .charges-page .panel-side { justify-content: flex-start; max-width: 100%; }
 /* ("Follows the period: ..." takes a second line where it is wider than the panel, at a large Interface size) */

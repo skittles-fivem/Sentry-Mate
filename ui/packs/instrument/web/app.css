@@ -500,9 +500,10 @@ ul { margin: 0; padding: 0; list-style: none; }
   border-radius: round(0.625rem, var(--e)); border: 1px solid var(--line-2); background: var(--glass-2); color: var(--text);
   font-weight: 500; font-size: 0.84375rem; white-space: nowrap; transition: background 120ms, border-color 120ms;
 }
-.btn:hover { background: var(--glass-3); border-color: var(--line-3); }
+/* (hover only where a pointer can hover: a finger's tap left the colour on until the next tap) */
+@media (hover: hover) { .btn:hover { background: var(--glass-3); border-color: var(--line-3); } }
 .btn--ghost { background: transparent; border-color: transparent; color: var(--text-2); }
-.btn--ghost:hover { background: var(--glass); color: var(--text); }
+@media (hover: hover) { .btn--ghost:hover { background: var(--glass); color: var(--text); } }
 .btn--sm { height: round(1.875rem, var(--e)); padding: 0 round(0.625rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); border-radius: round(0.5rem, var(--e)); }
 .btn--icon { width: round(2.25rem, var(--e)); padding: 0; }
 .btn[hidden] { display: none; }
@@ -512,7 +513,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   display: inline-flex; align-items: center; gap: round(0.4375rem, var(--e)); height: round(1.75rem, var(--e)); padding: 0 round(0.6875rem, var(--e)); border: 0; border-radius: round(0.5rem, var(--e));
   background: transparent; color: var(--text-2); font-size: max(0.78125rem, var(--fs-floor)); font-weight: 500; white-space: nowrap;
 }
-.seg-btn:hover { color: var(--text); }
+@media (hover: hover) { .seg-btn:hover { color: var(--text); } }
 .page-tabs { display: flex; width: fit-content; max-width: 100%; align-self: flex-start; margin-bottom: var(--gap); }
 .page-tabs .seg-btn { text-decoration: none; }
 .im > .page-tabs { margin-bottom: 0; }
@@ -543,18 +544,19 @@ ul { margin: 0; padding: 0; list-style: none; }
    --head-gap, and the head takes it off its own margin (the two would add up) */
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: round(1.5rem, var(--e)); margin-bottom: max(0px, round(1.375rem, var(--e)) - var(--head-gap, 0px)); }
 .page-title { font-family: var(--font-display); font-weight: 600; font-size: 1.875rem; --LH: round(calc(1.1 * 1em), 2px); letter-spacing: -0.02em; }
-.page-sub { margin-top: round(0.375rem, var(--e)); color: var(--text-2); font-size: 0.84375rem; display: flex; align-items: center; gap: round(0.625rem, var(--e)); flex-wrap: wrap; }
+.page-sub { margin-top: round(0.375rem, var(--e)); color: var(--text-2); font-size: 0.84375rem; display: flex; align-items: center; gap: round(0.125rem, var(--e)) round(0.625rem, var(--e)); flex-wrap: wrap; } /* (its facts run on as text, line after line) */
 .page-sub .sep { width: round(0.1875rem, var(--e)); height: round(0.1875rem, var(--e)); border-radius: 50%; background: var(--text-3); }
 /* the dot between two parts is drawn with the part after it, in the gap at its left: where the line wraps there, the dot
    falls outside the line's own box and is cut, so none is left at a line's end or start */
-:root:not([data-phone]) .page-sub:has(> .sep) { column-gap: round(1.4375rem, var(--e)); clip-path: inset(round(-0.5rem, var(--e)) -100vw round(-0.5rem, var(--e)) round(-0.375rem, var(--e))); }
-:root:not([data-phone]) .page-sub > .sep { display: none; }
-:root:not([data-phone]) .page-sub > .sep + * { position: relative; }
-:root:not([data-phone]) .page-sub > .sep + *::before {
+.page-sub:has(> .sep) { column-gap: round(1.4375rem, var(--e)); clip-path: inset(round(-0.5rem, var(--e)) -100vw round(-0.5rem, var(--e)) round(-0.375rem, var(--e))); }
+.page-sub > .sep { display: none; }
+.page-sub > .sep + * { position: relative; }
+.page-sub > .sep + *::before {
   content: ""; position: absolute; left: round(-0.8125rem, var(--e)); top: calc(0.5lh - round(0.09375rem, 1px));
   width: round(0.1875rem, var(--e)); height: round(0.1875rem, var(--e)); border-radius: 50%; background: var(--text-3);
 }
 .page-actions { display: flex; align-items: center; gap: round(0.625rem, var(--e)); flex: none; min-width: 0; max-width: 100%; }
+.page-steps { display: contents; } /* (the previous and next arrows: a pair of their own on an upright phone) */
 /* a name of one long word (a car's can be) breaks inside the head, never past the window */
 .page-title, .eyebrow, .page-sub { overflow-wrap: anywhere; }
 /* the same in a panel's title, its side text and a note; in a button, a chip or a choice the name is one line, cut
@@ -601,11 +603,12 @@ body { overflow-wrap: break-word; }
 :where(.panel-head > :not(.panel-title)) { flex-shrink: 10000; } /* (no weight: a switch or a mark of a fixed size keeps it) */
 .panel-head > .row { justify-content: flex-end; }
 /* a small button in the head reaches past the title's line, so titles of cards side by side stand at one height */
-:root:not([data-phone]) .panel-head > .btn--sm, :root:not([data-phone]) .panel-head > .row > .btn--sm:only-child { margin-block: round(-0.375rem, var(--e)); } /* (several in a row may wrap: they keep their room) */
+:root:not([data-phone]) .panel-head > .btn--sm, :root:not([data-phone]) .panel-head > :is(.row, .panel-side) > .btn--sm:only-child { margin-block: round(-0.375rem, var(--e)); } /* (several in a row may wrap: they keep their room) */
 .panel-title { display: flex; align-items: center; gap: round(0.5625rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; color: var(--text-2); }
 .panel-title .ico { color: var(--text-3); width: round(1rem, var(--e)); height: round(1rem, var(--e)); }
 .panel-link { display: inline-flex; align-items: center; gap: round(0.25rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); color: var(--text-2); border-radius: round(0.375rem, var(--e)); }
 .panel-link:hover { color: var(--live-ink); }
+.panel-head :is(.zoom-hint, .chart-time), :where(.panel-head > .faint, .panel-head > .panel-side > .faint) { font-size: max(0.78125rem, var(--fs-floor)); }
 
 .metric { display: flex; flex-direction: column; gap: round(0.25rem, var(--e)); min-width: 0; }
 .metric-label { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); font-weight: 500; }
@@ -699,7 +702,7 @@ body { overflow-wrap: break-word; }
 @keyframes pop { from { opacity: 0; transform: translateY(round(-0.375rem, var(--e))) scale(0.985); } to { opacity: 1; transform: none; } }
 .sw-search { display: flex; align-items: center; gap: round(0.75rem, var(--e)); padding: 0 round(1.125rem, var(--e)); height: round(3.875rem, var(--e)); border-bottom: 1px solid var(--line); }
 .sw-search > .ico { width: round(1.25rem, var(--e)); height: round(1.25rem, var(--e)); color: var(--live-ink); }
-.sw-search input { flex: 1; height: 100%; border: 0; background: transparent; outline: none; font-size: 1.0625rem; color: var(--text); }
+.sw-search input { flex: 1; min-width: 0; height: 100%; border: 0; background: transparent; outline: none; font-size: 1.0625rem; color: var(--text); }
 .sw-search input::placeholder { color: var(--text-3); }
 .sw-list { flex: 1; overflow-y: auto; padding: round(0.5rem, var(--e)) round(0.5rem, var(--e)) round(0.625rem, var(--e)); scrollbar-color: rgba(150, 182, 240, 0.25) transparent; }
 .sw-group-label { display: flex; justify-content: space-between; padding: round(0.75rem, var(--e)) round(0.75rem, var(--e)) round(0.375rem, var(--e)); font-size: max(0.6875rem, var(--fs-floor)); font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; color: var(--text-3); }
@@ -905,10 +908,17 @@ body { overflow-wrap: break-word; }
 /* ------------------------------------------------------------------ key-value lists, day strip, legends, recent cards */
 .kv { display: flex; flex-direction: column; gap: round(0.875rem, var(--e)); margin: 0; }
 .kv-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: round(0.25rem, var(--e)) round(0.75rem, var(--e)); }
-.kv dt { display: flex; align-items: center; gap: round(0.5rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); } /* (as the value: only a name longer than its whole line wraps) */
+.kv dt { display: flex; align-items: baseline; gap: round(0.5rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); } /* (as the value: only a name longer than its whole line wraps) */
 .kv dt .ico { color: var(--text-3); width: round(1rem, var(--e)); height: round(1rem, var(--e)); }
+/* (as tall as a line of the name and beside its first one: the words give the row its baseline, never the drawing) */
+.kv dt > .ico { align-self: flex-start; height: 1lh; }
 .kv dd { margin: 0 0 0 auto; text-align: right; font-size: 0.875rem; font-weight: 500; min-width: 0; overflow-wrap: break-word; } /* (a long value takes a line of its own, and wraps there) */
 .kv dd .unit { font-size: max(0.78125rem, var(--fs-floor)); }
+.kv dd > .src { text-align: left; }
+/* a phone: the value stays beside its name, whatever its length: each is as wide as its words, and where both do not fit
+   they wrap in columns of their own (a page's own columns for its rows still win; a row with a button or a field, on
+   either side, wraps as before) */
+:where(:root[data-phone]) .kv-row:where(:not(:has(.btn, .select, .input))) { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, max-content); align-items: baseline; }
 .ok { color: var(--live-ink); }
 .warn { color: var(--warm-ink); }
 .today-grid { display: grid; grid-template-columns: 1fr 1fr; gap: round(0.875rem, var(--e)) round(1rem, var(--e)); }
@@ -983,13 +993,17 @@ body { overflow-wrap: break-word; }
 .tl-list { padding: round(0.625rem, var(--e)) 0; }
 .tl-item { position: relative; display: grid; grid-template-columns: round(10rem, var(--e)) round(1.375rem, var(--e)) minmax(0, 1fr) round(6.5rem, var(--e)) round(1rem, var(--e)); column-gap: round(1rem, var(--e)); align-items: center; min-height: round(3.625rem, var(--e)); padding: 0 round(1.25rem, var(--e)); color: inherit; }
 .tl-item--link { cursor: pointer; transition: background 80ms; }
-.tl-item--link:hover { background: rgba(146, 176, 236, 0.055); }
-.tl-item--link:hover .row-chev { color: var(--text); }
+@media (hover: hover) {
+  .tl-item--link:hover { background: rgba(146, 176, 236, 0.055); }
+  .tl-item--link:hover .row-chev { color: var(--text); }
+}
 .tl-item--link:focus-visible { outline-offset: round(-0.125rem, var(--e)); border-radius: round(0.375rem, var(--e)); }
 .tl-item[data-state="driving"] { background: linear-gradient(90deg, rgba(63, 224, 208, 0.06), transparent 55%); }
 .tl-item[data-state="charging"] { background: linear-gradient(90deg, rgba(245, 181, 74, 0.06), transparent 55%); }
-.tl-item[data-state="driving"]:hover { background: linear-gradient(90deg, rgba(63, 224, 208, 0.1), rgba(146, 176, 236, 0.05) 55%); }
-.tl-item[data-state="charging"]:hover { background: linear-gradient(90deg, rgba(245, 181, 74, 0.1), rgba(146, 176, 236, 0.05) 55%); }
+@media (hover: hover) {
+  .tl-item[data-state="driving"]:hover { background: linear-gradient(90deg, rgba(63, 224, 208, 0.1), rgba(146, 176, 236, 0.05) 55%); }
+  .tl-item[data-state="charging"]:hover { background: linear-gradient(90deg, rgba(245, 181, 74, 0.1), rgba(146, 176, 236, 0.05) 55%); }
+}
 .tl-time { font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); white-space: nowrap; }
 .tl-rail { position: relative; align-self: stretch; }
 /* The line and the dot are one drawing with one middle: as boxes of their own a browser puts each on whole pixels of
@@ -1184,7 +1198,9 @@ a.tl-kind:hover { color: var(--live-ink); }
   display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); height: round(2.25rem, var(--e)); padding: 0 round(0.75rem, var(--e)); max-width: round(26rem, var(--e));
   border-radius: round(0.625rem, var(--e)); border: 1px solid var(--line-2); background: var(--glass-2); color: var(--text); text-align: left;
 }
-.period-btn:hover, .period-btn[aria-expanded="true"] { border-color: var(--line-3); background: var(--glass-3); }
+.period-btn[aria-expanded="true"] { border-color: var(--line-3); background: var(--glass-3); }
+@media (hover: hover) { .period-btn:not(:disabled):hover { border-color: var(--line-3); background: var(--glass-3); } }
+.period-btn:disabled { cursor: default; }
 .period-btn .ico { color: var(--text-2); }
 .period-text { display: flex; flex-direction: column; min-width: 0; --LH: round(calc(1.15 * 1em), 2px); }
 .period-label { font-weight: 600; font-size: max(0.8125rem, var(--fs-floor)); white-space: nowrap; }
@@ -1229,7 +1245,10 @@ a.tl-kind:hover { color: var(--live-ink); }
 .menu-item .ico { margin-top: round(0.125rem, var(--e)); color: var(--text-3); }
 .menu-item b { display: block; font-weight: 600; color: var(--text); }
 .menu-item span span { display: block; font-size: max(0.78125rem, var(--fs-floor)); --LH: round(calc(1.35 * 1em), 2px); }
-.menu-item:hover, .menu-item.is-active { background: var(--live-soft); box-shadow: inset 0 0 0 1px var(--live-line); }
+.menu-item.is-active { background: var(--live-soft); box-shadow: inset 0 0 0 1px var(--live-line); }
+@media (hover: hover) { .menu-item:hover { background: var(--live-soft); box-shadow: inset 0 0 0 1px var(--live-line); } }
+.menu-groups, .sw-list, .dialog-body { overscroll-behavior: contain; }
+:is(.menu-groups, .sw-list)[autofocus]:focus { outline: none; } /* (a finger opened the sheet and the list has the focus, core/carswitch.js) */
 .menu-item[aria-current="page"] b { color: var(--live-ink); }
 .menu-item mark { background: var(--live-soft); color: inherit; border-radius: round(0.1875rem, var(--e)); }
 .menu-empty { grid-column: 1 / -1; padding: round(2rem, var(--e)) round(0.625rem, var(--e)); color: var(--text-2); }
@@ -1246,6 +1265,7 @@ a.tl-kind:hover { color: var(--live-ink); }
 /* a switch: a real checkbox, drawn as a toggle */
 .switch { position: relative; display: inline-flex; flex: none; width: round(2.5rem, var(--e)); height: round(1.5rem, var(--e)); }
 .switch input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; z-index: 1; }
+:root[data-phone] .switch input { inset: calc((100% - var(--tap)) / 2) auto auto calc((100% - var(--tap)) / 2); width: var(--tap); height: var(--tap); } /* (a finger's room round it; nothing drawn moves) */
 .switch i { position: absolute; inset: 0; border-radius: 99px; background: var(--glass-3); box-shadow: inset 0 0 0 1px var(--line-2); transition: background 120ms; }
 .switch i::after { content: ""; position: absolute; top: round(0.1875rem, var(--e)); left: round(0.1875rem, var(--e)); width: round(1.125rem, var(--e)); height: round(1.125rem, var(--e)); border-radius: 50%; background: var(--text-2); transition: transform 120ms, background 120ms; }
 .switch input:checked + i { background: var(--live-soft); box-shadow: inset 0 0 0 1px var(--live-line); }
@@ -1314,7 +1334,7 @@ a.tl-kind:hover { color: var(--live-ink); }
 .page-head-text { min-width: 0; }
 .page-purpose { margin-top: round(0.375rem, var(--e)); max-width: round(52rem, var(--e)); color: var(--text-2); }
 .btn--primary { background: linear-gradient(180deg, var(--live-solid), var(--live-solid-2)); border-color: transparent; color: var(--text-on-live); font-weight: 600; }
-.btn--primary:hover { background: linear-gradient(180deg, var(--live-solid-hi), var(--live-solid)); border-color: transparent; }
+@media (hover: hover) { .btn--primary:hover { background: linear-gradient(180deg, var(--live-solid-hi), var(--live-solid)); border-color: transparent; } }
 .btn--danger { color: var(--danger-ink); }
 .btn:disabled, .btn[aria-disabled="true"] { opacity: 0.5; cursor: default; pointer-events: none; }
 .btn .ico { width: round(1rem, var(--e)); height: round(1rem, var(--e)); }
@@ -1327,6 +1347,7 @@ a.tl-kind:hover { color: var(--live-ink); }
    The weight is that of one class, so a page's own rule for its note still wins */
 :where(.kv, .strip, .chart, .figures, .hbars, .tbl-scroll, .setting, .wcr-conn-list, .delta-chart, .curve-wrap) + :is(.note, .setting-note) { margin-top: round(0.75rem, var(--e)); }
 :where(.chart-block) + .note { margin-top: round(0.5rem, var(--e)); } /* (the block has 4 px of its own under its chart) */
+p:where(.note:not([hidden])) + p:where(.note) { margin-top: round(0.5rem, var(--e)); } /* (just over the reset's weight) */
 :where(.setting-control) > :is(.note, .setting-note) { margin-top: 0; } /* (its own gap spaces them) */
 /* the figures of a part picked in a chart: their labels in one line, whether or not a figure has a line of explanation */
 .selection { align-items: flex-start; }
@@ -1341,7 +1362,7 @@ a.tl-kind:hover { color: var(--live-ink); }
 .metric-value .q-u, .head-stat dd .q-u, .state-tile-value .q-u { font-family: var(--font); font-size: max(0.8125rem, var(--fs-floor)); margin-left: round(0.25rem, var(--e)); letter-spacing: 0; }
 .q.is-missing .q-v { color: var(--text-3); }
 .q-why { white-space: normal; font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); font-weight: 400; font-family: var(--font); letter-spacing: 0; }
-.metric-value .q-why { display: block; margin-top: round(0.25rem, var(--e)); }
+.metric-value .q-why { display: block; margin-top: round(0.5rem, var(--e)); --LH: round(calc(1.35 * 1em), 2px); } /* (level with the .explain of the figure beside it) */
 .explain { margin-top: round(0.25rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); --LH: round(calc(1.35 * 1em), 2px); }
 
 /* tables (core/table.js): sortable, paged by cursor, with Download CSV */
@@ -1509,6 +1530,7 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 
 /* key figures in a row */
 .figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(10rem, var(--e))), 1fr)); gap: round(1.125rem, var(--e)) round(1.25rem, var(--e)); }
+:root[data-phone] :is(.figures, .wcr-figs, .st-totals) { grid-template-columns: repeat(auto-fit, minmax(min(100%, round(8.5rem, var(--e))), 1fr)); gap: round(1rem, var(--e)); }
 
 /* activity strip (core/strip.js): states only the strip has */
 [data-state="vbus"] { --dot: var(--st-parked); }
@@ -1656,12 +1678,15 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 .legend-chip[aria-pressed="false"] { opacity: 0.5; text-decoration: line-through; }
 .legend-swatch { width: round(0.875rem, var(--e)); height: round(0.1875rem, var(--e)); border-radius: round(0.125rem, var(--e)); background: var(--c); }
 .legend-val { color: var(--text); font-weight: 600; }
-/* an upright phone has two lines' names beside each other, each with its value at the end; a value too wide to stand
-   beside its name (a lowest and highest) goes under it, and never past its half of the screen */
+/* an upright phone has two lines' names beside each other, each with its value under it, where the name starts, and
+   never past its half of the screen */
 :root[data-phone="tall"] .legend:has(> .legend-chip > .steady) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); flex: 1 1 100%; }
-:root[data-phone="tall"] .legend > .legend-chip:has(> .steady) { width: auto; height: auto; min-height: var(--tap); flex-wrap: wrap; row-gap: 0; padding-block: round(0.25rem, var(--e)); white-space: normal; text-align: left; }
+:root[data-phone="tall"] .legend > .legend-chip:has(> .steady) { width: auto; height: auto; min-height: var(--tap); flex-wrap: wrap; align-content: start; row-gap: 0; padding-block: round(0.25rem, var(--e)); white-space: normal; text-align: left; }
 :root[data-phone="tall"] .legend > .legend-chip:has(> .steady) > span:not(.steady) { flex: 1 1 0; }
-:root[data-phone="tall"] .legend > .legend-chip > .steady { margin-left: auto; min-width: 0; max-width: 100%; text-align: right; }
+/* (the line's colour beside the first line of its name; a last one without a neighbour takes the whole row) */
+:root[data-phone="tall"] .legend > .legend-chip:has(> .steady) > .legend-swatch { align-self: flex-start; margin-top: round(calc((1lh - round(0.1875rem, var(--e))) / 2), var(--e)); }
+:root[data-phone="tall"] .legend:has(> .legend-chip > .steady) > .legend-chip:last-child:nth-child(odd) { grid-column: 1 / -1; }
+:root[data-phone="tall"] .legend > .legend-chip > .steady { --name-in: calc(round(0.875rem, var(--e)) + round(0.4375rem, var(--e))); flex: 1 1 calc(100% - var(--name-in)); margin-left: var(--name-in); min-width: 0; max-width: 100%; text-align: left; }
 
 /* bar lists (time at each speed, top destinations) */
 .list-title { font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); margin-bottom: round(0.625rem, var(--e)); }
@@ -1674,7 +1699,7 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 .hbar-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); }
 .hbar { position: relative; height: round(0.5rem, var(--e)); border-radius: 99px; background: rgba(150, 182, 240, 0.08); overflow: hidden; }
 .hbar > i { position: absolute; inset: 0 auto 0 0; width: var(--w); border-radius: inherit; background: var(--live); opacity: 0.75; }
-.hbar-val { white-space: nowrap; color: var(--text-2); padding-inline-end: 1px; } /* the text's own subpixel width can pass its whole-pixel column */
+.hbar-val { white-space: nowrap; color: var(--text-2); text-align: right; padding-inline-end: 1px; } /* the text's own subpixel width can pass its whole-pixel column */
 
 /* an icon and the words beside it (core/fmt.js withIcon) */
 .with-icon { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); min-width: 0; }
@@ -1874,6 +1899,7 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
   /* solid, so the page never shows through behind the tab labels */
   background: var(--bg-1);
   border-top: 1px solid var(--line);
+  min-height: calc(var(--dock-h) + 1px); justify-content: flex-end; /* (its bars may be built a moment after the first paint: their room is there) */
 }
 /* shown on every page with a period from its first paint (the router sets data-has-period as it starts), so the dock
    never grows over the page once it is there */
@@ -1911,19 +1937,29 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 :root[data-phone] .tbl-sort { min-height: var(--tap); }
 
 /* sheets: menus, pickers and dialogs come up from the bottom, as wide as the screen, and fit above the
-   keyboard (the page's height shrinks with it: interactive-widget=resizes-content in index.html) */
+   keyboard (the page's height shrinks with it: interactive-widget=resizes-content in index.html; an iPhone's keyboard
+   covers the page instead: core/frame.js says how much of it, --kb) */
 :root[data-phone] :is(.popover, .account-menu) {
-  top: auto !important; left: 0 !important; right: 0; bottom: 0; width: auto; max-width: none;
-  max-height: calc(100dvh - var(--safe-t) - round(2.5rem, var(--e)));
+  top: auto !important; left: 0 !important; right: 0; bottom: var(--kb, 0px); width: auto; max-width: none;
+  max-height: calc(100dvh - var(--kb, 0px) - var(--safe-t) - round(2.5rem, var(--e)));
   padding-bottom: calc(round(0.875rem, var(--e)) + var(--safe-b)); padding-left: max(round(1rem, var(--e)), var(--safe-l)); padding-right: max(round(1rem, var(--e)), var(--safe-r));
   border-radius: round(1.25rem, var(--e)) round(1.25rem, var(--e)) 0 0; border-width: 1px 0 0;
   overscroll-behavior: contain;
 }
 :root[data-phone] :is(.dialog, .menu-panel, .switcher, dialog.dialog--advice) {
-  width: 100vw; max-width: 100vw; margin: auto 0 0; max-height: calc(100dvh - var(--safe-t) - round(1.5rem, var(--e)));
+  width: 100vw; max-width: 100vw; margin: auto 0 var(--kb, 0px); max-height: calc(100dvh - var(--kb, 0px) - var(--safe-t) - round(1.5rem, var(--e)));
   border-radius: round(1.25rem, var(--e)) round(1.25rem, var(--e)) 0 0; border-width: 1px 0 0;
   padding-bottom: var(--safe-b); overscroll-behavior: contain;
 }
+/* (its edge rises, not its box: a tap or a measurement meanwhile finds every button where it stays) */
+@keyframes sheet-up {
+  from { opacity: 0; clip-path: inset(round(2rem, var(--e)) 0 0 round round(1.25rem, var(--e)) round(1.25rem, var(--e)) 0 0); }
+  to { opacity: 1; clip-path: inset(round(-2rem, var(--e)) 0 0 round round(1.25rem, var(--e)) round(1.25rem, var(--e)) 0 0); }
+}
+:root[data-phone] :is(.dialog, .menu-panel, .switcher, dialog.dialog--advice)[open], :root[data-phone] :is(.popover, .account-menu):popover-open { animation: sheet-up 180ms ease-out; }
+/* (their ground is nearly solid: a blur behind it costs a phone frames and shows nothing) */
+:root[data-phone] :is(.dialog, .menu-panel, .switcher, .popover, .account-menu, .maplibregl-ctrl-group, .maplibregl-ctrl.map-style),
+:root[data-phone] :is(.dialog, .menu-panel, .switcher)::backdrop { backdrop-filter: none; }
 :root[data-phone] .dialog-actions { flex-wrap: wrap; }
 :root[data-phone] .dialog-actions > .btn { flex: 1 1 auto; }
 :root[data-phone] .menu-groups { grid-template-columns: minmax(0, 1fr); }
@@ -1943,6 +1979,15 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
   .sw-all::after { inset: calc(50% - round(1.375rem, var(--e))) round(-0.5rem, var(--e)); }
   .scrub-chip-x::after { inset: round(-0.4375rem, var(--e)); } /* (the chip's height and half the gap to the next one) */
 }
+/* a press shows at once, before the page it opens; and a double tap on a control is two taps, not a zoom (no weight: a
+   handle that is dragged keeps its own touch-action) */
+:root[data-phone] :is(.btn, .seg-btn, .tab, .menu-item, .period-btn, .period-preset, .sw-opt, .car-switch, .account-menu-link, .panel-link):active { opacity: 0.6; }
+:where(:root[data-phone] :is(button, a, label, summary)) { touch-action: manipulation; }
+/* the dock would stand over the keyboard and cover what is typed into (its room stays: nothing moves). The mark is
+   core/frame.js's: a :has() from the root would look through the whole page at every live value */
+@media (pointer: coarse) {
+  :root[data-phone][data-typing] .dock { visibility: hidden; }
+}
 /* nothing only on hover: what a hover would show is there to tap */
 @media (hover: none) {
   .tbl tbody tr:hover { background: none; }
@@ -1953,10 +1998,20 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
    The order is picked in the table's bar (.tbl-sort-pick). A table that must stay a table (a matrix of
    numbers) gets .tbl--keep: it scrolls sideways inside its panel with its first column held. */
 .tbl-sort-pick { display: none; }
-:root[data-phone] .tbl-sort-pick { display: block; flex: 1 1 round(10rem, var(--e)); min-width: 0; max-width: 100%; }
+.tbl-bar > span:empty:not(.grow, .tbl-count) { display: none; } /* (no CSV button, nothing picked: its gap would hold the count off the edge) */
+/* (wide enough for its words: beside another button it goes to the next row, where the CSV button always has room) */
+:root[data-phone] .tbl-sort-pick { display: block; flex: 1 1 min(round(11rem, var(--e)), calc(100% - round(6rem, var(--e)))); min-width: 0; max-width: 100%; }
 :root[data-phone] .tbl-bar { flex-wrap: wrap; row-gap: round(0.5rem, var(--e)); padding-left: round(1rem, var(--e)); padding-right: round(1rem, var(--e)); }
-:root[data-phone] .tbl-bar .panel-title { flex: 1 0 100%; }
-:root[data-phone] .tbl-bar > .tbl-csv { margin-left: 0; } /* (at the left, as in every other card's head) */
+/* two rows: the title with its count at the right edge, then the order of the rows with the CSV button */
+:root[data-phone] .tbl-bar > .panel-title { flex: 1 1 calc(100% - round(8rem, var(--e))); min-width: 0; order: -2; }
+:root[data-phone] .tbl-bar > .grow:first-child { order: -2; }
+:root[data-phone] .tbl-bar > .tbl-count { order: -1; margin-left: auto; }
+:root[data-phone] .tbl-bar > .tbl-csv { margin-left: 0; } /* (beside the order) */
+/* (no order to pick: the button follows the count, on the title's line where all three fit) */
+:root[data-phone] .tbl-bar:not(:has(> .tbl-sort-pick)) > .panel-title { flex: 1 1 auto; }
+:root[data-phone] .tbl-bar:not(:has(> .tbl-sort-pick)) > .tbl-csv { order: -1; }
+:root[data-phone] .vl-panel > .tbl-bar > .panel-title { flex: 1 1 0; } /* (its search takes the second row: the button stays in the first) */
+:root[data-phone] .vl-panel > .tbl-bar > .tbl-csv { order: -1; }
 :root[data-phone] .tbl-foot { flex-wrap: wrap; padding-left: round(1rem, var(--e)); padding-right: round(1rem, var(--e)); }
 /* every panel's text starts as far from the edge as a table's cards do: one left edge down the page */
 :root[data-phone] :is(.panel-pad, .charts-panel, .charges-summary, .trip-charts, .gauge-panel, .tl-panel, .tv-map-head, .tv-map-help, .tbl-note, .vd-summary) { padding-inline: round(1rem, var(--e)); }
@@ -1965,6 +2020,7 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 :root[data-phone] .tbl--keep :is(th, td):last-child { padding-right: round(1rem, var(--e)); }
 :root[data-phone] .tbl:not(.tbl--keep) :is(thead) { display: none; }
 :root[data-phone] .scroll-box { --box-h: min(round(30rem, var(--e)), round(down, 62svh, var(--e))); }
+:root[data-phone] :is(.scroll-box, .vl-box) { overscroll-behavior-y: auto; } /* (a swipe at the end of the box goes on down the page) */
 :root[data-phone] .tbl-box { border-top: 1px solid var(--line); }
 :root[data-phone] .tbl:not(.tbl--keep), :root[data-phone] .tbl:not(.tbl--keep) > tbody { display: block; width: 100%; }
 :root[data-phone] .tbl:not(.tbl--keep) > tbody > tr {
@@ -1977,6 +2033,8 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 }
 :root[data-phone] .tbl:not(.tbl--keep) > tbody > tr > td:first-child { grid-column: 1 / -1; font-size: max(0.9375rem, var(--fs-floor)); }
 :root[data-phone] .tbl:not(.tbl--keep) > tbody > tr > td.card-wide { grid-column: 1 / -1; } /* (a sentence, not a figure) */
+/* one line height for all of a card's figures, in a wrapper or not: values side by side stand on one line */
+:root[data-phone] .tbl:not(.tbl--keep) > tbody > tr > td:not(.card-wide) { --LH: round(calc(1.3 * 1em), 2px); }
 :root[data-phone] .tbl:not(.tbl--keep) > tbody > tr > td[data-label]:not(:first-child)::before {
   content: attr(data-label); display: block; margin-bottom: round(0.125rem, var(--e)); color: var(--text-3); font-size: max(0.75rem, var(--fs-floor)); font-weight: 500;
 }
@@ -1996,15 +2054,53 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 
 /* shared parts on a phone: text of 14 px and more, and links and chips as tall as a finger */
 :root[data-phone] :is(.page-sub, .pill--lg, .mono, .tbl .main, .tbl .sub) { font-size: max(0.875rem, var(--fs-floor)); }
-/* a page head's sub-line of parts with dots between: one part a line, no dot (a dot left at a line's end reads as a stray mark) */
-:root[data-phone] .page-sub:has(> .sep) { flex-direction: column; align-items: flex-start; gap: round(0.25rem, var(--e)); }
-:root[data-phone] .page-sub > .sep { display: none; }
+/* the top bar has the car and the dock has the period: the same two in a page's head are not shown twice */
+:root[data-phone] .page-actions > .head-car, :root[data-phone][data-has-period] .page-actions > .head-period { display: none; }
+:root[data-phone] .page-actions:not(:has(> :not(.head-car))), :root[data-phone][data-has-period] .page-actions:not(:has(> :not(.head-car, .head-period))) { display: none; }
+/* the first line of a head is a link as tall as a finger on some pages: its room is taken off, so titles start at one height */
+:root[data-phone] .page-head-text > .back { margin-block: round(-0.75rem, var(--e)) round(-0.25rem, var(--e)); }
+:root[data-phone] .page-head-text > .eyebrow:has(a) { display: block; margin-block: round(-0.75rem, var(--e)); }
+/* an upright phone: a head's buttons two to a row, ending at one edge; a button alone keeps its own width */
+:root[data-phone="tall"] .page-actions { gap: round(0.5rem, var(--e)); }
+:root[data-phone="tall"] .page-actions:has(> .btn:not(.btn--icon, .head-car, .head-period, [hidden]) ~ .btn:not(.btn--icon, .head-car, .head-period, [hidden])) > :is(.btn, .select):not(.btn--icon) {
+  flex: 1 1 calc(50% - round(0.25rem, var(--e))); min-width: 0; height: auto; white-space: normal; text-align: center;
+}
+/* (words that do not fit in half a row take a whole one; only on a very narrow page, or with big text, do they wrap) */
+@container page (min-width: 22rem) {
+  :root[data-phone="tall"] .page-actions:has(> .btn:not(.btn--icon, .head-car, .head-period, [hidden]) ~ .btn:not(.btn--icon, .head-car, .head-period, [hidden])) > .btn:not(.btn--icon) { min-width: max-content; padding-inline: round(0.5rem, var(--e)); white-space: nowrap; }
+}
+/* the previous and next arrows stand beside the link back, at the right edge */
+:root[data-phone="tall"] .page-head:has(.page-steps) { position: relative; }
+:root[data-phone="tall"] .page-head:has(.page-steps) > .page-head-text { flex: 1 1 100%; }
+:root[data-phone="tall"] .page-steps { display: flex; gap: round(0.5rem, var(--e)); position: absolute; top: round(-0.75rem, var(--e)); right: 0; }
+:root[data-phone="tall"] .page-head:has(.page-steps) :is(.back, .charge-trail) { max-width: calc(100% - 2 * var(--tap) - round(1rem, var(--e))); }
+:root[data-phone="tall"] .page-head:has(.page-steps) > .page-head-text > :is(.back, .eyebrow:has(a)) { margin-bottom: 0; } /* (what is under them starts below the arrows) */
+:root[data-phone] :is(.toolbar, .filter-bar) { gap: round(0.5rem, var(--e)); }
+/* choices that take several rows on an upright phone stand in even columns (five: three, then two) */
+:root[data-phone="tall"] .seg.seg--grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(6.25rem, var(--e))), 1fr)); grid-auto-rows: 1fr; width: 100%; }
+:root[data-phone="tall"] .seg.seg--grid > .seg-btn { width: auto; min-width: 0; height: auto; min-height: var(--tap); padding-inline: round(0.375rem, var(--e)); justify-content: center; text-align: center; white-space: normal; }
+/* (choices with a dot begin at the left: the dots stand in straight columns, each beside its words) */
+:root[data-phone="tall"] .seg.seg--grid > .seg-btn:has(> .dot) { justify-content: flex-start; text-align: left; padding-inline: round(0.5rem, var(--e)) round(0.25rem, var(--e)); }
+:root[data-phone="tall"] .seg.seg--grid:has(> .seg-btn:nth-child(5):last-child) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+:root[data-phone="tall"] .seg.seg--grid:has(> .seg-btn:nth-child(5):last-child) > .seg-btn { grid-column: span 2; }
+:root[data-phone="tall"] .seg.seg--grid:has(> .seg-btn:nth-child(5):last-child) > .seg-btn:nth-child(n + 4) { grid-column: span 3; }
+/* a panel's button stands on the title's line at the right, or at the left on a line of its own */
+:root[data-phone] .panel-head { flex-wrap: wrap; gap: round(0.5rem, var(--e)) round(0.75rem, var(--e)); }
+:root[data-phone] .panel-head > .row:not(:has(> .val)) { flex: 0 1 auto; justify-content: flex-start; }
+:root[data-phone] .panel-head > .row:has(> .src ~ .csv-btn ~ .panel-link):not(:has(> .val)) { flex: 1 0 100%; }
+/* (a head with the time under the finger: its room is kept at the left of the line, and the button ends at the edge) */
+:root[data-phone] .panel-head > .row:has(> .steady):not(:has(> .val)) { flex: 1 0 100%; }
+:root[data-phone] .panel-head > .row > .steady { flex: 1 1 auto; min-width: 0; } /* (as wide as its words at least: on a narrow phone the button goes under them, never over) */
+:root[data-phone] .panel-head > .row:has(> .src ~ .csv-btn ~ .panel-link) > .src { flex: 1 0 100%; }
+/* "Download CSV" shows as "CSV": the word stays for a screen reader and for a search on the page */
+:root[data-phone] .csv-word { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: pre; }
 :root[data-phone] .pill--lg { height: auto; min-height: round(2rem, var(--e)); }
 :root[data-phone] :is(.panel-link, .legend-chip, a.hbar-label, .link-btn) { min-height: var(--tap); display: inline-flex; align-items: center; }
 :root[data-phone] .hbars { grid-template-columns: minmax(0, 1.25fr) minmax(round(2.5rem, var(--e)), 1fr) max-content; } /* the bar keeps some room, the label gives way first */
 :root[data-phone] .hbars li:has(a, button) { min-height: var(--tap); }
 /* (a link in a panel's head reaches past the title's line, or the title stood lower than in the panel beside it) */
 :root[data-phone] .panel-head .panel-link { margin-block: round(-0.75rem, var(--e)); }
+:root[data-phone] .panel-link:where(:not(.panel-head *, .car-fw-links *, .vi-fw-links *, .sc-app-log *)) { margin-block: round(-0.5rem, var(--e)); } /* (links that can stand under each other keep their room) */
 :root[data-phone] .chart-label .key { margin-left: 0; }
 /* the value under the finger has a line of its own under the name and the keys, whole, over as many lines as it takes; the
    line is there before a value comes (three where the values are long), so the chart stays where it is */
@@ -2023,7 +2119,7 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 
 /* a link in a card's cell is as tall as a finger and takes the room of its words: they stand level with the plain values beside them */
 :root[data-phone] .tbl a.main { display: flex; flex-direction: row; align-items: center; }
-:root[data-phone] .tbl :is(a.main, .cost-link) { min-height: var(--tap); padding-block: round(0.75rem, var(--e)); margin-block: round(-0.75rem, var(--e)); }
+:root[data-phone] .tbl :is(a.main, .cost-link) { --tap-out: round(calc((var(--tap) - 1lh) / 2), 1px); min-height: var(--tap); padding-block: var(--tap-out); margin-block: calc(-1 * var(--tap-out)); }
 :root[data-phone] .back { min-height: var(--tap); }
 :root[data-phone] .empty p { font-size: max(0.84375rem, var(--fs-floor)); }
 :root[data-phone] :is(.popover, .account-menu)::backdrop { background: var(--backdrop); }
@@ -2091,7 +2187,7 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 /* A kept answer on screen while the fresh one is asked for (core/router.js puts data-stale on the root): the page
    is a little dimmed after a moment, so a quick check shows nothing. Only the opacity changes: nothing moves. */
 #view { transition: opacity 0.2s ease; }
-:root[data-stale] #view { opacity: 0.72; transition: opacity 0.3s ease 0.25s; }
+:root[data-stale] #view { opacity: 0.72; transition: opacity 0.3s ease 1.5s; }
 @media (prefers-reduced-motion: reduce) { #view, :root[data-stale] #view { transition: none; } }
 
 /* a page drawn for the first time is built in the view, hidden with the footer, under a copy of its skeleton

@@ -542,9 +542,10 @@ test('Remove is only inside a connection\'s own page: none on the Overview or Al
       assert.equal(await page.locator(listRemove).count(), 0, 'the Overview: no Remove on a row');
       assert.equal(await page.$('#si-overview .co-table--acts, #si-overview .co-acts'), null, 'the Overview: no room kept for Remove');
       assert.doesNotMatch(await page.locator('#si-overview .co-note').innerText(), /Remove/, 'the Overview\'s note says nothing of Remove');
-      // the share of the time is what the figure over it is: "0 %" over "Not in a problem" said the opposite of a problem row
-      const up = await page.locator('#si-overview .co-row .co-up .co-s').allInnerTexts();
-      assert.ok(up.some((t) => t === 'time without a problem') && up.every((t) => /^(time without a problem|Off all week)$/.test(t)), up.join(' | '));
+      // the heading says what the share is, once, not every row under it: "0 %" over "Not in a problem" said the opposite of a problem row
+      const up = await page.locator('#si-overview .co-row .co-up .co-s').allTextContents();
+      assert.ok(up.length && up.every((t) => /^(Off all week)?$/.test(t)), up.join(' | '));
+      assert.match(await page.locator('#si-overview .co-headrow').textContent(), /Time without a problem, 24 h \/ 7 d/);
       assert.doesNotMatch(await page.locator('#si-overview').innerText(), /in 0.s\b/, 'due now, never in 0 s');
       // a CAN Bridge in trouble: its own page gives the reason in the row's words
       const why = await page.$$eval('#si-overview .co-row[data-status="problem"]', (as) => as.map((a) => [new URL(a.href, location.href).searchParams.get('conn'), a.querySelector('.co-reason').textContent]).find(([id]) => id?.startsWith('smo:')));

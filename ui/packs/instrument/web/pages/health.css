@@ -46,15 +46,17 @@
 /* the unknown spans scroll in a box of about five lines */
 .hl-span-box { --box-head: 0px; --box-row: round(1.75rem, var(--e)); }
 
-/* totals and rows kept */
-.hl-two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--gap); align-items: stretch; }
-.hl-two > .panel, .hl-two > div > .panel { margin: 0; height: 100%; min-width: 0; }
+/* totals and rows kept, one under the other: the figures are twice as high as the table, which needs its width for a
+   column per input, so side by side one of them was half empty */
+.hl-two { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); }
+.hl-two > .panel, .hl-two > div > .panel { margin: 0; min-width: 0; }
 .hl-two > div { min-width: 0; }
 .hl-tot-figs .metric { min-width: round(11rem, var(--e)); }
 .hl-tot-figs .explain { max-width: round(22rem, var(--e)); }
+:root:not([data-phone]) .hl-totals .hl-tot-figs { grid-template-columns: repeat(auto-fit, minmax(min(100%, round(14rem, var(--e))), 1fr)); }
 
 /* storage */
-.hl-storage { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--gap); align-items: start; }
+.hl-storage { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--gap); align-items: stretch; }
 .hl-storage > .panel { margin: 0; min-width: 0; }
 .hl-bar { width: round(6rem, var(--e)); }
 .hl-kinds td:first-child { white-space: normal; }
@@ -84,6 +86,11 @@
 .hl-growth { --chart-h: round(13rem, var(--e)); }
 .hl-growth-panel .chart-label { padding-left: 0; }
 .hl-growth-panel { padding-top: round(0.875rem, var(--e)); } /* (its title level with the table's beside it) */
+/* (side by side the chart is about as high as the table of kinds, and the two cards end level) */
+@container page (min-width: 85.4375rem) {
+  .hl-store-cols { align-items: stretch; }
+  .hl-growth { --chart-h: round(25rem, var(--e)); }
+}
 .hl-srv-cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: round(1.75rem, var(--e)); }
 .hl-mem { margin-bottom: round(1rem, var(--e)); }
 .hl-mem-row { display: flex; justify-content: space-between; gap: round(0.75rem, var(--e)); margin-bottom: round(0.375rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); }
@@ -108,7 +115,7 @@
 .hl-signals-note > .ico { flex: none; height: 1lh; }
 
 @container page (max-width: 85.375rem) {
-  .hl-two, .hl-storage, .hl-store-cols { grid-template-columns: minmax(0, 1fr); }
+  .hl-storage, .hl-store-cols { grid-template-columns: minmax(0, 1fr); }
   .hl-srv-cols { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @container page (max-width: 50rem) {
@@ -127,7 +134,8 @@
 .hl-phone-only, :root:not([data-phone]) .cell-text > .hl-phone-only { display: none; }
 :root[data-phone] .hl-phone-only { display: inline; }
 :root[data-phone] .cell-text > .hl-phone-only { display: block; }
-:root[data-phone] .hl-page .is-num .cell-text { align-items: flex-start; }
+/* (not in a table kept as one: its values stand under their heading, at the right) */
+:root[data-phone] .hl-page .tbl:not(.tbl--keep) .is-num .cell-text { align-items: flex-start; }
 /* the long lists (40 days, every signal) run with the page: a box that scrolls inside a scrolling page is hard to use by thumb */
 :root[data-phone] .hl-page .hl-days .tbl-scroll { max-height: none; overflow-y: visible; }
 :root[data-phone] .hl-page .hl-cause { width: auto; max-width: 100%; }
@@ -135,16 +143,31 @@
 :root[data-phone] .hl-page .hl-signals td:first-child .cell-text { width: round(10rem, var(--e)); max-width: none; }
 :root[data-phone] .hl-page .hl-signals td:first-child .main { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
 :root[data-phone] .hl-page .hl-signals td:first-child .sub { display: none; }
+/* (figures stand two across: one with a sentence under it takes the whole line) */
 :root[data-phone] .hl-tot-figs .metric { min-width: 0; }
+:root[data-phone] .hl-tot-figs > .metric:has(> .explain), :root[data-phone] .hl-figs > .metric:nth-child(-n+4) { grid-column: 1 / -1; }
 :root[data-phone] .hl-tot-figs .metric-value { white-space: normal; overflow-wrap: anywhere; }
 :root[data-phone] .hl-kinds td:first-child { min-width: 0; }
 :root[data-phone] .hl-kinds .hl-wrap { max-width: none; }
 :root[data-phone] .hl-days td { white-space: normal; }
+/* a day's card: what, data from and on disk on one line */
+:root[data-phone] .hl-days .tbl:not(.tbl--keep) > tbody > tr { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr); }
+/* (three counts share a row too; with an import or another input there are more, two to a row) */
+:root[data-phone] .hl-counts .tbl:not(.tbl--keep) > tbody > tr:has(> td:nth-child(4):last-child) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+/* (after the short values, which then fill their rows) */
+:root[data-phone] .hl-gaps td.card-wide { order: 1; }
 :root[data-phone] .hl-page .q-u { font-size: max(0.86em, var(--fs-floor)); }
 :root[data-phone] .hl-page .metric-value .q-u { font-size: max(0.8125rem, var(--fs-floor)); }
 :root[data-phone] .hl-tesla > .link { min-height: var(--tap); }
-:root[data-phone] .hl-key { grid-template-columns: auto minmax(0, 1fr); }
-:root[data-phone] .hl-key > .hl-key-r { grid-column: 2; align-items: flex-start !important; text-align: left; }
+/* a key: its name with Rename at the right (the Preferred mark under the name), then its times across */
+:root[data-phone] .hl-key { grid-template-columns: auto minmax(0, 1fr); align-items: start; }
+:root[data-phone] .hl-key .main { align-self: stretch; }
+:root[data-phone] .hl-key .main:has(> .key-rename) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: round(0.125rem, var(--e)) round(0.5rem, var(--e)); }
+:root[data-phone] .hl-key .main > .tag { justify-self: start; }
+:root[data-phone] .hl-key .main > .key-rename { grid-area: 1 / 2; }
+:root[data-phone] .hl-key:has(.key-rename) > .ico { margin-top: round(calc((var(--tap) - 1em) / 2), var(--e)); } /* (beside the name, which stands level with its button) */
+:root[data-phone] .hl-key > .hl-key-r { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; align-items: center !important; column-gap: round(0.75rem, var(--e)); text-align: left; }
+:root[data-phone] .hl-key-logs { margin-left: auto; }
 :root[data-phone] .hl-page .field--search { width: 100%; }
 /* the held first column leaves most of the screen to what was read */
 :root[data-phone] .hl-signals td:first-child > .cell-text { max-width: round(9rem, var(--e)); }
@@ -174,9 +197,12 @@
 .co-light[data-status="paused"] { --dot: var(--warm); background: transparent; box-shadow: inset 0 0 0 round(0.15625rem, var(--e)) var(--dot); }
 .co-light[data-status="off"] { background: transparent; box-shadow: inset 0 0 0 round(0.125rem, var(--e)) var(--text-3); }
 .co-light[data-status="problem"] { --dot: var(--danger); }
-:root[data-phone] .co-card { grid-template-columns: minmax(0, 1fr); gap: round(0.5rem, var(--e)); }
+/* (the whole card is the link: Open stands beside its title, and needs no height of its own) */
+:root[data-phone] .co-card { grid-template-columns: minmax(0, 1fr) auto; gap: round(0.375rem, var(--e)) round(0.875rem, var(--e)); }
 :root[data-phone] .co-card-ic { display: none; }
-:root[data-phone] .co-card-go { min-height: var(--tap); }
+:root[data-phone] .co-card-text { display: contents; }
+:root[data-phone] .co-card-text > :not(.co-card-title) { grid-column: 1 / -1; }
+:root[data-phone] .co-card-go { grid-area: 1 / 2; }
 
 /* missing on the server (in the right column under the unknown time) */
 .hl-missing { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); margin-top: round(1.25rem, var(--e)); padding-top: round(1rem, var(--e)); border-top: 1px solid var(--line); }

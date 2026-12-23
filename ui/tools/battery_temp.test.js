@@ -197,7 +197,8 @@ test('the Temperatures card: a motor\'s row keeps its height as its power turns 
         await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
         const rows = page.locator('.temp-parts .kv-row', { hasText: /motor/ });
         assert.equal(await rows.count(), 2);
-        assert.match(await rows.first().innerText(), new RegExp(`${kw < 0 ? '[-−]' : '· *'}\\s*${Math.abs(kw)}(\\.0)?\\s*kW`), 'its power is shown while driving');
+        // (the text, not what is drawn: the dot before the power is hidden, the power stands at the edge)
+        assert.match(await rows.first().textContent(), new RegExp(`${kw < 0 ? '[-−]' : '· *'}\\s*${Math.abs(kw)}(\\.0)?\\s*kW`), 'its power is shown while driving');
         heights.push(await rows.evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().height)).join('+')));
         await context.close();
       }

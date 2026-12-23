@@ -69,11 +69,12 @@ test('the Overview draws the 12 V battery beside the pack and in the Car status 
   const fs = require('fs');
   const car = fs.readFileSync(path.join(WEB, 'pages', 'car.js'), 'utf8');
   // the Battery panel's third figure, beside the pack's voltage and current: the voltage, its state on the line under
-  // it ("low-voltage battery · resting"), so it keeps to its column on a wide screen
-  assert.match(car, /metric\('12 V battery', lv == null \? null : aged\(n\.lv_v, lvVolts\(lv\), n\.at_ms\)/);
-  assert.match(car, /explain: lv != null && lvNow \? `low-voltage battery · \$\{lvNow\}` : 'low-voltage battery'/);
+  // it ("resting", all of it in the title), so it keeps to its column; every figure to the same digits
+  assert.match(car, /quantity\(v, kind, \{ digits: PACK_DIGITS \}\)/);
+  assert.match(car, /metric\('12 V battery', fig\(n\.lv_v, lv, 'voltage'\)/);
+  assert.match(car, /explain: lv != null && lvNow \? under\(n\.lv_v, lvNow\.replace\(' by the car', ''\), `Low-voltage battery: \$\{lvNow\}`\) : under\(n\.lv_v, 'low-voltage battery'\)/);
   assert.match(car, /const lv = val\(n\.lv_v\), lvNow = lvStateOf\(val\(n\.lv_battery_a\), val\(n\.lv_dcdc_a\)\);/);
-  // the Car status row kept, with the same voltage and state
+  // the Car status row kept, with the same voltage and state ("by the car" for a screen reader and in the title only)
   assert.match(car, /\['12 V battery', aged\(n\.lv_v, h\('span', null, lvVolts\(val\(n\.lv_v\)\)/);
   assert.match(car, /const lvState = lvStateOf\(lvA, lvDcdc\);/);
 });

@@ -1,5 +1,6 @@
 /* Timeline (pages/timeline.js): filters, the state summary, the strip, the rows. */
 .tl-filters .seg { flex-wrap: wrap; gap: round(0.375rem, var(--e)); } /* (each one is on or off by itself: a gap between, or they read as one bar) */
+.tl-kinds { min-width: 0; max-width: 100%; }
 .tl-filters .field--search { flex-basis: round(18rem, var(--e)); max-width: none; }
 /* the place list arrives after the page: the select keeps one width, so the row does not wrap when it does */
 :root:not([data-phone]) .tl-filters .select { width: round(13rem, var(--e)); }
@@ -12,6 +13,8 @@
 .tl-legend-note { padding: 0 round(1.25rem, var(--e)) round(0.5rem, var(--e)); }
 .tl-rows .day-head { border-top: 1px solid var(--line); }
 .tl-rows .day-head:first-child { border-top: 0; }
+:root:not([data-phone]) .tl-rows .day-head { padding-inline: round(1.25rem, var(--e)); } /* (from the edge its rows begin at) */
+:root:not([data-phone]) .tl-filters { margin-bottom: var(--gap); }
 .tl-rows .tl-item { grid-template-columns: round(11rem, var(--e)) round(1.375rem, var(--e)) minmax(0, 1fr) round(6.5rem, var(--e)) round(1.25rem, var(--e)); }
 .tl-skel { min-height: round(3.25rem, var(--e)); }
 .tl-help { margin-top: var(--gap); }
@@ -26,17 +29,19 @@
 @container page (max-width: 85.375rem) {
   .tl-summary .figures { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+/* (here the kinds take most of the line: the list and the search stand together on the next) */
+@container page (min-width: 76.01rem) and (max-width: 108rem) {
+  .tl-filters > .tl-kinds { flex: 1 1 100%; }
+}
 @container page (max-width: 76rem) {
   .tl-rows .tl-item { grid-template-columns: round(8.5rem, var(--e)) round(1.125rem, var(--e)) minmax(0, 1fr) round(5rem, var(--e)) round(1rem, var(--e)); column-gap: round(0.625rem, var(--e)); padding: 0 round(1rem, var(--e)); }
 }
 .tl-fp { color: var(--live-ink); font-weight: 500; }
 
-/* phone (<html data-phone>): the filters stack full width; each row puts its time and length on top, what
-   happened under it (wrapping, never cut), the rail on the left and a whole-tap chevron on the right */
+/* phone (<html data-phone>): the filters stack full width; each row puts its time, its length and a whole-tap
+   chevron on top, what happened under them over the whole width (wrapping, never cut), and the rail on the left */
 :root[data-phone] .tl-filters > * { flex: 1 1 100%; min-width: 0; }
 :root[data-phone] .tl-filters > .btn { flex: 0 1 auto; }
-:root[data-phone] .tl-filters .seg { display: flex; }
-:root[data-phone] .tl-filters .seg-btn { flex: 1 1 auto; }
 :root[data-phone] .tl-filters .select, :root[data-phone] .tl-filters .field--search { width: 100%; }
 :root[data-phone] .tl-rows .day-head { padding-left: round(1rem, var(--e)); padding-right: round(1rem, var(--e)); }
 :root[data-phone] .tl-rows .day-head h3 { font-size: max(0.875rem, var(--fs-floor)); }
@@ -46,20 +51,22 @@
   grid-template-rows: auto auto; column-gap: round(0.625rem, var(--e)); align-items: center;
   padding: round(0.25rem, var(--e)) round(0.5rem, var(--e)) round(0.25rem, var(--e)) round(1rem, var(--e));
 }
-:root[data-phone] .tl-rows .tl-rail { grid-column: 1; grid-row: 1 / span 2; }
-:root[data-phone] .tl-rows .tl-time { grid-column: 2; grid-row: 1; flex-direction: row; flex-wrap: wrap; align-items: center; column-gap: round(0.375rem, var(--e)); min-height: var(--tap); margin-bottom: round(-0.5rem, var(--e)); white-space: normal; }
+:root[data-phone] .tl-rows .tl-rail { grid-column: 1; grid-row: 1 / span 2; margin-block: round(-0.25rem, var(--e)); } /* (over the row's own padding: the line runs on into the next row) */
+:root[data-phone] .tl-rows .tl-time { grid-column: 2; grid-row: 1; flex-direction: row; flex-wrap: wrap; align-items: center; column-gap: round(0.375rem, var(--e)); min-height: var(--tap); white-space: normal; }
 /* the day heading above already names the day */
 :root[data-phone] .tl-rows .tl-day { display: none; }
-:root[data-phone] .tl-rows .tl-dur { grid-column: 3; grid-row: 1; display: flex; align-items: center; justify-content: flex-end; min-height: var(--tap); margin-bottom: round(-0.5rem, var(--e)); } /* (as the time beside it) */
-:root[data-phone] .tl-rows .tl-body { grid-column: 2 / span 2; grid-row: 2; padding: 0 0 round(0.5rem, var(--e)); }
-:root[data-phone] .tl-rows .row-chev { grid-column: 4; grid-row: 1 / span 2; align-self: stretch; align-items: center; justify-content: center; min-height: var(--tap); }
+:root[data-phone] .tl-rows .tl-dur { grid-column: 3; grid-row: 1; display: flex; align-items: center; justify-content: flex-end; min-height: var(--tap); }
+:root[data-phone] .tl-rows .tl-body { grid-column: 2 / -1; grid-row: 2; padding: round(0.25rem, var(--e)) round(0.5rem, var(--e)) round(0.5rem, var(--e)) 0; }
+:root[data-phone] .tl-rows .row-chev { grid-column: 4; grid-row: 1; align-self: stretch; align-items: center; justify-content: center; min-height: var(--tap); }
 /* (the kind and what follows it are one text, so a long route goes on beside the kind instead of under it) */
 :root[data-phone] .tl-rows .tl-body .title { display: block; white-space: normal; overflow: visible; overflow-wrap: anywhere; }
-:root[data-phone] .tl-rows .tl-kind { align-items: center; min-height: var(--tap); margin-block: round(-0.25rem, var(--e)); margin-inline-end: round(0.625rem, var(--e)); vertical-align: middle; }
+:root[data-phone] .tl-rows .tl-kind { position: relative; margin-inline-end: round(0.625rem, var(--e)); }
+/* its press area is as tall as a finger and takes no room in the text: from just under the time's own area down */
+:root[data-phone] .tl-rows a.tl-kind::after { content: ""; position: absolute; inset: round(-0.25rem, var(--e)) round(-0.25rem, var(--e)) auto; height: var(--tap); }
+:root[data-phone] .tl-rows .tl-place-link { position: relative; } /* (a place on the next line stays above that area) */
 :root[data-phone] .tl-rows .tl-what { display: inline; white-space: normal; overflow: visible; }
 :root[data-phone] .tl-rows .tl-body .detail { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
-/* (a row without an arrow gives its room to the text: the empty box of the arrow would take a press on a link there) */
 :root[data-phone] .tl-rows span.row-chev { display: none; }
-:root[data-phone] .tl-rows .tl-item:not(:has(> a.row-chev)) .tl-body { grid-column: 2 / span 3; padding-inline-end: round(0.5rem, var(--e)); }
 :root[data-phone] .tl-rows .tl-skel { grid-template-rows: auto; }
-:root[data-phone] .tl-help summary { min-height: var(--tap); }
+:root[data-phone] .tl-help summary { min-height: var(--tap); margin-block: round(-0.75rem, var(--e)); } /* (as tall as a finger, in the card's own room) */
+:root[data-phone] .tl-help .help-list { margin-top: round(1.625rem, var(--e)); }

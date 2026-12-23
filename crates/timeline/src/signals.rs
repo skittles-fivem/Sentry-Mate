@@ -836,9 +836,22 @@ fn named_unavailable(sig: &dbc::Signal) -> Vec<f64> {
 
 /// The values a signal is sent with when the car has no reading of it: those its DBC names so (`SNA`, ...), and an
 /// empty (raw 0) or full (every bit set) field where Sentry Mate's own table (`WANTED`) reads that as no reading and
-/// the DBC gives it no other name. Any other value stands, however odd: nothing is told from the number alone.
+/// the DBC gives it no other name. Of a temperature, also what none can be: one below absolute zero, and one of
+/// [`COLDEST_C`] or colder that is below the DBC's own range or an empty field's. Any other value stands, however odd
+/// (-40 °C at raw 0 may be a real one). Used only as a log is read for an answer, never for what is stored: a change
+/// here makes no history again.
 #[derive(Debug, Clone, Default)]
-pub struct NoReading(Vec<f64>);
+pub struct NoReading {
+    values: Vec<f64>,
+    /// A temperature's lowest value: the DBC's, or absolute zero (°C).
+    lowest_c: Option<f64>,
+}
+
+/// Absolute zero (°C).
+const ABSOLUTE_ZERO_C: f64 = -273.15;
+
+/// A temperature this cold (°C) is a reading only where the DBC's range holds it and its field is not empty.
+const COLDEST_C: f64 = -50.0;
 
 impl NoReading {
     pub fn of(profile: dbc::Profile, sig: &dbc::Signal) -> NoReading {
@@ -850,12 +863,17 @@ impl NoReading {
             let unread = |v: f64| !named(v) && cands.iter().all(|&c| t.cands[c].read(v).is_none());
             out.extend([Some(sig.offset), all_bits(sig)].into_iter().flatten().filter(|&v| unread(v)));
         }
-        NoReading(out)
+        let lowest = if sig.min < sig.max { sig.min.max(ABSOLUTE_ZERO_C) } else { ABSOLUTE_ZERO_C };
+        let lowest_c = (sig.unit == "C").then_some(lowest);
+        if lowest_c.is_some() && !sig.signed && sig.offset <= COLDEST_C {
+            out.push(sig.offset);
+        }
+        NoReading { values: out, lowest_c }
     }
 
-    /// Whether a decoded value of the signal is one of them.
+    /// Whether a decoded value of the signal is no reading.
     pub fn is(&self, v: f64) -> bool {
-        self.0.iter().any(|&n| same(n, v))
+        self.values.iter().any(|&n| same(n, v)) || self.lowest_c.is_some_and(|low| v <= COLDEST_C && v < low)
     }
 }
 
@@ -1158,9 +1176,10 @@ mod tests {
         }
     }
 
-    /// What the Signals list shows as not available: only what the DBC or the table above says is no reading.
+    /// What the Signals list shows as not available: what the DBC or the table above says is no reading, and
+    /// temperatures none can be.
     #[test]
-    fn a_signal_has_no_reading_only_where_the_dbc_or_the_table_says_so() {
+    fn a_signal_has_no_reading_only_where_the_dbc_or_the_table_says_so_or_no_temperature_can_be_it() {
         let profile = dbc::Profile::Tesla3Y;
         let of = |series: &str| {
             let mut all = profile.dbc().messages.values().flat_map(|m| &m.signals);
@@ -1182,9 +1201,27 @@ mod tests {
         // the DBC's own name for a full field that is a state, not a missing reading
         let limit = of("DAS_fusedSpeedLimit");
         assert!(limit.is(0.0) && !limit.is(155.0) && !limit.is(50.0));
-        // nothing says what these mean at their lowest: left as sent
-        assert!(!of("v12vBattTemp261").is(-327.68) && !of("CP_boardTemperature").is(-50.0));
-        assert!(!of("VCFRONT_chillerInletTempEstimate").is(-64.0));
+        // temperatures none can be: below absolute zero, an empty field's -50, far below the DBC's range
+        for series in ["VCFRONT_IBSUnfilteredTemperature", "v12vBattTemp261"] {
+            let t = of(series);
+            assert!(t.is(-327.68) && t.is(-273.16) && !t.is(-273.0) && !t.is(-5.0) && !t.is(0.0), "{series}");
+        }
+        let board = of("CP_boardTemperature");
+        assert!(board.is(-50.0) && !board.is(1.294_12 - 50.0) && !board.is(18.0));
+        for series in ["VCFRONT_lccInletTempEstimate", "VCFRONT_chillerInletTempEstimate"] {
+            let t = of(series);
+            assert!(t.is(-64.0) && t.is(-50.0) && !t.is(-49.0) && !t.is(-40.0) && !t.is(0.0), "{series}");
+        }
+        // what may be a real one is left as sent: -40 at raw 0, one below the DBC's range that is not that cold, a
+        // high one, an odd one
+        let oil = of("FrontOilPumpFluidTemp396");
+        assert!(!oil.is(-40.0) && !oil.is(-39.0) && !oil.is(-5.0));
+        assert!(!of("VCRIGHT_thsTemperature").is(87.0));
+        let high = of("VCFRONT_HCML_highBeamTemp");
+        assert!(!high.is(194.0) && high.is(-61.0), "only the DBC's SNA");
+        assert!(!of("VCFRONT_HCMR_lowBeamSpotTemp").is(-43.0));
+        // a value of another unit may be this low
+        assert!(!of("SmoothBattCurrent132").is(-300.0));
     }
 
     #[test]

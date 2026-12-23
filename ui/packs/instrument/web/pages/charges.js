@@ -425,7 +425,7 @@ export async function mount(ctx) {
   };
   const columns = [
     multi ? { key: 'car', label: 'Car', cls: 'col-car', render: (c) => h('span', { class: 'car-name', title: carName(c.car) }, carName(c.car)), csv: (c) => carName(c.car) } : null,
-    { key: 'start', label: 'Start', sort: 'start', firstDir: 'desc', cover: ['charges.table.date', 'charges.link.view_details', 'charges.table.odometer'], title: 'Start, then end; the odometer in the date’s title', render: (c) => h('span', { class: 'cell-text' },
+    { key: 'start', label: 'Start', cls: 'col-start', sort: 'start', firstDir: 'desc', cover: ['charges.table.date', 'charges.link.view_details', 'charges.table.odometer'], title: 'Start, then end; the odometer in the date’s title', render: (c) => h('span', { class: 'cell-text' },
       // a charge under way the history has no row of yet (flags.provisional) has no page to open yet
       c.flags?.provisional ? h('span', { class: 'main', title: 'Under way: its page opens once the car’s logs are worked on' }, `${formatDate(c.start_ms, shownZone(c.time_zone || tz), { year: 'auto', now: ctx.api.now() })}, ${formatTime(c.start_ms, shownZone(c.time_zone || tz))}`)
         : h('a', { class: 'main', href: state.buildUrl('charge', { car: c.car, charge: c.id }), title: c.odometer_km != null ? `Odometer ${format(c.odometer_km, 'odometer')}` : null }, `${formatDate(c.start_ms, shownZone(c.time_zone || tz), { year: 'auto', now: ctx.api.now() })}, ${formatTime(c.start_ms, shownZone(c.time_zone || tz))}`),
@@ -437,25 +437,25 @@ export async function mount(ctx) {
       const href = placeHref(c);
       return h('span', { class: 'cell-text' },
         href ? h('a', { class: 'main place-link', href, title: c.place ? `Edit the place ${c.place.name}` : `${placeLabel(c)}: save this spot as a place` }, h('span', { class: 'two-lines' }, chargePlace(placeLabel(c), c))) : h('span', { class: 'main', title: placeLabel(c) }, h('span', { class: 'two-lines' }, chargePlace(placeLabel(c), c))),
-        c.place && c.address?.short && chargerLocation(c.address.short) !== placeLabel(c) ? h('span', { class: 'sub', title: c.address.short }, chargerLocation(c.address.short)) : null,
-        // a narrow table has no Charger column: the tag goes under the place
+        c.place && c.address?.short && chargerLocation(c.address.short) !== placeLabel(c) ? h('span', { class: 'sub', title: c.address.short }, h('span', { class: 'two-lines' }, chargerLocation(c.address.short))) : null,
+        // a narrow table and a phone's card have no Charger column: the tag goes beside or under the place
         h('span', { class: 'sub place-charger' }, chargerTag(c)));
     }, csv: (c) => placeLabel(c) },
     { key: 'kind', label: 'Type', cls: 'col-kind', cover: 'charges.table.type', title: 'From the charge port’s own signal, else inferred from the charge’s power, place or phases (marked inferred, why in the pill’s title); a fast charger’s name in the pill’s title', render: kindCell, csv: kindWord },
     { key: 'duration', label: 'Charging', num: true, sort: 'duration', cover: 'charges.table.duration', title: 'Time charging; the time plugged in in each value’s title', render: (c) => h('span', { class: 'cell-text cell-num', title: c.plugged_ms != null ? `Plugged in ${formatDuration(c.plugged_ms)}` : null },
       h('span', { class: 'main' }, formatDuration(c.charging_ms)),
-      // a narrow table has no Type column: the pill goes under the time
-      h('span', { class: 'sub dur-kind' }, kindCell(c))),
+      // a narrow table has no Type column: the pill goes under the time, on a phone's card with the average power
+      h('span', { class: 'sub dur-kind' }, kindCell(c), c.power_avg_kw != null ? h('span', { class: 'kind-power', title: peakWord(c, format) || null }, format(c.power_avg_kw, 'power')) : null)),
       csv: (c) => (c.charging_ms == null ? null : Math.round(c.charging_ms / 60000)) },
     { key: 'added', label: 'Added', num: true, sort: 'energy', cover: ['charges.table.energy_added', 'charges.table.range_added', 'charges.table.charge_rate'], title: 'Energy into the pack, then the range as the car shows it (rated) that it added', render: (c) => h('span', { class: 'cell-text cell-num', title: c.range_per_hour_km != null ? `${format(c.range_per_hour_km, 'range_rate')} while charging` : null },
       h('span', { class: 'main', title: c.energy_note }, format(c.energy_added_kwh, 'energy')), c.range_added_km != null ? h('span', { class: 'sub added-range' }, `+${format(c.range_added_km, 'range')}`) : null,
       // a narrow table has no Battery column: the levels take the range's line
       h('span', { class: 'sub added-soc' }, `${pct(c.start_soc_pct)} → ${pct(c.end_soc_pct)}`)),
       csv: column('Energy added', 'energy_added_kwh', 'energy') },
-    { key: 'grid', label: 'From grid', num: true, cover: 'charges.table.energy_used', title: 'AC: measured at the car’s charger input. DC: the kWh its Supercharger invoice billed or entered with its cost, or the energy used its import kept (marked so), else what the charger delivered at the inlet.', render: (c) => (gridValue(c) || (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy')
+    { key: 'grid', label: 'From grid', cls: 'col-grid', num: true, cover: 'charges.table.energy_used', title: 'AC: measured at the car’s charger input. DC: the kWh its Supercharger invoice billed or entered with its cost, or the energy used its import kept (marked so), else what the charger delivered at the inlet.', render: (c) => (gridValue(c) || (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy')
       : c.dc_inlet_kwh != null ? h('span', { class: 'cell-text cell-num', title: 'Not measured: a fast charger’s grid side is unknown. This is what the charger delivered at the car’s inlet.' }, h('span', { class: 'main faint' }, format(c.dc_inlet_kwh, 'energy')), h('span', { class: 'sub' }, 'at the inlet')) : h('span', { class: 'faint', title: c.energy_grid_note }, '—'))),
       csv: column('Energy from grid', 'energy_grid_kwh', 'energy') },
-    { key: 'eff', label: 'Efficiency', num: true, cover: 'charges.table.efficiency', title: 'Energy into the pack over energy from the grid. DC: added ÷ the energy used its import kept or the kWh billed, when both are known', render: effCell, csv: (c) => c.efficiency_pct },
+    { key: 'eff', label: 'Efficiency', cls: 'col-eff', num: true, cover: 'charges.table.efficiency', title: 'Energy into the pack over energy from the grid. DC: added ÷ the energy used its import kept or the kWh billed, when both are known', render: effCell, csv: (c) => c.efficiency_pct },
     { key: 'cost', label: 'Cost', num: true, cls: 'col-cost', sort: 'cost', cover: ['charges.table.cost', 'charges.link.set_cost', 'charges.table.cost_per_kwh'], title: 'The cost, then its price per kWh: of the grid energy (AC) or of the energy added (DC)', render: costCell, csv: (c) => (c.cost ? `${c.cost.amount} ${c.cost.currency}` : '') },
     { key: 'power', label: 'Power', num: true, cls: 'col-power', sort: 'power_max', cover: 'charges.table.avg_power', title: 'Average while charging (waiting time left out); the peak in each value’s title', render: (c) => h('span', { class: 'nowrap', title: [c.power_avg_kw == null ? c.power_avg_note : null, peakWord(c, format)].filter(Boolean).join('. ') || null }, format(c.power_avg_kw, 'power')),
       csv: column('Average power', 'power_avg_kw', 'power') },
@@ -696,7 +696,7 @@ export async function mount(ctx) {
     let curGrid = null;
     const colLabel = (b) => (unit === 'month' ? formatDate(b.start_ms + 86400000, tz, { weekday: false, year: 'auto' }).replace(/\s?\d{1,2},?/, '') : formatDate(b.start_ms + 3600000, tz, { weekday: false, year: false }));
     const sessionsWord = () => `${formatNumber(rows.length)} ${rows.length === 1 ? 'session' : 'sessions'}`;
-    const idleRead = () => replace(socRead, rows.length ? `${sessionsWord()}; a stronger colour means more sessions ${heatSide === 'start' ? 'started' : 'ended'} at that level` : 'no session in the period');
+    const idleRead = () => replace(socRead, rows.length ? `${sessionsWord()}; stronger colour = more sessions` : 'no session in the period');
     function paintSocMap() {
       curGrid = grid(heatSide);
       const max = Math.max(1, ...curGrid.flat());
@@ -793,7 +793,7 @@ export async function mount(ctx) {
       sort: { key: 'start', dir: 'desc' },
       columns: [
         multi ? { key: 'car', label: 'Car', sort: true, value: (r) => carName(r.car), render: (r) => carName(r.car), csv: (r) => carName(r.car) } : null,
-        { key: 'start', label: 'First start', sort: true, value: (r) => r.start_ms, render: (r) => `${formatDate(r.start_ms, carZone(r.car), { year: 'auto', now: ctx.api.now() })}, ${formatTime(r.start_ms, carZone(r.car))}`, csv: (r) => iso(r.start_ms) },
+        { key: 'start', label: 'Start', title: 'When the first of them started', sort: true, value: (r) => r.start_ms, render: (r) => `${formatDate(r.start_ms, carZone(r.car), { year: 'auto', now: ctx.api.now() })}, ${formatTime(r.start_ms, carZone(r.car))}`, csv: { label: 'First start', value: (r) => iso(r.start_ms) } },
         { key: 'charges', label: 'Charges', num: true, sort: true, render: (r) => formatNumber(r.charges) },
         { key: 'min_start_soc_pct', label: 'Lowest start', num: true, sort: true, render: (r) => pct(r.min_start_soc_pct) },
         { key: 'max_end_soc_pct', label: 'Highest end', num: true, sort: true, render: (r) => pct(r.max_end_soc_pct) },
@@ -1099,7 +1099,7 @@ export async function mount(ctx) {
         width, height, padding: [rpx(10), rpx(26), 0, 0], legend: { show: false },
         cursor: { x: false, y: false, points: { show: false }, drag: { x: false, y: false } },
         scales: { x: { time: false, range: () => [0, 100] }, y: { range: () => [0, maxP * 1.08] } },
-        axes: [{ ...valueAxis({ size: 26 }), values: (u, v) => v.map((n) => `${n}%`), space: rpx(60) }, { ...valueAxis({ size: 48 }), values: (u, v) => v.map((n) => `${formatNumber(n)} kW`) }],
+        axes: [{ ...valueAxis({ size: 26 }), values: (u, v) => v.map((n) => `${n}%`), space: rpx(60) }, { ...valueAxis({ size: 58 }), values: (u, v) => v.map((n) => `${formatNumber(n)} kW`) }],
         series: [{}, { stroke: med, width: rpx(2.5), points: { show: medX.length < 2, size: rpx(6), stroke: med, fill: med }, spanGaps: false }],
         hooks: {
           drawAxes: [(u) => {

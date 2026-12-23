@@ -253,6 +253,12 @@ fn a_signal_the_car_has_no_reading_of_is_not_available() {
             log += &frame(t + 2, &[("VCSEC_TPMSTemperature1", 18.0)]);
             log += &frame(t + 3, &[("CP_pinTemperature1", -55.0), ("CP_pinTemperature2", 255.0 * 0.803_922 - 55.0)]);
             log += &frame(t + 4, &[("v12vBattTemp261", -327.68)]);
+            log += &frame(t + 5, &[("VCFRONT_IBSUnfilteredTemperature", -327.68)]);
+            log += &frame(t + 6, &[("CP_boardTemperature", -50.0)]);
+            log += &frame(t + 7, &[("VCFRONT_lccInletTempEstimate", -64.0)]);
+            log += &frame(t + 8, &[("VCFRONT_HCML_highBeamTemp", 194.0)]);
+            log += &frame(t + 9, &[("VCFRONT_HCMR_lowBeamSpotTemp", -43.0)]);
+            log += &frame(t + 10, &[("FrontOilPumpFluidTemp396", -40.0), ("FrontOilPumpOilTempEst396", -5.0)]);
         }
         put_up(&k, packed(log, t0, 0)).await;
         k.engine.idle().await;
@@ -267,16 +273,36 @@ fn a_signal_the_car_has_no_reading_of_is_not_available() {
             assert_eq!(row("VCSEC_TPMSTemperature0"), (false, None));
             assert_eq!(row("VCSEC_TPMSTemperature1"), (true, Some(18.0)));
             assert_eq!((row("CP_pinTemperature1"), row("CP_pinTemperature2")), ((false, None), (false, None)));
-            // nothing says what this one's lowest value means: as sent
-            assert_eq!(row("v12vBattTemp261"), (true, Some(-327.68)));
+            // temperatures none can be
+            for series in [
+                "v12vBattTemp261",
+                "VCFRONT_IBSUnfilteredTemperature",
+                "CP_boardTemperature",
+                "VCFRONT_lccInletTempEstimate",
+            ] {
+                assert_eq!(row(series), (false, None), "{series}");
+            }
+            // what may be a real one: as sent
+            for (series, v) in [
+                ("VCFRONT_chillerInletTempEstimate", 0.0),
+                ("VCFRONT_HCML_highBeamTemp", 194.0),
+                ("VCFRONT_HCMR_lowBeamSpotTemp", -43.0),
+                ("FrontOilPumpFluidTemp396", -40.0),
+                ("FrontOilPumpOilTempEst396", -5.0),
+            ] {
+                assert_eq!(row(series), (true, Some(v)), "{series}");
+            }
             let q = query::signals::SignalsQuery {
-                series: ["CP_pinTemperature1", "VCSEC_TPMSTemperature1"].map(String::from).to_vec(),
+                series: ["CP_pinTemperature1", "VCSEC_TPMSTemperature1", "CP_boardTemperature"]
+                    .map(String::from)
+                    .to_vec(),
                 from_ms: Some(t0),
                 to_ms: Some(t0 + 60_000),
                 max_points: Some(100),
             };
             let got = query::signals::signals(&k.engine, car, &q, wall_ms()).unwrap().body;
             assert!(got.values["CP_pinTemperature1"].iter().all(Option::is_none), "{got:?}");
+            assert!(got.values["CP_boardTemperature"].iter().all(Option::is_none), "{got:?}");
             assert!(got.values["VCSEC_TPMSTemperature1"].iter().flatten().all(|v| *v == 18.0), "{got:?}");
             assert!(got.values["VCSEC_TPMSTemperature1"].iter().any(Option::is_some), "{got:?}");
         });

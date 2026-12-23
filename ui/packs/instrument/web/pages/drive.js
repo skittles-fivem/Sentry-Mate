@@ -185,21 +185,23 @@ export async function mount(ctx) {
   const end = (idealKm, carKm) => (wantIdeal && idealKm != null ? [idealKm, 'ideal'] : [carKm, 'as the car shows']);
   const [r0, w0] = end(d.start_ideal_range_km, d.start_range_km);
   const [r1, w1] = end(d.end_ideal_range_km, d.end_range_km);
+  const sameWords = w0 === w1;
   // the drive's own logs lost frames: null then (how many is not known), 0 when none; an import never says
   const framesLost = !!d.flags && !isImported(d) && d.flags.lost_frames !== undefined && d.flags.lost_frames !== 0;
   const stats = panel({ title: 'Figures', icon: 'stats', cls: 'stats-panel', side: live ? h('span', { class: 'faint' }, 'so far') : null, cover: 'dd.empty_states' },
     figuresEl,
     h('div', { class: 'drive-soc' },
-      h('div', null, h('b', null, format(d.start_soc_pct, 'percent')), h('span', null, `${format(r0, 'range')} ${w0}`)),
+      h('div', null, h('b', null, format(d.start_soc_pct, 'percent')), h('span', null, sameWords ? format(r0, 'range') : `${format(r0, 'range')} ${w0}`)),
       h('span', { class: 'bar' }, h('i', { vars: { '--w': `${clamp(d.end_soc_pct ?? 0, 0, 100)}%` } })),
-      h('div', { class: 'r' }, h('b', null, format(d.end_soc_pct, 'percent')), h('span', null, `${format(r1, 'range')} ${w1}`))),
+      h('div', { class: 'r' }, h('b', null, format(d.end_soc_pct, 'percent')), h('span', null, sameWords ? format(r1, 'range') : `${format(r1, 'range')} ${w1}`)),
+      sameWords ? h('span', { class: 'drive-soc-how' }, w0 === 'ideal' ? 'ideal range' : 'range as the car shows it') : null),
     h('dl', { class: 'drive-odo', cover: 'dd.stat.odometer' },
       h('dt', null, 'Odometer'), h('dd', null, `${format(d.start_odometer_km, 'odometer')} → ${format(d.end_odometer_km, 'odometer')}`),
       h('dt', null, 'Outside'), h('dd', null, format(d.outside_avg_c, 'temperature')),
       h('dt', null, 'Cabin'), h('dd', null, format(d.cabin_avg_c, 'temperature', { why: 'Not sent by this car' })),
       d.flags?.gap_ms || framesLost ? [h('dt', null, 'Missing'), h('dd', { class: 'warn' }, d.flags.gap_ms ? `${formatDuration(d.flags.gap_ms)} without data${framesLost ? ', and frames were lost' : ''}` : 'Some frames were lost, but no long stretch')] : null,
       d.flags?.reduced_range ? [h('dt', null, 'Cold battery'), h('dd', { class: 'warn' }, 'part of the charge was locked')] : null,
-      [h('dt', null, 'Source'), h('dd', { cover: null }, srcMark(d, { estimated: true }))]));
+      [h('dt', null, 'Source'), h('dd', { cover: null }, srcMark(d, { short: true, estimated: true }))]));
 
   // a set point column: LO and HI stay words, numbers go to the viewer's unit
   const setColumn = (label, key) => {
@@ -227,8 +229,9 @@ export async function mount(ctx) {
       titleExtra: live ? h('span', { class: 'pill pill--lg pill--live' }, icon('live'), 'Live') : null,
       sub: [h('span', { cover: 'dd.context.drive' }, `${formatTime(t0, tz)} – ${live ? 'now' : formatTime(t1, tz)} ${zoneName(t0, tz)}`), headKm, headTime, h('span', { cover: 'dd.filter.car' }, car.name), srcMark(d, { estimated: true })],
       actions: [
-        d.prev ? h('a', { class: 'btn btn--icon', href: state.buildUrl('drive', { car: cid, drive: d.prev }), 'aria-label': 'Previous drive', title: 'Previous drive' }, icon('chev-l')) : null,
-        d.next ? h('a', { class: 'btn btn--icon', href: state.buildUrl('drive', { car: cid, drive: d.next }), 'aria-label': 'Next drive', title: 'Next drive' }, icon('chev-r')) : null,
+        d.prev || d.next ? h('span', { class: 'page-steps' },
+          d.prev ? h('a', { class: 'btn btn--icon', href: state.buildUrl('drive', { car: cid, drive: d.prev }), 'aria-label': 'Previous drive', title: 'Previous drive' }, icon('chev-l')) : null,
+          d.next ? h('a', { class: 'btn btn--icon', href: state.buildUrl('drive', { car: cid, drive: d.next }), 'aria-label': 'Next drive', title: 'Next drive' }, icon('chev-r')) : null) : null,
         d.prev_charge ? h('a', { class: 'btn', href: state.buildUrl('charge', { car: cid, charge: d.prev_charge }), title: 'The last charge before this drive' }, icon('plug'), 'Charge before') : null,
         d.next_charge ? h('a', { class: 'btn', href: state.buildUrl('charge', { car: cid, charge: d.next_charge }), title: 'The first charge after this drive' }, icon('plug'), 'Charge after') : null,
         h('a', { class: 'btn', href: state.buildUrl('timeline', { car: cid, period: dayPeriod }) }, icon('timeline'), 'That day'),
@@ -243,7 +246,7 @@ export async function mount(ctx) {
             [timeColumn('Time', 't', tz), column('Speed', 'speed_kph', 'speed'), column('Power', 'power_kw', 'power'), column('Battery', 'soc_pct', 'percent'), column('Usable', 'usable_soc_pct', 'percent'), column(rs.label, 'range_shown_km', 'range'), ...(wantIdeal ? [column('Range from', 'range_from')] : []), column('Estimated range (Sentry Mate)', 'est_range_km', 'range'), column('Energy left', 'energy_remaining_kwh', 'energy'), column('Elevation', 'elevation_m', 'length'), column('Outside', 'outside_c', 'temperature'), column('Cabin', 'cabin_c', 'temperature'), setColumn('Set left', 'setpoint_left_c'), setColumn('Set right', 'setpoint_right_c'), column('Climate', 'climate'), column('Fan step (0-10)', 'fan_level'), column('Battery heating', 'battery_heat_kw', 'power'), column('Odometer', 'odometer_km', 'odometer'), column('Latitude', 'lat'), column('Longitude', 'lon'), column('Accuracy', 'accuracy_m', 'length')]) }))),
       selBox, chartsHost),
     h('div', { class: 'drive-lower' }, bandsEl,
-      panel({ title: 'Export the route', icon: 'download' },
+      panel({ title: 'Export the route', icon: 'download', cls: 'export-panel' },
         h('p', { class: 'note' }, 'Every second of the route with its time, elevation and GPS accuracy, for map apps and route planners.'),
         h('div', { class: 'row' }, gpxA, geoA), extras))));
 
@@ -388,6 +391,7 @@ export async function mount(ctx) {
     const el = idx.map((i) => series.values.elevation_m?.[i]).filter((v) => v != null);
     const zoomed = a > xMin + 1 || b < xMax - 1;
     resetBtn.hidden = !zoomed;
+    selBox.toggleAttribute('data-zoomed', zoomed);
     // not zoomed: the drive's own figures, so both boxes always agree
     const [up, down] = el.length > 1 ? climbDescent(el) : [null, null];
     const dur = zoomed ? (b - a) * 1000 : (live ? ctx.api.now() - t0 : d.duration_ms);

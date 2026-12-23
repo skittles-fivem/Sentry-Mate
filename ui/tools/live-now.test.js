@@ -162,7 +162,7 @@ test('the status beside the name says whether the values are live in every case,
   // the boundary, by SMO's arrival: a minute ago is near, a millisecond more is not
   assert.equal(at({ inputs: [smoAt(T - NEAR_LIVE_MS - 5000, T - NEAR_LIVE_MS)] }).state, 'near');
   const not = at({ inputs: [smoAt(T - NEAR_LIVE_MS - 5000, T - NEAR_LIVE_MS - 1)], at_ms: T - NEAR_LIVE_MS - 5000 });
-  assert.deepEqual([not.state, not.tone, not.text, not.age, not.spoken], ['not', 'plain', 'Not live · newest value 1 min ago from SMO', '1 min ago', 'Not live']);
+  assert.deepEqual([not.state, not.tone, not.text, not.age, not.spoken], ['not', 'plain', 'Not live · newest value from SMO, 1 min ago', '1 min ago', 'Not live']);
   // once near-live it holds a little longer (uploads a little over a minute apart do not flip it each time)
   const late = { inputs: [smoAt(T - 80_000, T - 75_000)] };
   assert.equal(at(late).state, 'not');
@@ -175,12 +175,12 @@ test('the status beside the name says whether the values are live in every case,
   assert.match(api.title, /SMO logs are not coming in quickly now/);
   // TeslaFi's times read in the wrong zone (dated an hour ahead) while SMO is old: not near-live, and never the newest
   const fiAhead = at({ inputs: [smoAt(T - 600_000, T - 590_000), { kind: 'teslafi_api', last_ms: T + 3_600_000, received_ms: T - 5000 }], at_ms: T + 3_600_000 });
-  assert.deepEqual([fiAhead.state, fiAhead.text], ['not', 'Not live · newest value 10 min ago from SMO']);
+  assert.deepEqual([fiAhead.state, fiAhead.text], ['not', 'Not live · newest value from SMO, 10 min ago']);
   // a newest value stamped under a minute ago that did not come lately: no age after "Not live"
   const odd = at({ inputs: [{ kind: 'tesla_api', last_ms: T - 30_000, received_ms: T - 3_600_000 }] });
   assert.deepEqual([odd.state, odd.text, odd.age], ['not', 'Not live · newest value from Tesla API', null]);
   assert.match(odd.title, /clock may be off/);
-  assert.equal(at({ inputs: [{ kind: 'tesla_api', last_ms: T - 240_000, received_ms: T - 239_000 }], at_ms: T - 240_000 }).text, 'Not live · newest value 4 min ago from Tesla API');
+  assert.equal(at({ inputs: [{ kind: 'tesla_api', last_ms: T - 240_000, received_ms: T - 239_000 }], at_ms: T - 240_000 }).text, 'Not live · newest value from Tesla API, 4 min ago');
   // no inputs listed: the Now's own newest time
   assert.equal(at({ inputs: [], at_ms: T - 7_200_000 }).text, 'Not live · newest value 2 h ago');
   // asleep and offline: "Not live", and the newest value's age (the header already says since when)

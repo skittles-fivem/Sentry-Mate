@@ -455,7 +455,8 @@ fn energy_fits(ch: &Charge, pct: f64, wh_per_km: Option<f64>) -> bool {
 /// energy readings), the energy added stands in for it (`energy_added`), and reads high.
 ///
 /// The charge is given with the energies its page shows ([`super::charges::with_own_energies`]): the wall's power
-/// counted as the pack's, or the counter of the charge before, is none of them. One whose energy added still cannot
+/// counted as the pack's, or the counter of the charge before, is none of them; nor is one asked whose import missed
+/// most of its energy. One whose energy added still cannot
 /// be what its % and range took ([`energy_fits`]) gives no reading.
 fn charge_usable(ch: &Charge, pc: PerCharge) -> Option<(f64, &'static str, f64)> {
     let (a, b) = (r(ch.start_soc, 1)?, r(ch.end_soc, 1)?);
@@ -1289,7 +1290,8 @@ fn new_capacity(
     // (imported charges of the pack before a replacement are not the new pack's)
     let from = swap.map_or(0, |w| w.at_ms);
     each_row::<Charge>(e, c.id, from, u64::MAX, Some(super::SourceFilter::Import(None)), shown, false, |ch| {
-        match charge_usable(&super::charges::with_own_energies(e, &ch)?, pc) {
+        let (ch, tells) = super::charges::with_own_energies(e, &ch)?;
+        match charge_usable(&ch, pc).filter(|_| tells) {
             Some((u, "rated_range", _)) => stored.push(u),
             Some((u, _, _)) if added.len() < 10 => added.push(u),
             _ => {}
@@ -1394,8 +1396,9 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
         charges_n += 1;
         imported |= ch.source.is_imported();
         // (its energies as its page shows them, for its capacity reading and the totals alike)
-        let ch = super::charges::with_own_energies(e, &ch)?;
+        let (ch, tells) = super::charges::with_own_energies(e, &ch)?;
         if Some(ch.id) != live
+            && tells
             && charge_usable_v.len() < 5
             && ch.start_ms >= since
             && let Some((u, b, _)) = charge_usable(&ch, pc)
@@ -1776,8 +1779,10 @@ pub fn capacity(
             let mut tr = Trend::default();
             let mut page = PageBuf { rows: Vec::new(), cap: limit + 1, after: after.as_ref() };
             each_row::<Charge>(e, car, a, b, None, &shown, false, |ch| {
+                let (ch, tells) = super::charges::with_own_energies(e, &ch)?;
                 if Some(ch.id) != live
-                    && let Some(rd) = charge_reading(&super::charges::with_own_energies(e, &ch)?, buffer, pc)
+                    && tells
+                    && let Some(rd) = charge_reading(&ch, buffer, pc)
                 {
                     if let (Some(o), Some(u)) = (rd.odometer_km, rd.usable_kwh)
                         && rd.t_ms >= since

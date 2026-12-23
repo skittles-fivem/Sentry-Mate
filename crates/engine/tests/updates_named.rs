@@ -831,6 +831,137 @@ fn a_version_said_again_days_later_is_the_same_install() {
     });
 }
 
+/// `d` days after the made-up install's day, at `h`:`m`.
+fn on(d: u64, h: u64, m: u64) -> u64 {
+    at(d * 24 + h, m)
+}
+
+/// An install nobody's logs saw for twenty days: the old fingerprints last seen on the first day, the new ones first
+/// on the twentieth after it. With `daily`, a log of every day in between holds another module's fingerprint (so the
+/// readings have no gap, only the one that changed has).
+fn wide_install(k: &Kit, car: u32, daily: bool) {
+    for d in 0..=20u64 {
+        if !daily && (1..20).contains(&d) {
+            continue;
+        }
+        let t = on(d, 7, 0);
+        let mut vals = vec![("DIR_applicationCrc", 0x99, t, t + MIN)];
+        match d {
+            0 => vals.push(("VCFRONT_infoAppCrc", 0x0a11, t, t + MIN)),
+            20 => vals.push(("VCFRONT_infoAppCrc", 0x0b22, t, t + MIN)),
+            _ => {}
+        }
+        let name = format!("mk1_202601{:02}T070000Z_{d}.log.xz", 8 + d);
+        tokio::task::block_in_place(|| k.engine.fw_note_values_for_tests(car, &name, &vals)).unwrap();
+    }
+}
+
+/// The new fingerprints of an install came weeks after the old ones and TeslaMate's update history, stored all along,
+/// has it inside that time: the one row is dated by TeslaMate, with how long it took, and so are the summary, the
+/// Timeline, the strip of states and the firmware history. A later row of the same version is that install again, an
+/// earlier one of another version stays its own update, and what an owner types changes no date. Nothing stored is
+/// changed for it.
+#[test]
+fn an_install_found_weeks_late_is_dated_by_teslamates_row_of_it() {
+    rt().block_on(async {
+        let k = kit();
+        for (n, daily) in [(32u8, false), (33, true)] {
+            let car = car(&k, n).await;
+            wide_install(&k, car, daily);
+            let rows = [
+                teslamate_row(car, 4, on(5, 2, 0), on(5, 2, 20), "2026.57.4"),
+                teslamate_row(car, 5, on(8, 3, 0), on(8, 3, 25), "2026.61.3"),
+                teslamate_row(car, 6, on(14, 3, 0), on(14, 3, 9), "2026.61.3"),
+            ];
+            k.db.upsert::<db::UpdateRow>(car, &rows).unwrap();
+            k.engine.idle().await;
+            let before = stored(&k, car);
+
+            let u = updates(&k.engine, car);
+            assert_eq!(u.items.len(), 2, "daily {daily}: {:#?}", u.items);
+            let r = &u.items[0];
+            assert_eq!((r.detected_by, r.version.as_deref()), ("fingerprint", Some("2026.61.3")));
+            assert_eq!((r.start_ms, r.end_ms, r.changed_ms), (on(8, 3, 0), Some(on(8, 3, 25)), on(8, 3, 0)));
+            assert_eq!((r.dated_by, r.duration_ms), (Some("teslamate"), Some(25 * MIN)));
+            assert_eq!((r.between_ms, r.readings_gap), (Some([on(0, 7, 1), on(20, 7, 0)]), !daily));
+            assert_eq!((u.items[1].version.as_deref(), u.items[1].until_ms), (Some("2026.57.4"), Some(on(8, 3, 0))));
+            assert_eq!(u.summary.current_version_since_ms, Some(on(8, 3, 25)));
+            assert_eq!(u.summary.last_update.as_ref().map(|l| l.start_ms), Some(on(8, 3, 0)));
+
+            let q = query::timeline::TimelineQuery {
+                period: Period::all(),
+                kinds: Some("update".into()),
+                place: None,
+                q: None,
+            };
+            let t = tokio::task::block_in_place(|| query::timeline::timeline(&k.engine, car, &q, &Paging::first(50)))
+                .unwrap()
+                .body
+                .items;
+            assert_eq!(t.iter().map(|r| r.start_ms).collect::<Vec<_>>(), [on(8, 3, 0), on(5, 2, 0)]);
+            assert_eq!(t[0].flags, Some(serde_json::json!({ "dated_by": "teslamate" })));
+            let day = Period::new(Some(on(8, 0, 0)), Some(on(9, 0, 0)));
+            let strip =
+                tokio::task::block_in_place(|| query::timeline::activity(&k.engine, car, &day)).unwrap().body.items;
+            let updating: Vec<(u64, u64)> =
+                strip.iter().filter(|s| s.kind == "updating").map(|s| (s.start_ms, s.end_ms)).collect();
+            assert_eq!(updating, [(on(8, 3, 0), on(8, 3, 25))]);
+            let row = history_row(&k, car, &format!("version:{}", 1u64 << 63 | 5)).unwrap();
+            assert_eq!((row["first_seen_ms"].clone(), row["current"].clone()), (on(8, 3, 0).into(), true.into()));
+            let row = history_row(&k, car, &format!("version:{}", 1u64 << 63 | 4)).unwrap();
+            assert_eq!(row["until_ms"], on(8, 3, 0), "{row:#}");
+            assert_eq!(stored(&k, car), before, "worked out when read");
+
+            // typed, then cleared: the same date
+            let id: u64 = r.id.parse().unwrap();
+            for typed in [Some("2026.61.8"), None] {
+                tokio::task::block_in_place(|| query::software::set_version(&k.engine, car, id, typed)).unwrap();
+                let u = updates(&k.engine, car);
+                assert_eq!(u.items.len(), 2, "{:#?}", u.items);
+                assert_eq!((u.items[0].version.as_deref(), u.items[0].start_ms), (typed, on(8, 3, 0)));
+                assert_eq!(u.items[0].dated_by, Some("teslamate"));
+            }
+        }
+    });
+}
+
+/// No TeslaMate row of an install found weeks late: a live input's first reading of the new version dates it, with
+/// no length; where no other source knows it, it stays where the new fingerprints were first seen. An install the
+/// logs saw within the hour keeps their time, whatever TeslaMate says.
+#[test]
+fn an_install_found_weeks_late_is_dated_by_a_first_reading_or_not_at_all() {
+    rt().block_on(async {
+        let k = kit();
+        let a = car(&k, 34).await;
+        version(&k.engine, Input::TeslafiApi, a, on(0, 0, 5), "2026.57.4");
+        version(&k.engine, Input::TeslafiApi, a, on(8, 3, 0), "2026.61.3");
+        wide_install(&k, a, false);
+        k.engine.idle().await;
+        let u = updates(&k.engine, a);
+        assert_eq!(u.items.len(), 1, "{:#?}", u.items);
+        let r = &u.items[0];
+        assert_eq!((r.detected_by, r.dated_by), ("fingerprint", Some("teslafi_api")));
+        assert_eq!((r.start_ms, r.end_ms, r.duration_ms), (on(8, 3, 0), Some(on(8, 3, 0)), None));
+        let day = Period::new(Some(on(8, 0, 0)), Some(on(9, 0, 0)));
+        let strip = tokio::task::block_in_place(|| query::timeline::activity(&k.engine, a, &day)).unwrap().body.items;
+        assert!(strip.iter().all(|s| s.kind != "updating"), "{strip:#?}");
+
+        let b = car(&k, 35).await;
+        wide_install(&k, b, false);
+        k.engine.idle().await;
+        let r = updates(&k.engine, b).items.remove(0);
+        assert_eq!((r.start_ms, r.end_ms, r.dated_by), (on(20, 7, 0), Some(on(20, 7, 0)), None));
+        assert_eq!((r.duration_ms, r.readings_gap), (None, true));
+
+        let c = car(&k, 36).await;
+        install(&k.engine, c);
+        k.db.upsert::<db::UpdateRow>(c, &[teslamate_row(c, 5, at(0, 29), at(0, 38), "2026.61.3")]).unwrap();
+        k.engine.idle().await;
+        let r = updates(&k.engine, c).items.remove(0);
+        assert_eq!((r.start_ms, r.end_ms, r.dated_by), (at(0, 21), Some(at(0, 38)), None));
+    });
+}
+
 /// Versions typed before the car's record of them all was kept: one record per update (`<car>/<update id>`) and none
 /// of the car's together. The first read gathers them into that record (leaving out what is not an update's: a first
 /// segment's name, another car's), and the updates are named as before; a later change keeps the gathered ones.

@@ -301,7 +301,7 @@ export async function mount(ctx) {
     metric('Days out', s.days, 'count', { explain: `Calendar days with a stop, in ${zoneOwner({ each: true })}; a day counts once per car`, cover: 'visited.stat.days' }),
     metric('First visit', s.first_ms != null ? date(s.first_ms, sumTz, { year: true }) : null, null, { explain: s.first_ms != null ? `arrived ${time(s.first_ms, sumTz)}` : null, why: 'no stop in this period', cover: 'visited.stat.first_visit' }),
     metric('Last visit', s.last_ms != null ? date(s.last_ms, sumTz, { year: true }) : null, null, { explain: s.last_ms == null ? null : isNow(s.last_ms) ? 'a car is still there' : `left ${time(s.last_ms, sumTz)}`, why: 'no stop in this period', cover: 'visited.stat.last_visit' }),
-    metric('Stops at no saved place', s.unnamed_stops, 'count', { explain: s.unnamed_stops ? `${plural(s.unnamed_stops, 'stop')} counted one by one, however often at the same spot${s.unnamed_spots != null ? ` (${plural(s.unnamed_spots, 'distinct spot')})` : ''}; save one from “Places visited”` : 'Every stop was at a saved place' }),
+    metric('Unsaved stops', s.unnamed_stops, 'count', { explain: s.unnamed_stops ? `${plural(s.unnamed_stops, 'stop')} counted one by one, however often at the same spot${s.unnamed_spots != null ? ` (${plural(s.unnamed_spots, 'distinct spot')})` : ''}; save one from “Places visited”` : 'Every stop was at a saved place' }),
   ]),
   group('Driving and charging', [
     metric('Distance', s.distance_km, 'distance', { explain: 'Drives that started in the period', cover: 'visited.stat.distance' }),
@@ -362,13 +362,15 @@ export async function mount(ctx) {
     { key: 'first_ms', label: 'First visit', num: true, sort: true, render: (r) => date(r.first_ms, tzOf(r), { year: true }), csv: (r) => iso(r.first_ms) },
     { key: 'last_ms', label: 'Last visit', num: true, sort: true, render: (r) => date(r.last_ms, tzOf(r), { year: true }), csv: (r) => iso(r.last_ms) },
   ];
-  const carsCol = { key: 'cars', label: 'Cars', render: (r) => (r.cars || []).map(carName).join(', '), csv: (r) => (r.cars || []).map(carName).join('; ') };
+  // a narrow table has no Region and Country columns: both go under the city (hidden elsewhere, travel.css)
+  const whereSub = (r) => { const t = [r.region, r.country || r.country_code].filter(Boolean).join(', '); return t ? h('span', { class: 'sub tv-where' }, t) : null; };
+  const carsCol = { key: 'cars', label: 'Cars', cls: 'tv-words tv-who', render: (r) => (r.cars || []).map(carName).join(', '), csv: (r) => (r.cars || []).map(carName).join('; ') };
   const dwellCol = (cv) => ({ key: 'dwell_ms', label: 'Time spent', num: true, sort: true, cover: cv, title: 'Time parked there, inside the period', render: (r) => dur(r.dwell_ms), csv: column('Time spent (h)', (r) => Math.round(r.dwell_ms / 36e3) / 100) });
   const countryTable = dataTable(ctx, {
     title: 'Countries', icon: 'flag', rows: countries.items, csvName: 'travel-countries', cover: 'visited.table.countries', cls: 'tv-tbl',
     note: 'Click a country to narrow the whole page to it.',
     columns: [
-      { key: 'label', label: 'Country', sort: true, cover: 'visited.countries.country', render: (r) => (r.country_code ? h('button', { class: 'link-btn', type: 'button', title: `Show only ${r.label}`, onclick: () => filterCountry(r.country_code) }, r.label) : h('span', { class: 'faint' }, 'No address')),
+      { key: 'label', label: 'Country', sort: true, cover: 'visited.countries.country', render: (r) => (r.country_code ? h('button', { class: 'link-btn tv-city-btn', type: 'button', title: `Show only ${r.label}`, onclick: () => filterCountry(r.country_code) }, r.label) : h('span', { class: 'faint' }, 'No address')),
         csv: (r) => r.label },
       { key: 'cities', label: 'Cities', num: true, sort: true, value: cityCount, cover: 'visited.countries.cities', render: (r) => (cityCount(r) ? formatNumber(cityCount(r)) : h('span', { class: 'faint', title: 'No town of its stops is known' }, DASH)), csv: (r) => cityCount(r) || null },
       { key: 'visits', label: 'Stops', num: true, sort: true, render: (r) => formatNumber(r.visits) },
@@ -427,18 +429,18 @@ export async function mount(ctx) {
   paintRegionOpts();
   const cFind = h('input', { class: 'input input--sm tv-find', type: 'search', placeholder: 'Find a city', 'aria-label': 'Find a city' });
   const cityTable = dataTable(ctx, {
-    title: 'Cities', icon: 'pin', rows: cityRows(), csvName: 'travel-cities', cover: 'visited.table.cities', cls: 'tv-tbl',
+    title: 'Cities', icon: 'pin', rows: cityRows(), csvName: 'travel-cities', cover: 'visited.table.cities', cls: 'tv-tbl tv-cities',
     side: h('span', { class: 'tv-col-filters', cover: 'visited.cities.column_filter' }, cFind, cCountry, cRegion),
     note: cities.more ? `The first ${formatNumber(CAP)} cities by stops; narrow the period or the filters for the rest.` : 'A city is its name with its region and country. Click one to list its days.',
     columns: [
-      { key: 'label', label: 'City', sort: true, cover: ['visited.cities.city', 'visited.link.city_days'],
-        render: (r) => h('button', { class: ['link-btn', 'tv-city-btn', r.key === city && 'is-chosen'], dataset: { key: r.key }, type: 'button', title: cityTitle(r), onclick: () => pickCity(r.key) }, cityWord(r)), csv: (r) => r.label },
-      { key: 'region', label: 'Region', sort: true, cover: 'visited.cities.region', render: (r) => r.region || DASH },
-      { key: 'country', label: 'Country', sort: true, cover: 'visited.cities.country', render: (r) => r.country || r.country_code || DASH },
-      { key: 'visits', label: 'Stops', num: true, sort: true, render: (r) => formatNumber(r.visits) },
-      { key: 'places', label: 'Spots', num: true, sort: true, render: (r) => formatNumber(r.places) },
-      { key: 'days', label: 'Days', num: true, sort: true, cover: 'visited.cities.days', render: (r) => formatNumber(r.days) },
-      dwellCol(null),
+      { key: 'label', label: 'City', cls: 'col-grow', sort: true, cover: ['visited.cities.city', 'visited.link.city_days'],
+        render: (r) => h('span', { class: 'cell-text' }, h('button', { class: ['link-btn', 'tv-city-btn', r.key === city && 'is-chosen'], dataset: { key: r.key }, type: 'button', title: cityTitle(r), onclick: () => pickCity(r.key) }, cityWord(r)), whereSub(r)), csv: (r) => r.label },
+      { key: 'region', label: 'Region', cls: 'tv-area', sort: true, cover: 'visited.cities.region', render: (r) => r.region || DASH },
+      { key: 'country', label: 'Country', cls: 'tv-area', sort: true, cover: 'visited.cities.country', render: (r) => r.country || r.country_code || DASH },
+      { key: 'visits', label: 'Stops', cls: 'tv-n', num: true, sort: true, render: (r) => formatNumber(r.visits) },
+      { key: 'places', label: 'Spots', cls: 'tv-n', num: true, sort: true, render: (r) => formatNumber(r.places) },
+      { key: 'days', label: 'Days', cls: 'tv-n', num: true, sort: true, cover: 'visited.cities.days', render: (r) => formatNumber(r.days) },
+      { ...dwellCol(null), cls: 'tv-n' },
       ...datesCols(rowTz).map((c, i) => ({ ...c, cover: i ? 'visited.cities.last_visit' : 'visited.cities.first_visit' })),
       ...(multi ? [carsCol] : []),
     ],
@@ -458,8 +460,11 @@ export async function mount(ctx) {
   let daysTable = null;
   function paintDays() {
     const c = cityRow();
+    // (the region only where two cities share a name: the list stays short enough to stand beside the button)
+    const names = new Map();
+    for (const x of cities.items) names.set(cityWord(x), (names.get(cityWord(x)) || 0) + 1);
     const citySel = h('select', { class: 'select select--sm', 'aria-label': 'City' },
-      cities.items.map((x) => h('option', { value: x.key, selected: x.key === city }, `${cityWord(x)}${x.region ? `, ${x.region}` : ''} (${plural(x.days, 'day')})`)));
+      cities.items.map((x) => h('option', { value: x.key, selected: x.key === city }, `${cityWord(x)}${x.region && names.get(cityWord(x)) > 1 ? `, ${x.region}` : ''} (${plural(x.days, 'day')})`)));
     citySel.addEventListener('change', () => pickCity(citySel.value));
     if (!city) {
       replace(daysSlot, panel({ title: 'Days in a city', icon: 'calendar', cover: 'visited.table.city_days' },
@@ -501,10 +506,13 @@ export async function mount(ctx) {
       { key: 'dwell', label: 'Time there', num: true, title: 'Arriving to leaving; time without a log is named, not counted as asleep',
         render: (r) => h('span', { class: 'cell-text' }, h('span', { class: 'main' }, dur((r.left_ms ?? r.open_until_ms ?? ctx.api.now()) - r.arrived_ms)), r.unknown_ms ? h('span', { class: 'sub warn' }, `${dur(r.unknown_ms)} unknown`) : null),
         csv: column('Time there (h)', (r) => Math.round(((r.left_ms ?? r.open_until_ms ?? ctx.api.now()) - r.arrived_ms) / 36e3) / 100) },
-      { key: 'label', label: 'Place', cover: 'locations.last_visited.address',
-        render: (r) => h('span', { class: 'cell-text' }, h('a', { class: 'main', href: placeHref(r), title: r.place ? 'Open this saved place' : 'Save this spot as a place' }, r.label || r.address?.short || spotText(r) || DASH),
-          r.place && r.address?.short ? h('span', { class: 'sub' }, r.address.short) : null), csv: (r) => r.label },
-      { key: 'city', label: 'City', cover: 'locations.last_visited.city', render: (r) => r.address?.locality || DASH, csv: (r) => r.address?.locality },
+      { key: 'label', label: 'Place', cls: 'col-grow', cover: 'locations.last_visited.address',
+        render: (r) => {
+          const name = r.label || r.address?.short || spotText(r) || DASH;
+          return h('span', { class: 'cell-text' }, h('a', { class: 'main', href: placeHref(r), title: `${name}: ${r.place ? 'open this saved place' : 'save this spot as a place'}` }, h('span', { class: 'two-lines' }, name)),
+            r.place && r.address?.short ? h('span', { class: 'sub', title: r.address.short }, h('span', { class: 'two-lines' }, r.address.short)) : null);
+        }, csv: (r) => r.label },
+      { key: 'city', label: 'City', cls: 'tv-words', cover: 'locations.last_visited.city', render: (r) => r.address?.locality || DASH, csv: (r) => r.address?.locality },
       ...(multi ? [{ key: 'car', label: 'Car', render: (r) => carName(r.car), csv: (r) => carName(r.car) }] : []),
       { key: 'source', label: 'Data from', render: (r) => srcMark(r, { short: true }), csv: (r) => srcText(r) },
     ],
@@ -513,21 +521,23 @@ export async function mount(ctx) {
   root.append(h('div', { class: 'tv-pair tv-pair--days' }, daysSlot, recent.el));
 
   /* ---------- places visited */
+  const streetOf = (r) => [r.street, r.neighbourhood].filter(Boolean).join(', ');
   const placeCell = (r) => h('span', { class: 'cell-text' },
-    r.place ? h('a', { class: 'main', href: state.buildUrl('places', { query: { place: r.place.id } }), cover: 'locations.link.edit_geofence', title: 'Open this saved place in the place editor' }, r.place.name)
-      : h('span', { class: 'main' }, r.label || spotText(r) || DASH),
-    r.place ? h('span', { class: 'sub' }, [r.street, r.neighbourhood].filter(Boolean).join(', '))
+    r.place ? h('a', { class: 'main', href: state.buildUrl('places', { query: { place: r.place.id } }), cover: 'locations.link.edit_geofence', title: `${r.place.name}: open this saved place in the place editor` }, h('span', { class: 'two-lines' }, r.place.name))
+      : h('span', { class: 'main', title: r.label || null }, h('span', { class: 'two-lines' }, r.label || spotText(r) || DASH,
+        r.neighbourhood && !(r.label || '').includes(r.neighbourhood) ? h('span', { class: 'tv-hood-in' }, `, ${r.neighbourhood}`) : null)),
+    r.place ? (streetOf(r) ? h('span', { class: 'sub', title: streetOf(r) }, h('span', { class: 'two-lines' }, streetOf(r))) : null)
       : h('a', { class: 'sub', href: state.buildUrl('places', { query: { lat: r.lat.toFixed(5), lon: r.lon.toFixed(5), new: 1 } }), cover: 'locations.link.new_geofence', title: 'Make a saved place at this spot' }, icon('plus', 'ico--sm'), 'Save as a place'));
   const placesTable = dataTable(ctx, {
-    title: 'Places visited', icon: 'home', rows: placesG.items, csvName: 'travel-places', cover: ['locations.table.addresses', 'locations.table.geofences'], cls: 'tv-tbl',
+    title: 'Places visited', icon: 'home', rows: placesG.items, csvName: 'travel-places', cover: ['locations.table.addresses', 'locations.table.geofences'], cls: 'tv-tbl tv-places',
     note: `${placesG.more ? `The first ${formatNumber(CAP)} places by stops. ` : ''}Stops grouped by saved place, else by position (about 150 m), never by address text, so one spot is never listed twice. Saved places link to their editor; an unnamed spot can be saved as a place.`,
     columns: [
-      { key: 'label', label: 'Place', sort: true, cover: ['locations.addresses.name', 'locations.geofences.name', 'locations.link.new_geofence', 'locations.link.edit_geofence'], render: placeCell, csv: (r) => r.label },
+      { key: 'label', label: 'Place', cls: 'col-grow', sort: true, cover: ['locations.addresses.name', 'locations.geofences.name', 'locations.link.new_geofence', 'locations.link.edit_geofence'], render: placeCell, csv: (r) => r.label },
       { key: 'kind', label: 'Kind', sort: true, value: (r) => (r.place ? 0 : 1), render: (r) => (r.place ? tag('Saved place', 'live') : tag('Spot')), csv: (r) => (r.place ? 'saved place' : 'spot') },
-      { key: 'neighbourhood', label: 'Neighbourhood', sort: true, cover: 'locations.addresses.neighbourhood', render: (r) => r.neighbourhood || DASH },
-      { key: 'locality', label: 'City', sort: true, cover: 'locations.addresses.city', render: (r) => r.locality || DASH },
-      { key: 'region', label: 'Region', sort: true, cover: 'locations.addresses.state', render: (r) => r.region || DASH },
-      { key: 'country', label: 'Country', sort: true, cover: 'locations.addresses.country', render: (r) => r.country || r.country_code || DASH },
+      { key: 'neighbourhood', label: 'Neighbourhood', cls: 'tv-words tv-hood', sort: true, cover: 'locations.addresses.neighbourhood', render: (r) => r.neighbourhood || DASH },
+      { key: 'locality', label: 'City', cls: 'tv-words', sort: true, cover: 'locations.addresses.city', render: (r) => h('span', { class: 'cell-text' }, h('span', null, r.locality || DASH), whereSub(r)), csv: (r) => r.locality },
+      { key: 'region', label: 'Region', cls: 'tv-area', sort: true, cover: 'locations.addresses.state', render: (r) => r.region || DASH },
+      { key: 'country', label: 'Country', cls: 'tv-area', sort: true, cover: 'locations.addresses.country', render: (r) => r.country || r.country_code || DASH },
       { key: 'visits', label: 'Stops', num: true, sort: true, render: (r) => formatNumber(r.visits) },
       { key: 'days', label: 'Days', num: true, sort: true, render: (r) => formatNumber(r.days) },
       dwellCol('locations.geofences.time'),

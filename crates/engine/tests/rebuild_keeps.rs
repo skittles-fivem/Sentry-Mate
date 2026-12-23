@@ -427,6 +427,52 @@ async fn a_rebuild_in_place_finished_by_the_next_start_keeps_a_drives_purpose() 
     assert_eq!(again.stats().failures, 0, "{:?}", again.stats().last_error);
 }
 
+/// A server stopped half way through a rebuild in place, the logged charge gone and an import's copy of it, with no
+/// cost, shown instead: the next start brings the logged one back with its id and cost, typed or its place's, and the
+/// copy is hidden again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_charge_an_imports_copy_stood_in_for_comes_back_with_its_cost_at_the_next_start() {
+    for typed in [true, false] {
+        let k = kit();
+        send_across(&k, Minute::Charging, &[]).await;
+        let car = the_car(&k);
+        home(&k, car, flat(0.30)).await;
+        let (id, start, _, _) = the_charge(&k.engine, car);
+        let copy = Charge {
+            id: engine::importer::imported_id(car, 1),
+            source: Source::Teslamate,
+            rules_version: 0,
+            ..charge(car, start, 2, 0.5)
+        };
+        put(&k, &copy);
+        if typed {
+            costs::set_manual(&k.engine, car, id, Mode::Total, 12.5, "EUR", false).unwrap();
+        }
+        let before = the_charge(&k.engine, car);
+        let source = before.2.as_ref().map(|c| c.1.as_str());
+        assert_eq!((before.0, source), (id, Some(if typed { "manual" } else { "tariff" })));
+
+        k.engine.rebuild_log_pause_for_tests(150);
+        let job = k.engine.rebuild(Scope::car(car)).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while k.engine.job(job.id).unwrap().done < 1 {
+            assert!(std::time::Instant::now() < until, "the job never got going");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let e = k.engine.clone();
+        let stop = move || e.stop_writers(std::time::Duration::from_secs(20));
+        assert!(tokio::task::spawn_blocking(stop).await.unwrap(), "the stop gave up on the engine's writers");
+        assert!(k.engine.rebuild_pending(car), "the job was done before the stop: the test proves nothing");
+
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.start().unwrap();
+        again.idle().await;
+        assert!(!again.rebuild_pending(car));
+        assert_eq!(the_charge(&again, car), before, "typed: {typed}");
+        assert_eq!(again.stats().failures, 0, "{:?}", again.stats().last_error);
+    }
+}
+
 /// What an older server's rebuild in place left: a typed cost, and a purpose, under the id the row had before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_was_typed_under_an_id_a_rebuild_took_comes_back_in_the_background() {

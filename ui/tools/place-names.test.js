@@ -1,5 +1,5 @@
-// Long place names and addresses in the lists: Drives (its table and "Most frequent destinations"), Logbook, Trip and
-// Charges, and the GPS layout line of Data health, in Chromium on the dev API server at 375 and 1440 px. A name takes up
+// Long place names and addresses in the lists: Drives (its table and "Most frequent destinations"), Logbook, Trip,
+// Charges and Places, and the GPS layout line of Data health, in Chromium on the dev API server at 375 and 1440 px. A name takes up
 // to two lines (all of it on a phone's cards), one that is still cut has the whole in a title, no page is wider than its
 // window, and the logbook's rows stay of one height (its list is drawn a window at a time). Made-up names.
 // Run: node --test ui/tools/place-names.test.js. Skipped when Playwright is not installed.
@@ -72,6 +72,7 @@ const PAGES = [
   ['logbook', '/cars/c1/logbook?preset=30d', ['.lb-table .lb-where .two-lines']],
   ['trip', '/cars/c1/trip?preset=7d', ['.trip-table .col-place .two-lines']],
   ['charges', '/cars/c1/charges?preset=30d', ['.charges-table .col-place .two-lines', '.places-table .two-lines']],
+  ['places', '/places', ['.pl-saved .pl-name .two-lines', '.pl-saved .sub .two-lines']],
 ];
 
 for (const [name, view] of [['375 px', { viewport: { width: 375, height: 812 }, isMobile: true, hasTouch: true }], ['1440 px', { viewport: { width: 1440, height: 900 } }]]) {

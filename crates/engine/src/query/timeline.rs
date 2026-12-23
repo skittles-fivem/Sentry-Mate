@@ -814,7 +814,10 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             gap_reason: None,
             from: super::Sources::of(up.source, up.inputs),
             value_sources: Default::default(),
-            flags: between.then(|| serde_json::json!({ "between_ms": [up.start_ms, at] })),
+            flags: match naming.dated(u.id) {
+                Some(d) => Some(serde_json::json!({ "dated_by": d.by })),
+                None => between.then(|| serde_json::json!({ "between_ms": [up.start_ms, at] })),
+            },
             version: named.version,
             version_source: named.source,
             detected_by: ev.map(|_| "fingerprint"),
@@ -1388,11 +1391,16 @@ pub fn activity(e: &Engine, car: CarId, period: &Period) -> QResult<Scoped<Activ
         }
     }
     let naming = super::software::Naming::new(e, car)?;
-    let listed: std::collections::HashSet<u64> = naming.shown(None)?.iter().map(|u| u.id).collect();
     let mut updates: Vec<Segment> = Vec::new();
-    for u in all_rows::<UpdateRow>(e.db(), car, a.saturating_sub(86_400_000), b, None)? {
-        // (one known only between two readings has no time it was installing in: nothing is drawn of it)
-        if !listed.contains(&u.id) || super::software::between_readings(&u.update) {
+    // (the rows and times the updates list shows, begun no more than a day before the period)
+    for u in naming.shown(None)? {
+        if !(a.saturating_sub(86_400_000)..b).contains(&u.update.start_ms) || u.update.end_ms.is_some_and(|t| t < a) {
+            continue;
+        }
+        // (one known only between two readings, its own or another source's that dates it, has no time it was
+        // installing in: nothing is drawn of it)
+        let dated = naming.dated(u.id);
+        if super::software::between_readings(&u.update) || dated.is_some_and(|d| !d.install) {
             continue;
         }
         let (start, end) = (u.update.start_ms.max(a), u.update.end_ms.unwrap_or(b).min(b));
@@ -1405,7 +1413,7 @@ pub fn activity(e: &Engine, car: CarId, period: &Period) -> QResult<Scoped<Activ
         };
         let first = states.partition_point(|s| s.end_ms <= start);
         let inside = states[first..].iter().take_while(|s| s.start_ms < end);
-        if naming.event(u.id).is_some() {
+        if dated.is_none() && naming.event(u.id).is_some() {
             updates.extend(
                 inside
                     .filter(|s| !matches!(s.kind, "asleep" | "unknown"))

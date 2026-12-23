@@ -81,8 +81,10 @@ test('instrument: an imported or typed energy factor says so, with no readings c
       const rows = await page.$$eval('.ef-factor-tbl tbody tr', (n) => n.map((x) => [...x.children].map((c) => c.textContent.trim())));
       assert.equal(rows.length, 2);
       assert.deepEqual(rows.map((r) => r[2]), ['—', '—'], source);
-      assert.equal(rows[0][3], words);
-      assert.match(rows[1][3], /the rated value and the car’s own ratio/);
+      assert.ok(rows.every((r) => r.length === 3), 'the source stands under the kind, not in a column of its own');
+      const from = await page.$$eval('.ef-factor-tbl tbody tr td:first-child .sub', (n) => n.map((x) => x.textContent.trim()));
+      assert.equal(from[0], words);
+      assert.match(from[1], /the rated value and the car’s own ratio/);
       assert.doesNotMatch(await page.locator('.panel', { has: page.locator('.ef-factor-tbl') }).innerText(), /Each reading is one second/);
       await page.close();
     }

@@ -320,6 +320,12 @@ pub fn repair_live_times(app: &AppState) -> ApiResult<()> {
         if waits.is_empty() {
             return Ok(());
         }
+        for car in &waits {
+            // (one asked for that no job is there for is asked for again: none is waited for that nobody does)
+            if let Err(x) = e.ask_again(*car) {
+                tracing::warn!(car = *car, error = %x, "asking again for the rebuild that its TeslaFi times wait for");
+            }
+        }
         held = Some(waits);
         let until = std::time::Instant::now() + SHIFT_LATER;
         while std::time::Instant::now() < until {

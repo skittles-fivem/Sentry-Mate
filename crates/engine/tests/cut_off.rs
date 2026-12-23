@@ -1,6 +1,6 @@
 //! Work in two steps that a killed server left between them, finished by the next start or the next import: a place's
-//! price per minute from TeslaMate, the whole rebuilds that moved rows and a preferred CAN key ask for. Rows seeded
-//! straight into the database; made-up cars in the open sea.
+//! price per minute from TeslaMate, the whole rebuild a preferred CAN key asks for (moved rows ask for none). Rows
+//! seeded straight into the database; made-up cars in the open sea.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use engine::costs::{self, Mode};
@@ -268,10 +268,10 @@ async fn a_place_saved_as_free_stays_free() {
     assert_eq!(k.db.places().unwrap(), vec![p]);
 }
 
-/// Rows moved to another car, and the server killed before the rebuild of both cars was asked for: the next start does
-/// it, once.
+/// Rows moved to another car, and the server killed right after: no car's logged history is made again for it, by the
+/// server that moved them or the next start, so what the cars logged is there throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_next_start_rebuilds_the_cars_rows_were_moved_between() {
+async fn rows_moved_between_cars_leave_their_logged_history_as_it_is() {
     let k = kit();
     // (its own start done: it looks at no car any more)
     k.engine.idle().await;
@@ -308,12 +308,20 @@ async fn the_next_start_rebuilds_the_cars_rows_were_moved_between() {
         rules_version: 0,
     };
     k.db.upsert(from, &[d]).unwrap();
+    // (no log is behind these: a rebuild in place would take them away for good)
+    let logged = [charge(from, start + DAY), charge(to, start + DAY)];
+    for c in &logged {
+        k.db.upsert(c.car, std::slice::from_ref(c)).unwrap();
+        costs::set_manual(&k.engine, c.car, c.id, Mode::Total, 6.5, "EUR", false).unwrap();
+    }
     let moved = move_rows(&k.engine, from, &Dest::Car(to), Source::Teslamate, &[(start, start + DAY)]).unwrap();
     assert_eq!(moved.expect("a move").moved.drives, 1);
+    assert!(!k.engine.rebuild_pending(from) && !k.engine.rebuild_pending(to));
     for _ in 0..2 {
         let e = next_start(&k).await;
-        assert_eq!((rebuilds(&e, from), rebuilds(&e, to)), (1, 1));
+        assert_eq!((rebuilds(&e, from), rebuilds(&e, to)), (0, 0));
         assert!(!e.rebuild_pending(from) && !e.rebuild_pending(to));
+        assert_eq!(logged.each_ref().map(|c| amount(&e, c)), [Some(6.5); 2]);
     }
 }
 

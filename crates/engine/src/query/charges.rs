@@ -966,11 +966,13 @@ pub fn energy_from_grid(e: &Engine, ch: &Charge) -> Option<f64> {
 }
 
 /// A finished charge as stored but for its energies, which are those its page shows ([`charge_mend::mended`],
-/// [`energy_added_of`]).
-pub(crate) fn with_own_energies(e: &Engine, ch: &Charge) -> QResult<Charge> {
-    let mut m = charge_mend::mended(e, ch.car, ch)?.0.into_owned();
+/// [`energy_added_of`]). And whether they tell of the pack's capacity: not where an import missed most of the energy
+/// added, and what stands for it is only the car's own figure per km over again.
+pub(crate) fn with_own_energies(e: &Engine, ch: &Charge) -> QResult<(Charge, bool)> {
+    let (own, worked) = charge_mend::mended(e, ch.car, ch)?;
+    let mut m = own.into_owned();
     m.energy_added_kwh = energy_added_of(&m).0;
-    Ok(m)
+    Ok((m, !worked.added_missed))
 }
 
 /// A finished charge as its `charge_ended` event tells it (MQTT's and the events list's): with the energies

@@ -177,7 +177,7 @@ export async function mount(ctx) {
     status.dataset.state = state;
     const words = { live: 'Live', asleep: 'Asleep', hidden: 'Live stream not shown here', still: 'Not live' }[state];
     replace(status, pill(words, { tone: state === 'live' ? 'live' : 'plain' }),
-      state === 'live' ? null : h('span', { class: 'faint' }, r.newest == null ? 'No readings yet' : ['Last readings ', agoEl(r.newest, tz)]));
+      state === 'live' ? null : h('span', { class: 'faint' }, r.newest == null ? 'No readings yet' : [h('span', { class: 'th-last' }, 'Last readings '), agoEl(r.newest, tz)]));
   }
 
   /* ---------- drawing again */

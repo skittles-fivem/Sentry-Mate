@@ -124,7 +124,9 @@ export function timelineRow(r, { car, tz, compact = false }) {
     // a "Tesla update installed" found from the modules' firmware fingerprints: named only once someone names it
     title = [h('span', { class: 'tl-fp' }, 'Tesla update installed'), h('span', { class: 'tl-place' }, ` · ${r.version || 'not named yet'}`)];
     // (the row runs from the last reading of the old firmware to the first of the new one: when, not how long)
-    bits.push(end != null ? `some time between ${dateTime(r.start_ms, tz)} and ${dateTime(end, tz)}` : null,
+    // (another source dated it: TeslaMate its install, any other the first reading of the new version)
+    const by = r.flags?.dated_by;
+    bits.push(by ? (r.duration_ms ? `until ${dateTime(end, tz)}` : 'first seen then') : end != null ? `some time between ${dateTime(r.start_ms, tz)} and ${dateTime(end, tz)}` : null,
       r.changed_modules?.length ? `changed: ${r.changed_modules.map((m) => FP_MODULE[m] || m).join(', ')}` : null,
       r.version_source === 'build_match' ? 'named from an earlier update with the same fingerprints'
         : r.version && r.named_by !== 'owner' && FP_NAMED[r.version_source] ? FP_NAMED[r.version_source] : !r.version ? 'the car does not send the version name; it can be named on Software' : null);
@@ -206,7 +208,7 @@ export async function mount(ctx) {
   // every kind shows at first ("All"): a press on one then shows it alone, and later presses add one or take it away
   const allKinds = () => kinds.size === KIND_COUNT;
   const everyKind = () => { for (const k of Object.keys(KIND)) kinds.add(k); };
-  const kindBtns = h('div', { class: 'seg', role: 'group', 'aria-label': 'Kinds of entry', cover: ['timeline.filter.action', 'timeline.table.column_filter'] },
+  const kindBtns = h('div', { class: 'seg seg--grid', role: 'group', 'aria-label': 'Kinds of entry', cover: ['timeline.filter.action', 'timeline.table.column_filter'] },
     h('button', { class: 'seg-btn', type: 'button', title: 'Show every kind of entry', onclick: () => { if (allKinds()) return; everyKind(); reload(); } }, 'All'),
     Object.entries(KIND).map(([k, v]) => h('button', {
       class: 'seg-btn', type: 'button', dataset: { state: v.state, kind: k },
@@ -436,10 +438,10 @@ export async function mount(ctx) {
   replace(root,
     cover(pageHead({
       eyebrow: car.name, title: 'Timeline', sub: [period.label, `times in ${tz.replace(/_/g, ' ')}`],
-      actions: [h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: ['timeline.filter.car', 'states.filter.car'] }, icon('car'), 'Switch car')],
+      actions: [h('button', { class: 'btn head-car', type: 'button', onclick: openCarSwitcher, cover: ['timeline.filter.car', 'states.filter.car'] }, icon('car'), 'Switch car')],
     }), ['timeline.control.time_range', 'states.control.time_range']), // the period is the top bar's picker
     h('div', { class: 'toolbar tl-filters' },
-      kindBtns,
+      h('div', { class: 'tl-kinds' }, kindBtns),
       h('span', { cover: ['timeline.filter.address'] }, placeSel),
       h('label', { class: 'field field--search' }, icon('search'), textIn), clearBtn),
     summaryWait, stripWait,

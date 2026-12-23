@@ -156,7 +156,7 @@ const nameOf = (i) => NAME[i?.kind] || i?.label || i?.kind || 'an input';
  *   - near: no live stream shown, but an input's newest data arrived in the last minute (the server's clock) and was
  *     recorded at most a minute before: "Near-live · SMO logs 11 s behind" (SMO first), else "Near-live · Tesla API
  *     just now";
- *   - not: "Not live · newest value 4 min ago from Tesla API" (the input whose value is newest);
+ *   - not: "Not live · newest value from Tesla API, 4 min ago" (the input whose value is newest);
  *   - asleep: "Not live · car asleep, newest value 2 h ago"; offline (the server's `stale`): "Not live · offline,
  *     newest value 2 h ago";
  *   - none: no value yet.
@@ -212,11 +212,11 @@ export function liveStatus(n, nowMs, opts = {}) {
       title: `Not a live stream: the newest values were read from ${nameOf(api)} in the last minute, and this page updates by itself as each reading comes in.${smo ? " The car's SMO logs are not coming in quickly now." : ''} Each value shows its own age. ${noStream}${sources}` };
   }
   // not live: the newest value, with its age unless that is under a minute (a time the server's own clock does not
-  // bear out: the car's or the service's clock is off)
+  // bear out: the car's or the service's clock is off). The age is last: as it counts, no word after it moves
   const from = newest ? ` from ${nameOf(newest)}` : '';
   const recent = clock - atMs < NEAR_LIVE_MS;
   return { tone: 'plain', state: 'not', spoken: 'Not live', age: recent ? null : ago(atMs),
-    text: recent ? `Not live · newest value${from}` : `Not live · newest value ${ago(atMs)}${from}`,
+    text: recent ? `Not live · newest value${from}` : from ? `Not live · newest value${from}, ${ago(atMs)}` : `Not live · newest value ${ago(atMs)}`,
     title: `${recent ? `The newest value${from} is stamped ${ago(atMs)}, but it did not arrive in the last minute (the car's or the service's clock may be off)` : `The newest value is ${ago(atMs)}`}; each value shows its own age. ${noStream}${sources}` };
 }
 

@@ -28,7 +28,13 @@
 :root[data-phone] .settings-stack .setting-control > :is(.btn, .switch-row, .switch-row--inline, .panel-link, .link-btn) { align-self: flex-start; }
 :root[data-phone] .settings-stack .setting-control .form-row { max-width: none; }
 :root[data-phone] .settings-stack .seg:not(.seg--stack) { display: flex; flex-wrap: wrap; width: 100%; max-width: 100%; }
-:root[data-phone] .settings-stack .seg:not(.seg--stack) .seg-btn { flex: 1 1 auto; justify-content: center; }
+/* (choices of one width: the line between two stands at one place down the page) */
+:root[data-phone] .settings-stack .seg:not(.seg--stack) .seg-btn { flex: 1 1 0; min-width: min-content; justify-content: center; }
+/* the sizes in even columns: this device's Automatic over its five sizes, the account's eight in two rows */
+:root[data-phone] .settings-stack .size-picker { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; }
+:root[data-phone] .settings-stack .device-picker { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+:root[data-phone] .settings-stack .device-picker .size-opt:first-child { grid-column: 1 / -1; }
+:root[data-phone] .settings-stack .size-opt span { width: 100%; min-width: 0; padding-inline: round(0.25rem, var(--e)); }
 :root[data-phone] .settings-stack .size-opt span { height: var(--tap); }
 :root[data-phone] .settings-stack .setting-note .panel-link { display: flex; width: fit-content; margin-left: 0; }
 :root[data-phone] .settings-stack .pack-row .select { flex: 1 1 100%; }

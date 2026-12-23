@@ -883,7 +883,8 @@ fn curve_away(e: &Engine, ch: &Charge) -> bool {
 
 /// Whether a place's cost was worked out from the charge as it was before it changed (its end or energy, or over the
 /// energy added where its grid energy is known now). An energy added that is worked out may differ a little as more
-/// charges tell the car's figures: that alone is no change.
+/// charges tell the car's figures: that alone is no change. Nor is a change of its energies alone while its curve is
+/// away ([`curve_away`]): what they are can't be told then.
 pub(crate) fn outdated(e: &Engine, k: &CostEntry, ch: &Charge) -> bool {
     let Some(of) = k.of.filter(|_| k.source == "tariff") else { return false };
     let as_priced = priced_as(e, ch);
@@ -894,16 +895,21 @@ pub(crate) fn outdated(e: &Engine, k: &CostEntry, ch: &Charge) -> bool {
         (Some(a), Some(b)) => (a - b).abs() > if worked { 0.05 + b * 0.05 } else { 0.01 },
         (a, b) => a.is_some() != b.is_some(),
     };
+    if of.end_ms != now.end_ms {
+        return true;
+    }
     let other_basis = match k.energy_basis.as_deref() {
-        // (its volts and amps can't be read now, or an import has yet to store them again: no word that it has none,
-        // nor that the row's own grid energy, which they had put right, is the charge's)
-        Some("grid") if (!grid || differs) && of.end_ms == now.end_ms && curve_away(e, ch) => return false,
-        // (over an energy added that is worked out, and moved a little past its volts times amps: no change)
-        Some("grid") => !grid && !worked,
+        Some("grid") => !grid,
         Some("pack") => grid,
         _ => false,
     };
-    other_basis || of.end_ms != now.end_ms || differs
+    // (its curve can't be read now, or an import has yet to store it again: no word that it has no grid energy, nor
+    // that the row's own, which the curve had put right or shown to be impossible, is the charge's)
+    if k.energy_basis.is_some() && (other_basis || differs) && curve_away(e, ch) {
+        return false;
+    }
+    // (over an energy added that is worked out, and moved a little past its volts times amps: no change)
+    other_basis && !worked || differs
 }
 
 /// Whether two readings of a charge are priced the same.

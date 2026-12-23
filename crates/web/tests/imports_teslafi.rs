@@ -1384,6 +1384,57 @@ async fn another_cars_charge_is_set_aside_after_an_import_and_at_the_start() {
     assert_eq!(charges().len(), own.len() + 1);
 }
 
+/// Another car's charge set aside at the start, and given back by an admin: no logged history of the car is made again
+/// for it, so what it logged stays there with what was typed on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn setting_rows_aside_and_giving_them_a_car_leave_the_logged_history_as_it_is() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let id = upload(&mut admin, "teslafi.zip", &months()).await;
+    wait_for(&mut admin, &id, "ready").await;
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    wait_for(&mut admin, &id, "done").await;
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    k.engine.idle().await;
+    let db = k.engine.db();
+
+    // (a logged charge half a year later; no log is behind it: a rebuild in place would take it away for good)
+    let theirs = another_cars_charge(&k);
+    let start_ms = theirs.start_ms + 210 * 86_400_000;
+    let logged = model::Charge {
+        id: 77,
+        start_ms,
+        end_ms: start_ms + 3_600_000,
+        position: None,
+        source: model::Source::Live,
+        ..theirs.clone()
+    };
+    db.upsert(k.car, std::slice::from_ref(&logged)).unwrap();
+    engine::costs::set_manual(&k.engine, k.car, 77, engine::costs::Mode::Total, 6.5, "EUR", false).unwrap();
+    let as_logged = || {
+        let c = engine::query::charges::charge(&k.engine, k.car, 77).unwrap().charge;
+        assert_eq!((c.start_ms, c.cost.map(|c| c.amount)), (start_ms, Some(6.5)));
+        assert!(k.engine.jobs().is_empty(), "{:#?}", k.engine.jobs());
+        assert!(!k.engine.rebuild_pending(k.car));
+    };
+    as_logged();
+
+    db.kv().delete("engine", &format!("rehome/{}", engine::foreign::FOREIGN_ROWS)).unwrap();
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    k.engine.idle().await;
+    assert!(db.get::<model::Charge>(k.car, theirs.id).unwrap().is_none(), "set aside");
+    as_logged();
+
+    let lot = engine::rehome::held_all(db).unwrap()[0].id.clone();
+    let car = format!("c{}", k.car);
+    let r = admin.post(&format!("/api/v1/import-holds/{lot}"), json!({ "match": car })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    k.engine.idle().await;
+    assert!(db.get::<model::Charge>(k.car, theirs.id).unwrap().is_some(), "given back");
+    as_logged();
+}
+
 /// At the start, a car whose rebuild is under way is left as it is, the pass not noted done and no import held back;
 /// once the rebuild is done the same start looks at it. A rebuild asked for that no job is there for (the server was
 /// killed before it began) is done, not waited for for ever.

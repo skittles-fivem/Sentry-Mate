@@ -310,7 +310,8 @@ buckets and ranges, and `ctx.api.now()` for "now" (the server's clock, not the b
 The period picker in the top bar is shared by every page that has a period (`info.period` in `core/pages.js` is its
 default). A page never keeps its own period: it reads `ctx.period` and the router builds it again when it changes. A
 button on the page can open the same picker: `openPeriodPicker(button)` from `core/period.js`. `openCarSwitcher()`
-from `core/carswitch.js` opens the car switcher, which keeps the page.
+from `core/carswitch.js` opens the car switcher, which keeps the page. In a page's head such buttons have the classes
+`head-car` and `head-period`: a phone hides them there, its bars have both.
 
 Links inside the app are plain `<a href>`: the router turns clicks into navigation. Build them with `ctx.link(page)`
 (carries car and period) or `buildUrl(page, { car, drive, charge, period, query })` from `shared/state.js`.
@@ -345,9 +346,9 @@ page's CSS or JS, read the token (`cssVar('--live')` in JS).
 | `--radius`, `--radius-sm`, `--gap`, `--gutter`, `--fs-floor` | Shape, spacing, the 10 px text floor |
 
 Classes to use: `.panel .panel-pad .panel-head .panel-title .panel-link` (panels), `.page-head .page-title .page-sub
-.eyebrow .page-actions .back` (head), `.metric .metric-label .metric-value .explain .figures` (figures), `.btn
+.eyebrow .page-actions .back` (head; `.page-steps` round its previous and next arrows), `.metric .metric-label .metric-value .explain .figures` (figures), `.btn
 .btn--primary .btn--ghost .btn--sm .btn--icon .btn--danger` (buttons), `.seg .seg-btn[aria-pressed]` (segmented
-choices), `.input .select .field .field--search .toolbar .filter-bar` (inputs), `.pill .tag .key-chip .age` (labels),
+choices; `.seg--grid` with it where they take several rows on a phone), `.input .select .field .field--search .toolbar .filter-bar` (inputs), `.pill .tag .key-chip .age` (labels),
 `.tbl` (via `dataTable`), `.kv` (key-value), `.bar > i` with `--w` (a bar), `.hbars` (a bar list), `.legend-chip`
 (chart legend), `.tl-*` (timeline rows, `timelineRow()` from `pages/timeline.js`), `.map-panel .map .map-overlay
 .glass-card .place-card` (maps), `.empty .state-panel` (states), `.note .muted .faint .nowrap .mono .warn .ok`.
@@ -394,7 +395,9 @@ first paint, and again when the window changes:
 - Buttons, fields, segmented choices, panel links, legend chips, the back link and the map's zoom buttons are
   44 px tall; fields use 16 px text so iPhones do not zoom into them.
 - Dialogs, the menu, the car switcher, popovers and the account menu are sheets from the bottom, as wide as
-  the screen, and fit above the keyboard (`interactive-widget=resizes-content` in `index.html`). The notch and
+  the screen, and fit above the keyboard (`interactive-widget=resizes-content` in `index.html`; `--kb` from
+  `core/frame.js` where the keyboard covers the page instead, as on an iPhone). The menu and the car switcher opened
+  with a finger give their list the focus, so the keyboard stays down until the box is tapped. The notch and
   the home bar are kept clear with `env(safe-area-inset-*)` (`viewport-fit=cover`). No pull-to-refresh.
 - `dataTable()` rows become cards: the first cell is the card's title, the others have their column's name
   over them (`td[data-label]`; a column's `cardLabel` overrides it), and a select in the table's bar picks

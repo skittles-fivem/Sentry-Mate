@@ -19,7 +19,7 @@ import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { periodInWords, carColors } from '../core/fmt.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
-import { pageHead, panel, metric, csvButton } from '../core/page.js';
+import { pageHead, panel, metric, csvButton, byTouch } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState, errorState, skel } from '../core/states.js';
 import { loadUPlot, mountPlot, valueAxis, colors, hexA, chartFont } from '../core/chart.js';
@@ -45,6 +45,8 @@ const GROUP_NAME = { day: 'day', week: 'week', month: 'month', year: 'year', all
 const iso = (ms) => (ms == null ? '' : new Date(ms).toISOString());
 const sum = (xs) => xs.reduce((a, b) => a + (b ?? 0), 0);
 const known = (xs) => xs.filter((x) => x != null);
+const odoHint = () => `${byTouch() ? 'Tap' : 'Point at'} the chart for the odometer of a period.`;
+const barHint = () => `${byTouch() ? 'Tap' : 'Point at'} a bar for its distance.`;
 // the sum of the known ones, or null when none is: an unknown figure is never shown as 0
 const sumKnown = (xs) => { const k = known(xs); return k.length ? sum(k) : null; };
 // less than this moved between two drives is not a gap (the logbook's 50 m)
@@ -210,7 +212,7 @@ export async function mount(ctx) {
   });
   // the period is the top bar's picker (the frame's); the page head says which one it is
   cover(head, ['statistics.filter.period', 'mi.filter.time_range']);
-  const groupSeg = h('span', { class: 'seg', role: 'group', 'aria-label': 'One row per', cover: 'statistics.control.time_range' },
+  const groupSeg = h('span', { class: 'seg seg--grid', role: 'group', 'aria-label': 'One row per', cover: 'statistics.control.time_range' },
     GROUPS.map(([g, label, help]) => h('button', {
       class: 'seg-btn', type: 'button', 'aria-pressed': String(group === g), title: help(), dataset: { group: g },
       onclick: async () => {
@@ -270,7 +272,7 @@ export async function mount(ctx) {
     const c = r.completeness || {};
     const bits = [];
     if (c.unknown_ms) bits.push(`${formatDuration(c.unknown_ms)} unknown`);
-    if (c.dropped_stretches) bits.push(`${formatNumber(c.dropped_stretches)} dropped ${c.dropped_stretches === 1 ? 'stretch' : 'stretches'}`);
+    if (c.dropped_stretches) bits.push(`${formatNumber(c.dropped_stretches)}\u00a0dropped\u00a0${c.dropped_stretches === 1 ? 'stretch' : 'stretches'}`);
     if (c.open_drive) bits.push('a drive is open');
     if (c.open_charge) bits.push('a charge is open');
     if (c.teslamate_rows) bits.push(`${formatNumber(c.teslamate_rows)} imported`);
@@ -280,6 +282,11 @@ export async function mount(ctx) {
     return h('span', { class: ['st-rec', good ? 'is-good' : 'is-warn'], title: 'Recorded share: the part of the period the live inputs (SMO, the Tesla API) or an import cover. Unknown time is when nothing was logged (asleep time counts as recorded: a quiet car is known to be asleep).' },
       h('span', { class: 'st-rec-top' }, bar, h('b', null, c.recorded_pct == null ? '—' : pctText(c.recorded_pct, c.recorded_pct >= 100 ? 0 : c.recorded_pct >= 99 ? 2 : 1))),
       h('span', { class: 'sub' }, bits.length ? bits.join(' · ') : 'nothing missing'));
+  };
+  // the drives' own distance, where it reads otherwise than the odometer's
+  const loggedText = (r) => {
+    const logged = r.distance_logged_km == null ? null : format(r.distance_logged_km, 'distance');
+    return logged && logged !== format(r.distance_odometer_km, 'distance') ? `logged ${logged}` : null;
   };
   const columns = [
     multi ? { key: 'car', label: 'Car', sort: true, value: (r) => carName(r.car), render: (r) => h('span', { class: 'st-car nowrap' }, h('i', { class: 'st-swatch', vars: { '--c': `var(${colorOf.get(r.car) || '--live'})` } }), carName(r.car)), csv: (r) => carName(r.car) } : null,
@@ -292,12 +299,12 @@ export async function mount(ctx) {
     { key: 'distance', label: 'Distance', num: true, sort: true, value: (r) => r.distance_odometer_km ?? r.distance_logged_km, cover: 'statistics.col.distance', title: 'By odometer, then the distance of the logged drives',
       render: (r) => (byLogged(r)
         ? twoLine(format(r.distance_logged_km, 'distance'), 'logged; no odometer', 'The distance of the logged drives: no odometer reading of this period was usable')
-        : twoLine(format(r.distance_odometer_km, 'distance'), r.distance_logged_km != null ? `logged ${format(r.distance_logged_km, 'distance')}` : null)),
+        : twoLine(format(r.distance_odometer_km, 'distance'), loggedText(r))),
       csv: column('Distance by odometer', 'distance_odometer_km', 'distance') },
     { key: 'logged', label: 'Logged', csv: column('Distance logged', 'distance_logged_km', 'distance'), cls: 'st-hide', render: null },
     { key: 'not_logged', label: 'Not logged', csv: column('Distance not logged', 'distance_not_logged_km', 'distance'), cls: 'st-hide', render: null },
-    { key: 'temp', label: 'Outside', num: true, sort: true, value: (r) => r.outside_avg_c, cover: 'statistics.col.avg_temp', title: 'Average outside temperature while driving, weighted by driving time',
-      render: (r) => twoLine(format(r.outside_avg_c, 'temperature'), r.outside_avg_c != null ? 'while driving' : 'no drive'), csv: column('Outside while driving', 'outside_avg_c', 'temperature') },
+    { key: 'temp', label: 'Outside', cardLabel: 'Outside, driving', num: true, sort: true, value: (r) => r.outside_avg_c, cover: 'statistics.col.avg_temp', title: 'Average outside temperature while driving, weighted by driving time',
+      render: (r) => twoLine(format(r.outside_avg_c, 'temperature'), r.outside_avg_c != null ? null : 'no drive'), csv: column('Outside while driving', 'outside_avg_c', 'temperature') },
     { key: 'eff', label: 'Efficiency', num: true, sort: true, value: (r) => r.driving_efficiency_pct, cover: 'statistics.col.driving_efficiency', title: 'The car’s rated consumption over the consumption measured while driving: above 100% is better than rated',
       render: (r) => (r.driving_efficiency_pct != null
         ? h('span', { class: ['st-eff', r.driving_efficiency_pct >= 100 && 'is-good'], title: ratedText(r) }, pctText(r.driving_efficiency_pct, 0))
@@ -335,8 +342,8 @@ export async function mount(ctx) {
       render: (r) => format(r.net_wh_per_km, 'efficiency'), csv: column('Net consumption', 'net_wh_per_km', 'efficiency') },
     { key: 'gross', label: 'Gross', num: true, sort: true, value: (r) => r.gross_wh_per_km, cover: 'statistics.col.consumption_gross', title: 'Gross consumption: driving plus parked use, over the distance of drives with energy. Exact from the pack’s counters.',
       render: (r) => format(r.gross_wh_per_km, 'efficiency'), csv: column('Gross consumption', 'gross_wh_per_km', 'efficiency') },
-    { key: 'overhead', label: 'Overhead', num: true, sort: true, value: (r) => r.overhead_pct, cover: 'statistics.col.consumption_overhead', title: 'How much parked use added on top of driving: gross over net, minus one',
-      render: (r) => twoLine(r.overhead_pct != null ? pctText(r.overhead_pct, 0) : '—', r.overhead_pct != null ? 'parked on top' : null), csv: { label: 'Overhead (%)', value: (r) => r.overhead_pct } },
+    { key: 'overhead', label: 'Overhead', cardLabel: 'Overhead, parked', num: true, sort: true, value: (r) => r.overhead_pct, cover: 'statistics.col.consumption_overhead', title: 'How much parked use added on top of driving: gross over net, minus one',
+      render: (r) => twoLine(r.overhead_pct != null ? pctText(r.overhead_pct, 0) : '—', null), csv: { label: 'Overhead (%)', value: (r) => r.overhead_pct } },
     { key: 'data', label: 'Data', sort: true, value: (r) => r.completeness?.recorded_pct, cover: 'statistics.col.data_complete', title: 'How complete the logs are for this period',
       render: completeCell, csv: { label: 'Data recorded (%)', value: (r) => r.completeness?.recorded_pct } },
     { key: 'unknown', label: 'Unknown time (min)', cls: 'st-hide', render: null, csv: (r) => (r.completeness?.unknown_ms == null ? null : Math.round(r.completeness.unknown_ms / 60000)) },
@@ -561,8 +568,8 @@ export async function mount(ctx) {
     const legend = cars.length > 1 ? h('div', { class: 'st-legend', role: 'group', 'aria-label': 'Cars on the odometer chart' }) : null;
     const odoBox = h('div', { class: 'st-chart st-chart--odo', role: 'img', 'aria-label': 'Odometer at the end of each period' });
     const distBox = h('div', { class: 'st-chart st-chart--dist', role: 'img', 'aria-label': 'Distance per period, logged and not logged' });
-    const readOdo = h('p', { class: 'st-readout', 'aria-live': 'polite' }, 'Point at the chart for the odometer of a period.');
-    const readDist = h('p', { class: 'st-readout', 'aria-live': 'polite' }, 'Point at a bar for its distance.');
+    const readOdo = h('p', { class: 'st-readout', 'aria-live': 'polite' }, odoHint());
+    const readDist = h('p', { class: 'st-readout', 'aria-live': 'polite' }, barHint());
     const groupNote = group === 'all' ? ' The charts are by month, since the table shows the whole period as one row.' : '';
 
     const odoCsv = () => downloadCsv(csvFilename(scopeName, 'odometer', mileGroup()),
@@ -659,7 +666,7 @@ export async function mount(ctx) {
         series: [{}, ...cars.map((cid) => { const col = cssVar(colorOf.get(cid)); return { label: carName(cid), show: !legend || !carsOff.has(cid), stroke: col, width: rpx(2), spanGaps: false, points: { show: few, size: rpx(5), fill: col, stroke: col } }; })],
         hooks: { setCursor: [(u) => {
           const i = u.cursor.idx;
-          if (i == null || u.cursor.left < 0) { readOdo.textContent = 'Point at the chart for the odometer of a period.'; return; }
+          if (i == null || u.cursor.left < 0) { readOdo.textContent = odoHint(); return; }
           replace(readOdo, h('b', null, fullLabel(i)), ...cars.map((cid, k) => h('span', { class: 'st-read-item' }, h('i', { class: 'st-swatch', vars: { '--c': `var(${colorOf.get(cid)})` } }),
             cars.length > 1 ? `${carName(cid)} ` : '', odoSeries[k][i] == null ? 'no reading' : `${formatNumber(Math.round(odoSeries[k][i]))} ${unitLabel('odometer')}`)));
         }] },
@@ -696,7 +703,7 @@ export async function mount(ctx) {
           { label: 'Logged', stroke: live, fill: hexA(live, 0.8), width: 0, paths: bars, points: { show: false } }],
         hooks: { setCursor: [(u) => {
           const i = u.cursor.idx;
-          if (i == null || u.cursor.left < 0) { readDist.textContent = 'Point at a bar for its distance.'; return; }
+          if (i == null || u.cursor.left < 0) { readDist.textContent = barHint(); return; }
           const tot = distTotal[i], lg = distLogged[i], gap = distGap[i];
           replace(readDist, h('b', null, fullLabel(i)), h('span', { class: 'st-read-item' }, `${format(tot, 'distance')} by odometer`),
             h('span', { class: 'st-read-item' }, `${format(lg, 'distance')} logged`),

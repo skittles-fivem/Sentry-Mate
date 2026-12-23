@@ -65,15 +65,22 @@ export function metric(label, value, kind = null, opts = {}) {
 /** A row of figures that wraps by itself: figures([metric(...), metric(...)]). */
 export const figures = (items, cls = null) => h('div', { class: ['figures', cls] }, items);
 
+/** Whether a finger works the page (nothing hovers): its hints say "Tap", not "Point at". */
+export const byTouch = () => !!document.documentElement.dataset.phone || matchMedia('(hover: none)').matches;
+
 /**
  * The Download CSV button. href: a server CSV link (api.csvUrl(path, params)); or onClick for CSV
  * built in the browser (shared/csv.js downloadCsv). Every table and chart has one.
  */
 export function csvButton({ href = null, onClick = null, label = 'Download CSV', cover: cv = null, filename = null } = {}) {
   const attrs = { class: 'btn btn--sm csv-btn', cover: cv };
+  // on a phone the arrow says "Download" and the table what is in it (app.css, .csv-word): "CSV" alone is seen. One span,
+  // or the button's gap would split the words
+  const [, first, last] = (typeof label === 'string' && (/^(Download .+? \()(CSV)\)$/.exec(label) || /^(Download )(.+)$/.exec(label))) || [];
+  const words = first ? h('span', null, h('span', { class: 'csv-word' }, first), last, first.endsWith('(') ? h('span', { class: 'csv-word' }, ')') : null) : label;
   return href
-    ? h('a', { ...attrs, href, download: filename || '' }, icon('download', 'ico--sm'), label)
-    : h('button', { ...attrs, type: 'button', onclick: onClick }, icon('download', 'ico--sm'), label);
+    ? h('a', { ...attrs, href, download: filename || '' }, icon('download', 'ico--sm'), words)
+    : h('button', { ...attrs, type: 'button', onclick: onClick }, icon('download', 'ico--sm'), words);
 }
 
 /** A link to another page that carries the car and period: appLink('drives', 'Drives', { car }). */

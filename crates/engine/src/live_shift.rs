@@ -27,7 +27,8 @@
 //! **Once.** A car is noted settled (`car/<id>/teslafi-live-shift`) when its data was dated again, when it is right
 //! from its start, or when a re-dating of it is on record (an admin's, or one a crash cut off, carried on first). One
 //! with thin evidence is looked at again at the next start (an import may bring the data to compare with), one a
-//! rebuild holds is tried again later. The re-dating itself is [`crate::rezone`]'s job: crash-safe, never moved twice.
+//! rebuild holds, or makes again in place (its logged samples may be away), is tried again later. The
+//! re-dating itself is [`crate::rezone`]'s job: crash-safe, never moved twice.
 //! A car with no live TeslaFi data has nothing written.
 
 use crate::records::{self, NS};
@@ -353,7 +354,8 @@ impl Engine {
             return Ok(LiveShift::Unsettled("it has no live TeslaFi data"));
         }
         let Some(_writer) = self.writer() else { return Err(Error::Other(crate::STOPPED_HERE.into())) };
-        if self.rebuild_holds(car)? {
+        // (one in place has the car's logged samples away, which its TeslaFi times are held against)
+        if self.rebuild_holds(car)? || self.remade_in_place(car)? {
             return Ok(LiveShift::Waits);
         }
         let settle = |how: &str| records::put(db, NS, &done_key(car), &Settled { how: how.into(), at_ms: now_ms() });

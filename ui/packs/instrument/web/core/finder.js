@@ -8,7 +8,7 @@ import { h, replace } from '../shared/dom.js';
 import { GROUPS, pageInfo, pagesIn, tabsIn } from './pages.js';
 import { inMenu } from './control-access.js';
 import { icon } from './icons.js';
-import { carLink } from './carswitch.js';
+import { carLink, focusSheet } from './carswitch.js';
 import { isAdmin } from './prefs.js';
 
 let dlg = null, input = null, list = null, count = null, active = -1, items = [];
@@ -108,11 +108,10 @@ function build() {
   document.body.append(dlg);
 }
 
-/** Open the menu. opts.query fills the find box. */
-export function openFinder({ query = '' } = {}) {
+/** Open the menu. opts.query fills the find box; opts.keys: opened by a key, so its box takes what is typed next. */
+export function openFinder({ query = '', keys = false } = {}) {
   if (!dlg) build();
   input.value = query;
   render();
-  if (!dlg.open) dlg.showModal();
-  input.focus();
+  focusSheet(dlg, input, list, keys);
 }

@@ -19,7 +19,7 @@ import { GROUPS, pagesIn, pageInfo } from './pages.js';
 import { inMenu, refreshAccess } from './control-access.js';
 import { periodPicker, setPeriodShown } from './period.js';
 import { openFinder } from './finder.js';
-import { openCarSwitcher, carLink, SWITCH_KEYS } from './carswitch.js';
+import { openCarSwitcher, carLink, pressedByKey, SWITCH_KEYS } from './carswitch.js';
 import { accountMenu, toggleAccountMenu, roleText } from './account.js';
 import { initNotices, loadNotices, noticesUnread, forgetNotices, onNotices, noticesPage } from './notices.js';
 import { initFlash, flash } from './flash.js';
@@ -100,7 +100,7 @@ function buildSidebar() {
   replace(side,
     h('a', { class: 'brand', href: '/', 'aria-label': 'Sentry Mate: all cars', cover: ['shell.nav.home', 'web.shell.logo-home', 'web.shell.home-routing'] },
       brandMark(), h('span', { class: 'brand-text' }, h('span', { class: 'brand-name' }, 'Sentry Mate'), h('span', { class: 'brand-sub' }, 'Car logger'))),
-    h('button', { class: 'finder-btn', type: 'button', onclick: () => openFinder(), title: 'Find a page (/)' }, icon('search'), h('span', null, 'Find a page'), h('span', { class: 'kbd' }, '/')),
+    h('button', { class: 'finder-btn', type: 'button', onclick: (e) => openFinder({ keys: pressedByKey(e) }), title: 'Find a page (/)' }, icon('search'), h('span', null, 'Find a page'), h('span', { class: 'kbd' }, '/')),
     h('div', { class: 'nav-section' }, h('span', { class: 'nav-label' }, 'Car'), carBtn),
     nav,
     h('div', { class: 'sidebar-foot' }, acct));
@@ -137,7 +137,7 @@ function showCarIn(b, car) {
 function buildTopbar() {
   const menuBtn = h('button', {
     class: 'btn btn--ghost btn--icon menu-btn', type: 'button', 'aria-label': 'Menu: every page, with a short description',
-    title: 'Menu', onclick: () => openFinder(), cover: ['shell.nav.mobile_menu', 'web.shell.menu-toggle'],
+    title: 'Menu', onclick: (e) => openFinder({ keys: pressedByKey(e) }), cover: ['shell.nav.mobile_menu', 'web.shell.menu-toggle'],
   }, icon('menu'));
   const crumbs = h('nav', { class: 'crumbs', 'aria-label': 'Breadcrumb' });
   const fresh = h('span', { class: 'freshness', title: 'This page is connected to the server and updates by itself as each new log or reading is processed. It does not say a car\'s values are live: the status beside the car\'s name on its Overview says that.' },
@@ -179,7 +179,7 @@ function buildDock() {
     tabs.set(t.page, a);
     return a;
   });
-  const more = h('button', { class: 'tab tab--menu', type: 'button', 'aria-haspopup': 'dialog', onclick: () => openFinder() },
+  const more = h('button', { class: 'tab tab--menu', type: 'button', 'aria-haspopup': 'dialog', onclick: (e) => openFinder({ keys: pressedByKey(e) }) },
     icon('menu'), h('span', { class: 'tab-label' }, 'Menu'));
   const periodSlot = h('div', { class: 'dock-period' });
   replace(dock, periodSlot, h('nav', { class: 'tabbar', 'aria-label': 'Main pages' }, list, more));
@@ -553,14 +553,67 @@ function onKey(e) {
     if (document.documentElement.dataset.screen === 'bare') return;
     e.preventDefault();
     if (document.querySelector('dialog[open]')) return; // one dialog at a time (the finder, the switcher itself)
-    openCarSwitcher();
+    openCarSwitcher({ keys: true });
   } else if (e.key === '/' && !typing && !e.metaKey && !e.ctrlKey && !e.altKey && document.documentElement.dataset.screen !== 'bare') {
     if (document.querySelector('dialog[open]')) return;
     e.preventDefault();
-    openFinder();
+    openFinder({ keys: true });
   } else if (e.key === 'Enter' && !e.defaultPrevented && !e.isComposing && t?.tagName === 'INPUT' && t.type === 'search' && document.documentElement.dataset.phone) {
     t.blur(); // a phone: the list is filtered as it is typed, so Search on the keyboard puts the keyboard away
   }
+}
+
+/* ------------------------------------------------------------------ an iPhone's keyboard */
+
+// the fields that bring a keyboard up: a tick box or a date has none
+const NO_KEYBOARD = /^(checkbox|radio|range|file|date|time|color|button|submit)$/;
+const bringsKeyboard = (f) => f?.localName === 'textarea' || (f?.localName === 'input' && !NO_KEYBOARD.test(f.type));
+
+// It covers the page instead of making it lower: --kb is how much of the window's foot it covers, and the sheets end
+// above it (app.css). 0 on every other device, and while the page is zoomed (the rest is then off the screen, not covered)
+const KEYBOARD_MIN = 80; // (less is a browser's own bar sliding)
+const KEYBOARD_GONE = 150; // (more than any bar of a browser)
+function watchKeyboard() {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  let was = 0;
+  const look = () => {
+    const low = Math.round(window.innerHeight - vv.height - vv.offsetTop);
+    const kb = vv.scale > 1.01 || low < KEYBOARD_MIN ? 0 : low;
+    if (kb === was) return;
+    was = kb;
+    document.documentElement.style.setProperty('--kb', `${kb}px`);
+  };
+  vv.addEventListener('resize', look);
+  vv.addEventListener('scroll', look);
+  // Android makes the window lower for its keyboard, and its Back key puts that away with the field still chosen: the
+  // field is left then, or the dock would stay out of sight (app.css)
+  let size = [window.innerWidth, window.innerHeight];
+  window.addEventListener('resize', () => {
+    const [w, h] = size;
+    size = [window.innerWidth, window.innerHeight];
+    const field = document.activeElement;
+    if (w !== size[0] || size[1] - h < KEYBOARD_GONE || !document.documentElement.dataset.phone) return;
+    if (bringsKeyboard(field)) field.blur();
+  });
+}
+
+/* ------------------------------------------------------------------ a field of the page being typed into */
+
+// <html data-typing> while a text field of the page has the focus: the dock steps aside for the keyboard (app.css)
+function watchTyping() {
+  const root = document.documentElement;
+  const look = () => {
+    const f = document.activeElement;
+    const typing = els.view.contains(f) && bringsKeyboard(f);
+    if (typing === root.hasAttribute('data-typing')) return;
+    root.toggleAttribute('data-typing', typing);
+    // (a field taken off the page with the focus in it says nothing in some browsers)
+    if (typing) gone.observe(els.view, { childList: true, subtree: true }); else gone.disconnect();
+  };
+  const gone = new MutationObserver(look);
+  document.addEventListener('focusin', look);
+  document.addEventListener('focusout', () => queueMicrotask(look)); // (the field still has it while the event runs)
 }
 
 /* ------------------------------------------------------------------ public */
@@ -578,6 +631,8 @@ export function initFrame() {
   api.on('events', showFreshness);
   showFreshness(api.eventsState());
   document.addEventListener('keydown', onKey);
+  watchKeyboard();
+  watchTyping();
   // (a read that got no answer is followed by one that did; the stream may have missed it all)
   let answered = true;
   api.on('network', (net) => { if (net.ok && !answered) frameAgain(); answered = net.ok; });
@@ -617,6 +672,15 @@ function showAllowed() {
     }
   }
   menuToPage();
+}
+
+/**
+ * A page was asked for: its tab and its period answer the tap at once; update() follows when the car is in.
+ * tz: the zone known so far, null when none is (the period then waits for update() before it can be changed).
+ */
+export function opening(activePage, period, tz) {
+  showTabs(activePage);
+  if (period) setPeriodShown(period, tz);
 }
 
 /** The router tells the frame what page is shown: { s (state), info, car, period, tz }. */

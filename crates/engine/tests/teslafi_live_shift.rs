@@ -401,6 +401,29 @@ fn a_full_rebuild_of_the_car_goes_first() {
     });
 }
 
+/// A rebuild in place has the car's logged samples away, which TeslaFi's times are held against: it goes first too.
+#[test]
+fn a_rebuild_in_place_of_the_car_goes_first() {
+    rt().block_on(async {
+        let k = kit();
+        let car = new_car(&k);
+        witness(&k, Input::TeslamateLocal, car);
+        early_then_right(&k, car);
+        k.engine.idle().await;
+        let before = stored(&k, car);
+        let mark = format!("car/{car}/rebuild");
+        let m = serde_json::json!({ "from_ms": 0, "to_ms": u64::MAX, "started_ms": 1, "cleared": true });
+        k.db.kv().put("engine", &mark, m.to_string().as_bytes()).unwrap();
+        assert_eq!(look(&k, car).unwrap(), LiveShift::Waits);
+        assert_eq!(stored(&k, car), before);
+        k.db.kv().delete("engine", &mark).unwrap();
+        let r = look(&k, car).unwrap();
+        assert!(matches!(r, LiveShift::Moved(_)), "{r:?}");
+        k.engine.idle().await;
+        assert_eq!(stored(&k, car), belongs());
+    });
+}
+
 #[test]
 fn a_failure_part_way_is_carried_on_and_nothing_moves_twice() {
     rt().block_on(async {

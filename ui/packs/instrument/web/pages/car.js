@@ -5,7 +5,7 @@
 // its CAN Bridge's live stream (`now.live`, an admin's switch) has a pill on the Now: green "Live · 4 s ago" while
 // frames come, amber "Live stream stopped ... · showing Tesla API / SMO" after (live-now.js), once for the
 // whole page: a value the stream sent says so only when pointed at. Without the stream the same place says what is shown instead: "Near-live · SMO logs
-// 11 s behind" (quick logs, by the server's clock), "Not live · newest value 4 min ago from Tesla API", asleep or offline
+// 11 s behind" (quick logs, by the server's clock), "Not live · newest value from Tesla API, 4 min ago", asleep or offline
 // ("Not live · car asleep, newest value 2 h ago"); the top bar's "Connected" says only that the page is connected.
 // The period part (figures, battery chart, charging chart, activity strip) reloads when a drive, charge or parked
 // spell starts or ends (`rows` events).
@@ -45,7 +45,7 @@ import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panels
 import { follow, mergeRows, rowsSignature, rowsWait } from '../shared/live.js';
 import { linkNote, linkHelp, queueWords, lastWords } from './link-words.js';
 import { goneWords } from './update-offer-words.js';
-import { packVolts, packAmps, lvVolts, lvCell, lvState as lvStateOf } from './pack-now.js';
+import { PACK_DIGITS, lvVolts, lvCell, lvState as lvStateOf } from './pack-now.js';
 
 // a service mode read longer ago than this (ms) says its age
 const SERVICE_OLD_MS = 5 * 60_000;
@@ -136,10 +136,14 @@ const linkKept = new Map();
 
 /* ------------------------------------------------------------------ live values */
 
-// the charge figures that have a value (a figure with none is left out, never a bare dash), and one line on the rest
-function chargeGrid(charging, plugged, items) {
-  const shown = items.filter((m) => !m.querySelector('.metric-value > .q.is-missing'));
-  const gone = items.filter((m) => !shown.includes(m)).map((m) => m.querySelector('.metric-label').textContent.toLowerCase());
+// the charge figures that have a value (a figure with none is left out, never a bare dash), and one line on the rest.
+// `seen`: the names of the figures this charge has shown: each keeps its cell, with why it is not known now, so the
+// others never move up into it
+function chargeGrid(charging, plugged, items, seen) {
+  const nameOf = (m) => m.querySelector('.metric-label').textContent;
+  if (charging) for (const m of items) if (!m.querySelector('.metric-value > .q.is-missing')) seen.add(nameOf(m));
+  const shown = items.filter((m) => (charging && seen.has(nameOf(m))) || !m.querySelector('.metric-value > .q.is-missing'));
+  const gone = items.filter((m) => !shown.includes(m)).map((m) => nameOf(m).toLowerCase());
   const list = gone.length > 1 ? `${gone.slice(0, -1).join(', ')} and ${gone[gone.length - 1]}` : gone[0];
   return [shown.length ? h('div', { class: 'charge-grid' }, shown) : null,
     gone.length ? h('p', { class: 'note charge-absent', cover: [...new Set(items.filter((m) => !shown.includes(m)).flatMap((m) => (m.getAttribute('data-cover') || '').split(/\s+/).filter(Boolean)))] },
@@ -176,13 +180,28 @@ const at = (x) => (x && typeof x === 'object' && 'at_ms' in x ? x.at_ms : null);
 // the pill says whether the car's live stream is on, and the Live inputs line names the inputs
 const srcTitle = (pair) => { const x = pair && typeof pair === 'object' ? pair.sources?.[0] : null; return x && x.kind !== 'smo' ? (x.label || x.kind) : null; };
 const withVia = (pair, content) => { const t = srcTitle(pair); return t ? h('span', { class: 'aged', title: t }, content) : content; };
-// a value with its own age when it is older than the snapshot (a tyre read an hour ago), (its input when pointed at)
-function aged(pair, content, newest) {
+const isOld = (pair, newest) => at(pair) != null && newest != null && newest - at(pair) > 10 * 60000;
+// (the dot is a part of its own: hidden where the age has a line to itself)
+const ageNote = (t) => h('span', { class: 'aged-note' }, h('span', { class: 'aged-dot' }, ' · '), ago(t));
+// a value with its own age when it is older than the snapshot (a tyre read an hour ago), (its input when pointed at).
+// note: false: the age is said elsewhere
+function aged(pair, content, newest, { note = true } = {}) {
   const t = at(pair);
   if (t == null) return content;
-  const old = newest != null && newest - t > 10 * 60000;
-  return h('span', { class: 'aged', title: `Recorded ${ago(t)}${pair.sources?.[0]?.label ? `; ${pair.sources[0].label}` : ''}` }, content, old ? h('span', { class: 'aged-note' }, ` · ${ago(t)}`) : null);
+  return h('span', { class: 'aged', title: `Recorded ${ago(t)}${pair.sources?.[0]?.label ? `; ${pair.sources[0].label}` : ''}` }, content, note && isOld(pair, newest) ? ageNote(t) : null);
 }
+// a figure that changes while it is looked at, in a box as wide as the widest of `shapes`: what is beside it stays put
+const steadyFig = (text, shapes) => steady(h('span', null, text), [text, ...shapes]);
+// an age that counts, in a box as wide as any age under an hour
+function steadyAgo(ms, tz, nowMs) {
+  const el = h('span', null, agoEl(ms, tz)), HOUR = 3600000;
+  return ms != null && nowMs - ms < HOUR ? steady(el, [ago(ms), ago(nowMs - 59000), ago(nowMs - HOUR + 60000)]) : el;
+}
+// a row of two lines: its value at the right of its name, and `more` under both (car.css .kv-more); the dot between two
+// parts stands with the part after it
+const kvPieces = (first, more, { cls = null } = {}) => h('span', { class: 'kv-pieces' }, h('span', { class: 'kv-first' }, first),
+  more ? h('span', { class: ['kv-more', cls] }, more) : null);
+const kvPart = (content, cls = null) => h('span', { class: ['faint', cls] }, h('span', { class: 'kv-sep' }, ' · '), content);
 
 /* ------------------------------------------------------------------ the lights, the parking brake, the turn signals */
 
@@ -237,9 +256,12 @@ function gauge(socPct, limit, tone) {
   if (socPct != null) parts.push(svg('path', { class: 'gauge-fill', d: arc(a0, a0 + sweep, r), pathLength: '100', 'stroke-dasharray': `${clamp(socPct, 0, 100).toFixed(2)} 100` }));
   let label = null;
   if (limit != null) {
-    const [x1, y1] = pt(at(limit), r - 10), [x2, y2] = pt(at(limit), r + 10), [lx, ly] = pt(at(limit), r + 26);
+    const [x1, y1] = pt(at(limit), r - 10), [x2, y2] = pt(at(limit), r + 10), [lx, ly] = pt(at(limit), r + 18);
+    // the label hangs off its point, away from the middle (-1 to 1 of half its width and height), so it is clear of the
+    // ring however long its words are
+    const a = (at(limit) * Math.PI) / 180, away = (x) => clamp(x * Math.SQRT2, -1, 1).toFixed(3);
     parts.push(svg('line', { class: 'gauge-limit', x1: x1.toFixed(1), y1: y1.toFixed(1), x2: x2.toFixed(1), y2: y2.toFixed(1) }));
-    label = h('span', { class: 'gauge-marks', 'aria-hidden': 'true' }, h('span', { class: 'gauge-limit-label', vars: { '--x': `${(lx / 3).toFixed(2)}%`, '--y': `${(ly / 3).toFixed(2)}%` } }, format(limit, 'percent')));
+    label = h('span', { class: 'gauge-marks', 'aria-hidden': 'true' }, h('span', { class: 'gauge-limit-label', vars: { '--x': `${(lx / 3).toFixed(2)}%`, '--y': `${(ly / 3).toFixed(2)}%`, '--cx': away(Math.cos(a)), '--cy': away(Math.sin(a)) } }, format(limit, 'percent')));
   }
   return [svg('svg', { class: 'gauge', viewBox: '0 0 300 300', 'aria-hidden': 'true', focusable: 'false' }, parts), label];
 }
@@ -319,7 +341,7 @@ export async function mount(ctx) {
   const mapPanel = h('section', { class: 'panel map-panel', 'aria-label': 'Where the car is', cover: ['summary.map.position', 'summary.map.attribution', 'summary.map.zoom'] },
     mapEl, h('div', { class: 'map-overlay map-overlay--tl' }, placeCard), mapTools);
   const todaySlot = h('section', { class: 'panel today-tl', 'aria-label': "Today's timeline" });
-  const rowLive = h('div', { class: 'now-row' });
+  const rowLive = h('div', { class: 'now-row now-row--live' });
   const rowMore = h('div', { class: 'now-row now-row--3' });
   const windowSlot = h('div', { class: 'car-window' });
 
@@ -371,7 +393,7 @@ export async function mount(ctx) {
             : n.since_ms ? h('span', { class: 'faint' }, ` (${dur(Math.max(0, ctx.api.now() - n.since_ms))})`) : null),
       ],
       actions: [
-        h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: 'overview.filter.car', title: 'Show another car on this page' }, icon('car'), 'Switch car'),
+        h('button', { class: 'btn head-car', type: 'button', onclick: openCarSwitcher, cover: 'overview.filter.car', title: 'Show another car on this page' }, icon('car'), 'Switch car'),
         h('a', { class: 'btn', href: ctx.link('timeline') }, icon('timeline'), 'Timeline'),
       ],
     }));
@@ -379,12 +401,21 @@ export async function mount(ctx) {
 
   // the live inputs (SMO, the Tesla API) with each one's newest value, and what the car's history comes from
   // the status's words, its age (counting each second, or each minute) in a box as wide as that age with two digits
-  // of each number: the pill does not widen and narrow as it counts, so what is beside it stays put
+  // of each number: the pill does not widen and narrow as it counts, so what is beside it stays put. On a phone the state
+  // has the first line and the rest the second one, in every state (car.css): the words "newest value" before an age are
+  // for a screen reader alone there, so the second line fits
   function statusWords(lp) {
-    const i = lp.age ? lp.text.indexOf(lp.age) : -1;
-    if (i < 0) return lp.text;
-    const shape = lp.age.replace(/\d+/g, (d) => '0'.repeat(Math.max(2, d.length)));
-    return [lp.text.slice(0, i), steady(h('span', { class: 'now-live-age' }, lp.age), [lp.age, shape]), lp.text.slice(i + lp.age.length)];
+    const counted = (text) => {
+      const i = lp.age ? text.indexOf(lp.age) : -1;
+      if (i < 0) return text;
+      const shape = lp.age.replace(/\d+/g, (d) => '0'.repeat(Math.max(2, d.length)));
+      const long = 'newest value ', before = text.slice(0, i), k = before.indexOf(long);
+      return [k < 0 ? before : [before.slice(0, k), h('span', { class: 'now-live-long' }, long), before.slice(k + long.length)],
+        steady(h('span', { class: 'now-live-age' }, lp.age), [lp.age, shape]), text.slice(i + lp.age.length)];
+    };
+    const dot = ' · ', at = lp.text.indexOf(dot);
+    if (at < 0) return counted(lp.text);
+    return [counted(lp.text.slice(0, at)), h('span', { class: 'now-live-sep' }, dot), counted(lp.text.slice(at + dot.length))];
   }
 
   // how good the SMO app's own connection is (GET /cars/{car}/link): quiet words while it is good, a tag while it is not;
@@ -486,14 +517,17 @@ export async function mount(ctx) {
   function packStats(n) {
     const pa = val(n.pack_a);
     const why = 'No reading: the battery management system’s voltage and current come only from a CAN log';
-    const dir = pa == null ? 'pack current' : Math.abs(pa) < 0.05 ? 'none into or out of the pack' : pa > 0 ? 'into the pack' : 'out of the pack';
+    const dir = pa == null ? 'pack current' : Math.abs(pa) < 0.05 ? 'no current' : pa > 0 ? 'into the pack' : 'out of the pack';
     // the 12 V battery beside them, as the Car status row says it ("15.7 V · resting"): the voltage as the figure, its
-    // state on the line under it, so the three figures keep to their narrow columns (two panels a row on a wide screen)
+    // state on the line under it, in two words at most (whole in its title): it never takes a line more than the words
+    // under the pack's voltage. An old figure's age is on that line too
     const lv = val(n.lv_v), lvNow = lvStateOf(val(n.lv_battery_a), val(n.lv_dcdc_a));
+    const fig = (pair, v, kind) => (v == null ? null : aged(pair, quantity(v, kind, { digits: PACK_DIGITS }), n.at_ms, { note: false }));
+    const under = (pair, words, title = null) => h('span', { title }, words, isOld(pair, n.at_ms) ? ageNote(at(pair)) : null);
     return h('div', { class: 'gauge-stats gauge-stats--pack' },
-      metric('Pack voltage', val(n.pack_v) == null ? null : aged(n.pack_v, packVolts(val(n.pack_v)), n.at_ms), null, { size: 'sm', explain: 'high-voltage battery', why }),
-      metric('Pack current', pa == null ? null : aged(n.pack_a, packAmps(pa), n.at_ms), null, { size: 'sm', explain: dir, why }),
-      metric('12 V battery', lv == null ? null : aged(n.lv_v, lvVolts(lv), n.at_ms), null, { size: 'sm', explain: lv != null && lvNow ? `low-voltage battery · ${lvNow}` : 'low-voltage battery', why: 'No reading: the 12 V battery’s voltage comes only from a CAN log' }));
+      metric('Pack voltage', fig(n.pack_v, val(n.pack_v), 'voltage'), null, { size: 'sm', explain: under(n.pack_v, 'high-voltage battery'), why }),
+      metric('Pack current', fig(n.pack_a, pa == null ? null : Math.abs(pa), 'current'), null, { size: 'sm', explain: under(n.pack_a, dir), why }),
+      metric('12 V battery', fig(n.lv_v, lv, 'voltage'), null, { size: 'sm', explain: lv != null && lvNow ? under(n.lv_v, lvNow.replace(' by the car', ''), `Low-voltage battery: ${lvNow}`) : under(n.lv_v, 'low-voltage battery'), why: 'No reading: the 12 V battery’s voltage comes only from a CAN log' }));
   }
 
   // what the car says of a lithium 12 V battery, under that row: its four cells, how far they are apart, its temperature
@@ -561,10 +595,11 @@ export async function mount(ctx) {
     const full = val(rangePair) != null && stored ? (val(rangePair) / stored) * 100 : null;
     const pills = [];
     if (n.state === 'driving') {
-      pills.push(h('span', { class: ['pill pill--lg pill--live', n.stale && 'is-stale'] }, icon('steer'), `Driving · ${format(val(n.speed_kph), 'speed')}`));
+      pills.push(h('span', { class: ['pill pill--lg pill--live', n.stale && 'is-stale'] }, icon('steer'), steadyFig(`Driving · ${format(val(n.speed_kph), 'speed')}`, [`Driving · ${format(100, 'speed')}`])));
       if (val(n.gear)) pills.push(h('span', { class: 'pill pill--lg pill--plain' }, `Gear ${val(n.gear)}`));
     } else if (charging) {
-      pills.push(h('span', { class: 'pill pill--lg pill--warm' }, icon('bolt'), `Charging · ${format(val(c.power_kw), 'power')}${val(c.kind) ? ` ${String(val(c.kind)).toUpperCase()}` : ''}`));
+      const words = (kw) => `Charging · ${format(kw, 'power')}${val(c.kind) ? ` ${String(val(c.kind)).toUpperCase()}` : ''}`;
+      pills.push(h('span', { class: 'pill pill--lg pill--warm' }, icon('bolt'), steadyFig(words(val(c.power_kw)), (val(c.kind) === 'dc' ? [150] : [7.5, 11.5]).map(words))));
     } else {
       const plugged = val(c.plugged);
       // (no word on the cable is not worth a pill beside one that says the charge is complete)
@@ -615,9 +650,12 @@ export async function mount(ctx) {
   function driveRow(n) {
     const d = n.drive, km = d?.distance_km, kwh = d?.energy_kwh, driveId = trailDriveId(n);
     const text = [format(km, 'distance'), dur((n.at_ms || 0) - (d?.start_ms ?? n.since_ms)), kwh != null ? format(kwh, 'energy') : null,
-      kwh > 0 && km >= 2 ? format((kwh * 1000) / km, 'efficiency') : null].filter(Boolean).join(' · ');
-    return driveId ? h('a', { class: 'link', href: state.buildUrl('drive', { car: cid, drive: driveId }), title: 'Open this drive' }, text) : text;
+      kwh > 0 && km >= 2 ? format((kwh * 1000) / km, 'efficiency') : null].filter(Boolean).map((x, i, all) => (i < all.length - 1 ? [h('span', null, `${x} ·`), ' '] : h('span', null, x)));
+    return driveId ? h('a', { class: 'link drive-figs', href: state.buildUrl('drive', { car: cid, drive: driveId }), title: 'Open this drive' }, text) : h('span', { class: 'drive-figs' }, text);
   }
+  // what the car said of its route while it was fresh, by name, in the drive that began at `of`: those rows stay with
+  // their age once they are old, so the card keeps its height. (Only on this page: one opened later shows no old route)
+  let routeSeen = { of: null, names: new Set() };
   function paintPlace() {
     const n = now, loc = n.location || {};
     const plat = val(loc.lat), plon = val(loc.lon);
@@ -630,10 +668,17 @@ export async function mount(ctx) {
     const still = n.state !== 'driving';
     if (!still) {
       rows.push(['Started', formatTime(n.drive?.start_ms ?? n.since_ms, tz)], ['This drive', driveRow(n)]);
-      const rt = n.off_can?.route, going = fresh(rt?.destination);
+      const rt = n.off_can?.route, of = n.drive?.start_ms ?? n.since_ms;
+      if (routeSeen.of !== of) routeSeen = { of, names: new Set() };
+      const kept = (k) => {
+        if (fresh(rt?.[k]) != null) routeSeen.names.add(k);
+        return routeSeen.names.has(k) ? val(rt?.[k]) : null;
+      };
+      const going = kept('destination');
       if (going) {
-        rows.push(['Going to', going]);
-        const mins = fresh(rt.minutes), left = fresh(rt.km), there = mins != null ? at(rt.minutes) + mins * 60000 : null;
+        const mins = kept('minutes'), left = kept('km'), there = mins != null ? at(rt.minutes) + mins * 60000 : null;
+        const old = [rt.destination, mins != null && rt.minutes, left != null && rt.km].filter((p) => p && p.stale && at(p) != null).map(at);
+        rows.push(['Going to', [going, old.length ? ageNote(Math.min(...old)) : null]]);
         const words = [there != null ? `about ${dayKey(there, tz) === dayKey(ctx.api.now(), tz) ? formatTime(there, tz) : when(there, tz)}` : null, left != null ? `${format(left, 'distance')} left` : null].filter(Boolean);
         if (words.length) rows.push(['Arrives', words.join(' · ')]);
       }
@@ -650,9 +695,8 @@ export async function mount(ctx) {
       const start = plannedStart(n, ctx.api.now());
       if (start != null) rows.push(['Charging starts', when(start, tz)]);
     }
-    // (a value not known is left out, never a bare dash)
-    if (val(loc.accuracy_m) != null) rows.push(['Accuracy', format(val(loc.accuracy_m), 'length')]);
-    if (at(loc.lat) != null) rows.push(['Position', aged(loc.lat, agoEl(at(loc.lat), tz), null)]);
+    // (how exact it is comes and goes from one position to the next: on this line, never a row of its own)
+    if (at(loc.lat) != null) rows.push(['Position', aged(loc.lat, [agoEl(at(loc.lat), tz), val(loc.accuracy_m) != null ? ` · within ${format(val(loc.accuracy_m), 'length')}` : null], null)]);
     redraw(placeCard,
       h('div', { class: 'place-card-top' }, h('span', { class: ['place-icon', n.state === 'charging' && 'place-icon--warm', (n.stale || n.state === 'unknown') && 'place-icon--muted'] }, icon(n.state === 'driving' ? 'route' : loc.place ? 'home' : 'pin')),
         h('div', null, h('div', { class: 'place-name' }, still && loc.place?.id ? h('a', { class: 'link', href: state.buildUrl('places', { query: { place: loc.place.id } }), title: 'Open this saved place' }, placeName) : placeName),
@@ -878,7 +922,7 @@ export async function mount(ctx) {
     const units = driveUnits(n, live);
     const pins = chargePins(n);
     const pt = val(n.powertrain_inlet_c);
-    const temps = panel({ title: 'Temperatures', icon: 'thermo', cls: 'temps-card', side: [h('span', { class: 'faint temps-age' }, agoEl(newest, tz)), panelLink(ctx.link('thermal'), 'Thermal', { title: 'The coolant and refrigerant loops, live' })] },
+    const temps = panel({ title: 'Temperatures', icon: 'thermo', cls: 'temps-card', side: [h('span', { class: 'faint temps-age' }, steadyAgo(newest, tz, ctx.api.now())), panelLink(ctx.link('thermal'), 'Thermal', { title: 'The coolant and refrigerant loops, live' })] },
       h('div', { class: 'temp-rows' },
         [['Outside', n.outside_c, null, ['summary.stat.outside_temp', 'overview.stat.outside_temp']],
           ['Cabin', n.cabin_c, [[18, 24]], ['summary.stat.inside_temp', 'overview.stat.inside_temp']],
@@ -899,11 +943,13 @@ export async function mount(ctx) {
       br.reason ? h('p', { class: 'temp-note' }, `While ${br.reason}, ${format(br.band[0], 'temperature', { digits: 0 })} to ${format(br.band[1], 'temperature', { digits: 0 })} is normal for the battery.`) : null,
       units.length || pt != null || pins ? h('div', { class: 'temp-parts' }, kv([
         // each drive unit: its stator, and its rotor magnet and inverter where the car sends them; its power while driving
-        ...units.map((u) => [u.label, aged(u.pair, h('span', { class: 'kv-pieces' }, h('span', null, format(u.stator, 'temperature', { digits: 0 })),
-          [['magnet', u.magnet], ['inverter', u.inverter]].filter(([, x]) => x != null).flatMap(([w, x]) => [h('span', { class: 'faint kv-sep' }, ' · '), h('span', { class: 'faint' }, `${w} ${format(x, 'temperature', { digits: 0 })}`)]),
-          u.kw != null ? [h('span', { class: 'faint kv-sep' }, ' · '), // (as wide as a strong pull or regen: the line never wraps anew, on a phone, as the sign comes and goes)
-            steady(h('span', { class: 'faint' }, format(u.kw, 'power')), [format(u.kw, 'power'), format(-1.5, 'power'), format(-288, 'power')])] : null), newest),
-        { title: 'The motor’s stator, rotor magnet and inverter, as the car sends them' }]),
+        ...units.map((u) => {
+          const more = [...[['magnet', u.magnet], ['inverter', u.inverter]].filter(([, x]) => x != null).map(([w, x]) => kvPart(`${w} ${format(x, 'temperature', { digits: 0 })}`)),
+            // (as wide as a strong pull or regen: the line never wraps anew, on a phone, as the sign comes and goes)
+            u.kw != null ? kvPart(steadyFig(format(u.kw, 'power'), [format(-1.5, 'power'), format(-288, 'power')]), 'kv-end') : null].filter(Boolean);
+          return [u.label, aged(u.pair, kvPieces(format(u.stator, 'temperature', { digits: 0 }), more.length ? more : null), newest),
+            { title: 'The motor’s stator, rotor magnet and inverter, as the car sends them' }];
+        }),
         pt == null ? null : ['Coolant', aged(n.powertrain_inlet_c, format(pt, 'temperature'), newest), { title: 'The coolant at the drive unit’s inlet' }],
         // the charge port's pins: sent while the car charges or its port door is open
         pins ? ['Charge port pins', aged(pins.pair, degrees(pins.values), newest), { title: 'The charge port’s pin temperatures, as the car sends them while it charges or its port door is open' }] : null,
@@ -922,6 +968,9 @@ export async function mount(ctx) {
     // the tyre sensors send their own battery only while they are awake (mostly while driving): when the newest was read
     const battAt = byWheel ? Math.max(0, ...(n.tyres_battery_v || []).map((p) => (val(p) == null ? 0 : at(p) || 0))) : 0;
     const battOld = battAt > 0 && newest != null && newest - battAt > 10 * 60000;
+    // a sensor read well before the newest of the four (it went quiet): the line under the card names it with its age
+    const battQuiet = (i) => battAt - (at(n.tyres_battery_v?.[i]) ?? 0) > 10 * 60000;
+    const quiet = TYRES.map(([, label], i) => [label, n.tyres_battery_v?.[i], i]).filter(([, p, i]) => byWheel && typeof val(p) === 'number' && at(p) != null && battQuiet(i));
     const tyre = ([, label], i, right) => {
       const v = tyres[i];
       const isLow = tv.low[i] === true;
@@ -931,10 +980,8 @@ export async function mount(ctx) {
         h('span', { class: 'tire-pos' }, byWheel ? label : `Sensor ${i + 1}`),
         h('span', { class: 'tire-val' }, aged(n.tyres_kpa?.[i], quantity(v, 'pressure', { ...pressure, why: v == null ? 'No reading' : null }), newest)),
         typeof tc === 'number' ? h('span', { class: 'tire-temp' }, aged(n.tyres_c[i], format(tc, 'temperature', { digits: 0 }), newest)) : null,
-        // the tyre sensor's own battery. The line under the card says how old the newest of the four is; one read well
-        // before it (a sensor that went quiet) says its own age
-        typeof bv === 'number' ? h('span', { class: 'tire-temp tire-batt', title: `The battery inside the ${label.toLowerCase()} tyre's pressure sensor, read ${formatDateTime(at(n.tyres_battery_v[i]), tz)}. A good one reads about 3 V, a little less in the cold.` }, icon('battery', 'ico--sm'), h('span', { class: 'sr-only' }, 'Sensor battery '), format(bv, 'voltage', { digits: 2 }),
-          battAt - at(n.tyres_battery_v[i]) > 10 * 60000 ? h('span', { class: 'aged-note' }, ` · ${ago(at(n.tyres_battery_v[i]))}`) : null) : null,
+        // the tyre sensor's own battery; how old it is stands under the card
+        typeof bv === 'number' ? h('span', { class: ['tire-temp tire-batt', battQuiet(i) && 'is-old'], title: `The battery inside the ${label.toLowerCase()} tyre's pressure sensor, read ${formatDateTime(at(n.tyres_battery_v[i]), tz)}. A good one reads about 3 V, a little less in the cold.` }, icon('battery', 'ico--sm'), h('span', { class: 'sr-only' }, 'Sensor battery '), format(bv, 'voltage', { digits: 2 })) : null,
         isLow ? h('span', { class: 'tire-note' }, `${format(tv.against[i] - v, 'pressure', pressure)} under`) : null);
     };
     const wheel = (i) => (byWheel && tv.low[i] === true ? 'wheel is-low' : 'wheel');
@@ -948,16 +995,21 @@ export async function mount(ctx) {
           svg('path', { class: 'glass', d: 'M15.5 36 Q32 28 48.5 36 L45.5 52 Q32 48 18.5 52 Z' }),
           svg('path', { class: 'glass', d: 'M18.5 86 Q32 90 45.5 86 L47.5 98 Q32 103 16.5 98 Z' })),
         tyre(TYRES[1], 1, true), tyre(TYRES[2], 2, false), tyre(TYRES[3], 3, true)),
-      battAt > 0 ? h('p', { class: 'note tire-batt-note' }, icon('battery', 'ico--sm'), h('span', null, 'Each tyre sensor’s own battery, about 3 V when good.', battOld ? [' Read ', agoEl(battAt, tz), ': the sensors send it while driving.'] : null)) : null);
+      battAt > 0 ? h('p', { class: 'note tire-batt-note' }, icon('battery', 'ico--sm'), h('span', null, 'Each tyre sensor’s own battery, about 3 V when good.', battOld ? [' Read ', agoEl(battAt, tz), ': the sensors send it while driving.'] : null,
+        quiet.map(([label, p]) => [` ${label} read `, agoEl(at(p), tz), '.']))) : null);
 
     const vehicle = panel({ title: 'Car status', icon: 'car', cover: 'nr.dash.panel.car-status' },
       kv([
         // (a value the car has never sent is left out: no bare dash)
-        speedV == null ? null : ['Speed', aged(n.speed_kph, h('span', { class: 'kv-pieces' }, h('span', null, format(speedV, 'speed')), speedExtra.flatMap(([x, w]) => [h('span', { class: 'faint kv-sep' }, ' · '), h('span', { class: 'faint' }, `${w} ${format(x, 'speed', { digits: 0 })}`)])), newest), { icon: 'steer', cover: 'summary.stat.speed', title: n.state === 'driving' ? 'Speed the car shows' : 'Standing still' }],
-        // (the server's power is out of the pack, so below zero it flows in: shown as its size with which way it goes)
-        powerV == null ? null : ['Power', aged(n.power_kw, h('span', null, format(powerV != null && powerV < -0.05 ? -powerV : powerV, 'power'), powerV != null && powerV < -0.05 ? h('span', { class: 'faint' }, n.state === 'driving' ? ' regen' : ' into the pack') : null), newest), { icon: 'bolt', title: 'Power out of the battery, or into it while it charges or regenerates. Into the pack is less than from the charger: the car uses some, and while charging it may heat the battery.' }],
-        val(n.lv_v) == null ? null : ['12 V battery', aged(n.lv_v, h('span', null, lvVolts(val(n.lv_v)), lvState ? h('span', { class: 'faint' }, ` · ${lvState}`) : null), newest),
-          { icon: 'battery', title: [lvA != null ? `The 12 V battery's own current: ${Math.abs(lvA).toFixed(2)} A ${lvA >= 0 ? 'in' : 'out'}` : null, lvDcdc != null ? `the DC-DC converter gives ${lvDcdc.toFixed(1)} A` : null].filter(Boolean).join('; ') || null }],
+        speedV == null ? null : ['Speed', aged(n.speed_kph, n.state === 'driving'
+          // (the line of the set speed and the limit is there without them too: they come and go on a drive)
+          ? kvPieces(format(speedV, 'speed'), speedExtra.map(([x, w]) => kvPart(`${w} ${format(x, 'speed', { digits: 0 })}`)), { cls: 'kv-more--speed' })
+          : h('span', null, format(speedV, 'speed')), newest), { icon: 'steer', cover: 'summary.stat.speed', title: n.state === 'driving' ? 'Speed the car shows' : 'Standing still' }],
+        // (the server's power is out of the pack, so below zero it flows in: shown as its size after which way it goes, so the
+        // figure keeps its place at the edge)
+        powerV == null ? null : ['Power', aged(n.power_kw, h('span', null, powerV < -0.05 ? h('span', { class: 'faint' }, n.state === 'driving' ? 'regen ' : 'into the pack ') : null, format(powerV < -0.05 ? -powerV : powerV, 'power')), newest), { icon: 'bolt', title: 'Power out of the battery, or into it while it charges or regenerates. Into the pack is less than from the charger: the car uses some, and while charging it may heat the battery.' }],
+        val(n.lv_v) == null ? null : ['12 V battery', aged(n.lv_v, h('span', null, lvVolts(val(n.lv_v)), lvState ? h('span', { class: 'faint' }, ` · ${lvState.replace(/ by the car$/, '')}`, / by the car$/.test(lvState) ? h('span', { class: 'sr-only' }, ' by the car') : null) : null), newest),
+          { icon: 'battery', title: [lvState ? `Low-voltage battery: ${lvState}` : null, lvA != null ? `The 12 V battery's own current: ${Math.abs(lvA).toFixed(2)} A ${lvA >= 0 ? 'in' : 'out'}` : null, lvDcdc != null ? `the DC-DC converter gives ${lvDcdc.toFixed(1)} A` : null].filter(Boolean).join('; ') || null }],
         val(n.odometer_km) == null ? null : ['Odometer', h('a', { class: 'link', href: ctx.link('statistics'), title: 'Distance over time on Statistics' }, format(val(n.odometer_km), 'odometer')), { icon: 'odo', cover: ['summary.stat.odometer', 'overview.stat.odometer', 'overview.link.mileage'] }],
         ['Software', swValue, { icon: 'chip', cover: ['summary.stat.version', 'overview.stat.firmware', 'overview.link.updates'] }],
         ['Firmware', h('span', { class: 'car-fw-links' },
@@ -1084,7 +1136,7 @@ export async function mount(ctx) {
     ].filter(Boolean);
     const offLabels = [...new Set(Object.values({ ...o, ...w, ...rt }).filter((x) => x && x.sources).map((x) => x.sources[0].label))];
     const anyOff = offLabels.length > 0;
-    const offPanel = panel({ title: 'Locks, windows and software', icon: 'lock', id: 'locks', cls: 'off-panel', side: h('span', { class: 'faint' }, anyOff ? offLabels.join(' · ') : 'Not on the CAN bus') },
+    const offPanel = panel({ title: 'Locks, windows and software', icon: 'lock', id: 'locks', cls: ['off-panel', offLabels.length === 1 && 'off-panel--one'], side: h('span', { class: 'faint' }, anyOff ? offLabels.join(' · ') : 'Not on the CAN bus') },
       anyOff ? h('dl', { class: 'off-grid' }, offRows.map((r) => {
         const el = h('div', { class: 'off-pair' }, h('dt', null, r.label), h('dd', null, r.value, r.src));
         if (r.cv) cover(el, r.cv);
@@ -1096,6 +1148,7 @@ export async function mount(ctx) {
     // charging now
     const chg = n.charge || {};
     const charging = n.state === 'charging';
+    if (chargeSeen.of !== (charging ? n.since_ms : null)) chargeSeen = { of: charging ? n.since_ms : null, names: new Set() };
     const plugged = val(chg.plugged);
     const planned = plannedStart(n, ctx.api.now());
     const usualStart = scheduleFor === n.location?.place?.id ? scheduleHint : null;
@@ -1113,7 +1166,7 @@ export async function mount(ctx) {
       metric('Charge limit', val(chg.limit_pct) == null ? null : withVia(chg.limit_pct, quantity(val(chg.limit_pct), 'percent')), null, { size: 'sm', cover: 'summary.stat.charge_limit', explain: val(chg.limit_pct) != null ? 'set on the car' : null, why: plugged === false ? 'Not plugged in' : 'Not sent yet' }),
       metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.to_full_kwh) != null && chargeTarget(chg) != null ? `to ${pct(chargeTarget(chg))}${chg.target_pct === 100 && val(chg.limit_pct) !== 100 ? ' (battery health test)' : ''}${TO_ADD_BY[chg.to_full_kwh_basis] ? `, ${TO_ADD_BY[chg.to_full_kwh_basis]}` : ''}` : null, why: charging ? 'Not known yet' : 'No charge under way' }),
       metric('Time to full', val(chg.to_full_min) != null ? withVia(chg.to_full_min, quantity(val(chg.to_full_min) * 60000, 'duration')) : null, null, { size: 'sm', cover: ['summary.stat.remaining_time', 'nr.dash.time-to-full'], explain: val(chg.to_full_min) != null ? TO_FULL_BY[chg.to_full_basis] || null : null, why: charging ? 'Not known yet' : 'No charge under way' }),
-      metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (${getAccountZone() ? 'your own time zone' : "the car's time"})` : null, why: charging ? 'Not known yet' : 'No charge under way' })]),
+      metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (${getAccountZone() ? 'your own time zone' : "the car's time"})` : null, why: charging ? 'Not known yet' : 'No charge under way' })], chargeSeen.names),
     charging ? null : lastChargeLine(),
     // the Wall Connector's live part only while this car is plugged in or charging (the server says the same)
     plugged || charging ? wallNowBlock(n.wall_connector) : null);
@@ -1122,12 +1175,14 @@ export async function mount(ctx) {
     redraw(rowMore, chargePanel, flags, offPanel);
   }
 
+  // the figures shown since the charge under way began (chargeGrid)
+  let chargeSeen = { of: null, names: new Set() };
   // while it does not charge: the newest charge of the car, one line that opens it. Read once the page is drawn, and again
-  // when something started or ended, or a stored row changed (rowsRead)
-  let lastCharge = null, lastTurn = 0;
+  // when something started or ended, or a stored row changed (rowsRead). Its place is kept unseen until the first answer
+  let lastCharge = null, lastTurn = 0, lastWaits = true;
   function lastChargeLine() {
     const c = lastCharge;
-    if (!c) return null;
+    if (!c) return lastWaits ? h('p', { class: 'note last-charge-wait', 'aria-hidden': 'true' }, 'Last charge: +00.0 kWh, 00% → 00%, ended Yesterday, 00:00') : null;
     const words = [c.energy_added_kwh != null ? `+${format(c.energy_added_kwh, 'energy')}` : null,
       c.start_soc_pct != null && c.end_soc_pct != null ? `${pct(c.start_soc_pct)} → ${pct(c.end_soc_pct)}` : null, `ended ${when(c.end_ms, tz)}`].filter(Boolean).join(', ');
     return h('p', { class: 'note last-charge' }, 'Last charge: ', h('a', { class: 'link', href: state.buildUrl('charge', { car: cid, charge: c.id }) }, words));
@@ -1137,9 +1192,13 @@ export async function mount(ctx) {
     try {
       const pg = await ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, {}, { limit: 1 });
       if (!ctx.alive() || turn !== lastTurn) return;
+      lastWaits = false;
       lastCharge = historyRows(pg.items).find((c) => c.end_ms != null) || null;
       paint('live');
-    } catch { /* the line is left as it was */ }
+    } catch {
+      // the line is left as it was; a place kept for the first answer is given up
+      if (ctx.alive() && turn === lastTurn && lastWaits) { lastWaits = false; paint('live'); }
+    }
   }
 
   // "usually starts at HH:MM here": the middle start time of past charges at this place, around the clock

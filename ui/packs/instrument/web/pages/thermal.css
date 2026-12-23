@@ -7,6 +7,17 @@
 .th-sub, .th-status { display: inline-flex; flex-wrap: wrap; align-items: center; gap: round(0.375rem, var(--e)) round(0.75rem, var(--e)); }
 .th-doing { color: var(--text); font-size: 0.9375rem; font-weight: 500; }
 .th-doing:empty { display: none; }
+/* (a phone: on lines of its own, with room for two of them, there or not: the drawing under it stays put) */
+:root[data-phone] .th-sub { flex: 1 0 100%; }
+:root[data-phone] .th-doing { display: block; flex: 1 0 100%; min-height: 2lh; }
+/* (the status is one line as wide as the head from the first layout on, whatever its words) */
+:root[data-phone] .th-page .page-head { flex-wrap: wrap; }
+:root[data-phone="tall"] .th-page .page-head-text { flex: 1 0 100%; }
+:root[data-phone] .th-status { display: flex; flex: 1 0 100%; min-width: 0; flex-wrap: nowrap; min-height: round(1.625rem, var(--e)); }
+:root[data-phone] .th-status > .pill { flex: none; }
+:root[data-phone] .th-status > .faint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* (beside the longest state the age alone: "Last readings" is for a screen reader there) */
+:root[data-phone="tall"] .th-status[data-state="hidden"] .th-last { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
 .th-screens { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
 /* as wide as the panel, but never taller than what a window has left under the page's head */

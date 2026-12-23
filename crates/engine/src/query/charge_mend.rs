@@ -7,6 +7,7 @@
 //!
 //! - **Energy added** ([`mended`]): where the row's own is missing or cannot be, the rated range the charge gained
 //!   times the energy a km of range takes in this car, learnt from its measured charges ([`per_km`]).
+//!   An import's that missed most of a charge read only in part ([`added_missed`]) too.
 //! - **Grid energy** ([`finish`]): an imported AC charge's volts times amps, where its own is missing or too low. Where
 //!   its own is far more than its power and its time allow ([`grid_mended`]), its volts times amps too.
 //! - **Grid energy** ([`grid_judged`]): an imported one that cannot be right by what went into the battery (far over it,
@@ -144,6 +145,8 @@ fn per_km(e: &Engine, car: CarId) -> QResult<Option<f64>> {
 pub(crate) struct Worked {
     /// From the range it gained.
     pub added: bool,
+    /// As the import's own missed most of it ([`added_missed`]): it says nothing of the pack's capacity.
+    pub added_missed: bool,
     /// From its curve: its volts and amps, or its charging power.
     pub grid: bool,
     /// Why the row's own grid energy was left out with none in its place ([`grid_judged`]).
@@ -160,8 +163,8 @@ pub(crate) fn mended<'a>(e: &Engine, car: CarId, ch: &'a Charge) -> QResult<(Cow
         worked.grid = c.energy_used_kwh.is_some();
         out = Cow::Owned(c);
     }
-    if let Some(c) = added_mended(e, car, &out)? {
-        worked.added = true;
+    if let Some((c, missed)) = added_mended(e, car, &out)? {
+        (worked.added, worked.added_missed) = (true, missed);
         out = Cow::Owned(c);
     }
     if let Some((c, gone)) = grid_judged(e, car, &out, worked.added)? {
@@ -218,22 +221,29 @@ fn heat_most(ms: u64) -> f64 {
     first * model::charge_kind::AC_MAX_KW + (hours - first) * HEAT_KW
 }
 
-/// Whether an energy added is what the range the charge gained takes, or else what its % did; `None`: neither tells.
-fn added_fits(e: &Engine, car: CarId, ch: &Charge, added: f64) -> QResult<Option<bool>> {
+/// The least and the most (kWh) that can have gone in by the range the charge gained, or else by its %; `None`:
+/// neither tells.
+fn can_have_added(e: &Engine, car: CarId, ch: &Charge) -> QResult<Option<(f64, f64)>> {
     if let Some(km) = range_gain(ch)
         && let Some(k) = per_km(e, car)?
     {
         let takes = (km * k).max(0.0);
-        return Ok(Some(added <= takes * OVER + SLACK_KWH && added + SLACK_KWH >= takes / OVER));
+        return Ok(Some((takes / OVER - SLACK_KWH, takes * OVER + SLACK_KWH)));
     }
-    let up = ch.end_soc.zip(ch.start_soc).map(|(b, a)| (b - a).max(0.0)).filter(|up| up.is_finite());
-    Ok(up.map(|up| (up * PER_PCT.start() - PCT_SLACK_KWH..=up * PER_PCT.end() + PCT_SLACK_KWH).contains(&added)))
+    Ok(pct_gain(ch).map(|up| (up * PER_PCT.start() - PCT_SLACK_KWH, up * PER_PCT.end() + PCT_SLACK_KWH)))
+}
+
+/// The % a charge added (0 where it lost some).
+fn pct_gain(ch: &Charge) -> Option<f64> {
+    ch.end_soc.zip(ch.start_soc).map(|(b, a)| (b - a).max(0.0)).filter(|up| up.is_finite())
 }
 
 /// An imported charge with another grid energy, or none and why, where its own cannot be right by what went into the
 /// battery: far over it ([`far_over`]), where no heating explains it, or its curve says less; or, as TeslaFi's power is
 /// added up only while its polls go on, less than it. What its curve adds up to takes its place where that fits.
-/// `None`: the row's own stays, as it does wherever the energy added is not borne out by the range or % gained.
+/// An energy added that the range or % gained contradicts is no reason to keep a grid energy far over all that can have
+/// gone in: that is judged by the most they allow, and the curve by the least. `None`: the row's own stays, as it does
+/// where neither range nor % tells, and TeslaFi's too small one where they do not bear the energy added out.
 /// `by_range`: the energy added was itself worked out from the range ([`added_mended`]).
 fn grid_judged(e: &Engine, car: CarId, ch: &Charge, by_range: bool) -> QResult<Option<(Charge, Option<&'static str>)>> {
     if !ch.source.is_imported() {
@@ -247,11 +257,18 @@ fn grid_judged(e: &Engine, car: CarId, ch: &Charge, by_range: bool) -> QResult<O
     if !short && !far_over(grid, added) {
         return Ok(None);
     }
-    match added_fits(e, car, ch, added)? {
-        Some(true) => {}
+    let went_in = match can_have_added(e, car, ch)? {
+        Some((lo, hi)) if (lo..=hi).contains(&added) => (added, added),
         // (one TeslaFi added up to less than went in is wrong unless what went in is seen to be)
-        None if short => {}
-        _ => return Ok(None),
+        None if short => (added, added),
+        None => return Ok(None),
+        Some(_) if short => return Ok(None),
+        // (more than the range took, as where the car ran on the charge: that much did go in)
+        Some((_, hi)) if added > hi => (added, added),
+        Some((lo, hi)) => (lo, hi),
+    };
+    if !short && !far_over(grid, went_in.1) {
+        return Ok(None);
     }
     let ms = ch.end_ms.saturating_sub(ch.start_ms);
     let seen = seen_of(e, car, ch)?;
@@ -259,7 +276,7 @@ fn grid_judged(e: &Engine, car: CarId, ch: &Charge, by_range: bool) -> QResult<O
         seen.line(ms).map(|k| k * phases_of(ch).unwrap_or(1.0)).filter(|k| *k >= added)
     } else {
         let dc = charges::kind_of(ch, &e.places()).kind == Some(ChargeKind::Dc);
-        match judged_over(dc, ms, grid, added, &seen, phases_told(ch, &seen)) {
+        match judged_over(dc, ms, grid, went_in, &seen, phases_told(ch, &seen)) {
             Judged::Own => return Ok(None),
             Judged::Worked(k) => Some(k),
             Judged::Gone => None,
@@ -280,19 +297,23 @@ enum Judged {
     Gone,
 }
 
-/// Judges a `grid` energy far over the `added` one, by the curve of a charge of `ms`. On DC it is never right. On AC
+/// Judges a `grid` energy far over what went in (the least and the most that can have: the energy added, where that is
+/// borne out), by the curve of a charge of `ms`. On DC it is never right. On AC
 /// (or where the kind is not known) heating can have taken it: it stays, unless that is more than any heating takes
 /// ([`heat_most`]), or the curve covers the charge and says far less. A curve with gaps, which are what an import
-/// counts too much for, tells only where the time it covers accounts for all that went in.
-fn judged_over(dc: bool, ms: u64, grid: f64, added: f64, seen: &Seen, phases: Option<f64>) -> Judged {
+/// counts too much for (its last power, times the hours nothing was read), tells only where the time it covers accounts
+/// for all that went in; and heating is then believed for that time alone.
+fn judged_over(dc: bool, ms: u64, grid: f64, went_in: (f64, f64), seen: &Seen, phases: Option<f64>) -> Judged {
+    let (least, most) = went_in;
     // (what it adds up to, the most that can be with what rounding took, and the time it covers)
     let line = phases.filter(|_| !dc).zip(seen.line_kwh).map(|(p, k)| (k * p, k * p, seen.line_ms));
     let rounded = seen.power_ms as f64 / 3_600_000.0 * WHOLE_KW;
     let power = seen.power_kwh.map(|k| (k, k + rounded, seen.power_ms));
     let sums: Vec<(f64, f64, u64)> = line.into_iter().chain(power).collect();
-    let room = if dc { 0.0 } else { heat_most(ms).max(FAR_OVER_KWH) };
-    let fits = |k: f64| k >= added && if dc { added >= k * charges::DC_EFF_MIN } else { k - added <= room };
-    let explained = !dc && grid - added <= room;
+    let heated = if seen.in_part(ms) { seen.read_ms() } else { ms };
+    let room = if dc { 0.0 } else { heat_most(heated).max(FAR_OVER_KWH) };
+    let fits = |k: f64| k >= least && if dc { most >= k * charges::DC_EFF_MIN } else { k - most <= room };
+    let explained = !dc && grid - most <= room;
     if explained && sums.iter().any(|s| covers(s.2, ms) && grid <= s.1 * OVER_LINE + LINE_SLACK_KWH) {
         return Judged::Own;
     }
@@ -302,7 +323,7 @@ fn judged_over(dc: bool, ms: u64, grid: f64, added: f64, seen: &Seen, phases: Op
     if explained {
         return Judged::Own;
     }
-    sums.iter().find(|s| fits(s.0) && added >= s.0 * charges::DC_EFF_MIN).map_or(Judged::Gone, |s| Judged::Worked(s.0))
+    sums.iter().find(|s| fits(s.0) && most >= s.0 * charges::DC_EFF_MIN).map_or(Judged::Gone, |s| Judged::Worked(s.0))
 }
 
 /// The phases an imported AC charge was on, where it says so or its volts do.
@@ -353,8 +374,9 @@ pub(crate) fn top_worked(
 }
 
 /// `ch` with its energy added worked out from the range it gained where the row's own is missing or not the charge's;
-/// `None` where it is the charge's. A charge the car's CAN data measured keeps its own.
-fn added_mended(e: &Engine, car: CarId, ch: &Charge) -> QResult<Option<Charge>> {
+/// `None` where it is the charge's. A charge the car's CAN data measured keeps its own. And whether it is as an import
+/// missed most of it ([`added_missed`]).
+fn added_mended(e: &Engine, car: CarId, ch: &Charge) -> QResult<Option<(Charge, bool)>> {
     let Some(km) = range_gain(ch) else { return Ok(None) };
     let ms = ch.end_ms.saturating_sub(ch.start_ms);
     let most_of = |part: u64| part.saturating_mul(10) >= ms.saturating_mul(9);
@@ -368,12 +390,17 @@ fn added_mended(e: &Engine, car: CarId, ch: &Charge) -> QResult<Option<Charge>> 
         && charges::is_ac(ch)
         && own.is_some_and(|a| !can || grid.is_some_and(|g| a / g > AC_EFF_MOST));
     let part = ch.energy_spans.is_some_and(|s| !most_of(s.added_ms) && most_of(s.grid_ms));
-    if own.is_some() && !(doubted || none || wall || part) {
+    let maybe_missed = !(doubted || none) && own.is_some_and(|a| pct_says_more(ch, a));
+    if own.is_some() && !(doubted || none || wall || part || maybe_missed) {
         return Ok(None);
     }
     let Some(k) = per_km(e, car)? else { return Ok(None) };
     let worked = (km * k).max(0.0);
-    if own.is_some_and(|a| a <= worked * OVER + SLACK_KWH) && !(none || wall || part) {
+    let missed = match own.filter(|_| maybe_missed) {
+        Some(a) => added_missed(e, car, ch, a, worked)?,
+        None => false,
+    };
+    if own.is_some_and(|a| maybe_missed || a <= worked * OVER + SLACK_KWH) && !(none || wall || part || missed) {
         return Ok(None);
     }
     let mut ch = ch.clone();
@@ -381,7 +408,19 @@ fn added_mended(e: &Engine, car: CarId, ch: &Charge) -> QResult<Option<Charge>> 
     if ch.energy_spans.is_some_and(|s| most_of(s.grid_ms)) {
         ch.energy_spans = None;
     }
-    Ok(Some(ch))
+    Ok(Some((ch, missed)))
+}
+
+/// Whether an import's energy added (`own`) is far less than the % it gained takes.
+fn pct_says_more(ch: &Charge, own: f64) -> bool {
+    ch.source.is_imported() && pct_gain(ch).is_some_and(|up| own < up * PER_PCT.start() - PCT_SLACK_KWH)
+}
+
+/// Whether an import's energy added (`own`, [`pct_says_more`]) left out most of what went in: its curve has readings of
+/// only part of the charge, and the range too (which takes `worked`) says far more, as its grid energy does.
+fn added_missed(e: &Engine, car: CarId, ch: &Charge, own: f64, worked: f64) -> QResult<bool> {
+    let far_under = own + SLACK_KWH < worked / OVER && ch.energy_used_kwh.is_some_and(|g| g >= worked);
+    Ok(far_under && seen_of(e, car, ch)?.in_part(ch.end_ms.saturating_sub(ch.start_ms)))
 }
 
 /// The car's usual charging efficiency (0 to 1), the middle of the charges both energies of which were measured.
@@ -397,6 +436,11 @@ fn typical(e: &Engine, car: CarId) -> QResult<Arc<Typical>> {
         let (mut ac, mut dc) = (Vec::new(), Vec::new());
         super::drives::each::<Charge>(e, car, 0, u64::MAX, None, &shown, false, |ch| {
             if !measured(&ch) {
+                return Ok(true);
+            }
+            // (an import's grid energy far over what went in, by the row alone, is no usual one, right or not)
+            let own = charges::energy_added_of(&ch).0.zip(ch.energy_used_kwh);
+            if ch.source.is_imported() && own.is_some_and(|(a, g)| far_over(g, a)) {
                 return Ok(true);
             }
             if let Some((a, g)) = charges::compared_energies(&ch).filter(|x| x.1 >= LEARN_KWH) {
@@ -456,6 +500,16 @@ impl Seen {
             power_kwh,
             power_ms,
         }
+    }
+
+    /// The time the readings cover.
+    fn read_ms(&self) -> u64 {
+        self.line_ms.max(self.power_ms)
+    }
+
+    /// Whether there are readings, and of only part of a charge of `ms`.
+    fn in_part(&self, ms: u64) -> bool {
+        self.read_ms() > 0 && !covers(self.read_ms(), ms)
     }
 
     /// One phase's volts times amps (kWh), where the readings cover four fifths of a charge of `ms`.
@@ -663,6 +717,9 @@ mod tests {
     fn a_grid_energy_far_over_the_energy_added_is_judged_by_the_curve() {
         const H: u64 = 3_600_000;
         let none = Seen::default();
+        let judged_over = |dc: bool, ms: u64, grid: f64, added: f64, seen: &Seen, phases: Option<f64>| {
+            super::judged_over(dc, ms, grid, (added, added), seen, phases)
+        };
         // a fast charge: never right; the curve where it fits what went in, gaps left out, else nothing
         assert_eq!(judged_over(true, H, 210.0, 24.0, &none, None), Judged::Gone);
         assert_eq!(judged_over(true, 3 * H, 210.0, 24.0, &power(26.0, 1), None), Judged::Worked(26.0));
@@ -684,6 +741,19 @@ mod tests {
         assert_eq!(judged_over(false, 10 * H, 30.0, 3.0, &line, Some(1.0)), Judged::Worked(4.0));
         // a curve stuck at full power for longer than any heating is no better
         assert_eq!(judged_over(false, 30 * H, 320.0, 5.0, &power(310.0, 30), None), Judged::Gone);
+    }
+
+    /// Heating is believed for the time that was read; with no reading at all, for the whole charge.
+    #[test]
+    fn hours_nothing_was_read_in_explain_no_grid_energy() {
+        const H: u64 = 3_600_000;
+        let of = |seen: &Seen| judged_over(false, 30 * H, 120.0, (5.0, 5.0), seen, None);
+        assert_eq!(of(&Seen::default()), Judged::Own);
+        assert_eq!(of(&power(4.0, 1)), Judged::Gone);
+        assert_eq!(of(&power(90.0, 28)), Judged::Own);
+        // the curve is judged by the least that can have gone in, the grid energy by the most
+        assert_eq!(judged_over(false, 20 * H, 200.0, (18.0, 32.0), &power(26.0, 20), None), Judged::Worked(26.0));
+        assert_eq!(judged_over(false, 20 * H, 200.0, (18.0, 32.0), &power(12.0, 20), None), Judged::Gone);
     }
 
     #[test]

@@ -183,7 +183,7 @@ export function vehicleInfoPanel(ctx, { onCar = null } = {}) {
           low ? h('span', { class: 'vi-q', 'aria-hidden': 'true' }, '?') : null, low ? h('span', { class: 'sr-only' }, ' (low confidence)') : null,
           dis ? [' ', tag('disagree', 'warm')] : null),
         detail),
-      h('span', { class: 'vi-acts' }, info, btn));
+      h('span', { class: 'vi-acts' }, btn, info));
   }
 
   // one PATCH of the car's config; a stale version reads the car again and says so

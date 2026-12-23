@@ -677,7 +677,15 @@ export function watchTables() {
     if (roots) snapIn(roots); else snapAll();
   }).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['hidden'] });
   if ('ResizeObserver' in window) ro = new ResizeObserver(resized);
-  addEventListener('resize', later);
+  // a phone's window that only became lower or higher is a browser's bar sliding away, or its keyboard: no width changed,
+  // and a run there would hold the scroll up
+  let wide = innerWidth, dots = devicePixelRatio;
+  addEventListener('resize', () => {
+    const same = innerWidth === wide && devicePixelRatio === dots;
+    wide = innerWidth;
+    dots = devicePixelRatio;
+    if (!same || !document.documentElement.dataset.phone) later();
+  });
   addEventListener('phonelayout', later); // the phone layout came or went (core/frame.js moves the period bar)
   document.addEventListener('toggle', later, true); // a <details> opened or closed
   if (document.fonts) {

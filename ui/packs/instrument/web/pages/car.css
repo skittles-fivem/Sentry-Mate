@@ -13,7 +13,7 @@
 .gauge { width: var(--g); height: var(--g); position: absolute; top: 0; overflow: visible; }
 /* the charge-limit number: HTML on the dial (a g x g box), so it keeps the smallest-text floor */
 .gauge-marks { position: absolute; top: 0; left: 0; width: var(--g); height: var(--g); pointer-events: none; }
-.gauge-limit-label { position: absolute; left: var(--x); top: var(--y); transform: translate(-50%, -50%); font-size: max(calc(var(--g) * 0.03667), var(--fs-floor)); font-weight: 600; --LH: round(calc(1 * 1em), 2px); color: var(--text-2); }
+.gauge-limit-label { position: absolute; left: var(--x); top: var(--y); transform: translate(calc(-50% + var(--cx) * 50%), calc(-50% + var(--cy) * 50%)); font-size: max(calc(var(--g) * 0.03667), var(--fs-floor)); font-weight: 600; --LH: round(calc(1 * 1em), 2px); color: var(--text-2); }
 .gauge-track { fill: none; stroke: rgba(150, 182, 240, 0.12); stroke-width: 14; stroke-linecap: round; }
 .gauge-fill { fill: none; stroke: url(#g-gauge-live); stroke-width: 14; stroke-linecap: round; filter: drop-shadow(0 0 round(0.625rem, var(--e)) rgba(63, 224, 208, 0.45)); }
 .gauge--charging .gauge-fill { stroke: url(#g-gauge-warm); filter: drop-shadow(0 0 round(0.75rem, var(--e)) rgba(245, 181, 74, 0.5)); }
@@ -31,16 +31,19 @@
 .gauge-range .unit { font-family: var(--font); font-size: calc(var(--g) * 0.04667); color: var(--text-2); margin-left: round(0.25rem, var(--e)); }
 /* (it stands between the dial's two end ticks: two short lines rather than one that touches them) */
 .gauge-caption { max-width: round(calc(var(--g) * 0.4), 1px); text-wrap: balance; font-size: max(calc(var(--g) * 0.04), var(--fs-floor)); color: var(--text-3); margin-top: round(0.125rem, var(--e)); }
+.gauge-status .pill .steady { justify-items: center; } /* (the room for a longer figure is on both sides of the words) */
 .gauge-status { display: flex; justify-content: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; margin-bottom: round(1rem, var(--e)); }
 /* what was left open, low or unlocked: a pill that goes to its panel */
 .pill--go { cursor: pointer; }
 .pill--go:hover { border-color: var(--dot); }
+:root[data-phone] .gauge-status { gap: round(0.375rem, var(--e)); }
 :root[data-phone] .gauge-status .pill--go { min-height: var(--tap); }
 /* the car's Tow mode on: a small blue "TOW" beside the status (blue tint, border and word; the word leans a little
    toward --text so it reads 4.5:1 in both themes) */
 .pill--tow { --dot: var(--st-parked); color: color-mix(in oklab, var(--st-parked) 78%, var(--text)); background: color-mix(in oklab, var(--dot) 18%, transparent); border-color: color-mix(in oklab, var(--dot) 60%, transparent); align-self: center; font-weight: 700; letter-spacing: 0.06em; }
 /* the lights, the parking brake and the turn signals under the status: dim while off, in a dashboard's colours while on */
-.telltales { display: flex; flex-direction: column; align-items: center; gap: round(0.25rem, var(--e)); margin: round(-0.25rem, var(--e)) 0 round(1rem, var(--e)); }
+/* (room for the line of words, there or not) */
+.telltales { display: flex; flex-direction: column; align-items: center; gap: round(0.25rem, var(--e)); min-height: calc(round(1.625rem, var(--e)) + 1lh); margin: round(-0.25rem, var(--e)) 0 0; }
 .telltale-row { display: flex; align-items: center; gap: round(1rem, var(--e)); }
 .telltale { display: inline-flex; color: var(--text-3); opacity: 0.45; }
 .telltale .ico { width: round(1.375rem, var(--e)); height: round(1.375rem, var(--e)); }
@@ -70,7 +73,9 @@
 .gauge-stats .metric { padding: 0 round(0.875rem, var(--e)); }
 .gauge-stats .metric + .metric { border-left: 1px solid var(--line); }
 .gauge-stats .metric:first-child { padding-left: 0; }
-.gauge-stats--pack { margin-top: round(0.75rem, var(--e)); padding-top: round(0.75rem, var(--e)); }
+.gauge-stats--pack { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: round(0.75rem, var(--e)); padding-top: round(0.75rem, var(--e)); }
+/* (the words under a figure change with the current: a narrow column has two lines for them; only a rare age takes more) */
+:root[data-phone] .gauge-stats--pack .explain { min-height: 2lh; }
 /* a lithium 12 V battery's cells, under its voltage */
 .lv-cells { margin-top: round(0.75rem, var(--e)); padding-top: round(0.75rem, var(--e)); border-top: 1px solid var(--line); }
 .lv-cells-head { margin: 0 0 round(0.5rem, var(--e)); }
@@ -80,7 +85,8 @@
 .lv-cells dl + dl { margin-top: round(0.5rem, var(--e)); }
 .lv-cells dd { margin: round(0.125rem, var(--e)) 0 0; font-size: 0.9375rem; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
 :root[data-phone] :is(.lv-cells-head, .lv-cells dt) { font-size: 0.875rem; }
-:root[data-phone] .lv-cells dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+:root[data-phone] .lv-cells dl { column-gap: round(0.5rem, var(--e)); }
+:root[data-phone] .lv-cells dl + dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
 .now-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--gap); margin-bottom: var(--gap); }
 .now-row--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -90,6 +96,7 @@
 /* (the link stays beside the title: where all three do not fit, the age goes under them) */
 .temps-card .panel-title { margin-right: auto; }
 .temps-age { order: 1; }
+.temps-age .steady { justify-items: end; } /* (the room for a longer age is before it: it ends at the card's edge) */
 .temp-rows { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); margin-top: round(0.125rem, var(--e)); }
 .temp-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "label val" "scale scale"; align-items: baseline; row-gap: round(0.4375rem, var(--e)); }
 .temp-row .temp-label { grid-area: label; }
@@ -104,8 +111,9 @@
 .temp-axis { display: flex; justify-content: space-between; align-items: center; margin-top: round(0.625rem, var(--e)); font-size: max(0.6875rem, var(--fs-floor)); color: var(--text-3); }
 .temp-axis-key { display: inline-flex; align-items: center; gap: round(0.3125rem, var(--e)); }
 .temp-axis-key i { width: round(0.75rem, var(--e)); height: round(0.5rem, var(--e)); border-radius: round(0.125rem, var(--e)); background: rgba(63, 224, 208, 0.2); }
-.temp-axis { column-gap: round(0.75rem, var(--e)); }
-.temp-axis-keys { display: inline-flex; flex-wrap: wrap; justify-content: center; gap: round(0.25rem, var(--e)) round(0.75rem, var(--e)); }
+/* (the two ends of the scale on its line, what the colours mean under them) */
+.temp-axis { flex-wrap: wrap; gap: round(0.25rem, var(--e)) round(0.75rem, var(--e)); }
+.temp-axis-keys { order: 1; flex: 1 0 100%; display: flex; flex-wrap: wrap; justify-content: center; gap: round(0.25rem, var(--e)) round(0.75rem, var(--e)); }
 .temp-band--cold, .temp-axis-key--cold i { background: color-mix(in srgb, var(--snow) 45%, transparent); }
 .temp-band--super, .temp-axis-key--super i { background: color-mix(in srgb, var(--warm-ink) 28%, transparent); }
 /* the parts only the CAN bus gives (the drive units, the coolant, the charge port's pins), under the scales */
@@ -129,7 +137,10 @@
 /* (as tall as a line of the text: its drawing sits in the middle of the first one) */
 .tire-batt-note .ico { color: var(--text-3); flex: none; height: 1lh; }
 .tire-batt { display: inline-flex; flex-wrap: wrap; align-items: center; gap: round(0.25rem, var(--e)); }
-.tire-batt .ico { color: var(--text-3); }
+.tire-batt .ico, .tire-batt.is-old { color: var(--text-3); }
+/* (in these narrow columns an age has its own line) */
+.tire .aged-note { display: block; }
+.tire .aged-dot { display: none; }
 .tire-note { display: inline-flex; align-items: center; gap: round(0.25rem, var(--e)); white-space: nowrap; font-size: max(0.71875rem, var(--fs-floor)); color: var(--warm-ink); }
 .car-top { grid-column: 2; grid-row: 1 / span 2; width: round(3.25rem, var(--e)); height: round(6rem, var(--e)); }
 .sw-src { font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); font-weight: 400; }
@@ -176,7 +187,19 @@ a.map-chip:hover { color: var(--text-2); }
 .map-panel:fullscreen { border-radius: 0; }
 
 /* the live panels */
-.now-row--3 { grid-template-columns: minmax(0, 2fr) minmax(0, 2fr); }
+.now-row--3 { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+/* not charging, that card has a few lines only: a low strip across the page, the doors under it */
+@container page (min-width: 76.01rem) and (max-width: 139.99rem) {
+  .now-row--3:not(:has(> .is-charging)) { grid-template-columns: minmax(0, 1fr); }
+}
+/* three columns: Tyres over Why between Temperatures and Car status, which are the tall ones */
+@container page (min-width: 85.38rem) and (max-width: 139.99rem) {
+  .now-row--live { grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: auto 1fr; }
+  .now-row--live > :nth-child(1) { grid-area: 1 / 1 / span 2; }
+  .now-row--live > :nth-child(2) { grid-area: 1 / 2; }
+  .now-row--live > :nth-child(3) { grid-area: 1 / 3 / span 2; }
+  .now-row--live > :nth-child(4) { grid-area: 2 / 2; }
+}
 .setpoints { margin-top: round(0.875rem, var(--e)); padding-top: round(0.75rem, var(--e)); border-top: 1px solid var(--line); font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); }
 .setpoints b { color: var(--text); font-weight: 600; }
 .why-state { color: var(--text); font-weight: 500; margin-bottom: round(0.625rem, var(--e)); }
@@ -192,9 +215,10 @@ a.map-chip:hover { color: var(--text-2); }
 .flag dd { margin: 0; color: var(--text); font-weight: 500; text-align: right; white-space: nowrap; }
 .charge-word { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.625rem, var(--e)); margin-bottom: round(0.875rem, var(--e)); }
 .charge-word b { font-size: 1.0625rem; font-weight: 600; }
-.charge-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: round(1rem, var(--e)) round(1.125rem, var(--e)); }
+.charge-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(7rem, var(--e))), 1fr)); gap: round(1rem, var(--e)) round(1.125rem, var(--e)); }
 .charge-grid .metric-value { font-size: 1.125rem; white-space: normal; }
-.charge-absent, .last-charge { margin-top: round(0.75rem, var(--e)); }
+.charge-absent, .last-charge, .last-charge-wait { margin-top: round(0.75rem, var(--e)); }
+.last-charge-wait { visibility: hidden; }
 .is-charging { border-color: var(--warm-line); }
 
 /* the period */
@@ -212,7 +236,6 @@ a.map-chip:hover { color: var(--text-2); }
 @container page (max-width: 85.375rem) {
   .now-hero { grid-template-columns: minmax(round(22.5rem, var(--e)), 5fr) minmax(0, 6fr); }
   .now-row:not(.now-row--3) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .charge-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @container page (max-width: 76rem) {
   .now-hero { grid-template-columns: minmax(0, 1fr); }
@@ -249,7 +272,10 @@ a.map-chip:hover { color: var(--text-2); }
 /* as high as the status pill, so the box keeps its height when its parts share their rows another way */
 .now-inputs .src-inputs { min-height: round(1.5rem, var(--e)); }
 .now-inputs-data { flex: 1 0 100%; margin: 0; font-size: max(0.8125rem, var(--fs-floor)); }
-.now-inputs-hist { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); }
+/* (a line of its own: a status that grows a word never sends it to another line) */
+.now-inputs-hist { display: inline-flex; flex: 1 0 100%; align-items: flex-start; gap: round(0.375rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); }
+.now-inputs-hist > .src { font-size: inherit; --LH: inherit; } /* (one size and one line height: both parts start at one height) */
+.now-inputs-order { margin-left: auto; }
 .now-live { display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: 100%; }
 /* the stopped pill is long: on a phone it wraps inside its own border rather than widen the page */
 .now-live .pill { max-width: 100%; height: auto; min-height: round(1.5rem, var(--e)); padding-top: round(0.1875rem, var(--e)); padding-bottom: round(0.1875rem, var(--e)); white-space: normal; line-height: round(1.3em, 2px); }
@@ -259,7 +285,7 @@ a.map-chip:hover { color: var(--text-2); }
 /* near-live (quick SMO logs, no live stream): green, but a hollow dot without the glow, so it never reads as the stream */
 .now-live[data-state="near"] .pill .dot { background: transparent; box-shadow: inset 0 0 0 round(0.09375rem, var(--e)) var(--dot); }
 /* a stream that sends but is not shown here: the link to its switch, beside the neutral pill */
-.now-link { display: inline-flex; min-width: 0; max-width: 100%; }
+.now-link { display: inline-flex; min-width: 0; max-width: 100%; font-size: max(0.8125rem, var(--fs-floor)); }
 .now-link .pill { max-width: 100%; height: auto; min-height: round(1.5rem, var(--e)); white-space: normal; }
 a.now-link:hover .pill { border-color: var(--dot); }
 :root[data-phone] a.now-link { min-height: var(--tap); align-items: center; }
@@ -267,6 +293,19 @@ a.now-link:hover .pill { border-color: var(--dot); }
 /* its place, kept unseen until the first answer is in (pages/car.js linkParts) */
 .now-link-wait { visibility: hidden; }
 .now-live-where { margin-left: round(0.5rem, var(--e)); white-space: nowrap; }
+/* (a phone: the status, the logger's word and what helps, each on lines of its own; then the inputs, with the link to
+   their order beside the label over them; then the rest. The gap is each part's margin: one that is not there has none) */
+:root[data-phone] .now-inputs:not(:empty) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 round(0.75rem, var(--e)); }
+:root[data-phone] .now-inputs > * { grid-column: 1 / -1; }
+:root[data-phone] .now-inputs > :not(.now-live) { margin-top: round(0.25rem, var(--e)); }
+:root[data-phone] .now-inputs > .now-live { grid-row: 1; }
+:root[data-phone] .now-inputs > :is(.now-link, .now-link-wait):not(.now-link-help) { grid-row: 2; font-size: max(0.8125rem, var(--fs-floor)); }
+:root[data-phone] .now-inputs > .now-link-help { grid-row: 3; }
+:root[data-phone] .now-inputs > .src-inputs { grid-row: 4; }
+:root[data-phone] .now-inputs .src-inputs-label { flex: 1 0 100%; }
+:root[data-phone] .now-inputs > .now-inputs-order { grid-area: 4 / 2; align-self: start; margin-block: round(-0.5rem, var(--e)); }
+:root[data-phone] .now-inputs > .now-inputs-hist { grid-row: 5; }
+:root[data-phone] .now-inputs > .now-inputs-data { grid-row: 6; }
 
 /* Vehicle info (pages/vehicle-info.js): the car's build facts, each with its source and confidence */
 .vi { margin-top: var(--gap); scroll-margin-top: round(5rem, var(--e)); }
@@ -306,8 +345,12 @@ a.now-link:hover .pill { border-color: var(--dot); }
 .vi-foot { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); margin-top: round(1rem, var(--e)); padding-top: round(0.75rem, var(--e)); border-top: 1px solid var(--line); }
 .vi-meta { margin: 0; font-size: max(0.8125rem, var(--fs-floor)); --LH: round(calc(1.5 * 1em), 2px); overflow-wrap: anywhere; }
 @container page (max-width: 50rem) {
-  .vi-row { grid-template-columns: minmax(0, 1fr) auto; }
-  .vi-label { grid-column: 1 / -1; }
+  .vi-row { grid-template-columns: minmax(0, 1fr) auto; row-gap: round(0.125rem, var(--e)); }
+  .vi-label, .vi-val { grid-column: 1; }
+  /* the buttons beside both lines, in the middle of the two */
+  .vi-acts { grid-area: 1 / 2 / span 2; }
+  .vi-acts .btn { margin-block: round(calc((2 * round(1.25rem, 2px) + round(0.125rem, var(--e)) - round(1.875rem, var(--e))) / 2), 1px); }
+  :root[data-phone] .vi-acts .btn { margin-block: round(calc((2 * round(1.25rem, 2px) + round(0.125rem, var(--e)) - var(--tap)) / 2), 1px); }
 }
 
 /* the head line: each part whole px wide (so the VIN chip after a long trim or tag sits on the pixel grid), and a long part wraps instead of running out */
@@ -320,6 +363,12 @@ a.now-link:hover .pill { border-color: var(--dot); }
 .off-pair dt { flex: none; color: var(--text-3); }
 .off-pair dd { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: baseline; gap: round(0.125rem, var(--e)) round(0.5rem, var(--e)); min-width: 0; margin: 0; color: var(--text); font-weight: 500; text-align: right; overflow-wrap: anywhere; }
 .off-old { color: var(--text-2); }
+/* (there the mark has a column of its own at the edge, beside the first line of the value) */
+:root[data-phone] .off-panel--one .off-pair dd:not(:has(.off-stale)) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+:root[data-phone] .off-panel--one .off-src:not(:has(.off-stale)) { height: 1lh; }
+/* one input for the whole card: its head names it, so on a phone a row keeps only the mark (its word for a screen
+   reader); a stale one says all of it */
+:root[data-phone] .off-panel--one .off-src:not(:has(.off-stale)) .off-src-word { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .off-src { display: inline-flex; align-items: center; gap: round(0.25rem, var(--e)); white-space: nowrap; font-size: max(0.6875rem, var(--fs-floor)); font-weight: 600; letter-spacing: 0.02em; color: var(--text-3); }
 .off-src .src-m { height: round(0.625rem, var(--e)); }
 .off-src-word, .off-stale { align-self: baseline; } /* the box's baseline is its words', not the mark's edge */
@@ -328,7 +377,7 @@ a.now-link:hover .pill { border-color: var(--dot); }
 /* phone (<html data-phone>): the place card sits above the map instead of over it (on a phone it would hide
    most of the map and its zoom buttons); the map keeps a screenful's share of height, less in landscape */
 :root[data-phone] .now-hero .map-panel { display: flex; flex-direction: column; min-height: 0; }
-:root[data-phone] .now-hero .map-panel > .map { position: relative; inset: auto; order: 2; height: min(round(22rem, var(--e)), round(down, 60dvh, var(--e))); }
+:root[data-phone] .now-hero .map-panel > .map { position: relative; inset: auto; order: 2; height: min(round(22rem, var(--e)), round(down, 60svh, var(--e))); }
 :root[data-phone] .now-hero .map-panel > .map-overlay--tl { position: static; order: 1; padding: round(0.75rem, var(--e)); }
 :root[data-phone] .now-hero .map-panel > .map-overlay--tl:has(> .place-card:empty) { display: none; }
 :root[data-phone] .now-hero .place-card { min-width: 0; max-width: none; box-shadow: none; }
@@ -339,10 +388,19 @@ a.now-link:hover .pill { border-color: var(--dot); }
 :root[data-phone] .charge-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :root[data-phone] .flag dd { white-space: normal; overflow-wrap: anywhere; }
 :root[data-phone] .now-hero .map-panel:fullscreen > .map { height: auto; flex: 1 1 auto; }
-/* the status has one line or two as its words change (an age comes and goes): room for both, so what is below stays put
-   (live is always one line: no room kept, or a blank line stood under it) */
-:root[data-phone] .now-live:not([data-state="live"]) { align-items: flex-start; min-height: calc(2 * round(1.3 * max(0.78125rem, var(--fs-floor)), 2px) + 2 * round(0.1875rem, var(--e)) + 2px); }
+/* the status has two lines in every state, the state and what it goes by (the dot between them is the break), and the pill
+   fills them: what is below stays put as the state changes, and no blank line stands under it */
+:root[data-phone] .now-live-sep { display: block; height: 0; overflow: hidden; }
+:root[data-phone] .now-live-long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: pre; }
+:root[data-phone] .now-live .pill .steady { vertical-align: top; }
+:root[data-phone] .now-live-where { align-self: center; }
+:root[data-phone] .now-live { align-items: stretch; min-height: calc(2 * round(1.3 * max(0.78125rem, var(--fs-floor)), 2px) + 2 * round(0.1875rem, var(--e)) + 2px); }
 :root[data-phone] .now-head .page-sub > span:has(> .trim-src) { display: inline-flex; align-items: baseline; justify-content: space-between; }
+/* (the last fact, which counts, on a line of its own: it never moves the others) */
+:root[data-phone] .now-head .page-sub > :last-child { flex-basis: 100%; }
+/* the drive's figures: two lines of room, broken only between two figures */
+.drive-figs > span { white-space: nowrap; }
+:root[data-phone] .place-card-rows dd:has(> .drive-figs) { min-height: 2lh; }
 :root[data-phone] .now-head .page-sub .trim-src { width: calc-size(fit-content, round(up, size, 1px)); }
 /* the Firmware row: the fingerprints now and their history (both on Software) */
 .car-fw-links, .vi-fw-links { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: round(0.25rem, var(--e)) round(0.75rem, var(--e)); }
@@ -363,9 +421,19 @@ a.now-link:hover .pill { border-color: var(--dot); }
 .temp-row.is-high .temp-val { color: var(--warm-ink); }
 .temp-note { margin: round(0.375rem, var(--e)) 0 0; font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); --LH: round(calc(1.4 * 1em), 2px); }
 
-/* a value of several pieces (the speed with its set speed and limit, a drive unit's temperatures): wraps between the
-   pieces, never inside one */
-.kv dd:has(.kv-pieces) { white-space: normal; min-width: 0; max-width: 100%; }
-.kv-pieces > span:not(.kv-sep) { white-space: nowrap; }
-/* (its room for a changing figure stands after it: before it, it would be a hole in the middle of the line) */
-.kv-pieces > .steady { justify-items: start; }
+/* a value of several pieces (the speed with its set speed and limit, a drive unit's temperatures): the first one beside
+   the name, at the edge; the others on a line of their own, an age under them. (.now-row .panel: over the shape a phone
+   gives every row) */
+:root .now-row .panel .kv-row:has(> dd .kv-more) { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; row-gap: round(0.125rem, var(--e)); }
+.kv-row:has(> dd .kv-more) :is(dd, .aged, .kv-pieces) { display: contents; }
+.kv-first { white-space: nowrap; }
+.kv-row:has(> dd .kv-more) .kv-first { grid-area: 1 / 2; justify-self: end; }
+.kv-more { grid-area: 2 / 1 / auto / -1; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 0.3em; }
+.kv-more > * { white-space: nowrap; }
+.kv-more > :first-child .kv-sep, .kv-more > .kv-end .kv-sep { display: none; }
+/* (at the edge, in its box: the room for a longer figure is before it) */
+.kv-more > .kv-end { margin-left: auto; }
+.kv-end .steady { justify-items: end; }
+.kv-more--speed { justify-content: flex-end; min-height: 1lh; }
+.kv-row:has(> dd .kv-more) .aged-note { grid-area: 3 / 1 / auto / -1; justify-self: end; }
+.kv-row:has(> dd .kv-more) .aged-dot { display: none; }
