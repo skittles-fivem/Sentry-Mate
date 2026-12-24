@@ -1123,7 +1123,7 @@ impl FullRecord {
             return Rates::default();
         }
         let secs = now.saturating_sub(self.phase_started_ms) as f64 / 1000.0;
-        let per_s = |done: u64| (secs >= 1.0 && done > 0).then(|| done as f64 / secs);
+        let per_s = |done: u64| (secs >= 1.0 && done > 0).then_some(done as f64 / secs);
         let left_ms = |left: u64, rate: Option<f64>| rate.map(|r| ((left as f64 / r) * 1000.0) as u64);
         match self.phase {
             Phase::Decoding => {

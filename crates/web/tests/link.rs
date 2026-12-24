@@ -115,7 +115,8 @@ async fn everyone_who_sees_the_car_reads_it_and_no_one_else() {
 
     let t = p.s.app.now();
     let sent = json!([{ "seq": 7, "t": t, "up_s": 8120, "event": "net_back", "net": "cellular", "rssi_dbm": -118,
-                        "level": 1, "internet": true, "logs_waiting": 3, "upload_error": "http_503" }]);
+                        "level": 1, "internet": true, "logs_waiting": 3, "upload_error": "http_503",
+                        "temp_c": 41.5 }]);
     let (status, b) = post(&p, &p.blue, sent).await;
     assert_eq!((status, b), (200, json!({ "ok": true, "saved": 1, "duplicates": 0, "bad": 0 })));
     let mut watch = p.s.watch(&mut admin, &[1]).await;
@@ -125,6 +126,7 @@ async fn everyone_who_sees_the_car_reads_it_and_no_one_else() {
         let last = v["last"].as_object().unwrap();
         assert_eq!((&last["run"], &last["seq"], &last["event"]), (&json!(RUN), &json!(7), &json!("net_back")));
         assert_eq!((&last["net"], &last["rssi_dbm"]), (&json!("cellular"), &json!(-118)));
+        assert_eq!(last["temp_c"], json!(41.5));
         // null, not left out
         assert!(last["rtt_ms"].is_null() && last.contains_key("can_age_ms"), "{v}");
         assert_eq!(v["heard_ms"], last["received_ms"]);

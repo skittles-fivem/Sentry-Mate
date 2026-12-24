@@ -1100,7 +1100,7 @@ fn recent_wh_km_read(e: &Engine, car: CarId, at: u64) -> QResult<Option<f64>> {
             km += x;
         }
     }
-    Ok((km >= 10.0).then(|| kwh * 1000.0 / km).filter(|w| *w > 50.0))
+    Ok((km >= 10.0).then_some(kwh * 1000.0 / km).filter(|w| *w > 50.0))
 }
 
 /// The rated consumption the car's page reads its drives with ([`super::battery::rated_of_drives`]), for a Now: kept

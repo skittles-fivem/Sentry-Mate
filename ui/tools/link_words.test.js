@@ -55,6 +55,18 @@ test('what helps, and how many logs wait', async () => {
   assert.equal(queueWords(null, T), null);
 });
 
+test('how warm the unit is, while its app is heard', async () => {
+  const { tempWords, lastWords } = await load();
+  const temp = (state, temp_c, more) => plain(tempWords(link(state, { last: { temp_c }, ...more }), T));
+  for (const state of ['ok', 'weak', 'no_internet', 'uploads_stuck', 'can_quiet']) assert.match(temp(state, 41.2), /^41 ?°C$/, state);
+  assert.match(temp('ok', 0), /^0 ?°C$/);
+  for (const none of [null, undefined]) assert.equal(temp('ok', none), null, 'an app that does not say');
+  for (const state of ['asleep', 'off', 'lost']) assert.equal(temp(state, 41.2), null, state);
+  assert.equal(temp('ok', 41.2, { ago: 4 * MIN, live_ms: T }), null, 'as old as its reading');
+  assert.equal(tempWords(null, T), null);
+  assert.match(plain(lastWords(link('ok', { last: { temp_c: 41.2 } }), T)), /answer in 84 ms, unit at 41 ?°C$/);
+});
+
 test('no signal is made up', async () => {
   const { linkNote, signalWords } = await load();
   assert.equal(signalWords({ net: 'wifi', rssi_dbm: null }), 'Wi-Fi');

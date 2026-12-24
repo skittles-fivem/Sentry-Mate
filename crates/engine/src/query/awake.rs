@@ -101,7 +101,7 @@ pub(crate) fn mean_of(e: &Engine, car: CarId, source: Source, a: u64, b: u64, na
         }
         x = y;
     }
-    Ok((n > 0).then(|| sum / n as f64))
+    Ok((n > 0).then_some(sum / n as f64))
 }
 
 /// `/cars/{car}/awake-reasons`, newest first. A span belongs to the period by its start.

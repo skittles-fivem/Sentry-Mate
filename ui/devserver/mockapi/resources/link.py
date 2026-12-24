@@ -29,7 +29,7 @@ def _scenes(app):
 def _reading(now, ago, **more):
     r = {"run": RUN, "seq": 412, "t": now - ago, "received_ms": now - ago, "event": "tick", "up_s": 8120, "net": "wifi",
          "rssi_dbm": -61, "level": 3, "internet": True, "rtt_ms": 84, "can_age_ms": 40, "logs_waiting": 0,
-         "last_upload_ms": now - ago - 3 * MIN, "upload_error": None}
+         "last_upload_ms": now - ago - 3 * MIN, "upload_error": None, "temp_c": 41.5}
     r.update(more)
     return r
 

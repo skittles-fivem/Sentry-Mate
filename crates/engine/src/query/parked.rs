@@ -829,7 +829,7 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
         // (spells none of whose energy is known: not known, rather than 0 kWh)
         energy_kwh: r((known || items.is_empty()).then_some(known_kwh), 3),
         hours: r((known || items.is_empty()).then_some(hours), 1),
-        kwh_per_day: r((known_ms > 3_600_000).then(|| known_kwh / hours * 24.0), 3),
+        kwh_per_day: r((known_ms > 3_600_000).then_some(known_kwh / hours * 24.0), 3),
         cost,
         cost_missing,
     };
@@ -1028,7 +1028,7 @@ fn read_whole(e: &Engine, car: CarId, start: u64, end: u64) -> QResult<Whole> {
             kw_n += 1;
         }
     })?;
-    Ok((bmin, (out_n > 0).then(|| out_sum / out_n as f64), (kw_n > 0).then(|| kw_sum / kw_n as f64)))
+    Ok((bmin, (out_n > 0).then_some(out_sum / out_n as f64), (kw_n > 0).then_some(kw_sum / kw_n as f64)))
 }
 
 #[cfg(test)]

@@ -255,10 +255,11 @@ test('Software: an update heard of while it loads does not leave it ready withou
   await send(page, 'rows', rows('updates'));
   held.settle();
   await ready(page, 'software');
+  // (counted here: where another first answer changed meanwhile, the page is built once more after it is ready)
+  assert.equal(reads, 2, 'the two events are one refresh');
   assert.equal(await page.locator('.sw-version-text').innerText(), '2026.1.1', 'the first answer is drawn before the page is ready');
   later.settle();
   await page.waitForFunction(() => document.querySelector('.sw-version-text')?.textContent === '2026.1.2', null, { timeout: 15000 });
-  assert.equal(reads, 2, 'the two events are one refresh');
 }));
 
 // the page, a read of its first load, what that read has before and after the change, and the words for the new one

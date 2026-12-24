@@ -2483,7 +2483,7 @@ impl PriceAcc {
     fn list(self) -> Vec<PriceOf> {
         self.0
             .into_iter()
-            .map(|(currency, (cost, kwh))| PriceOf { currency, value: r((kwh > 0.0).then(|| cost / kwh), 4) })
+            .map(|(currency, (cost, kwh))| PriceOf { currency, value: r((kwh > 0.0).then_some(cost / kwh), 4) })
             .collect()
     }
 }
@@ -2636,8 +2636,8 @@ pub fn charging_stats(e: &Engine, cars: &[CarId], q: &ChargesQuery) -> QResult<C
             columns: "hour, local time",
         },
         runs: runs.into_iter().collect(),
-        share_above_80_pct: r((with_end > 0).then(|| above as f64 / with_end as f64 * 100.0), 1),
-        share_below_20_pct: r((with_start > 0).then(|| below as f64 / with_start as f64 * 100.0), 1),
+        share_above_80_pct: r((with_end > 0).then_some(above as f64 / with_end as f64 * 100.0), 1),
+        share_below_20_pct: r((with_start > 0).then_some(below as f64 / with_start as f64 * 100.0), 1),
     })
 }
 
@@ -2798,7 +2798,7 @@ pub fn charging_places(
         .into_iter()
         .map(|(key, s)| {
             let mut st = s.stat;
-            st.price_per_kwh = r((s.cost.len() == 1 && s.basis_kwh > 0.0).then(|| s.basis_cost / s.basis_kwh), 4);
+            st.price_per_kwh = r((s.cost.len() == 1 && s.basis_kwh > 0.0).then_some(s.basis_cost / s.basis_kwh), 4);
             st.energy_added_kwh = r(Some(st.energy_added_kwh), 3).unwrap_or(0.0);
             st.cost_by_currency = money(s.cost);
             st.cars = s.cars.into_iter().map(CarRef).collect();

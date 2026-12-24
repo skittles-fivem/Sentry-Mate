@@ -507,7 +507,7 @@ pub(crate) fn climb(s: &[&Sample]) -> (Option<f64>, Option<f64>) {
 
 pub(crate) fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
     let (sum, n) = values.fold((0.0, 0u64), |(s, n), v| (s + v, n + 1));
-    (n > 0).then(|| sum / n as f64)
+    (n > 0).then_some(sum / n as f64)
 }
 
 pub(crate) fn max(values: impl Iterator<Item = f64>) -> Option<f64> {

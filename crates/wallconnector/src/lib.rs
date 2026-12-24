@@ -790,7 +790,7 @@ impl WallEnergy {
                 Some(x) => (sum + x * s.overlap_ms(from_ms, to_ms) as f64, w + s.overlap_ms(from_ms, to_ms)),
                 None => (sum, w),
             });
-            (w > 0).then(|| sum / w as f64)
+            (w > 0).then_some(sum / w as f64)
         };
         Some(WallEnergy {
             connector: c.id.clone(),

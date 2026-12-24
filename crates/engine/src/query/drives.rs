@@ -1349,7 +1349,7 @@ impl Summer {
 
     fn done(mut self) -> DrivesSummary {
         let s = &mut self.s;
-        s.wh_per_km = r((self.km_with_wh > 0.1).then(|| self.basis_kwh * 1000.0 / self.km_with_wh), 1);
+        s.wh_per_km = r((self.km_with_wh > 0.1).then_some(self.basis_kwh * 1000.0 / self.km_with_wh), 1);
         s.distance_km = r(Some(s.distance_km), 3).unwrap_or(0.0);
         s.energy_kwh = r(Some(s.energy_kwh), 3).unwrap_or(0.0);
         s.energy_measured_kwh = r(Some(s.energy_measured_kwh), 3).unwrap_or(0.0);
@@ -1602,7 +1602,7 @@ pub fn drive(e: &Engine, car: CarId, id: u64, speed_band_kph: Option<f64>) -> QR
         rated_wh_per_km: r(x.rated.shown, 1),
         start_ideal_range_km: r(s.iter().find_map(|x| x.ideal_range_km), 1),
         end_ideal_range_km: r(s.iter().rev().find_map(|x| x.ideal_range_km), 1),
-        est_wh_per_km: r((km > 1.0).then(|| kwh * 1000.0 / km), 1),
+        est_wh_per_km: r((km > 1.0).then_some(kwh * 1000.0 / km), 1),
         est_basis: "wh_per_km_30d",
     })
 }
@@ -2107,8 +2107,8 @@ pub(super) fn stats(
             max_speed: MaxSpeeds { period: best, last_30d, last_7d },
             speed_bands,
             projection: Projection {
-                per_month_km: r((days > 0).then(|| km / days as f64 * 30.436_875), 1),
-                per_year_km: r((days > 0).then(|| km / days as f64 * 365.25), 0),
+                per_month_km: r((days > 0).then_some(km / days as f64 * 30.436_875), 1),
+                per_year_km: r((days > 0).then_some(km / days as f64 * 365.25), 0),
                 basis_days: days,
             },
             top_destinations: top,

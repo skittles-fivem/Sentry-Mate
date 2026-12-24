@@ -2,6 +2,7 @@
 // its last spells offline, and the note beside the Overview's live pill. Words only: no page, no reading.
 
 import { formatRelative, formatDuration } from '../shared/time.js';
+import { format } from '../shared/units.js';
 
 /** Nothing heard for longer than this: the app is quiet (as the server judges it). */
 export const QUIET_MS = 3 * 60_000;
@@ -98,13 +99,21 @@ export function queueWords(link, now) {
   return n >= 2 && now - readingMs(link) <= QUIET_MS && ['ok', 'weak', 'no_internet', 'can_quiet'].includes(linkState(link, now).state) ? `${n} logs waiting` : null;
 }
 
-/** The newest reading: "Last reading 2 min ago: -71 dBm Wi-Fi, internet, answer in 84 ms, 3 logs waiting"; null: none. */
+const degrees = (r) => (Number.isFinite(r?.temp_c) ? format(r.temp_c, 'temperature', { digits: 0 }) : null);
+
+/** How warm the unit is, "107 °F", for an app that is heard: null where it did not say, and where its reading is old. */
+export function tempWords(link, now) {
+  return link?.last && now - readingMs(link) <= QUIET_MS && HEARD.has(linkState(link, now).state) ? degrees(link.last) : null;
+}
+
+/** The newest reading: "Last reading 2 min ago: -71 dBm Wi-Fi, internet, answer in 84 ms, 3 logs waiting, unit at 41 °C"; null: none. */
 export function lastWords(link, now) {
   const r = link?.last;
   if (!r) return null;
   const n = r.logs_waiting;
   const facts = [signalWords(r), r.internet == null || r.net === 'none' ? null : r.internet ? 'internet' : 'no internet',
-    r.rtt_ms == null ? null : `answer in ${r.rtt_ms} ms`, n ? `${n} ${n === 1 ? 'log' : 'logs'} waiting` : null].filter(Boolean);
+    r.rtt_ms == null ? null : `answer in ${r.rtt_ms} ms`, n ? `${n} ${n === 1 ? 'log' : 'logs'} waiting` : null,
+    degrees(r) ? `unit at ${degrees(r)}` : null].filter(Boolean);
   return `Last reading ${formatRelative(link.heard_ms ?? r.received_ms, now)}${facts.length ? `: ${facts.join(', ')}` : ''}`;
 }
 

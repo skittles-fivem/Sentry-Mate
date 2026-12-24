@@ -338,6 +338,7 @@ mod tests {
             logs_waiting: Some(0),
             last_upload_ms: None,
             upload_error: None,
+            temp_c: None,
         }
     }
 

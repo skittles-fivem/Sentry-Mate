@@ -130,6 +130,9 @@ pub struct Reading {
     pub last_upload_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload_error: Option<String>,
+    /// How warm the unit itself is, °C.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_c: Option<f64>,
 }
 
 /// A run's 16 hex digits.
@@ -170,6 +173,8 @@ impl Reading {
         let net = word("net").map(Net::parse);
         // (-127 is what Android says for no Wi-Fi signal; of a mobile network it is a real, very weak one)
         let lowest = if net == Some(Net::Wifi) { -126.0 } else { -160.0 };
+        // (what a working unit can be: a sensor that fails says far more or less)
+        let temp = o.get("temp_c").and_then(Value::as_f64).filter(|c| (-40.0..=125.0).contains(c));
         let rssi = o.get("rssi_dbm").and_then(Value::as_f64).filter(|d| (lowest..=-1.0).contains(d));
         Some(Reading {
             run,
@@ -187,6 +192,7 @@ impl Reading {
             logs_waiting: int("logs_waiting"),
             last_upload_ms: int("last_upload_ms"),
             upload_error: word("upload_error").map(upload_error),
+            temp_c: temp.map(|c| (c * 10.0).round() / 10.0),
         })
     }
 
@@ -428,7 +434,7 @@ mod tests {
         let all = json!({
             "seq": 412, "t": T0, "up_s": 8120, "event": "net_back", "net": "wifi", "rssi_dbm": -71, "level": 2,
             "internet": true, "rtt_ms": 84, "can_age_ms": 40, "logs_waiting": 3, "last_upload_ms": T0 - 300_000,
-            "upload_error": "timeout", "colour": { "new": [1] }
+            "upload_error": "timeout", "temp_c": 41.5, "colour": { "new": [1] }
         });
         let r = of(all.clone()).unwrap();
         // (as it is stored: every field again, and when it was received)
@@ -453,6 +459,11 @@ mod tests {
         }
         assert_eq!(of(json!({ "seq": 1, "t": T0, "net": "cellular", "rssi_dbm": -127 })).unwrap().rssi_dbm, Some(-127));
         assert_eq!(odd("level", json!(9)).level, None);
+        for no in [json!(-273.1), json!(-40.1), json!(125.1), json!(41_500), json!("41"), json!(null)] {
+            assert_eq!(odd("temp_c", no.clone()).temp_c, None, "{no}");
+        }
+        assert_eq!(odd("temp_c", json!(41.26)).temp_c, Some(41.3));
+        assert_eq!((odd("temp_c", json!(-12)).temp_c, odd("temp_c", json!(0)).temp_c), (Some(-12.0), Some(0.0)));
         assert_eq!(odd("net", json!("satellite")).net, Some(Net::Other));
         assert_eq!(odd("event", json!("yawn")).event, Event::Tick);
         assert_eq!(odd("upload_error", json!("http_503")).upload_error.as_deref(), Some("http_503"));

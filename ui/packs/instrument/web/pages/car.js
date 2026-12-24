@@ -43,7 +43,7 @@ import { usualMinute } from './usual-minute.js';
 import { stepDigits } from './axis-digits.js';
 import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panelsFor, changedKeys, lagSentence, logLagS, LIVE_FAST_MS } from './live-now.js';
 import { follow, mergeRows, rowsSignature, rowsWait } from '../shared/live.js';
-import { linkNote, linkHelp, queueWords, lastWords, tooOld, CHECKING } from './link-words.js';
+import { linkNote, linkHelp, queueWords, tempWords, lastWords, tooOld, CHECKING } from './link-words.js';
 import { goneWords } from './update-offer-words.js';
 import { PACK_DIGITS, lvVolts, lvCell, lvState as lvStateOf } from './pack-now.js';
 
@@ -445,7 +445,7 @@ export async function mount(ctx) {
     const note = linkNote(v, t);
     if (!note) return null;
     const good = note.tone === 'live', to = !good && ctx.admin;
-    const queue = queueWords(v, t), text = `SMO: ${note.text}${queue ? ` · ${queue}` : ''}`;
+    const text = `SMO: ${[note.text, tempWords(v, t), queueWords(v, t)].filter(Boolean).join(' · ')}`;
     return h(to ? 'a' : 'span', { class: ['now-link', good && 'faint'], href: to ? state.buildUrl('logs', { car: cid }) : null, title: [note.title, lastWords(v, t)].filter(Boolean).join(' ') }, good ? text : pill(text, { tone: note.tone }));
   }
   function linkHelpPart(v, t) {

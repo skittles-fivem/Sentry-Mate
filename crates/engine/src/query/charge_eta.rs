@@ -321,7 +321,7 @@ impl Charging<'_> {
         } else if let Some(m) = self.car_min.filter(|m| *m > 0.0 && !self.to_full) {
             (Some(m), Some(Basis::Car))
         } else {
-            let usable = self.usable_kwh.or_else(|| match (to_add_kwh, self.soc, target) {
+            let usable = self.usable_kwh.or(match (to_add_kwh, self.soc, target) {
                 (Some(k), Some(s), Some(t)) if t > s + 1.0 => Some(k * 100.0 / (t - s)),
                 _ => None,
             });

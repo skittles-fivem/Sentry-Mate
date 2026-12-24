@@ -553,7 +553,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
         // (100 % is for a period with no unknown time at all: a minute of a month never rounds up to it)
         let recorded = 100.0 * span.saturating_sub(g.unknown_ms) as f64 / span as f64;
         let recorded = if g.unknown_ms > 0 { recorded.min(99.99) } else { recorded };
-        let net = (g.km_e > 0.1).then(|| g.kwh / g.km_e * 1000.0);
+        let net = (g.km_e > 0.1).then_some(g.kwh / g.km_e * 1000.0);
         let gross = g.stand.filter(|_| g.km_e > 0.1).map(|st| (g.kwh + st) / g.km_e * 1000.0);
         let price: Vec<PriceIn> = g
             .by_kwh
@@ -580,7 +580,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
             distance_logged_km: r(Some(g.km), 3).unwrap_or(0.0),
             distance_not_logged_km: r(o0.zip(o1).map(|_| odo.between_drives(s.start, s.end)), 3),
             distance_with_energy_km: r(Some(g.km_e), 3).unwrap_or(0.0),
-            outside_avg_c: r((g.temp_ms > 0).then(|| g.temp_w / g.temp_ms as f64), 1),
+            outside_avg_c: r((g.temp_ms > 0).then_some(g.temp_w / g.temp_ms as f64), 1),
             driving_efficiency_pct: r(rated.zip(net).map(|(rated, n)| rated / n * 100.0), 1),
             driving_efficiency_rated_wh_per_km: r(rated, 1),
             driving_efficiency_rated_source: rated_source,
@@ -591,7 +591,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
             energy_grid_kwh: r((g.charges == 0 || g.with_grid > 0).then_some(g.grid), 3),
             charges_with_grid: g.with_grid,
             charges: g.charges,
-            energy_per_charge_kwh: r((g.charges > 0).then(|| g.added / g.charges as f64), 3),
+            energy_per_charge_kwh: r((g.charges > 0).then_some(g.added / g.charges as f64), 3),
             cost_by_currency: money(g.cost),
             price_per_kwh: price,
             cost_per_100km: per100.clone(),
@@ -937,9 +937,9 @@ pub fn totals(e: &Engine, car: CarId, source: Option<&str>) -> QResult<Scoped<To
             charges,
             energy_added_kwh: r(Some(added), 3).unwrap_or(0.0),
             energy_grid_kwh: r((charges == 0 || with_grid > 0).then_some(grid), 3),
-            grid_coverage_pct: r((charges > 0).then(|| with_grid as f64 / charges as f64 * 100.0), 1),
-            charging_efficiency_pct: r((grid_compared > 0.0).then(|| added_compared / grid_compared * 100.0), 1),
-            charging_efficiency_dc_pct: r((grid_dc > 0.0).then(|| added_dc / grid_dc * 100.0), 1),
+            grid_coverage_pct: r((charges > 0).then_some(with_grid as f64 / charges as f64 * 100.0), 1),
+            charging_efficiency_pct: r((grid_compared > 0.0).then_some(added_compared / grid_compared * 100.0), 1),
+            charging_efficiency_dc_pct: r((grid_dc > 0.0).then_some(added_dc / grid_dc * 100.0), 1),
             ac,
             dc,
             unknown_kind,
@@ -1175,7 +1175,7 @@ pub struct Compare {
 /// The rated range at 100 % a charge's end shows (from its end range and charge level), for ends at 20 % or more.
 pub(crate) fn full_range_of(ch: &Charge) -> Option<f64> {
     let (km, soc) = (ch.end_range_km?, ch.end_soc?);
-    (soc >= 20.0 && km > 0.0).then(|| km / soc * 100.0)
+    (soc >= 20.0 && km > 0.0).then_some(km / soc * 100.0)
 }
 
 /// `/compare?metric=capacity|full_range|wh_per_km|odometer`: one series per car, one point per local day with data,
@@ -1245,7 +1245,7 @@ pub fn compare(
                         if metric == "odometer" {
                             push(&mut s, i, g.2.filter(|_| g.3), 1);
                         } else {
-                            push(&mut s, i, (g.1 > 1.0).then(|| g.0 / g.1 * 1000.0), 1);
+                            push(&mut s, i, (g.1 > 1.0).then_some(g.0 / g.1 * 1000.0), 1);
                         }
                     }
                 }

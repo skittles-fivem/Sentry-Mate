@@ -18,7 +18,8 @@ CAN is quiet. It is separate from the CAN logs, the live stream and the app's ow
   "readings": [
     { "seq": 412, "t": 1797530400123, "up_s": 8120, "event": "tick",
       "net": "wifi", "rssi_dbm": -71, "level": 2, "internet": true, "rtt_ms": 84,
-      "can_age_ms": 40, "logs_waiting": 3, "last_upload_ms": 1797530100000, "upload_error": "timeout" } ] }
+      "can_age_ms": 40, "logs_waiting": 3, "last_upload_ms": 1797530100000, "upload_error": "timeout",
+      "temp_c": 41.5 } ] }
 ```
 
 | Field | What |
@@ -37,10 +38,11 @@ CAN is quiet. It is separate from the CAN logs, the live stream and the app's ow
 | `logs_waiting` | Finished logs not yet uploaded to this server. |
 | `last_upload_ms` | When a log last finished uploading, by the app's clock. |
 | `upload_error` | Why the newest log upload failed: `timeout`, `dns`, `unreachable`, `refused`, `tls`, `cut` or `http_<status>`. |
+| `temp_c` | How warm the unit itself is, in °C: its processor's sensor. |
 
 `seq` and `t` must be there; any other field may be left out when it is not known. Fields the server does not know are
 ignored, an event it does not know is a `tick`, a network it does not know is `other`, an upload error is `other`. A signal
-that can't be real (0 or above, below -160, -127 or below on Wi-Fi) and a level over 4 are left out, the reading is kept.
+that can't be real (0 or above, below -160, -127 or below on Wi-Fi) , a level over 4 and a temperature below -40 or above 125 °C are left out, the reading is kept.
 Never in a reading: the network's name, an address, a phone number, a position.
 
 ## What the server answers

@@ -831,7 +831,7 @@ pub fn visits_summary(e: &Engine, cars: &[CarId], q: &VisitsQuery) -> QResult<Vi
         energy_added_kwh: r(Some(added), 3).unwrap_or(0.0),
         energy_grid_kwh: r(Some(grid), 3).unwrap_or(0.0),
         efficiency: Efficiency {
-            value: r((grid_g > 0.0).then(|| added_g / grid_g * 100.0), 1),
+            value: r((grid_g > 0.0).then_some(added_g / grid_g * 100.0), 1),
             charges_counted: counted,
         },
         cost_by_currency: money(cost),

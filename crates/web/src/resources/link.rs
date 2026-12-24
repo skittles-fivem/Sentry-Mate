@@ -31,7 +31,7 @@ fn reading(r: &Reading) -> Value {
         "run": format!("{:016x}", r.run), "seq": r.seq, "t": r.t, "received_ms": r.received_ms, "event": r.event,
         "up_s": r.up_s, "net": r.net, "rssi_dbm": r.rssi_dbm, "level": r.level, "internet": r.internet,
         "rtt_ms": r.rtt_ms, "can_age_ms": r.can_age_ms, "logs_waiting": r.logs_waiting,
-        "last_upload_ms": r.last_upload_ms, "upload_error": r.upload_error,
+        "last_upload_ms": r.last_upload_ms, "upload_error": r.upload_error, "temp_c": r.temp_c,
     })
 }
 

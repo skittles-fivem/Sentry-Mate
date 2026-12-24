@@ -1247,7 +1247,7 @@ pub fn states(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QResu
     }
     let (items, next) = super::drives::page_of(best, limit, &sig)?;
     let whole = b_eff.saturating_sub(first.unwrap_or(a).max(a));
-    let pct = |x: u64, of: u64| r((of > 0).then(|| x as f64 / of as f64 * 100.0), 1);
+    let pct = |x: u64, of: u64| r((of > 0).then_some(x as f64 / of as f64 * 100.0), 1);
     Ok(scoped(
         &c,
         States {

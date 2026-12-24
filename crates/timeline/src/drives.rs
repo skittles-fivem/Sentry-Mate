@@ -383,7 +383,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, &(o, fix))| Sample {
                     t_ms: 1_000_000 + i as u64 * step_ms,
-                    lat: fix.then(|| 10.0 + i as f64 * 0.1 / 111.32),
+                    lat: fix.then_some(10.0 + i as f64 * 0.1 / 111.32),
                     lon: fix.then_some(-30.0),
                     speed_kmh: Some(36.0),
                     gear: Some(Gear::D),
@@ -419,7 +419,7 @@ mod tests {
             let s: Vec<Sample> = (0..=n)
                 .map(|i| Sample {
                     t_ms: 1_000_000 + i as u64 * step_ms,
-                    lat: fix(i).then(|| 10.0 + i as f64 * gps_km / 111.32),
+                    lat: fix(i).then_some(10.0 + i as f64 * gps_km / 111.32),
                     lon: fix(i).then_some(-30.0),
                     speed_kmh: Some(60.0),
                     gear: Some(Gear::D),

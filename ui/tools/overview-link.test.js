@@ -42,7 +42,7 @@ async function look(scene, phone = false, { waiting = null, more = [] } = {}) {
 
 test('a good connection in quiet words, a lost one as a tag with its last signal, none for an app that never said', OPTS, async () => {
   const [ok, lost, none] = await Promise.all([look('ok'), look('lost', true), look('none')]);
-  assert.match(ok.text, /^SMO: Connected · -\d+ dBm/);
+  assert.match(ok.text, /^SMO: Connected · -\d+ dBm Wi-Fi · \d+\s?°[CF]$/);
   assert.equal(ok.tag, false);
   assert.match(lost.text, /^SMO: Signal lost \d+ min ago · last -\d+ dBm/);
   assert.ok(lost.tag && lost.over <= 0, JSON.stringify(lost));
@@ -55,7 +55,7 @@ test('a good connection in quiet words, a lost one as a tag with its last signal
 test('logs that wait, what helps, and no way to the Logs for an account that only watches', OPTS, async () => {
   const [queue, one, net, stuck, watch] = await Promise.all([look('ok', false, { waiting: 12 }), look('ok', false, { waiting: 1 }), look('no-internet', true),
     look('uploads-stuck', true), look('uploads-stuck', false, { more: ['--role', 'watch'] })]);
-  assert.match(queue.text, /^SMO: Connected · -\d+ dBm Wi-Fi · 12 logs waiting$/);
+  assert.match(queue.text, /^SMO: Connected · -\d+ dBm Wi-Fi · \d+\s?°[CF] · 12 logs waiting$/);
   assert.doesNotMatch(one.text, /waiting/);
   assert.equal(net.help, 'Check the hotspot or the Wi-Fi in the car.');
   assert.match(stuck.help, /If this lasts, open Logs\.$/);

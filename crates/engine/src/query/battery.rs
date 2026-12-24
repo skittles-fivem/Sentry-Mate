@@ -1696,7 +1696,7 @@ impl Trend {
             let at_km = mx + (target - my) / slope;
             let km_per_ms = (self.hi - self.lo) / (self.t1.saturating_sub(self.t0).max(1)) as f64;
             let t_at =
-                (km_per_ms > 0.0).then(|| self.t1 as f64 + (at_km - self.hi) / km_per_ms).filter(|t| *t < 4.1e12);
+                (km_per_ms > 0.0).then_some(self.t1 as f64 + (at_km - self.hi) / km_per_ms).filter(|t| *t < 4.1e12);
             json!({
                 "warranty_pct": warranty_pct, "full_pack_kwh_at_warranty": r(Some(at_warranty), 2),
                 "usable_kwh_at_warranty": r(Some(target), 2),
@@ -2221,13 +2221,13 @@ pub fn battery_level(e: &Engine, car: CarId, q: &LevelQuery, now_ms: u64) -> QRe
         .zip(&sums)
         .map(|(&t, &(sum, n))| LevelBucket {
             t_ms: t,
-            soc_pct: r((n > 0).then(|| sum / n as f64), 2),
+            soc_pct: r((n > 0).then_some(sum / n as f64), 2),
             usable_soc_pct: None,
         })
         .collect();
     let mut moving = Moving { mean: Vec::new(), median: Vec::new(), p7_5: Vec::new(), p92_5: Vec::new() };
     if moving_on {
-        let daily: Vec<Option<f64>> = day_sums.iter().map(|&(s, n)| (n > 0).then(|| s / n as f64)).collect();
+        let daily: Vec<Option<f64>> = day_sums.iter().map(|&(s, n)| (n > 0).then_some(s / n as f64)).collect();
         let per_day: Vec<[Option<f64>; 4]> = (0..daily.len())
             .map(|i| {
                 let mut w: Vec<f64> = daily[(i + 1).saturating_sub(wdays)..=i].iter().flatten().copied().collect();
@@ -2667,7 +2667,7 @@ pub fn efficiency(
     let by_temperature = groups
         .into_iter()
         .map(|(i, (cnt, dk, de, ms, dk_e))| {
-            let w = (dk_e > 0.1).then(|| de * 1000.0 / dk_e);
+            let w = (dk_e > 0.1).then_some(de * 1000.0 / dk_e);
             TempGroup {
                 temp_c: r(Some(i as f64 * g), 1).unwrap_or(0.0),
                 temp_to_c: r(Some((i + 1) as f64 * g), 1).unwrap_or(0.0),
@@ -2676,7 +2676,7 @@ pub fn efficiency(
                 energy_kwh: r(Some(de), 3).unwrap_or(0.0),
                 wh_per_km: r(w, 1),
                 range_efficiency_pct: r(f.rated.zip(w).filter(|(_, w)| *w > 0.0).map(|(rt, w)| rt / w * 100.0), 1),
-                avg_kph: r((ms > 0).then(|| dk / (ms as f64 / 3_600_000.0)), 1),
+                avg_kph: r((ms > 0).then_some(dk / (ms as f64 / 3_600_000.0)), 1),
             }
         })
         .collect();
@@ -2687,7 +2687,7 @@ pub fn efficiency(
             to_ms: end,
             temp_group_c: g,
             min_distance_km: min_km,
-            net_wh_per_km: r((km_e > 0.1).then(|| kwh * 1000.0 / km_e), 1),
+            net_wh_per_km: r((km_e > 0.1).then_some(kwh * 1000.0 / km_e), 1),
             // (no gross figure while the parked energy is not known: it would only be the net one again)
             gross_wh_per_km: r(parked_kwh.filter(|_| all_km_e > 0.1).map(|p| (all_kwh + p) * 1000.0 / all_km_e), 1),
             // `+ 0.0` turns a rounded -0 into 0
@@ -2957,7 +2957,7 @@ pub fn temperatures(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QRe
         }
         TempStat {
             min_c: r(min, 1),
-            avg_c: r((means.n > 0).then(|| means.sum / means.n as f64), 1),
+            avg_c: r((means.n > 0).then_some(means.sum / means.n as f64), 1),
             max_c: r(max, 1),
             coverage_pct: if means.n > 0 { known_pct } else { 0.0 },
         }
