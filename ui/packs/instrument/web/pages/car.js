@@ -382,15 +382,15 @@ export async function mount(ctx) {
     const p = n.off_can?.update_installing;
     return val(p) === true && !p.stale && ctx.api.now() - p.at_ms <= UPDATING_MAX_MS ? p : null;
   }
-  // a car installing an update: one steady blue tag, as service mode's. The car's computers restart meanwhile, so its
-  // last word can be old
+  // a car installing an update: one steady blue tag under the gauge, before the cable's. The car's computers restart
+  // meanwhile, so its last word can be old
   function updatingTag(n) {
     const p = installing(n);
-    if (!p) return null;
+    if (!p || state.isSold(car)) return null;
     const old = ctx.api.now() - p.at_ms > SERVICE_OLD_MS, version = val(n.off_can.update_version);
     const title = `The car is installing ${version ? `the update ${version}` : 'a software update'}${old ? ': the last word of it. The car restarts while it installs and may send nothing for up to an hour' : ''}.`;
-    return [' ', h('span', { class: 'pill pill--lg pill--updating', title },
-      h('span', { class: 'dot', 'aria-hidden': 'true' }), 'Updating', old ? h('span', { class: 'pill-age' }, `· ${ago(p.at_ms)}`) : null)];
+    return h('span', { class: 'pill pill--lg pill--updating', title },
+      icon('chip'), 'Updating', old ? h('span', { class: 'pill-age' }, `· ${ago(p.at_ms)}`) : null);
   }
 
   function paintHead() {
@@ -404,7 +404,7 @@ export async function mount(ctx) {
       title: h('span', { cover: 'summary.header.name' }, car.name || `Unnamed ${car.model || 'car'}`),
       titleExtra: sold
         ? h('span', { cover: 'summary.stat.status' }, h('span', { class: 'tag tag--plain' }, car.sold_date ? `Sold on ${formatDayKey(car.sold_date)}` : 'Sold'))
-        : [h('span', { cover: 'summary.stat.status' }, statePill(n.state, { lg: true, stale: lastKnown(n, ctx.api.now()) })), updatingTag(n), serviceTag(n)],
+        : [h('span', { cover: 'summary.stat.status' }, statePill(n.state, { lg: true, stale: lastKnown(n, ctx.api.now()) })), serviceTag(n)],
       sub: [
         h('span', { cover: 'summary.header.model', title: 'Model and year come from the VIN prefix.' }, [car.model, car.year].filter(Boolean).join(' · ') || 'Model not known yet'),
         trim?.value ? h('span', { cover: 'summary.header.trim', title: `Trim: ${trim.value}, from ${trim.source === 'can' ? "the car's own configuration message" : trim.source === 'owner' ? 'the owner' : trim.source === 'vin' ? 'the VIN prefix' : trim.source === 'tesla_api' ? 'the Tesla API' : 'the TeslaMate import'}` }, trim.value, h('span', { class: 'trim-src' }, { can: 'from SMO', vin: 'from the VIN', owner: 'typed by the owner', teslamate: 'imported from TeslaMate', tesla_api: 'from the Tesla API' }[trim.source] || 'source not known')) : h('span', { cover: 'summary.header.trim' }, 'Trim not known yet'),
@@ -619,7 +619,7 @@ export async function mount(ctx) {
     const charging = n.state === 'charging';
     const tone = n.stale || n.state === 'unknown' ? 'stale' : charging ? 'charging' : soc != null && soc < 20 ? 'low' : 'live';
     const full = val(rangePair) != null && stored ? (val(rangePair) / stored) * 100 : null;
-    const pills = [];
+    const pills = [updatingTag(n)].filter(Boolean);
     if (n.state === 'driving') {
       pills.push(h('span', { class: ['pill pill--lg pill--live', n.stale && 'is-stale'] }, icon('steer'), steadyFig(`Driving · ${format(val(n.speed_kph), 'speed')}`, [`Driving · ${format(100, 'speed')}`])));
       if (val(n.gear)) pills.push(h('span', { class: 'pill pill--lg pill--plain' }, `Gear ${val(n.gear)}`));
@@ -1770,8 +1770,9 @@ export async function mount(ctx) {
   let installed = !!installing(now);
   ctx.every(15_000, () => {
     if (document.hidden || !now) return;
-    if (val(now.off_can?.update_installing) || val(servicePair(now.flags))) paint('head');
+    if (val(servicePair(now.flags))) paint('head');
     const on = !!installing(now);
+    if (installed || on) paint('gauge');
     if (installed && !on) paint('live');
     installed = on;
   });

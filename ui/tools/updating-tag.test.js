@@ -1,5 +1,5 @@
-// The blue Updating tag of a car that installs a software update (pages/car.js updatingTag, pages/fleet.js): beside the car's
-// state on the Overview, still, with the version in its title and its age once the last word of it is old (the car restarts
+// The blue Updating tag of a car that installs a software update (pages/car.js updatingTag, pages/fleet.js): under the
+// battery's gauge on the Overview, first and beside the cable's, still, with the version in its title and its age once the last word of it is old (the car restarts
 // and is silent meanwhile); a small one in the car list. Gone once the word is off, stale or 2 hours old, never on a sold car.
 // The Software update row and the awake reason say the same.
 // Run: node --test ui/tools/updating-tag.test.js. Skipped without Playwright.
@@ -56,12 +56,13 @@ async function overview(browser, origin, install, { size = WIDE, service = false
   await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
   const read = () => page.evaluate(() => {
     const box = (e) => { if (!e) return null; const r = e.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, height: r.height }; };
-    const e = document.querySelector('h1 .pill--updating');
+    const e = document.querySelector('.gauge-status .pill--updating');
     const why = [...document.querySelectorAll('.why-list li')].map((x) => x.textContent).find((x) => /^Software update/.test(x)) || null;
     return {
       count: document.querySelectorAll('.pill--updating').length, tag: e && e.textContent.replace(/\s/g, ' '), title: e && e.title,
       moves: !!e && [e, ...e.children].some((x) => getComputedStyle(x).animationName !== 'none'),
-      box: box(e), service: box(document.querySelector('h1 .pill--service')), h1: box(document.querySelector('h1')),
+      box: box(e), beside: [...document.querySelectorAll('.gauge-status .pill:not(.pill--updating)')].map(box), first: !!e && e.parentElement.firstElementChild === e,
+      service: box(document.querySelector('h1 .pill--service')), spot: box(document.querySelector('.gauge-status')),
       wide: innerWidth, over: document.documentElement.scrollWidth - innerWidth, why, row: (/Installing(?: [\d.]+)?/.exec(document.body.textContent) || [null])[0],
     };
   });
@@ -70,23 +71,24 @@ async function overview(browser, origin, install, { size = WIDE, service = false
 
 test('the Overview shows one steady blue Updating tag, with its version, its age and the same words in its cards', OPTS, () => withServer([], async (browser, origin) => {
   const look = async (install, opts) => { const o = await overview(browser, origin, install, opts); const got = await o.read(); await o.close(); return got; };
-  const inside = (b, g) => b.left >= 0 && b.right <= g.wide && b.top >= g.h1.top - 1 && b.bottom <= g.h1.bottom + 1;
+  const inside = (b, g) => b.left >= 0 && b.right <= g.wide && b.top >= g.spot.top - 1 && b.bottom <= g.spot.bottom + 1;
 
   const on = await look({ on: true, old: 1000 }, { service: true });
   assert.deepEqual([on.count, on.tag, on.moves, on.over <= 0], [1, 'Updating', false, true], JSON.stringify(on));
   assert.ok(on.title.includes(VERSION) && inside(on.box, on), JSON.stringify(on));
   assert.ok(Math.abs(on.box.height - on.service.height) < 1, `as high as the service tag: ${JSON.stringify(on)}`);
+  assert.ok(on.first && on.beside.length && Math.abs(on.box.top - on.beside[0].top) < 1 && on.box.right <= on.beside[0].left, `on the line of the cable's: ${JSON.stringify(on)}`);
   assert.equal(on.row, `Installing ${VERSION}`);
   assert.match(on.why, /is installing an update/);
 
-  // old, beside an old service tag, on phones: whole, apart, and nothing wider than the window
+  // old, with an old service tag above, on phones: whole, apart, and nothing wider than the window
   for (const width of [320, 390, 430]) {
     const g = await look({ on: true, old: 22 * MIN }, { size: phone(width), service: true });
     const say = `${width} px: ${JSON.stringify(g)}`;
     assert.match(g.tag, /^Updating· 2[2-4] min ago$/, say);
-    assert.ok(g.over <= 0 && inside(g.box, g) && inside(g.service, g), say);
-    const [a, b] = [g.box, g.service];
-    assert.ok(a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5, `the tags do not overlap, ${say}`);
+    assert.ok(g.over <= 0 && inside(g.box, g) && g.service.left >= 0 && g.service.right <= g.wide, say);
+    const a = g.box;
+    for (const b of g.beside) assert.ok(a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5, `the tags do not overlap, ${say}`);
   }
 
   // an install only the car itself told of: no input says an update waits
@@ -111,7 +113,7 @@ test('with nothing new from the car the tag tells its age by the clock, and goes
   // (an answer would tell the page the server's clock again, which did not move)
   await o.page.route('**/api/**', (r) => r.abort());
   await o.page.clock.fastForward(12 * MIN);
-  await o.page.waitForFunction(() => /^Updating· \d+ min ago$/.test(document.querySelector('h1 .pill--updating')?.textContent.replace(/\s/g, ' ')), null, { timeout: 10000, polling: 100 });
+  await o.page.waitForFunction(() => /^Updating· \d+ min ago$/.test(document.querySelector('.gauge-status .pill--updating')?.textContent.replace(/\s/g, ' ')), null, { timeout: 10000, polling: 100 });
   await o.page.clock.fastForward(125 * MIN);
   await o.page.waitForFunction(() => !document.querySelector('.pill--updating'), null, { timeout: 10000, polling: 100 });
   // the cards beside it no longer say so either

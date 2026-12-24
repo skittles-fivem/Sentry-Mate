@@ -151,8 +151,8 @@ for (const [size, view] of SIZES) {
 
 test('Travel: the place in the page is kept, and found again on Back, while its routes still load', RUN, () => withPage(DESKTOP, async (page) => {
   await many(page, 'places', 60);
-  // (the map waits for the routes, and the page's own code for the map: neither ends within this test)
-  await page.route((u) => u.pathname === '/api/v1/tracks', async (r) => { await new Promise((go) => { setTimeout(go, 20000); }); await r.abort().catch(() => {}); });
+  // (the map waits for the routes, and the page's own code for the map: neither ends in this test)
+  await page.route((u) => u.pathname === '/api/v1/tracks', () => new Promise(() => {}));
   await open(page, '/travel?preset=30d', 'travel');
   await page.locator('.tv-places [data-show-all]').click();
   await page.locator('.tv-places tbody tr').nth(50).scrollIntoViewIfNeeded();

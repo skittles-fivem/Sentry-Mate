@@ -24,6 +24,9 @@ pub const BODY_MAX_AGE_MS: u64 = 3_600_000;
 pub const UPDATE_MAX_AGE_MS: u64 = 6 * 3_600_000;
 /// The word that an update installs: 2 hours (the car may be silent for up to about an hour of it).
 pub const INSTALLING_MAX_AGE_MS: u64 = 2 * 3_600_000;
+/// How long after the car's own word on CAN said an install ended another input may first tell of that same install (an
+/// answer from a cache, or a status that lags): 15 minutes.
+pub const INSTALL_ECHO_MS: u64 = 15 * 60_000;
 /// The charge schedule and the departure time: 12 hours.
 pub const SCHEDULE_MAX_AGE_MS: u64 = 12 * 3_600_000;
 /// The route: 10 minutes (it changes by the minute while driving).
@@ -171,8 +174,8 @@ pub struct Did<'a> {
 
 impl Did<'_> {
     /// Whether the install `w` tells of is over: the car drove since, or ran its version, or its own word on CAN was on
-    /// since and is off again (an off with no on since `w` began ends nothing: the car begins minutes after an API says
-    /// so). Of a word that names no version: another than before was first read since, or shortly before it (the car's
+    /// since, or up to [`INSTALL_ECHO_MS`] before it, and is off again (an off with no on since `w` began ends nothing
+    /// else: the car begins minutes after an API says so). Of a word that names no version: another than before was first read since, or shortly before it (the car's
     /// bit on CAN, or an answer from a cache, still said so once the new version was read).
     fn over(&self, w: &Word) -> bool {
         fn part(v: &str) -> &str {
@@ -188,7 +191,8 @@ impl Did<'_> {
                 })
             }),
         };
-        ran || self.drove_ms.is_some_and(|t| t > w.since_ms) || self.can_on_ms.is_some_and(|t| t >= w.since_ms)
+        ran || self.drove_ms.is_some_and(|t| t > w.since_ms)
+            || self.can_on_ms.is_some_and(|t| t.saturating_add(INSTALL_ECHO_MS) >= w.since_ms)
     }
 }
 
@@ -571,7 +575,8 @@ mod tests {
         let both = [api, word(Input::Smo, false, 10 * H - 60_000)];
         let on = |can_on_ms: Option<u64>| told(&both, &Did { can_on_ms, ..Did::default() }).map(|t| t.0);
         assert_eq!(on(None), Some(true), "it has not begun yet");
-        assert_eq!(on(Some(9 * H - 1)), Some(true), "on for an install before this one");
+        assert_eq!(on(Some(9 * H - INSTALL_ECHO_MS - 1)), Some(true), "on for an install before this one");
+        assert_eq!(on(Some(9 * H - INSTALL_ECHO_MS)), Some(false), "the same install, first told of late");
         assert_eq!(on(Some(9 * H)), Some(false));
         assert_eq!(on(Some(9 * H + H / 2)), Some(false));
     }

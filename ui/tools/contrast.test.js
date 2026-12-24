@@ -324,7 +324,7 @@ for (const pack of packs) {
       for (const theme of ['light', 'dark']) {
         const saved = await context.request.patch(`${server.origin}/api/v1/me/preferences`, { headers: { 'X-Sentry-Mate': '1' }, data: { theme } });
         assert.equal(saved.status(), 200);
-        for (const [route, id, selector] of [['/cars/c1', 'car', 'h1 .pill--updating'], ['/', 'fleet', '.fleet-table .pill--updating']]) {
+        for (const [route, id, selector] of [['/cars/c1', 'car', '.gauge-status .pill--updating'], ['/', 'fleet', '.fleet-table .pill--updating']]) {
           await page.goto(server.origin + route);
           await page.waitForFunction((id) => document.documentElement.dataset.ready === id, id, { timeout: 30000 });
           assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), theme);

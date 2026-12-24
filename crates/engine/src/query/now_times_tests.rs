@@ -479,11 +479,21 @@ fn the_cars_own_word_going_off_ends_an_install_the_api_still_tells_of() {
     api(t + 4 * MIN, "installing");
     ota(&k, t + 5 * MIN, false);
     assert_eq!(installs(&k), None, "said again");
-    // the next one
-    api(t + 6 * MIN, "available");
-    api(t + 7 * MIN, "installing");
-    ota(&k, t + 8 * MIN, false);
-    assert_eq!(installs(&k), Some((Some(NEXT.to_owned()), t + 7 * MIN)));
+    // another input that lags says "available" until then, and only now that it installs: the same install
+    reads(&k, Input::TeslafiApi, t + 2 * MIN, RUNS, Some("available"), Some(NEXT));
+    reads(&k, Input::TeslafiApi, t + 6 * MIN, RUNS, Some("installing"), Some(NEXT));
+    assert_eq!(installs(&k), None, "first said after the end");
+    reads(&k, Input::TeslafiApi, t + 7 * MIN, RUNS, Some("available"), Some(NEXT));
+    // the car's own word tells of the next one at once
+    ota(&k, t + 8 * MIN, true);
+    assert!(installs(&k).is_some());
+    ota(&k, t + 9 * MIN, false);
+    assert_eq!(installs(&k), None);
+    // and an input alone once that long has passed
+    api(t + 26 * MIN, "available");
+    api(t + 27 * MIN, "installing");
+    ota(&k, t + 28 * MIN, false);
+    assert_eq!(installs(&k), Some((Some(NEXT.to_owned()), t + 27 * MIN)));
 }
 
 /// The log with the car's "on" comes after the one with its "off".
@@ -523,7 +533,7 @@ fn the_live_streams_word_of_an_install_counts_at_once() {
     assert_eq!(installs(&k), None, "the stream gone");
     let now = crate::now_ms();
     reads(&k, Input::TeslaApi, now, RUNS, Some("installing"), Some(NEXT));
-    assert_eq!(installs(&k), Some((Some(NEXT.to_owned()), now)), "one since");
+    assert_eq!(installs(&k), None, "first said right after the end: the same install");
 }
 
 /// A frame of the car's live stream, sent now: the message `id` with `signal` at `value`.
