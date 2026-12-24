@@ -21,7 +21,8 @@
 //   "Not named yet") with where the name came from. An admin's "Name it" / "Edit name" opens a box in place to
 //   type the version (PATCH; Clear forgets it; Escape or Cancel closes it, a save closes it). An auto-named one
 //   says it was named from an earlier update with the same fingerprints, or from the live input that reported the
-//   version within a day after it.
+//   version within a day after it. An update another source tells of has a line above the cards when the modules' own
+//   fingerprints show that none changed, with the modules not read since.
 // - Car firmware (#firmware): GET /cars/{car}/firmware, each module's fingerprints as lowercase hex and when the
 //   current value was first seen. The car page links here.
 // - Module firmware history (#firmware-history): GET /cars/{car}/firmware/history, every fingerprint each module
@@ -382,10 +383,11 @@ export async function mount(ctx) {
   /* ---------- Tesla updates installed (fingerprint updates in the period) */
   let fpPaint = null;
   const fpSlot = h('div', { class: 'sw-fp-list' });
+  const fpSame = h('div', { class: 'sw-fp-same' });
   const fpPanel = panel({ title: 'Tesla updates installed', icon: 'chip', cls: 'sw-fp', id: 'fingerprint-updates' },
     h('p', { class: 'note' }, 'Found from the firmware fingerprints the car\'s modules send about once a second: when they change, Tesla installed an update. The car never sends the version\'s name; it is named by itself from your other sources: local TeslaMate, TeslaFi or the Tesla API (the version they report right after it), or TeslaMate\'s or TeslaFi\'s update history of the same install. Until one does it stays “Not named yet”. ',
       admin ? 'Typing a name is only needed to override them (as the car\'s screen shows it, under Software); every later update to the same fingerprints gets a typed name too.' : 'An admin can type a name to override them.'),
-    fpSlot);
+    fpSame, fpSlot);
   fpPanel.hidden = true;
   const fpCards = new Map(); // update id -> { key, el, input }
   const driveCache = new Map(); // update id -> the drives beside it, once both are known (a failed read or a side with no drive yet is asked again)
@@ -502,7 +504,38 @@ export async function mount(ctx) {
     return { el, input, isOpen: () => !!dz?.isOpen() };
   }
 
+  // the updates another source tells of that changed no module's fingerprints, by the car's own readings from well before
+  // the install (an install takes under 2 hours) to after it. A module not read since is named; an update with a module
+  // that changed, or with none read on both sides, says nothing here
+  let fwNow = null, fpRows = [];
+  function unchangedBy(r) {
+    if (r.detected_by === 'fingerprint' || !r.version || r.changed_modules?.length) return null;
+    const from = (r.between_ms?.[0] ?? r.start_ms) - 2 * HOUR, to = r.between_ms?.[1] ?? r.end_ms ?? whenOf(r);
+    let same = 0;
+    const unread = [];
+    for (const m of fwNow?.modules || []) {
+      const known = (m.fields || []).filter((f) => f.history?.some((x) => x.first_seen_ms <= from));
+      const since = known.filter((f) => f.history.some((x) => x.last_seen_ms >= to));
+      if (!known.length) continue;
+      if (!since.length) unread.push(m.name);
+      else if (since.every((f) => f.history.some((x) => x.first_seen_ms <= from && x.last_seen_ms >= to))) same += 1;
+      else return null;
+    }
+    return same ? { unread } : null;
+  }
+  function paintSame() {
+    const lines = fpRows.map((r) => [r, unchangedBy(r)]).filter(([, u]) => u);
+    replace(fpSame, lines.map(([r, { unread }]) => {
+      const names = unread.map((n) => `the ${n.charAt(0).toLowerCase()}${n.slice(1)}`).join(' and ');
+      return h('p', { class: 'note' }, h('b', null, r.version), ` (${formatDate(whenOf(r), tz, { now: ctx.api.now(), year: true })}): `,
+        unread.length ? `no module change seen yet. Not read since: ${names}.` : 'no module changed.');
+    }));
+    fpPanel.hidden = !lines.length && !fpRows.some((r) => r.detected_by === 'fingerprint');
+  }
+
   async function paintFingerprints(rows) {
+    fpRows = [...rows];
+    paintSame();
     const list = rows.filter((r) => r.detected_by === 'fingerprint');
     const nears = await Promise.all(list.map(driveNear));
     if (!ctx.alive()) return;
@@ -520,7 +553,6 @@ export async function mount(ctx) {
     for (const k of [...fpCards.keys()]) if (!keep.has(k)) fpCards.delete(k);
     const same = els.length === fpSlot.children.length && els.every((e, i) => fpSlot.children[i] === e);
     if (!same) replace(fpSlot, els);
-    fpPanel.hidden = !list.length;
   }
 
   /* ---------- car firmware */
@@ -540,6 +572,8 @@ export async function mount(ctx) {
     const key = JSON.stringify(fw);
     if (key === fwKey) return;
     fwKey = key;
+    fwNow = fw;
+    paintSame();
     const ftz = shownZone(fw.time_zone || tz);
     const day = (ms) => formatDate(ms, ftz, { year: true });
     const mods = fw.modules || [];

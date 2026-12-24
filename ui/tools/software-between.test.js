@@ -2,6 +2,7 @@
 // version, the first one with the new), in Chromium on the dev server with made-up rows. It is dated by the first
 // reading of the new version, says "between X and Y" and that how long it took is not known, and speaks of no
 // fingerprints; an imported TeslaMate update beside it still shows its own length.
+// An update that changed no module says so above the cards of those that did, with the modules not read since.
 // Run: node --test ui/tools/software-between.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -94,6 +95,40 @@ test('Software: a TeslaFi row says between which dates it was installed, not how
 
   assert.match(await cell('2025.28.3', 'Took').innerText(), /27\s*min/);
   assert.doesNotMatch(await cell('2025.28.3', 'Started').innerText(), /between/);
+}));
+
+test('Software: an update that changed no module says so, and which modules were not read since', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
+  const AT = NOW - 2 * HOUR, OLD = NOW - 30 * DAY, FIRST = NOW - 60 * DAY;
+  let mods = null;
+  const span = (hex, first_seen_ms, last_seen_ms) => ({ hex, first_seen_ms, last_seen_ms });
+  const module = (id, name, ...history) => ({ id, name, can_id: 769, fields: [{ field: `${id}_appCrc`, bits: 32, ...history.at(-1), history }] });
+  await page.route((u) => u.pathname === '/api/v1/cars/c1/firmware', (route) => route.fulfill({ json: { car: 'c1', time_zone: 'UTC', updated_ms: NOW, updates: 0, bridge_hints: { count: 0, last_ms: null }, modules: mods } }));
+  await page.route((u) => u.pathname === '/api/v1/cars/c1/updates', async (route) => {
+    const res = await route.fetch(), json = await res.json();
+    const row = (id, version, at) => ({ ...json.items[0], id, car: 'c1', detected_by: 'tesla_api', version, version_source: 'tesla_api', version_others: [], build_id: null, changed_modules: [], changes: [],
+      named_by: null, between_ms: null, readings_gap: false, start_ms: at - 2 * MIN, end_ms: at, changed_ms: at, duration_ms: null, until_ms: null, charges: 0, full_pack_kwh: null });
+    // (the second one came before the first fingerprint: nothing is known of it)
+    json.items = [row('9011', '2026.38.4', AT), row('9012', '2025.20.1', FIRST - 10 * DAY)];
+    json.next = null;
+    await route.fulfill({ response: res, json });
+  });
+  const lines = async (list) => {
+    mods = list;
+    await page.goto(`${server.origin}/cars/c1/software?preset=all`);
+    await ready(page, 'software');
+    assert.equal(await page.locator('#fingerprint-updates').isVisible(), await page.locator('.sw-fp-same p').count() > 0);
+    return page.locator('.sw-fp-same p').allInnerTexts();
+  };
+  const body = module('vcfront', 'Front body controller', span('0a11', FIRST, OLD), span('0b22', OLD + MIN, NOW));
+  const rear = (last) => module('dir', 'Rear drive unit', span('0c33', FIRST, last));
+  const front = (last) => module('dif', 'Front drive unit', span('0d44', FIRST, last));
+
+  assert.deepEqual(await lines([body, rear(NOW), front(NOW), { id: 'bms', name: 'Battery management', can_id: 768, fields: [] }]), ['2026.38.4 (Mon, Nov 16, 2026): no module changed.']);
+  assert.deepEqual(await lines([body, rear(AT - 10 * MIN), front(AT - 10 * MIN)]),
+    ['2026.38.4 (Mon, Nov 16, 2026): no module change seen yet. Not read since: the rear drive unit and the front drive unit.']);
+  // one changed as it installed, or none read since: nothing is said
+  assert.deepEqual(await lines([body, module('dir', 'Rear drive unit', span('0c33', FIRST, AT - 9 * MIN), span('0e55', AT - 8 * MIN, NOW))]), []);
+  assert.deepEqual(await lines([rear(AT - 10 * MIN)]), []);
 }));
 
 test('Software: an install the fingerprints found weeks late shows the date another source gave', { skip: SKIP, timeout: 90000 }, () => withPage(async (page) => {
