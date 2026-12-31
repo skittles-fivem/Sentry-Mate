@@ -23,8 +23,13 @@ fn minute_in(k: &Kit, ms: u64) -> u64 {
 
 /// What the car's own data says now.
 fn car(k: &Kit, soc: f64, plugged: bool) {
+    car_at(k, soc, plugged, None);
+}
+
+/// The same, with the battery's temperature (°C).
+fn car_at(k: &Kit, soc: f64, plugged: bool, battery_temp_c: Option<f64>) {
     let extra = SampleExtra { plugged_in: Some(plugged), ..SampleExtra::default() };
-    let sample = Sample { t_ms: k.now(), soc: Some(soc), extra, ..Sample::default() };
+    let sample = Sample { t_ms: k.now(), soc: Some(soc), battery_temp_c, extra, ..Sample::default() };
     let now = Now {
         range_estimated_km: None,
         healthy: None,
@@ -222,11 +227,21 @@ async fn who_may_plan_and_when_it_runs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_battery_is_heated_along_with_it() {
     let (k, mut admin, link) = kit().await;
-    let body = json!({ "minute": minute_in(&k, 30 * MIN), "pct": 90, "back_pct": 80, "heat": true });
+    let body = json!({ "minute": minute_in(&k, 30 * MIN), "pct": 90, "back_pct": 80, "heat": true, "heat_to_dc": 280 });
     let r = admin.post(&url(&k), body.clone()).await;
     assert_eq!(r.status, 201, "{}", r.text());
     let v = until(&k, &mut admin, &link, "heating", |v| v["items"][0]["heating"] == true).await;
     assert_eq!((&v["items"][0]["phase"], &v["items"][0]["heat"]), (&json!("charging"), &json!(true)), "{v}");
+    assert_eq!(k.world().state["precond_on"], true);
+    assert_eq!(v["items"][0]["heat_to_dc"], 280);
+    // as warm as asked for: the heating ends, long before the time
+    car_at(&k, 84.0, true, Some(28.3));
+    let v = until(&k, &mut admin, &link, "warm", |v| v["items"][0]["heating"] == false).await;
+    assert_eq!((&v["items"][0]["heat_warm"], &v["car"]["battery_c"]), (&json!(true), &json!(28.3)), "{v}");
+    assert_eq!(k.world().state["precond_on"], false);
+    // held there: on again once it is 5 °F cooler
+    car_at(&k, 86.0, true, Some(25.1));
+    until(&k, &mut admin, &link, "held", |v| v["items"][0]["heating"] == true).await;
     assert_eq!(k.world().state["precond_on"], true);
     car(&k, 90.0, true);
     let left = v["items"][0]["ready_ms"].as_u64().unwrap() - k.now();
@@ -241,6 +256,28 @@ async fn the_battery_is_heated_along_with_it() {
     assert_eq!(ok(ann.get(&url).await)["may_heat"], false);
     let r = ann.post(&url, body).await;
     assert_eq!((r.status, &r.json()["error"]["reason"]), (403, &json!("heat_not_granted")), "{}", r.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unplugged_the_heating_goes_off_and_the_limit_back() {
+    let (k, mut admin, link) = kit().await;
+    let body = json!({ "minute": minute_in(&k, 40 * MIN), "pct": 90, "back_pct": 80, "heat": true });
+    assert_eq!(admin.post(&url(&k), body).await.status, 201);
+    until(&k, &mut admin, &link, "heating", |v| v["items"][0]["heating"] == true).await;
+    car_at(&k, 85.0, false, Some(12.0));
+    until(&k, &mut admin, &link, "over", |v| v["items"][0]["phase"] == "waiting").await;
+    assert_eq!(k.world().state["precond_on"], false);
+    assert_eq!(limits(&k), [90, 80]);
+    // plugged in again before the time: nothing starts once more
+    car_at(&k, 85.0, true, Some(12.0));
+    for _ in 0..4 {
+        k.later(&mut admin, &link, 25_000).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    }
+    let v = plans(&k, &mut admin).await;
+    assert_eq!((&v["items"][0]["phase"], &v["items"][0]["last"]["end"]), (&json!("waiting"), &json!("left")), "{v}");
+    assert_eq!(limits(&k), [90, 80]);
+    assert_eq!(k.world().state["precond_on"], false);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

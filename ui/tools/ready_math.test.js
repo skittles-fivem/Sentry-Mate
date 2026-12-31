@@ -30,8 +30,10 @@ test('another day is said', () => {
 test('what the heating does', () => {
   const says = (o) => M.heatText(plan({ heat: true, ...o }), how);
   assert.equal(M.heatText(plan(), how), null);
-  assert.equal(says({}).text, 'Heats the battery from 16:00, while plugged in.');
+  assert.equal(says({}).text, 'Heats the battery to 25.0 °C from 16:00, while plugged in.');
   assert.equal(says({ heating: true }).tone, 'ok');
+  assert.equal(M.heatText(plan({ heat: true, heat_warm: true, heat_to_dc: 300 }), { ...how, unit: 'f' }).text, 'The battery is warm. It is kept at about 86 °F until it is time.');
+  assert.equal(says({ heat_why: 'no_temperature' }).tone, 'warn');
   assert.match(says({ heat_why: 'car_refused' }).text, /may be too old/);
   assert.equal(says({ heat_why_not: 'car_off' }), null, 'said by offText');
   assert.match(M.offText('car_off', 'heat').text, /Climate is off/);
@@ -52,5 +54,7 @@ test('the last time, how long it takes, and what is typed', () => {
   assert.deepEqual(M.check(M.FRESH), { body: { ...M.FRESH }, errors: {} });
   assert.deepEqual(Object.keys(M.check({ ...M.FRESH, minute: null, pct: 101, back_pct: 40, days: 0 }).errors), ['minute', 'pct', 'back_pct', 'days']);
   assert.deepEqual(Object.keys(M.check({ ...M.FRESH, back_pct: 90 }).errors), ['back_pct']);
+  assert.deepEqual(M.check({ ...M.FRESH, heat: true, heat_to_dc: 490 }, 'f').errors, { heat_to_dc: 'From 50 °F to 113 °F.' });
+  assert.deepEqual(Object.keys(M.check({ ...M.FRESH, heat: true, heat_to_dc: NaN }).errors), ['heat_to_dc']);
   assert.deepEqual(M.check({ ...M.FRESH, days: 0, once: true }).errors, {});
 });

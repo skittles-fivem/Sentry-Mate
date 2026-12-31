@@ -7,7 +7,8 @@
 //! - **When it starts** is worked out again at each look: how long this car takes from the % it has to the one asked
 //!   for ([`engine::query::charge_eta::ahead`], its own past charges), and a margin ([`lead_ms`]).
 //! - **The battery warm too**, where the plan says so: its heating is turned on [`HEAT_MS`] before the time, only while
-//!   the car is plugged in, and off again at the time or when the car leaves. The charge starts earlier then, as the
+//!   the car is plugged in, held at the temperature asked for ([`Plan::heat_to`], on again [`HOLD_DC`] below it), and off at the time.
+//!   Unplugged, all of it ends for that time: it does not come on again when the car is plugged in once more. Never blind: without a reading of the battery's temperature it goes off after [`BLIND_MS`]. The charge starts earlier then, as the
 //!   heating takes of the same power. What goes wrong with it never holds the charge up.
 //! - **What it does**: raises the charge limit; starts the charge where the car does not go on by itself; once the time
 //!   has come and the car is full enough, or it was unplugged or driven off, puts the everyday limit back. A limit
@@ -61,6 +62,16 @@ const EARLY_MS: u64 = 10 * MIN;
 /// The battery is heated for this long before the time, and the charge starts so much earlier for it.
 const HEAT_MS: u64 = 45 * MIN;
 const HEAT_TAKES_MS: u64 = 30 * MIN;
+/// How warm the battery may be asked to be (tenths of a degree C), and how warm where nothing is said: enough to drive
+/// and to brake with the motor, and far below the 50 °C the car heats to by itself for a fast charge.
+const HEAT_LEAST_DC: u64 = 100;
+const HEAT_MOST_DC: u64 = 450;
+const HEAT_USUAL_DC: u16 = 250;
+/// Held there: on again once it is this much cooler (5 °F), but not for the last minutes.
+const HOLD_DC: u16 = 28;
+const HOLD_LAST_MS: u64 = 5 * MIN;
+/// A temperature older than this says nothing of now.
+const BLIND_MS: u64 = 10 * MIN;
 /// So often it is tried to turn the heating on: a car whose software can't do it says no each time.
 const HEAT_TRIES: u32 = 5;
 /// The longest it reckons with.
@@ -121,6 +132,9 @@ struct Plan {
     back_pct: u8,
     /// The battery is heated for that time too.
     heat: bool,
+    /// How warm it gets at most, in tenths of a degree C (none in a plan of before there was a choice).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    heat_to_dc: Option<u16>,
     /// Who made it: it may do what they may.
     account: u64,
     /// When it was last changed.
@@ -167,10 +181,16 @@ struct Run {
 #[serde(default)]
 struct Heat {
     wanted: bool,
+    /// It goes off once the battery is this warm.
+    to_dc: u16,
     /// Since when it is, or may be, on from here: it has to be turned off.
     on_ms: Option<u64>,
-    /// It was on, and is off again.
-    done: bool,
+    /// It was turned on in this run.
+    used: bool,
+    /// The battery is as warm as asked for, or not much cooler since.
+    warm: bool,
+    /// It went off as the battery's temperature was not known, and stays so.
+    blind: bool,
     tries: u32,
     why: Option<String>,
     next_ms: u64,
@@ -253,6 +273,8 @@ struct Car {
     /// On a fast charger: nothing for a plan to do.
     fast: bool,
     limit: Option<(u8, u64)>,
+    /// The battery's temperature, °C.
+    temp: Option<(f64, u64)>,
     moving: bool,
     /// The charge under way.
     charge: Option<ChargeId>,
@@ -297,6 +319,11 @@ impl Plan {
         }
     }
 
+    /// How warm the battery gets, in tenths of a degree C.
+    fn heat_to(&self) -> u16 {
+        self.heat_to_dc.unwrap_or(HEAT_USUAL_DC)
+    }
+
     fn named(&self) -> String {
         let warm = if self.heat { " and warm" } else { "" };
         format!("Ready by {} at {}%{warm}", clock(self.minute), self.pct)
@@ -313,7 +340,8 @@ impl Run {
 
     /// The command `what` could not be sent, or was not done.
     fn held(&mut self, what: What, why: &str, now: u64) {
-        let over = self.ended.is_some();
+        // (a car that drives is awake: it is asked again soon, for when it is parked)
+        let over = self.ended.is_some() && why != "not_in_park";
         let (tries, said, next) = if what.heats() {
             (&mut self.heat.tries, &mut self.heat.why, &mut self.heat.next_ms)
         } else {
@@ -334,8 +362,11 @@ impl Run {
                 self.raised_ms = done.is_ok().then_some(now).or(self.raised_ms);
             }
             What::Lower => self.touched &= done.is_err(),
-            What::HeatOn if maybe => (self.heat.on_ms, self.heat.tries, self.heat.next_ms) = (Some(now), 0, 0),
-            What::HeatOff if done.is_ok() => (self.heat.on_ms, self.heat.done) = (None, true),
+            What::HeatOn if maybe => {
+                (self.heat.on_ms, self.heat.used) = (Some(now), true);
+                (self.heat.tries, self.heat.next_ms) = (0, 0);
+            }
+            What::HeatOff if done.is_ok() => self.heat.on_ms = None,
             _ => {}
         }
         match done {
@@ -361,8 +392,10 @@ fn step(p: &mut Plan, c: &Car, lead: u64, other: Option<u8>, zone: tz::Tz, now: 
             let heat = Heat { on_ms: r.heat.on_ms, ..Heat::default() };
             p.run = Some(Run { touched: r.touched, heat, ..Run::default() });
         }
+        let heating = (p.heat, p.heat_to());
         let r = p.run.get_or_insert_default();
-        (r.ready_ms, r.started_ms, r.pct, r.back_pct, r.heat.wanted) = (ready_ms, now, p.pct, p.back_pct, p.heat);
+        (r.ready_ms, r.started_ms, r.pct, r.back_pct) = (ready_ms, now, p.pct, p.back_pct);
+        (r.heat.wanted, r.heat.to_dc) = heating;
     }
     let r = p.run.as_mut()?;
     if c.soc.is_some_and(|s| s >= f64::from(r.pct) - NEAR_PCT) {
@@ -379,7 +412,7 @@ fn step(p: &mut Plan, c: &Car, lead: u64, other: Option<u8>, zone: tz::Tz, now: 
         } else if r.reached_ms.is_some() && (now >= r.ready_ms || away) {
             let late = r.reached_ms.is_some_and(|t| t > r.ready_ms + EARLY_MS);
             Some(if late { End::Late } else { End::Ready })
-        } else if away && r.raised_ms.is_some() {
+        } else if away && (r.raised_ms.is_some() || r.heat.used) {
             Some(End::Left)
         } else if now >= r.ready_ms && r.raised_ms.is_none() {
             Some(End::Missed)
@@ -405,7 +438,7 @@ fn step(p: &mut Plan, c: &Car, lead: u64, other: Option<u8>, zone: tz::Tz, now: 
         let due = r.raised_ms.is_some() || now + lead >= r.ready_ms;
         if due { charge(r, c, stands, other, now) } else { None }
     };
-    let what = what.or_else(|| heat(&mut r.heat, r.ready_ms, r.ended.is_some(), stands || c.fast, c.moving, now));
+    let what = what.or_else(|| heat(&mut r.heat, c, r.ready_ms, r.ended.is_some(), stands || c.fast, now));
     if what.is_none() && r.ended.is_some() && !r.touched && r.heat.on_ms.is_none() {
         let r = p.run.take()?;
         p.last = last_of(&r, c, now).or(p.last.take());
@@ -416,7 +449,8 @@ fn step(p: &mut Plan, c: &Car, lead: u64, other: Option<u8>, zone: tz::Tz, now: 
 /// The everyday limit, once the time is over.
 fn put_back(r: &mut Run, c: &Car, now: u64) -> Option<What> {
     if r.touched && c.moving {
-        r.why = Some("not_in_park".into());
+        // (at once when it is parked)
+        (r.why, r.tries, r.next_ms) = (Some("not_in_park".into()), 0, 0);
         return None;
     }
     (r.touched && now >= r.next_ms).then_some(What::Lower)
@@ -446,16 +480,32 @@ fn charge(r: &mut Run, c: &Car, stands: bool, other: Option<u8>, now: u64) -> Op
     (start && now >= r.next_ms).then_some(What::Start)
 }
 
-/// The battery's heating: on before the time, off at it or once the run is over. `no`: not plugged in, or it charges
-/// fast.
-fn heat(h: &mut Heat, ready_ms: u64, over: bool, no: bool, moving: bool, now: u64) -> Option<What> {
-    if h.on_ms.is_some() {
+/// The battery's heating: on before the time and held at the temperature asked for, off at the time or once the run is
+/// over. `no`: not plugged in, or it charges fast.
+fn heat(h: &mut Heat, c: &Car, ready_ms: u64, over: bool, no: bool, now: u64) -> Option<What> {
+    let known = c.temp.filter(|(_, at)| now.saturating_sub(*at) <= BLIND_MS).map(|(t, _)| t * 10.0);
+    let warm = known.is_some_and(|t| t >= f64::from(h.to_dc));
+    if let Some(since) = h.on_ms {
+        if c.moving {
+            // (only a parked car takes it: at once then)
+            (h.tries, h.next_ms) = (0, 0);
+            return None;
+        }
+        h.warm |= warm;
+        h.blind |= known.is_none() && !h.warm && now >= since + BLIND_MS;
         // (one not plugged in any more would heat from its battery)
-        let off = over || no || now >= ready_ms;
-        return (off && !moving && now >= h.next_ms).then_some(What::HeatOff);
+        let off = !h.wanted || h.warm || h.blind || over || no || now >= ready_ms;
+        return (off && now >= h.next_ms).then_some(What::HeatOff);
     }
-    let on = h.wanted && !h.done && !over && !no && h.tries < HEAT_TRIES && now < ready_ms;
-    (on && now + HEAT_MS >= ready_ms && now >= h.next_ms).then_some(What::HeatOn)
+    if !h.wanted || h.blind || over || no || now >= ready_ms || now + HEAT_MS < ready_ms {
+        return None;
+    }
+    if h.warm || warm {
+        let cooler = known.is_some_and(|t| t <= f64::from(h.to_dc.saturating_sub(HOLD_DC)));
+        h.warm = !cooler || now + HOLD_LAST_MS >= ready_ms;
+    }
+    // (a car that sleeps says no temperature: it wakes for the first time on, and then has to say one)
+    (!h.warm && h.tries < HEAT_TRIES && now >= h.next_ms).then_some(What::HeatOn)
 }
 
 /// How a run that is over ended (`None`: the plan was changed, and it says nothing of the new one).
@@ -645,6 +695,7 @@ fn car_now(app: &AppState, e: &Engine, car: CarId) -> ApiResult<(Car, tz::Tz)> {
         charging: newer(charging, flag("charging")),
         fast: ch.kind.as_ref().is_some_and(|k| k.value == "dc") && charging.is_some_and(|(on, _)| on),
         limit: limit.into_iter().flatten().max_by_key(|(_, at)| *at),
+        temp: n.battery_c.as_ref().map(|v| (v.value, v.at_ms)),
         moving: gear || (n.driving && !n.stale),
         charge: n.live_basis.charge(),
     };
@@ -817,7 +868,10 @@ fn view(app: &AppState, v: &Viewer, car: CarId) -> ApiResult<Value> {
             "why_not": match &owner { Some(o) => why_not(app, &s, o, car, false)?, None => Some("account_gone") },
             "heat": p.heat, "heat_ms": ready.filter(|_| p.heat).map(|t| t.saturating_sub(HEAT_MS)),
             "heating": p.run.as_ref().is_some_and(|r| r.heat.on_ms.is_some()),
-            "heat_why": p.run.as_ref().and_then(|r| r.heat.why.as_deref()),
+            "heat_to_dc": p.heat_to(), "heat_warm": p.run.as_ref().is_some_and(|r| r.heat.warm),
+            "heat_why": p.run.as_ref().and_then(|r| {
+                r.heat.why.as_deref().or(r.heat.blind.then_some("no_temperature"))
+            }),
             "heat_why_not": match owner.as_ref().filter(|_| p.heat) {
                 Some(o) => why_not(app, &s, o, car, true)?,
                 None => None,
@@ -829,14 +883,15 @@ fn view(app: &AppState, v: &Viewer, car: CarId) -> ApiResult<Value> {
         "level": if edits { "edit" } else { "view" }, "why_not": why_not(app, &s, &me, car, false)?,
         "may_heat": edits && may_heat(&s, role.word, &me, car, now), "heat_why_not": why_not(app, &s, &me, car, true)?,
         "time_zone": zone.name(), "most": MOST,
-        "car": { "soc_pct": c.soc, "limit_pct": c.limit.map(|l| l.0), "plugged": c.plugged.map(|p| p.0) },
+        "car": { "soc_pct": c.soc, "limit_pct": c.limit.map(|l| l.0), "plugged": c.plugged.map(|p| p.0),
+            "battery_c": c.temp.map(|t| t.0) },
         "items": items,
     }))
 }
 
 /// What a person asks for, checked.
 fn asked(b: &JsonBody) -> ApiResult<Plan> {
-    const KEYS: [&str; 7] = ["on", "once", "days", "minute", "pct", "back_pct", "heat"];
+    const KEYS: [&str; 8] = ["on", "once", "days", "minute", "pct", "back_pct", "heat", "heat_to_dc"];
     let mut f = Fields::default();
     for k in b.0.keys().filter(|k| !KEYS.contains(&k.as_str())) {
         f.add(k, "There is no such field.");
@@ -852,6 +907,7 @@ fn asked(b: &JsonBody) -> ApiResult<Plan> {
     let minute = whole("minute", 0, 1439, None) as u16;
     let pct = whole("pct", LEAST_PCT, 100, None) as u8;
     let back_pct = whole("back_pct", LEAST_PCT, 100, None) as u8;
+    let heat_to = whole("heat_to_dc", HEAT_LEAST_DC, HEAT_MOST_DC, Some(u64::from(HEAT_USUAL_DC))) as u16;
     let mut flag = |k: &str, or: bool| match b.0.get(k) {
         None => or,
         v => v.and_then(Value::as_bool).unwrap_or_else(|| {
@@ -869,7 +925,7 @@ fn asked(b: &JsonBody) -> ApiResult<Plan> {
         f.add("back_pct", "Must be lower than what it charges to.");
     }
     f.invalid()?;
-    Ok(Plan { on, once, days, minute, pct, back_pct, heat, ..Plan::default() })
+    Ok(Plan { on, once, days, minute, pct, back_pct, heat, heat_to_dc: Some(heat_to), ..Plan::default() })
 }
 
 fn days_said(p: &Plan) -> String {
@@ -963,7 +1019,7 @@ async fn change(
         let was = p.named();
         let new = Plan { id: p.id, account: p.account, at_ms: now, run: p.run.take(), last: p.last.take(), ..to };
         let same = |a: &Plan, b: &Plan| {
-            let of = |p: &Plan| (p.on, p.once, p.days, p.minute, p.pct, p.back_pct, p.heat);
+            let of = |p: &Plan| (p.on, p.once, p.days, p.minute, p.pct, p.back_pct, p.heat, p.heat_to());
             of(a) == of(b)
         };
         let changed = !same(p, &new);
@@ -1015,6 +1071,8 @@ mod tests {
             plugged: Some((true, 0)),
             charging: Some((false, 0)),
             limit: Some((80, 0)),
+            // (a cold battery, read all the time)
+            temp: Some((5.0, u64::MAX)),
             ..Car::default()
         }
     }
@@ -1242,6 +1300,117 @@ mod tests {
     }
 
     #[test]
+    fn the_heating_goes_off_once_the_battery_is_as_warm_as_asked_for() {
+        let on = |to: Option<u16>| {
+            let (mut p, c) = (Plan { heat: true, heat_to_dc: to, ..plan() }, car());
+            assert_eq!(go(&mut p, &c, SEVEN - HEAT_MS), Some(What::Raise));
+            ok(&mut p, What::Raise, SEVEN - HEAT_MS);
+            assert_eq!(go(&mut p, &c, SEVEN - HEAT_MS), Some(What::HeatOn));
+            ok(&mut p, What::HeatOn, SEVEN - HEAT_MS);
+            (p, c)
+        };
+        for (to, below, there) in [(Some(300), 29.9, 30.0), (None, 24.9, 25.0)] {
+            let (mut p, mut c) = on(to);
+            c.temp = Some((below, SEVEN - 20 * MIN));
+            assert_eq!(go(&mut p, &c, SEVEN - 20 * MIN), None);
+            c.temp = Some((there, SEVEN - 19 * MIN));
+            assert_eq!(go(&mut p, &c, SEVEN - 19 * MIN), Some(What::HeatOff));
+            // held there: on again 5 °F below, not before, and never by an old reading
+            ok(&mut p, What::HeatOff, SEVEN - 19 * MIN);
+            c.temp = Some((there - 2.7, SEVEN - 17 * MIN));
+            assert_eq!(go(&mut p, &c, SEVEN - 17 * MIN), None);
+            assert!(p.run.as_ref().unwrap().heat.warm);
+            c.temp = Some((there - 2.8, SEVEN - 26 * MIN));
+            assert_eq!(go(&mut p, &c, SEVEN - 15 * MIN), None);
+            c.temp = Some((there - 2.8, SEVEN - 15 * MIN));
+            assert_eq!(go(&mut p, &c, SEVEN - 15 * MIN), Some(What::HeatOn));
+            ok(&mut p, What::HeatOn, SEVEN - 15 * MIN);
+            c.temp = Some((there, SEVEN - 8 * MIN));
+            assert_eq!(go(&mut p, &c, SEVEN - 8 * MIN), Some(What::HeatOff));
+            ok(&mut p, What::HeatOff, SEVEN - 8 * MIN);
+            // not for the last minutes
+            c.temp = Some((there - 5.0, SEVEN - 5 * MIN));
+            assert_eq!(go(&mut p, &c, SEVEN - 5 * MIN), None);
+        }
+        // warm already: it never comes on; an old reading does not count as one
+        for (age, what) in [(MIN, None), (BLIND_MS + 1, Some(What::HeatOn))] {
+            let (mut p, mut c) = (Plan { heat: true, ..plan() }, car());
+            (c.soc, c.temp) = (Some(95.0), Some((26.0, SEVEN - HEAT_MS - age)));
+            assert_eq!(go(&mut p, &c, SEVEN - HEAT_MS), what);
+        }
+        // not without knowing how warm it is: off after ten minutes, also when the readings stop later
+        let (mut p, mut c) = on(None);
+        c.temp = None;
+        assert_eq!(go(&mut p, &c, SEVEN - HEAT_MS + BLIND_MS - 1), None);
+        assert_eq!(go(&mut p, &c, SEVEN - HEAT_MS + BLIND_MS), Some(What::HeatOff));
+        let (mut p, mut c) = on(None);
+        c.temp = Some((15.0, SEVEN - 30 * MIN));
+        assert_eq!(go(&mut p, &c, SEVEN - 20 * MIN), None);
+        assert_eq!(go(&mut p, &c, SEVEN - 20 * MIN + 1), Some(What::HeatOff));
+        assert!(p.run.unwrap().heat.blind);
+        // turned off by the person while it heats: off at once, and the charge goes on
+        let (mut p, c) = on(None);
+        p.heat = false;
+        p.stop(SEVEN - 30 * MIN);
+        assert_eq!(go(&mut p, &c, SEVEN - 30 * MIN), Some(What::Raise));
+        ok(&mut p, What::Raise, SEVEN - 30 * MIN);
+        assert_eq!(go(&mut p, &c, SEVEN - 30 * MIN), Some(What::HeatOff));
+    }
+
+    #[test]
+    fn unplugged_it_all_ends_and_stays_ended() {
+        // while it heats, holds the temperature, or only heats as the car is full enough; plugged in again soon after
+        for (soc, holds) in [(80.0, false), (80.0, true), (95.0, false), (95.0, true)] {
+            let (mut p, mut c) = (Plan { heat: true, ..plan() }, car());
+            c.soc = Some(soc);
+            let mut t = SEVEN - HEAT_MS;
+            if soc < 90.0 {
+                assert_eq!(go(&mut p, &c, t), Some(What::Raise));
+                ok(&mut p, What::Raise, t);
+            }
+            assert_eq!(go(&mut p, &c, t), Some(What::HeatOn));
+            ok(&mut p, What::HeatOn, t);
+            if holds {
+                t += 10 * MIN;
+                c.temp = Some((25.0, t));
+                assert_eq!(go(&mut p, &c, t), Some(What::HeatOff));
+                ok(&mut p, What::HeatOff, t);
+            }
+            t += MIN;
+            (c.plugged, c.temp) = (Some((false, t)), Some((5.0, u64::MAX)));
+            let mut sent = Vec::new();
+            for n in 0..30 {
+                if let Some(w) = go(&mut p, &c, t + n * MIN) {
+                    ok(&mut p, w, t + n * MIN);
+                    sent.push(w);
+                }
+                if n == 3 {
+                    c.plugged = Some((true, t + n * MIN));
+                }
+            }
+            let lower = (soc < 90.0).then_some(What::Lower);
+            let off = (!holds).then_some(What::HeatOff);
+            assert_eq!(sent, lower.into_iter().chain(off).collect::<Vec<_>>(), "{soc} {holds}");
+            assert_eq!(p.run, None);
+        }
+        // not raised yet, as the charge is a quick one: the same
+        let (mut p, mut c) = (Plan { heat: true, ..plan() }, car());
+        let quick = |p: &mut Plan, c: &Car, now| step(p, c, 20 * MIN, None, tz::Tz::UTC, now);
+        assert_eq!(quick(&mut p, &c, SEVEN - HEAT_MS), Some(What::HeatOn));
+        ok(&mut p, What::HeatOn, SEVEN - HEAT_MS);
+        // driven off before it could be sent, which failed often: at once when it is parked
+        (c.plugged, c.moving) = (Some((false, SEVEN - 40 * MIN)), true);
+        p.run.as_mut().unwrap().heat.next_ms = SEVEN + HOUR;
+        assert_eq!(quick(&mut p, &c, SEVEN - 40 * MIN), None);
+        c.moving = false;
+        assert_eq!(quick(&mut p, &c, SEVEN - 30 * MIN), Some(What::HeatOff));
+        ok(&mut p, What::HeatOff, SEVEN - 30 * MIN);
+        c.plugged = Some((true, SEVEN - 25 * MIN));
+        assert_eq!(quick(&mut p, &c, SEVEN - 15 * MIN), None);
+        assert_eq!((&p.run, p.last.unwrap().end), (&None, End::Left));
+    }
+
+    #[test]
     fn a_heating_that_fails_or_a_car_that_leaves() {
         // a car that can't do it is asked a few times, and charges all the same
         let (mut p, c) = (Plan { heat: true, ..plan() }, car());
@@ -1304,6 +1473,7 @@ mod tests {
             (400, json!({ "minute": 420, "pct": 90.5, "back_pct": 80 })),
             (400, json!({ "minute": 420, "pct": 90, "back_pct": 80, "other": 1 })),
             (400, json!({ "minute": 420, "pct": 90, "back_pct": 80, "on": 1 })),
+            (400, json!({ "minute": 420, "pct": 90, "back_pct": 80, "heat_to_dc": 490 })),
             (422, json!({ "minute": 420, "pct": 80, "back_pct": 80 })),
             (422, json!({ "minute": 420, "pct": 90, "back_pct": 80, "days": 0 })),
         ] {

@@ -12,6 +12,7 @@ import * as api from '../shared/api.js';
 import { noAnswer } from '../shared/carcommands.js';
 import { h } from '../shared/dom.js';
 import { formatTime } from '../shared/time.js';
+import { getUnits } from '../shared/units.js';
 import { confirmDialog, dialogBusy, openDialog } from '../core/dialog.js';
 import { flash } from '../core/flash.js';
 import { dur, qt, when } from '../core/fmt.js';
@@ -19,7 +20,7 @@ import { field, form } from '../core/form.js';
 import { icon } from '../core/icons.js';
 import { morphChildren } from '../core/morph.js';
 import { note, panel, tag } from '../core/page.js';
-import { commands, daysField, timeField } from './schedules-dialogs.js';
+import { commands, daysField, tempField, timeField } from './schedules-dialogs.js';
 import * as M from './ready-math.js';
 
 const clock = (min) => formatTime(min * 60_000, 'UTC');
@@ -27,6 +28,7 @@ const clock = (min) => formatTime(min * 60_000, 'UTC');
 export function readyPanel(ctx, { car, name }) {
   const path = api.apiPath`cars/${car}/control/ready`;
   const el = h('div', { class: 'rd-box', hidden: true });
+  const unit = getUnits().temperature === 'f' ? 'f' : 'c';
   let d = null, busy = false;
   const plan = (id) => d.items.find((p) => p.id === id) || null;
 
@@ -46,20 +48,22 @@ export function readyPanel(ctx, { car, name }) {
   const put = (p, change) => api.put(api.apiPath`cars/${car}/control/ready/${p.id}`, { ...M.bodyOf(p), ...change });
 
   async function edit(p = null) {
-    const v = p || { ...M.FRESH, heat: false };
+    const v = p || M.FRESH;
     const minute = timeField({ name: 'minute', label: 'Ready at', value: v.minute, hint: 'In the car’s own time.' });
     const pct = (n, label, hint) => field({ name: n, label, type: 'number', value: v[n], hint, attrs: { min: 50, max: 100, step: 1 } });
     const once = field({ name: 'once', label: 'Only once', type: 'checkbox', value: v.once, hint: 'The next time it is that late, then it turns itself off.' });
     const days = daysField({ value: v.days });
-    const heat = field({ name: 'heat', label: 'Heat the battery too', type: 'checkbox', value: v.heat, hint: d.may_heat ? 'For the last 45 minutes, while plugged in, so it is warm when you leave.' : 'Your account may not use this car’s climate, so it can’t be turned on here.' });
+    const heat = field({ name: 'heat', label: 'Heat the battery too', type: 'checkbox', value: v.heat, hint: d.may_heat ? 'In the last 45 minutes, while plugged in, so it is warm when you leave.' : 'Your account may not use this car’s climate, so it can’t be turned on here.' });
     heat.input.disabled = !d.may_heat && !v.heat;
-    const again = () => { days.el.hidden = once.input.checked; };
-    once.input.addEventListener('change', again);
+    const to = tempField({ name: 'heat_to_dc', label: 'Heat to', value: v.heat_to_dc, unit, hint: `Heating stops about here, and starts again when the battery is ${unit === 'f' ? '5 °F' : '3 °C'} cooler, until the time above or you unplug. ${unit === 'f' ? '77 °F' : '25 °C'} is plenty for driving. The car itself goes to about ${unit === 'f' ? '120 °F' : '50 °C'} for fast charging, which is more than a daily drive needs.` });
+    const again = () => { days.el.hidden = once.input.checked; to.el.hidden = !heat.input.checked; };
+    for (const x of [once, heat]) x.input.addEventListener('change', again);
     again();
     const f = form({
-      fields: [minute, pct('pct', 'Charge to (%)'), pct('back_pct', 'Everyday limit (%)', 'The car waits at this, and goes back to it after.'), once, days, heat], submit: p ? 'Save' : 'Add', cls: 'sc-form',
+      fields: [minute, pct('pct', 'Charge to (%)'), pct('back_pct', 'Everyday limit (%)', 'The car waits at this, and goes back to it after.'), once, days, heat, to], submit: p ? 'Save' : 'Add', cls: 'sc-form',
       onSubmit: async (values) => {
-        const { body, errors } = M.check({ ...values, on: p ? p.on : true });
+        // (a temperature that is not used is not looked at)
+        const { body, errors } = M.check({ ...values, heat_to_dc: values.heat ? values.heat_to_dc : v.heat_to_dc, on: p ? p.on : true }, unit);
         if (Object.keys(errors).length) { f.setErrors(errors); f.fields.find((x) => errors[x.name])?.input.focus(); return; }
         await (p ? put(p, body) : api.post(path, body));
         dialogBusy(f.el, false);
@@ -85,7 +89,7 @@ export function readyPanel(ctx, { car, name }) {
   const off = (x) => (x ? h('div', { class: 'sc-job sc-job--warn' }, icon('warn', 'ico--sm'), h('span', { class: 'sc-job-text' }, x.text), x.fix ? setUp() : null) : null);
 
   function row(p) {
-    const t = title(p), says = { when: at, now: api.now() };
+    const t = title(p), says = { when: at, now: api.now(), unit };
     const again = () => plan(p.id);
     const heatOff = !p.heat && !d.may_heat;
     return h('li', { class: ['sc-item rd-item', !p.on && p.phase === 'off' && 'is-off'], dataset: { ready: p.id } },

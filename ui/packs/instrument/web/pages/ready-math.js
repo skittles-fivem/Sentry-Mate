@@ -1,10 +1,10 @@
 // The words of "Ready to drive" (docs/car-control.md, J.10), without the page: what a plan does now, what stood in its
 // way, and what is typed checked. Nothing here touches the page or sends anything. Tests: ui/tools/ready_math.test.js.
 
-import { daysText } from './schedules-math.js';
+import { daysText, tempText } from './schedules-math.js';
 
 /** What is asked for in a new one: a usual morning. */
-export const FRESH = Object.freeze({ on: true, once: false, days: 62, minute: 420, pct: 90, back_pct: 80, heat: false });
+export const FRESH = Object.freeze({ on: true, once: false, days: 62, minute: 420, pct: 90, back_pct: 80, heat: false, heat_to_dc: 250 });
 export const KEYS = Object.freeze(Object.keys(FRESH));
 export const bodyOf = (p) => Object.fromEntries(KEYS.map((k) => [k, p[k]]));
 
@@ -53,12 +53,15 @@ export function nowText(p, { when, now }) {
 }
 
 /** What the battery's heating does: { text, tone }, or null for a plan without it. */
-export function heatText(p, { when }) {
+export function heatText(p, { when, unit = 'c' }) {
   if (!p.heat) return null;
-  if (p.heating) return { text: 'Heating the battery now.', tone: 'ok' };
+  const to = tempText(p.heat_to_dc, unit);
+  if (p.heating) return { text: `Heating the battery to ${to} now.`, tone: 'ok' };
+  if (p.heat_warm) return { text: `The battery is warm. It is kept at about ${to} until it is time.`, tone: 'ok' };
+  if (p.heat_why === 'no_temperature') return { text: 'Heating stopped: the battery’s temperature was not known.', tone: 'warn' };
   if (p.heat_why) return { text: p.heat_why === 'car_refused' ? 'The car refused to heat its battery. Its software may be too old for that.' : `Battery not heated yet: ${heldText(p.heat_why)}.`, tone: 'warn' };
   if (p.phase === 'off' || p.heat_ms == null || p.why_not || p.heat_why_not || ['putting_back', 'ready'].includes(p.phase)) return null;
-  return { text: `Heats the battery from ${beside(p.heat_ms, p.ready_ms, when)}, while plugged in.`, tone: 'plain' };
+  return { text: `Heats the battery to ${to} from ${beside(p.heat_ms, p.ready_ms, when)}, while plugged in.`, tone: 'plain' };
 }
 
 const END = {
@@ -75,13 +78,17 @@ export function takesText(p, { dur, kw }) {
   return `Takes about ${dur(p.takes_min * 60_000)} (${from})`;
 }
 
+/** What the battery can be heated to, in tenths of a degree C. */
+export const HEAT = Object.freeze({ least: 100, most: 450 });
+
 /** What is typed, checked: { body, errors: { field: text } }. */
-export function check(v) {
+export function check(v, unit = 'c') {
   const errors = {}, whole = (n) => Number.isInteger(n) && n >= 50 && n <= 100;
   if (v.minute == null) errors.minute = 'Choose a time.';
   if (!whole(v.pct)) errors.pct = 'A whole number from 50 to 100.';
   if (!whole(v.back_pct)) errors.back_pct = 'A whole number from 50 to 100.';
   else if (whole(v.pct) && v.back_pct >= v.pct) errors.back_pct = 'Must be lower than what it charges to.';
+  if (v.heat && !(Number.isInteger(v.heat_to_dc) && v.heat_to_dc >= HEAT.least && v.heat_to_dc <= HEAT.most)) errors.heat_to_dc = `From ${tempText(HEAT.least, unit)} to ${tempText(HEAT.most, unit)}.`;
   if (!v.once && !v.days) errors.days = 'Pick at least one day.';
   return { body: bodyOf(v), errors };
 }

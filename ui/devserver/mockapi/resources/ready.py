@@ -15,7 +15,7 @@ from . import car_control_settings as rules
 MIN = 60_000
 MOST = 10
 HEAT_MS = 45 * MIN
-KEYS = ("on", "once", "days", "minute", "pct", "back_pct", "heat")
+KEYS = ("on", "once", "days", "minute", "pct", "back_pct", "heat", "heat_to_dc")
 BASE = "/api/v1/cars/{car}/control/ready"
 
 
@@ -63,7 +63,7 @@ def _shown(req, car, p, zone, soc):
            "may_edit": _granted(req, car, False) and (own or req.account["role"] == "admin"),
            "ready_ms": ready, "start_ms": ready and ready - lead, "takes_min": takes, "takes_kw": 7.4, "takes_from": "here",
            "phase": "waiting" if p["on"] else "off", "why": None, "why_not": _why_not(req, car),
-           "heat_ms": ready - HEAT_MS if ready and p["heat"] else None, "heating": False, "heat_why": None,
+           "heat_ms": ready - HEAT_MS if ready and p["heat"] else None, "heating": False, "heat_warm": False, "heat_why": None,
            "heat_why_not": _why_not(req, car, True) if p["heat"] else None, "last": None}
     out.update(_state(st)["shown"].get(p["id"], {}))
     return out
@@ -73,7 +73,7 @@ def view(req):
     car = req.params["car"]
     car_commands._seen(req, car)
     s, zone = _state(req.store), req.store.car_meta(car).get("time_zone") or "UTC"
-    now = {"soc_pct": 78.0, "limit_pct": 80, "plugged": True, **s["car"]}
+    now = {"soc_pct": 78.0, "limit_pct": 80, "plugged": True, "battery_c": 8.5, **s["car"]}
     return {"level": "edit" if _granted(req, car, False) else "view", "why_not": _why_not(req, car),
             "may_heat": _granted(req, car, False) and _granted(req, car, True), "heat_why_not": _why_not(req, car, True),
             "time_zone": zone, "most": MOST, "car": now,
@@ -83,8 +83,8 @@ def view(req):
 def _asked(req, car):
     b = req.json()
     wrong = {k: "There is no such field." for k in b if k not in KEYS}
-    out = {"on": True, "once": False, "days": 127, "heat": False, **b}
-    for k, least, most in (("days", 0, 127), ("minute", 0, 1439), ("pct", 50, 100), ("back_pct", 50, 100)):
+    out = {"on": True, "once": False, "days": 127, "heat": False, "heat_to_dc": 250, **b}
+    for k, least, most in (("days", 0, 127), ("minute", 0, 1439), ("pct", 50, 100), ("back_pct", 50, 100), ("heat_to_dc", 100, 450)):
         v = out.get(k)
         if type(v) is not int or not least <= v <= most:
             wrong[k] = f"Must be a whole number from {least} to {most}."
@@ -169,7 +169,7 @@ def dev(app, raw):
     if "add" in b:
         s["last_id"] += 1
         s["cars"].setdefault("c1", []).append({"on": True, "once": False, "days": 62, "minute": 420, "pct": 90, "back_pct": 80,
-                                               "heat": False, "account": "a1", "at_ms": app.clock.now(), **b["add"], "id": s["last_id"]})
+                                               "heat": False, "heat_to_dc": 250, "account": "a1", "at_ms": app.clock.now(), **b["add"], "id": s["last_id"]})
     s["shown"].update({int(k): v for k, v in b.get("shown", {}).items()})
     s["car"].update(b.get("car", {}))
     return {"last_id": s["last_id"]}

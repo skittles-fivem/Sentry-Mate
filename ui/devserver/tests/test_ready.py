@@ -7,7 +7,7 @@ from .helpers import ServerCase
 
 R = "/api/v1/cars/c1/control/ready"
 PLAN = {"minute": 420, "pct": 90, "back_pct": 80, "days": 62}
-FIELDS = """at_ms back_pct by days heat heat_ms heat_why heat_why_not heating id last may_edit minute on once pct phase ready_ms start_ms
+FIELDS = """at_ms back_pct by days heat heat_ms heat_to_dc heat_warm heat_why heat_why_not heating id last may_edit minute on once pct phase ready_ms start_ms
 takes_from takes_kw takes_min why why_not you""".split()
 
 
@@ -35,7 +35,7 @@ class Ready(ServerCase):
 
     def test_what_is_checked(self):
         for status, code, b in ((400, "bad_input", {**PLAN, "pct": 49}), (400, "bad_input", {**PLAN, "more": 1}),
-                                (400, "bad_input", {"pct": 90, "back_pct": 80}), (422, "invalid", {**PLAN, "days": 0}),
+                                (400, "bad_input", {"pct": 90, "back_pct": 80}), (400, "bad_input", {**PLAN, "heat_to_dc": 490}), (422, "invalid", {**PLAN, "days": 0}),
                                 (422, "invalid", {**PLAN, "back_pct": 90})):
             self.c.error("POST", R, status, code, body=b)
         self.c.error("GET", "/api/v1/cars/c999/control/ready", 404, "no_such_car")

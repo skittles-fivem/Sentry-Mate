@@ -55,10 +55,18 @@ test('Ready to drive', { skip, timeout: 120000 }, async (t) => {
       await dialog.getByText('Must be lower than what it charges to.').waitFor();
       assert.deepEqual(sent, []);
       await dialog.getByLabel('Everyday limit (%)').fill('75');
+      assert.equal(await dialog.getByLabel(/^Heat to/).isVisible(), false);
       await dialog.getByLabel('Heat the battery too').check();
+      const to = dialog.getByLabel(/^Heat to/), f = (await dialog.locator('label', { hasText: 'Heat to (' }).textContent()).includes('F');
+      assert.equal(await to.inputValue(), f ? '77' : '25.0');
+      await to.fill('120');
+      await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+      await dialog.getByText(/^From (50|10)/).waitFor();
+      assert.deepEqual(sent, []);
+      await to.fill(f ? '86' : '30');
       await dialog.getByRole('button', { name: 'Add', exact: true }).click();
       await says(/90% and warm by 7:00 AM/);
-      assert.deepEqual(sent, [['POST', { on: true, once: false, days: 62, minute: 420, pct: 90, back_pct: 75, heat: true }]]);
+      assert.deepEqual(sent, [['POST', { on: true, once: false, days: 62, minute: 420, pct: 90, back_pct: 75, heat: true, heat_to_dc: 300 }]]);
       await page.getByRole('button', { name: 'Delete 90% and warm by 7:00 AM' }).click();
       await page.locator('dialog[open]').getByRole('button', { name: 'Delete' }).click();
       await says(/None/);
@@ -74,7 +82,7 @@ test('Ready to drive', { skip, timeout: 120000 }, async (t) => {
       await heat.click();
       await says(/90% and warm by 7:00 AM/);
       assert.equal(await heat.getAttribute('aria-pressed'), 'true');
-      await says(/Heats the battery from .*6:15 AM/);
+      await says(/Heats the battery to .* from 6:15 AM/);
       await page.locator('[data-ready-on]').uncheck({ force: true });
       await page.waitForFunction(() => document.querySelector('.rd-item.is-off'));
       assert.deepEqual(sent.map(([m, b]) => [m, b.heat, b.on]), [['PUT', true, true], ['PUT', true, false]]);
