@@ -1888,6 +1888,12 @@ async fn a_new_certificate() {
 const THIS_BUILD: &str = "1111111aaaabbbbccccddddeeeeffff000011112";
 const NEWEST_BUILD: &str = "abc1234aaaabbbbccccddddeeeeffff000011112";
 
+/// A notice's text without the year of the made-up build: it is said once that year is over in the time zone the date is
+/// told in, and these tests run in any year.
+fn without_year(message: &Value) -> String {
+    message.as_str().unwrap().replace(", 2026,", ",")
+}
+
 /// `/release` and `/release/check`: off by default (and "Check now" refused while off), turning it on checks at once,
 /// a newer build with its titles, the admins' `release_available` notice, `/about` `build`, `/network`'s row.
 #[tokio::test(flavor = "multi_thread")]
@@ -1966,14 +1972,14 @@ async fn release_check_against_a_fake_github() {
     let notice = items.as_array().unwrap().iter().find(|i| i["code"] == "release_available").cloned().unwrap();
     assert_eq!(notice["level"], "info");
     assert_eq!(notice["fix_link"], "/help#about");
-    assert_eq!(notice["message"], "A newer build is ready: build 57, Nov 24, 2 changes.");
+    assert_eq!(without_year(&notice["message"]), "A newer build is ready: build 57, Nov 24, 2 changes.");
     // the date is said in the server's time zone: 10:00 UTC on Nov 24 is already Nov 25 at UTC+14
     let v = ok(&mut admin, "/api/v1/settings").await["version"].as_u64().unwrap();
     let r = admin.patch("/api/v1/settings", json!({ "version": v, "default_time_zone": "Pacific/Kiritimati" })).await;
     assert_eq!(r.status, 200, "{}", r.text());
     let items = ok(&mut admin, "/api/v1/notices").await["items"].clone();
     let zoned = items.as_array().unwrap().iter().find(|i| i["code"] == "release_available").cloned().unwrap();
-    assert_eq!(zoned["message"], "A newer build is ready: build 57, Nov 25, 2 changes.");
+    assert_eq!(without_year(&zoned["message"]), "A newer build is ready: build 57, Nov 25, 2 changes.");
     // an account that chose its own time zone is told the date in it: still Nov 24 in Los Angeles
     let r = admin.patch("/api/v1/me/preferences", json!({ "time_zone": "Not/AZone" })).await;
     assert_eq!((r.status, r.code()), (422, Some("invalid".into())), "{}", r.text());
@@ -1982,7 +1988,7 @@ async fn release_check_against_a_fake_github() {
     assert_eq!(r.json()["time_zone"], "America/Los_Angeles");
     let items = ok(&mut admin, "/api/v1/notices").await["items"].clone();
     let mine = items.as_array().unwrap().iter().find(|i| i["code"] == "release_available").cloned().unwrap();
-    assert_eq!(mine["message"], "A newer build is ready: build 57, Nov 24, 2 changes.");
+    assert_eq!(without_year(&mine["message"]), "A newer build is ready: build 57, Nov 24, 2 changes.");
     // back to Automatic: the server's zone again
     let r = admin.patch("/api/v1/me/preferences", json!({ "time_zone": null })).await;
     assert_eq!((r.status, r.json()["time_zone"].clone()), (200, Value::Null), "{}", r.text());
