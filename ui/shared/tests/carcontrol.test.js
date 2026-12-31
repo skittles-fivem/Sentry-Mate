@@ -147,8 +147,8 @@ test('a car\'s change: only what differs, and whether it allows more', () => {
   assert.equal(ccCarAdds(car({ verbs_off: ['unlock'] }), car()), true);
   assert.deepEqual(ccCarWords(a, car({ ...a, groups: ['comfort'], verbs_off: ['climate-on'], remote_start: true, min: { password: false } })),
     ['Off: Access', 'Not allowed: Turn climate on', 'On: Driving without a key (remote start)', 'Risky commands no longer ask everyone for their password']);
-  // nothing is offered for what is not there; a change of what is stored for it has words all the same
-  assert.ok(!('schedules' in CC_FLAGS));
+  // commands at set times: a switch like the others
+  assert.equal(CC_FLAGS.schedules[0], 'Commands at set times');
   assert.deepEqual(ccCarWords(car({ schedules: true }), car()), ['Off: Commands at set times']);
   assert.deepEqual(ccCarNeeds(car({ remote_start: true, key_mgmt: true, groups: ['admin'] })), [{ flag: 'remote_start', group: 'access' }]);
 });

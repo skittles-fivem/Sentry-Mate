@@ -78,15 +78,15 @@ async fn send(
 }
 
 /// What an account may see of a car's commands.
-struct Role {
-    word: &'static str,
+pub(super) struct Role {
+    pub(super) word: &'static str,
     account: u64,
     viewer: Viewer,
 }
 
 impl Role {
     /// `404 no_such_car` without a control role.
-    fn of(app: &AppState, v: &Viewer, car: CarId) -> ApiResult<Role> {
+    pub(super) fn of(app: &AppState, v: &Viewer, car: CarId) -> ApiResult<Role> {
         let s = settings::load(&*app.service::<Engine>()?)?;
         let p = Person::of(app, v.id()).ok_or_else(ApiError::not_signed_in)?;
         let word = perm::role(&s, p.who(car), &ids::car(car), app.now()).ok_or_else(ApiError::no_such_car)?;
@@ -213,7 +213,7 @@ fn verbs(app: &AppState, st: &St, car: CarId, role: &Role) -> ApiResult<Vec<Valu
 
 /// The car's state: from its CAN frames where they say it, else as the Pi read it, each with where it is from and how
 /// old it is.
-fn car_state(app: &AppState, l: Option<&Link>, car: CarId) -> Value {
+pub(super) fn car_state(app: &AppState, l: Option<&Link>, car: CarId) -> Value {
     let now = app.now();
     // (state key -> value, when)
     let mut pi: BTreeMap<String, (Value, u64)> = l.map(|l| l.said.clone()).unwrap_or_default();

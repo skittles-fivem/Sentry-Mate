@@ -138,3 +138,16 @@
 :root[data-phone] .sc-fold > summary { min-height: var(--tap); align-content: center; }
 :root[data-phone] .sc-item-side .switch { margin: round(0.625rem, var(--e)) round(0.25rem, var(--e)); }
 :root[data-phone] .sc-item-side .switch input { inset: round(-0.625rem, var(--e)) round(-0.25rem, var(--e)); width: auto; height: auto; }
+
+/* ready to drive (pages/ready-charge.js) */
+.rd-box[hidden] { display: none; }
+.rd-now { display: flex; align-items: flex-start; gap: round(0.375rem, var(--e)); font-size: 0.9375rem; color: var(--text-2); }
+.rd-now > .ico { flex: none; margin-top: round(0.1875rem, var(--e)); color: var(--text-3); }
+.rd-now > span { min-width: 0; }
+.rd-now--ok { color: var(--text); }
+.rd-now--ok > .ico { color: var(--live-ink); }
+.rd-now--warn { color: var(--text); }
+.rd-now--warn > .ico { color: var(--warm-ink); }
+.rd-heat.is-on { background: var(--warm-soft); border-color: var(--warm-line); }
+.rd-heat.is-on .ico { color: var(--warm-ink); }
+.rd-panel .sc-origin:empty { display: none; }

@@ -103,6 +103,11 @@ events go every 250 ms while they change, every 2 s while only their times move,
 `{ scene?, next?, step_ms?, edit?, add?, remove?, origin?, warmup?, car_read?, gear?, asleep?, pi? }`; `next` says how the next
 commands end, for example `{ status: "refused", code: "changed_on_pi" }`, `{ read_back: false }` or `{ status: "silent" }`.
 
+`/cars/{car}/control/ready` (`mockapi/resources/ready.py`): the plans of "Ready to drive", kept but never run. `POST /__dev/ready`
+(the dev server only, no sign-in) `{ clear?, add?, shown?, car?, set_times? }` puts one there for `c1` (`add`), changes what is
+shown of one (`shown: { "1": { phase: "charging" } }`) or of the car, and turns the car's switch for commands at set times on or
+off. `ui/devserver/tests/test_ready.py`.
+
 `POST /__dev/live-streams-file` `{ readable }` (the dev server only, no sign-in) stands for the real server's file of the
 cars' live stream switches being unreadable (`false`) or readable again (`true`): while it is not, a sale leaves the
 car's Overview switch as it was and marking a sold car not sold is `503 streams_unreadable` (with `Retry-After`; the car

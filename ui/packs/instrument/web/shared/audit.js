@@ -125,6 +125,8 @@ const BY_GROUP = {
     'car-control-admin-gained': 'An admin came to see a controlled car',
     'car-control-changed': 'Changed a car’s control',
     'car-control-grant-changed': 'Changed what an account may do with a car',
+    'car-control-ready-changed': 'Changed when a car is to be ready',
+    'car-control-ready-missed': 'A car was not charged in time',
     'car-control-steps-changed': 'Changed what one’s own risky commands ask for',
     'car-control-switched': 'Turned car control on or off',
     'car-link-acknowledged': 'Looked at a Sentry USB warning',

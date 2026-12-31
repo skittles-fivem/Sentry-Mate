@@ -79,6 +79,8 @@ pub const CODES: &[Code] = &[
     c("car-control-admin-gained", CTRL, Some("account"), "An admin came to see a car whose control is on"),
     c("car-control-changed", CTRL, Some("car"), "Changed a car's control"),
     c("car-control-grant-changed", CTRL, Some("account"), "Changed what an account may do with a car"),
+    c("car-control-ready-changed", CTRL, Some("car"), "Changed when a car is to be charged and ready"),
+    c("car-control-ready-missed", CTRL, Some("car"), "A car was not charged by the time it was to be ready"),
     c("car-control-steps-changed", CTRL, Some("account"), "Changed what an account's own risky car commands ask for"),
     c("car-control-switched", CTRL, Some("settings"), "Turned car control on or off for every car"),
     c("car-full-rebuild", CARS, Some("car"), "Ran a full rebuild"),

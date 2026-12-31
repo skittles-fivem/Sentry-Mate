@@ -95,12 +95,10 @@ export const CC_FLAGS = Object.freeze({
   remote_start: ['Driving without a key (remote start)', 'Admins can start the car so that it can be driven without a key. Needs Access on.', ['remote-start']],
   key_mgmt: ['Add and remove car keys', 'Admins can add a key to the car, or remove one. Needs Car settings on.', ['key-add', 'key-remove']],
   key_temporary: ['Temporary keys', 'Admins can give a key that ends by itself. Needs Car settings on.', ['key-temporary']],
+  schedules: ['Commands at set times', 'Sentry Mate may send commands by itself: “Ready to drive” on the Schedules page charges the car, and heats its battery, by the time you leave. Needs Charging on, and Climate for the heating. Never a risky command.', []],
 });
 /** The group each of them needs. */
-const FLAG_GROUP = { remote_start: 'access', key_mgmt: 'admin', key_temporary: 'admin' };
-/** A switch the server keeps for what is not there yet (nothing sends a command at a set time): never shown. What is
- * stored for it stays, and a change of it still has words. */
-const FLAG_HIDDEN = { schedules: 'Commands at set times' };
+const FLAG_GROUP = { remote_start: 'access', key_mgmt: 'admin', key_temporary: 'admin', schedules: 'charging' };
 const FLAG_OF = Object.fromEntries(Object.entries(CC_FLAGS).flatMap(([k, f]) => f[2].map((v) => [v, k])));
 /** The switch a command needs beside its group ('remote_start'), or null. */
 export const ccFlagOf = (verb) => FLAG_OF[verb] || null;
@@ -303,7 +301,7 @@ export function ccCarWords(a, b) {
   list('Off', gone(a.groups, b.groups), (g) => ccGroup(g).name);
   list('Allowed again', gone(a.verbs_off, b.verbs_off), ccVerb);
   list('Not allowed', gone(b.verbs_off, a.verbs_off), ccVerb);
-  for (const k of FLAG_KEYS) if (!!a[k] !== !!b[k]) out.push(`${b[k] ? 'On' : 'Off'}: ${CC_FLAGS[k]?.[0] || FLAG_HIDDEN[k]}`);
+  for (const k of FLAG_KEYS) if (!!a[k] !== !!b[k]) out.push(`${b[k] ? 'On' : 'Off'}: ${CC_FLAGS[k][0]}`);
   const step = (on, what) => out.push(`Risky commands ${on ? 'ask everyone for' : 'no longer ask everyone for'} ${what}`);
   if (!!a.min?.password !== !!b.min?.password) step(b.min?.password, 'their password');
   if (!!a.min?.code !== !!b.min?.code) step(b.min?.code, 'their 2FA code');

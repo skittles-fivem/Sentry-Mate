@@ -426,6 +426,13 @@ pub struct LiveBasis {
     lv_at_ms: Option<u64>,
 }
 
+impl LiveBasis {
+    /// The charge under way.
+    pub fn charge(&self) -> Option<model::ChargeId> {
+        self.current.as_ref().map(|c| c.id)
+    }
+}
+
 /// [`NowView::flags`] as values, before they are written as JSON ([`flags_json`]): the live stream's go over them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct FlagVals {

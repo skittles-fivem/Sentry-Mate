@@ -464,6 +464,7 @@ pub fn settings_offline(db: &db::Db, n: &Note) -> Result<(), Fail> {
         let gained = out_of_list(m.get_mut("admin_gained"), |g| is_text(&g["car"], &slug));
         Edit::when(had || gained)
     })?;
+    edit_setting(db, control::ready::KEY, |m| Edit::when(out_of_map(m.get_mut("cars"), &slug)))?;
     edit_setting(db, control::pairing::KEY, |m| {
         let had = out_of_map(m.get_mut("cars"), &slug);
         let none = m.get("cars").and_then(Value::as_object).is_none_or(Map::is_empty);
@@ -906,6 +907,7 @@ mod tests {
             json!({ "on": true, "cars": { "c1": { "on": true }, "c10": { "on": true } },
                     "admin_gained": [{ "car": "c1" }, { "car": "c10" }], "later": 1 }),
         );
+        set(control::ready::KEY, json!({ "last_id": 4, "cars": { "c1": [{ "id": 1 }], "c10": [{ "id": 4 }] } }));
         set(control::pairing::KEY, json!({ "cars": { "c1": { "a": 1 } } }));
         set(mqtt::KEY, json!({ "enabled": true, "cars": [1], "version": 4 }));
         set(
@@ -924,6 +926,7 @@ mod tests {
                 Some(json!({ "on": true, "cars": { "c10": { "on": true } }, "admin_gained": [{ "car": "c10" }],
                              "later": 1 }))
             );
+            assert_eq!(read(control::ready::KEY), Some(json!({ "last_id": 4, "cars": { "c10": [{ "id": 4 }] } })));
             assert_eq!(read(control::pairing::KEY), None);
             // the only car it published: none is published now, never every car
             assert_eq!(read(mqtt::KEY), Some(json!({ "enabled": true, "cars": [], "version": 5 })));

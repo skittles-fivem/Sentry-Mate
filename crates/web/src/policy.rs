@@ -21,7 +21,7 @@
 //!   CAN Bridge keys, `settings/mqtt`, `network`, `system/*`, imports, logs, the two-step rule, `integrations/*`, car control's
 //!   pairing).
 //! - **Changing** is for admins, except [`WATCH_WRITES`] (saved trips, the places preview, the pack list's own
-//!   choice, an account's own car-control steps) and [`CONTROL_WRITES`] (car commands, whose handler checks what the
+//!   choice, an account's own car-control steps) and [`CONTROL_WRITES`] (car commands and the ready-by plans, whose handler checks what the
 //!   account may do): a route nobody listed is admin-only, so a new route can't forget it.
 //!
 //! A JSON body on a public route is small and quick ([`public_body`]), and a restore's is read only from a browser that
@@ -92,10 +92,15 @@ pub const WATCH_WRITES: &[(&str, &str)] = &[
     ("PUT", "/account/car-control"),
 ];
 
-/// Car commands (method, route pattern below `/api/v1`): for every signed-in account as far as the guard goes; the
+/// Car commands and the ready-by plans (method, route pattern below `/api/v1`): for every signed-in account as far as the guard goes; the
 /// handler asks [`crate::control::perm::may`].
-pub const CONTROL_WRITES: &[(&str, &str)] =
-    &[("POST", "/cars/{car}/commands"), ("POST", "/cars/{car}/schedules/commands")];
+pub const CONTROL_WRITES: &[(&str, &str)] = &[
+    ("POST", "/cars/{car}/commands"),
+    ("POST", "/cars/{car}/schedules/commands"),
+    ("POST", "/cars/{car}/control/ready"),
+    ("PUT", "/cars/{car}/control/ready/{plan}"),
+    ("DELETE", "/cars/{car}/control/ready/{plan}"),
+];
 
 /// Car control's routes (`p` below `/api/v1`): only a browser's session opens them. A request that brings a token, in
 /// `Authorization` or as `?token=`, is refused even with a good cookie beside it, so that no token made for reading

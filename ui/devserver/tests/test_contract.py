@@ -110,6 +110,7 @@ class Contract(ServerCase):
         cls.ids["command"] = car_commands._row(x, {"kind": "account", "id": "a1"}, "flash", {},
                                                cls.server.app.clock.now() - 3_600_000)["id"]
         x["log"][-1]["status"] = "done"
+        cls.ids["plan"] = "1"
         cls.bodies = []
         cls.GET_IDS = dict(cls.GET_IDS, **{"/api/v1/cars/{car}/commands/{id}": {"id": cls.ids["command"]}})
         # a server of its own with the schedules of a paired car: here c1 is paired only by the writes below
@@ -540,6 +541,11 @@ class Contract(ServerCase):
             ("POST", "/api/v1/cars/{car}/control/acknowledge", lambda: (None, {}, None)),
             ("POST", "/api/v1/cars/{car}/commands", self.command),
             ("POST", "/api/v1/cars/{car}/schedules/commands", self.schedule_command),
+            ("POST", "/api/v1/cars/{car}/control/ready",
+             lambda: (None, {"minute": 420, "pct": 90, "back_pct": 80, "days": 62, "heat": True}, None)),
+            ("PUT", "/api/v1/cars/{car}/control/ready/{plan}",
+             lambda: (None, {"minute": 450, "pct": 90, "back_pct": 80, "once": True}, None)),
+            ("DELETE", "/api/v1/cars/{car}/control/ready/{plan}", lambda: (None, None, None)),
             # (its Sentry USB is heard, since the command before)
             ("POST", "/api/v1/cars/{car}/pi-logs/ask", lambda: (None, {}, None)),
             ("POST", "/api/v1/cars/{car}/control/off", lambda: (None, {"confirm_password": "sentry-mate-dev"}, None)),

@@ -835,7 +835,7 @@ The db setting `car_control` holds one JSON document. Changes go through `settin
   - `car.car_code` is SM's "Require the car code" for the car (B.5).
   - A user can always add steps on top of the minimums, never remove one an admin set.
 - **Schedules (S.7):** the car enables the feature by listing `"schedules"` in `car.groups` (default absent = off). A grant's `sched` ∈ `none` (default), `view`, `edit`. `"schedules"` may never appear in a grant's `groups`, and no `schedules`-group verb (`sched-add`, `sched-edit`, `sched-delete`, `warmup-set`) may appear in `allow`; such a save is refused 400. `warmup-test-start`/`-stop` are `comfort` verbs and may be in `allow` like any comfort verb (S.7). A viewer grant with `sched:"edit"` is refused 400. `deny` may name S verbs (it still wins).
-- Not to be confused with `car.schedules` (bool), the J.10 flag for SM-run **scheduled commands**. The group `schedules` is the car's and the Pi's own schedules (S).
+- Not to be confused with `car.schedules` (bool), the J.10 flag for SM-run **scheduled commands** ("Commands at set times" on the Car control page). The group `schedules` is the car's and the Pi's own schedules (S).
 
 - `admin_gained`: `[{car, account, at_ms}]`, the admins who came to see a car with its control on (F.1), for the notice the other admins get for 7 days.
 - `admin_cc` holds each admin's car-code slot **for that car** (slots are per Pi, so per car). An admin sets only their own entry.
@@ -1618,6 +1618,10 @@ Each step ships with its tests, the `docs/ui-api.md` text, devserver mock entrie
     - The scheduled envelope's `idem` uses Idempotency-Key = `sched-<id>-<scheduled fire time in epoch ms>`, so a scheduler restart cannot fire one slot twice.
     - Schedules are off by default per car (`car.schedules:false`, a car flag on the Car control page); a schedule is disabled, not deleted, when its creator loses the right (F.3).
     - Audit `car-schedule-changed`.
+    - **As built (2026-12-31), its first use: "Ready by"** (`control::ready`, `docs/ui-api.md` "Car control: ready by a time"). A plan says a time, days (or once), a % and the everyday limit to go back to, and whether the battery is heated too. No free list of verbs: it sends `set-charge-limit`, `charge-start` and `battery-precondition` alone. Nothing changes on the wire or at the Pi. Where it differs from the lines above:
+      - A plan is tried again while the Pi is offline or a command fails, until its time: each try is a command with a key of its own (`sched-<id>-<time of the try>`), and setting the same limit twice does nothing.
+      - It is not disabled when its creator loses the right: it stays, sends nothing and says why. A limit it raised, or a heating it turned on, is put back only while the right is there; else a notice says so after an hour.
+      - The routes are `GET`/`POST /cars/{car}/control/ready` and `PUT`/`DELETE …/{plan}`, the page is Schedules, the audit codes are `car-control-ready-changed` and `car-control-ready-missed`.
 11. **J.11 Schedule sync, server side (M)** (needs J.5; ships when a Pi with I.9 is out, hidden until the Pi status lists the S verbs):
     - `carlink`: the `t:"sched"` type, the S verbs in the registry (args validators of S.3, `tier`/`wake` by args, `PS`), the internal flag on the old schedule rows, vectors (a `sched` message, item ids, negative deci-°C).
     - Broker: `…/sched` publish with retain for carlink only, the in-memory retained store, `retained()`/`clear_retained()`, delivery of the retained copy to the internal subscriber.

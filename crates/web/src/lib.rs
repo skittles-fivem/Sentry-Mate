@@ -187,6 +187,8 @@ pub struct Inner {
     pub control: control::service::Service,
     /// What the schedules of the cars and their Pis keep in memory ([`control::sched`]).
     pub control_sched: control::sched::Scheds,
+    /// When the ready-by plans are looked at next ([`control::ready`]).
+    pub control_ready: control::ready::Ready,
     /// The uploads of the cars' Sentry USBs being taken now, and each one's rate ([`resources::pi_logs`]).
     pub pi_uploads: resources::pi_logs::Taking,
     /// The web side's own writes to the data folder under way ([`writes`]): a stop of the web side waits for them.
@@ -378,6 +380,7 @@ impl Builder {
             control_keys,
             control,
             control_sched: control::sched::Scheds::default(),
+            control_ready: control::ready::Ready::default(),
             pi_uploads: resources::pi_logs::Taking::default(),
             web_writes: self.web_writes,
             services: self.services,

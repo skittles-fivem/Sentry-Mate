@@ -38,6 +38,9 @@ pub struct Curve {
     pub charges: usize,
 }
 
+/// A latitude and a longitude.
+type Spot = (f64, f64);
+
 /// What the car's stored charges teach: a curve per kind and the pack's usable energy.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Learned {
@@ -45,6 +48,8 @@ pub struct Learned {
     pub dc: Option<Curve>,
     /// The usable energy of the pack by those charges (energy added over the % it moved), kWh.
     pub usable_kwh: Option<f64>,
+    /// The plateau power (kW) of the newest AC charges and where each was, newest first ([`ahead`]).
+    pub ac_kw: Vec<(Option<Spot>, f64)>,
 }
 
 impl Learned {
@@ -72,18 +77,22 @@ fn bins(points: &[ChargePoint]) -> Vec<Option<f64>> {
     (0..101).map(|i| (n[i] > 0).then(|| sum[i] / f64::from(n[i]))).collect()
 }
 
-/// One charge's curve as shares of its plateau (the median of the top third of its steps' powers), `None` when it
-/// went through too few percent steps.
+/// The plateau power of a charge's steps: the median of the top third of their powers.
+fn plateau(bins: &[Option<f64>]) -> Option<f64> {
+    let mut known: Vec<f64> = bins.iter().flatten().copied().collect();
+    known.sort_by(|a, b| b.total_cmp(a));
+    known.truncate(known.len().div_ceil(3));
+    known.get(known.len() / 2).copied().filter(|p| *p > MIN_KW)
+}
+
+/// One charge's curve as shares of its [`plateau`], `None` when it went through too few percent steps.
 fn shares(points: &[ChargePoint]) -> Option<Vec<Option<f64>>> {
     let b = bins(points);
-    let mut known: Vec<f64> = b.iter().flatten().copied().collect();
-    if known.len() < MIN_BINS {
+    if b.iter().flatten().count() < MIN_BINS {
         return None;
     }
-    known.sort_by(|a, b| b.total_cmp(a));
-    let top = &known[..known.len().div_ceil(3)];
-    let plateau = top[top.len() / 2];
-    (plateau > MIN_KW).then(|| b.iter().map(|p| p.map(|p| (p / plateau).min(1.0))).collect())
+    let plateau = plateau(&b)?;
+    Some(b.iter().map(|p| p.map(|p| (p / plateau).min(1.0))).collect())
 }
 
 /// The curve of charges' shares: at each % the median of the charges that went through it, the gaps between
@@ -150,7 +159,15 @@ fn learn_from(e: &Engine, car: CarId, current: Option<ChargeId>) -> QResult<Lear
             // (a damaged one teaches nothing, the others what they have)
             match crate::costs::curve_of(e, car, c).map_err(QueryError::from) {
                 Err(err) if err.is_damage() => {}
-                curve => curves.push(curve?),
+                curve => {
+                    let curve = curve?;
+                    if kind == ChargeKind::Ac
+                        && let Some(kw) = plateau(&bins(&curve))
+                    {
+                        out.ac_kw.push((c.position.as_ref().map(|p| (p.lat, p.lon)), kw));
+                    }
+                    curves.push(curve);
+                }
             }
         }
         let learned = learn(&curves);
@@ -343,9 +360,100 @@ impl Charging<'_> {
     }
 }
 
+/// A past charge this near (m) was at the same charger, as far as a power to expect goes.
+const SAME_SPOT_M: f64 = 250.0;
+/// A pack and a charger to reckon with while nothing is known of them: slow rather than fast, as what is worked out is
+/// when to start.
+const UNKNOWN_KWH: f64 = 75.0;
+const UNKNOWN_KW: f64 = 3.5;
+
+/// How long an AC charge that has not started yet will take ([`ahead`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ahead {
+    pub minutes: f64,
+    /// The power it is reckoned with, before the taper.
+    pub kw: f64,
+    /// The past AC charges that power is from; 0: none is known, and it is a guess.
+    pub charges: usize,
+    /// They were where the car is now.
+    pub here: bool,
+}
+
+/// The share of the plateau an AC charge keeps where no past charge says it: all of it up to 95 %, then ever less.
+fn usual_share(soc: usize) -> f64 {
+    if soc < 95 { 1.0 } else { 1.0 - (soc - 94) as f64 * 0.12 }
+}
+
+/// [`Ahead`] from `soc` to `target` (%), with what the car's charges taught and where it stands.
+fn ahead_of(l: &Learned, usable: Option<f64>, at: Option<Spot>, soc: f64, target: f64) -> Ahead {
+    let near =
+        |p: &Option<Spot>| p.zip(at).is_some_and(|(a, b)| places::geo::distance_m(a.0, a.1, b.0, b.1) <= SAME_SPOT_M);
+    let mut powers: Vec<f64> = l.ac_kw.iter().filter(|(p, _)| near(p)).map(|(_, kw)| *kw).collect();
+    let here = !powers.is_empty();
+    if !here {
+        powers = l.ac_kw.iter().map(|(_, kw)| *kw).collect();
+    }
+    powers.sort_by(f64::total_cmp);
+    // (of an even number the lower one: rather early than late)
+    let kw = powers.get(powers.len().saturating_sub(1) / 2).copied().unwrap_or(UNKNOWN_KW);
+    let usable = usable.or(l.usable_kwh).unwrap_or(UNKNOWN_KWH);
+    let mut hours = 0.0;
+    for i in soc.floor().clamp(0.0, 100.0) as usize..target.ceil().clamp(0.0, 100.0) as usize {
+        let part = ((i + 1) as f64).min(target) - (i as f64).max(soc);
+        let learned = l.ac.as_ref().and_then(|c| c.share.get(i).copied().flatten());
+        hours += part.max(0.0) / 100.0 * usable / (kw * learned.unwrap_or_else(|| usual_share(i)).max(MIN_SHARE));
+    }
+    Ahead { minutes: hours * 60.0, kw, charges: powers.len(), here }
+}
+
+/// How long the car would charge on AC from `soc` to `target` (%), by its own past charges: at the charger it stands
+/// at now when it charged there before, else at any. `current`: the charge under way, which teaches nothing yet.
+pub fn ahead(
+    e: &Engine,
+    car: CarId,
+    current: Option<ChargeId>,
+    (soc, target): (f64, f64),
+    now_ms: u64,
+) -> QResult<Ahead> {
+    let l = learned(e, car, current, now_ms)?;
+    let s = e.now_read(car)?.now.map(|n| n.sample).unwrap_or_default();
+    let own = s.extra.full_pack_kwh.zip(s.extra.buffer_kwh).map(|(f, b)| f - b).filter(|u| (10.0..250.0).contains(u));
+    Ok(ahead_of(&l, own, s.lat.zip(s.lon), soc, target))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_charge_ahead_goes_by_the_charger_the_car_stands_at() {
+        let home = (41.88, -87.63);
+        let work = (41.95, -87.70);
+        let l =
+            Learned { ac_kw: vec![(Some(work), 3.0), (Some(home), 11.0), (Some(home), 10.0)], ..Learned::default() };
+        let go = |l: &Learned, at, from, to| ahead_of(l, Some(60.0), at, from, to);
+        // 6 kWh at 10 kW: 36 min
+        let a = go(&l, Some(home), 80.0, 90.0);
+        assert_eq!((a.minutes.round(), a.kw, a.charges, a.here), (36.0, 10.0, 2, true));
+        let a = go(&l, Some(work), 80.0, 90.0);
+        assert_eq!((a.minutes.round(), a.charges, a.here), (120.0, 1, true));
+        // a place it never charged at, or none known: the middle one of all
+        let a = go(&l, None, 80.0, 90.0);
+        assert_eq!((a.kw, a.charges, a.here), (10.0, 3, false));
+        // the last percents are slower, and part of a percent counts as a part
+        assert!(go(&l, Some(home), 90.0, 100.0).minutes > 45.0);
+        assert_eq!(go(&l, Some(home), 79.5, 80.0).minutes.round(), 2.0);
+        // nothing to add
+        assert_eq!(go(&l, Some(home), 90.0, 80.0).minutes, 0.0);
+        // nothing known: a slow guess
+        let a = ahead_of(&Learned::default(), None, None, 80.0, 90.0);
+        assert_eq!((a.kw, a.charges), (UNKNOWN_KW, 0));
+        assert!(a.minutes > 120.0);
+        // its own taper, once it is learned
+        let curve = learn(&[run(10, 100, tapering)]).unwrap();
+        let tapers = Learned { ac: Some(curve), ..l.clone() };
+        assert!(go(&tapers, Some(home), 80.0, 100.0).minutes > go(&l, Some(home), 80.0, 100.0).minutes);
+    }
 
     /// A charge going through `from..to` % in 1 % steps at `kw(soc)`.
     fn run(from: u32, to: u32, kw: impl Fn(f64) -> f64) -> Vec<ChargePoint> {

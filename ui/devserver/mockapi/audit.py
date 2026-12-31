@@ -210,6 +210,8 @@ def seed(ds, now):
         (3 * DAY - HOUR, "admin", "car-control-switched", "settings:car_control", None, "Turned car control on for every car."),
         (3 * DAY - HOUR, "admin", "car-control-changed", "car:c1", "c1", "Changed the control of Comet: control on; groups from none to charging, comfort."),
         (3 * DAY - 2 * HOUR, "admin", "car-control-grant-changed", "account:a2", "c1", "Changed what watch may do with Comet: from nothing to driver (groups: comfort)."),
+        (2 * DAY + 5 * HOUR, "admin", "car-control-ready-changed", "car:c1", "c1", 'Comet: added "Ready by 07:00 at 90% and warm", Mon, Tue, Wed, Thu, Fri.'),
+        (2 * DAY - 8 * HOUR, None, "car-control-ready-missed", "car:c1", "c1", "Comet was not charged to 90% by 07:00: its Sentry USB was offline. It was at 80%."),
         (3 * DAY - 3 * HOUR, "watch", "car-control-steps-changed", "account:a2", None, "Risky car commands of watch now ask for the password (their own choice), before nothing more."),
         (3 * DAY - 4 * HOUR, "admin", "car-control-admin-gained", "account:a1", "c1", "admin now sees Comet as an admin, and its control is on."),
         (4 * DAY, "admin", "car-link-pairing-started", "car:c1", "c1", "Started pairing Comet with its Sentry USB (broker user carlink-c1-0a1b2c3d, Sentry Mate's fingerprint AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH)."),

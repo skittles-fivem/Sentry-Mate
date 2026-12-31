@@ -99,6 +99,7 @@ async fn list(State(app): State<AppState>, v: crate::Viewer, q: crate::Params) -
                 out.extend(crate::control::settings::notices(app, &v));
                 out.extend(crate::control::service::notices(app, &v));
                 out.extend(crate::control::sched::notices(app, &v));
+                out.extend(crate::control::ready::notices(app, &v));
                 out.extend(super::release::notices(app, crate::prefs::account_zone(app, v.id()).as_deref()));
                 if v.sees_every_car() {
                     // (a full rebuild's notices name the cars of the run: any car)

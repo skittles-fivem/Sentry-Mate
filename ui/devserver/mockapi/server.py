@@ -318,6 +318,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except ApiError as e:
                     return self.send_error_obj(e)
                 return self.send(200, json_bytes(out), "application/json; charset=utf-8", api=True)
+            if path == "/__dev/ready":  # the dev server only: what the ready-by plans show (README.md)
+                if method != "POST":
+                    return self.send(405, b"", None, {"Allow": "POST"}, api=True)
+                try:
+                    out = resources.ready.dev(self.app, self.read_body())
+                except ApiError as e:
+                    return self.send_error_obj(e)
+                return self.send(200, json_bytes(out), "application/json; charset=utf-8", api=True)
             if path == "/__dev/advance-clock":  # the dev server only: the virtual clock moves forward (README.md)
                 if method != "POST":
                     return self.send(405, b"", None, {"Allow": "POST"}, api=True)

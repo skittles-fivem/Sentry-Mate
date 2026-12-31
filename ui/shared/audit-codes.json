@@ -26,6 +26,8 @@
   {"code":"car-control-admin-gained","group":"car-control","item":"account"},
   {"code":"car-control-changed","group":"car-control","item":"car"},
   {"code":"car-control-grant-changed","group":"car-control","item":"account"},
+  {"code":"car-control-ready-changed","group":"car-control","item":"car"},
+  {"code":"car-control-ready-missed","group":"car-control","item":"car"},
   {"code":"car-control-steps-changed","group":"car-control","item":"account"},
   {"code":"car-control-switched","group":"car-control","item":"settings"},
   {"code":"car-full-rebuild","group":"cars","item":"car"},

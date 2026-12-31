@@ -27,6 +27,7 @@ import { note, pageHead, panel, pill, tag } from '../core/page.js';
 import { emptyState, statePanel } from '../core/states.js';
 import * as state from '../shared/state.js';
 import { choiceField, commands, conflictDialog, daysField, itemDialog, nextDayHint, tempField, timeField } from './schedules-dialogs.js';
+import { readyPanel } from './ready-charge.js';
 import * as M from './schedules-math.js';
 
 export const id = 'schedules';
@@ -51,8 +52,15 @@ export async function mount(ctx) {
 
   await refreshAccess({ fresh: true });
   if (!ctx.alive()) return;
+  // (Sentry Mate's own, whatever the Sentry USB shares)
+  const ready = readyPanel(ctx, { car, name });
+  const readyNews = (ev) => { if (ctx.alive() && ev.data?.car === car) ready.load(); };
+  ctx.every(30_000, () => ready.load());
   if (schedLevel(car) === 'none') {
-    replace(ctx.view, pageHead({ eyebrow: name, title: 'Schedules' }), statePanel(emptyState({
+    await ready.load();
+    if (!ctx.alive()) return;
+    ctx.api.events(readyNews, { types: ['command', 'carlink'] });
+    replace(ctx.view, pageHead({ eyebrow: name, title: 'Schedules' }), h('div', { class: 'sc-page' }, ready.el), statePanel(emptyState({
       icon: 'calendar', title: 'Schedules are not available for this car',
       text: ctx.admin ? 'They come from the car\'s Sentry USB. In Car control, pair it and turn on control for this car. Then tick "Schedules and battery warm-up" under What may be sent, and save.' : 'They come from the car\'s Sentry USB. An admin can pair it and let your account see its schedules.',
       action: ctx.admin ? h('a', { class: 'btn btn--primary', href: `/settings/car-control?car=${encodeURIComponent(car)}` }, 'Open Car control') : h('a', { class: 'btn', href: state.linkTo('car', { car }) }, 'Car overview'),
@@ -75,7 +83,7 @@ export async function mount(ctx) {
     takePending();
   };
   const placesIn = ctx.api.get('places', { limit: 500 }).then((r) => { places = r.items || []; }, () => {});
-  await Promise.all([read(), placesIn]);
+  await Promise.all([read(), placesIn, ready.load()]);
   if (!ctx.alive()) return;
 
   const wu = () => d.warmup?.settings || item('wu');
@@ -656,7 +664,7 @@ export async function mount(ctx) {
       // (the warm-up's form is kept as it is, with what is typed in it, for when the list comes back)
       warm?.card.remove();
       const never = d.ver == null && d.shared !== false, b = B();
-      morphChildren(root, [head, never || b.all ? chips() : null, b.all ? banners(b) : null, statePanel(never || d.shared
+      morphChildren(root, [head, never || b.all ? chips() : null, b.all ? banners(b) : null, keepEl(ready.el, 'ready'), statePanel(never || d.shared
         ? emptyState({ icon: 'clock', title: 'Waiting for the Sentry USB\'s schedule list.', text: 'It sends the list by itself once it is connected. This page then fills in without a reload.' })
         : b.all?.code === 'tz_unknown' ? emptyState({ icon: 'clock', title: 'The Sentry USB doesn\'t share its schedules now.', text: 'It does that again by itself once its time zone is set.' })
           : emptyState({ icon: 'lock', title: 'The Sentry USB doesn\'t share its schedules.', text: `On the Sentry USB, open Settings › Sentry Mate control and turn on Schedules.${d.pi?.control_on === true ? ' If it is on already,' : ' "Accept commands from Sentry Mate" must be on there too. If both are on already,'} check the time zone on the Sentry USB.` })), keepEl(whyBox, 'why')]);
@@ -675,7 +683,7 @@ export async function mount(ctx) {
       recentPanel(),
     ];
     const right = [keepEl(warm.card, 'warm'), section({ key: 'heat', title: 'Battery heat', ic: 'battery', types: ['battery_heat'], text: `Heats the battery once at a set time, before fast charging for example. The car need not be plugged in. ${tz}`, add: 'battery_heat', b })];
-    morphChildren(root, [head, chips(), h('div', { class: 'sc-top' }, banners(b)),
+    morphChildren(root, [head, chips(), h('div', { class: 'sc-top' }, banners(b)), keepEl(ready.el, 'ready'),
       h('div', { class: ['sc-cols', d.pi?.online === false && 'is-old'] }, h('div', { class: 'sc-col' }, left), h('div', { class: 'sc-col' }, right)), keepEl(whyBox, 'why')]);
     warm.paint();
     syncSwitches();
@@ -697,6 +705,7 @@ export async function mount(ctx) {
   ctx.api.events((ev) => {
     const x = ev.data;
     if (!ctx.alive() || x?.car !== car) return;
+    if (ev.type !== 'sched') readyNews(ev);
     if (ev.type === 'sched') { if ((x.ver ?? null) === d.ver && x.shared === d.shared && x.warmup_status !== undefined && d.warmup) { d.warmup.status = x.warmup_status; d.warmup.status_age_ms = 0; readAt = api.now(); paint(); } reload(); }
     else if (ev.type === 'command') {
       if (M.isSched(x.verb)) { if (!jobs.has(x.id) && !gone.has(x.id)) reload(); take(x); if (x.status !== 'accepted') reload(); }

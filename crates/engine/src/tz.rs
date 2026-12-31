@@ -15,6 +15,21 @@ pub fn local_as_utc(ms: u64, tz: Tz) -> u64 {
     local.and_then(|d| u64::try_from(d.timestamp_millis()).ok()).unwrap_or(ms)
 }
 
+/// The first moment after `after_ms` at which clocks in `tz` show `minute` (after midnight) on one of `days` (bit 0 =
+/// Sunday … bit 6 = Saturday); `None` without a day. A time the clocks skip is an hour on, one they show twice the first.
+pub fn next_clock(after_ms: u64, tz: Tz, minute: u16, days: u8) -> Option<u64> {
+    let first = date(after_ms, tz);
+    (0..=8)
+        .map(|n| first + chrono::Duration::days(n))
+        .filter(|d| days & (1 << d.weekday().num_days_from_sunday()) != 0)
+        .filter_map(|d| {
+            let at = d.and_time(NaiveTime::MIN) + chrono::Duration::minutes(i64::from(minute));
+            u64::try_from(at.and_utc().timestamp_millis()).ok()
+        })
+        .map(|ms| local_as_utc(ms, tz))
+        .find(|ms| *ms > after_ms)
+}
+
 /// The zone of a name, UTC for one that is not known.
 pub fn zone(name: &str) -> Tz {
     name.parse().unwrap_or(Tz::UTC)
@@ -211,6 +226,26 @@ pub fn period_of(ms: u64, p: Period, tz: Tz) -> (u64, u64, String) {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn the_next_time_a_clock_shows_follows_the_days_and_the_clock_changes() {
+        let tz = zone("America/Chicago");
+        let at = |s: &str| u64::try_from(DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis()).unwrap();
+        let next = |from: &str, minute, days| next_clock(at(from), tz, minute, days).unwrap();
+        const ALL: u8 = 0x7f;
+        // Thursday 2026-12-31, 06:59 and 07:00
+        assert_eq!(next("2026-12-31T06:59:00-06:00", 420, ALL), at("2026-12-31T07:00:00-06:00"));
+        assert_eq!(next("2026-12-31T07:00:00-06:00", 420, ALL), at("2027-01-01T07:00:00-06:00"));
+        // Mondays alone, Thursdays alone (the same day a week on)
+        assert_eq!(next("2026-12-31T08:00:00-06:00", 420, 0b10), at("2027-01-04T07:00:00-06:00"));
+        assert_eq!(next("2026-12-31T08:00:00-06:00", 420, 0b1_0000), at("2027-01-07T07:00:00-06:00"));
+        // the clocks go on at 02:00 on 2027-03-14: 07:00 is 07:00, 02:30 is an hour on
+        assert_eq!(next("2027-03-13T22:00:00-06:00", 420, ALL), at("2027-03-14T07:00:00-05:00"));
+        assert_eq!(next("2027-03-13T22:00:00-06:00", 150, ALL), at("2027-03-14T03:30:00-05:00"));
+        // back at 02:00 on 2026-11-01: the first 01:30
+        assert_eq!(next("2026-10-31T22:00:00-05:00", 90, ALL), at("2026-11-01T01:30:00-05:00"));
+        assert_eq!(next_clock(0, tz, 420, 0), None);
+    }
 
     #[test]
     fn local_days_follow_the_zone_and_its_clock_changes() {

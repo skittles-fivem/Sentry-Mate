@@ -1240,6 +1240,7 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
         tokio::select! {
             () = topics::run(app.downgrade(), e.clone(), s.clone()) => {}
             () = crate::control::service::run(app.downgrade(), from_pis) => {}
+            () = crate::control::ready::run(app.downgrade()) => {}
             () = moved_away(&mut moved) => {}
         }
         s.apply(None, false);
