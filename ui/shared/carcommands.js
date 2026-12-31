@@ -372,6 +372,8 @@ export function nowValues(now, { driverRight = null } = {}) {
   if (open.length) put('doors_open', by(open, true), () => open.map((d) => d.name));
   else if (doors.every((d) => d.value === false && num(d.at_ms) != null)) put('doors_open', by(doors, false), () => 0);
   put('limit_pct', c.limit_pct, (v) => Math.round(v));
+  // (whether a cable is in: the car's own word of it, which the latch is not)
+  put('plugged', c.plugged, bool);
   put('charging', c.status, (v) => (typeof v === 'string' ? v === 'charging' : null));
   // the driver's side; where nobody says which that is, only a temperature that both sides have
   const left = now.setpoint_left_c, right = now.setpoint_right_c;
@@ -382,7 +384,7 @@ export function nowValues(now, { driverRight = null } = {}) {
   put('windows_open', o.windows_open, bool);
   put('sunroof_pct', o.sunroof_pct, (v) => Math.round(v));
   put('update_state', o.update_available, (v) => (v === true ? 'waiting' : v === false ? 'none' : null));
-  if (o.update_installing?.value === true) put('update_state', o.update_installing, () => 'installing');
+  if (o.update_installing?.value === true && !o.update_installing.stale) put('update_state', o.update_installing, () => 'installing');
   // the last gear any log said, for the line at the top alone: never for what may be sent
   put('gear_seen', now.gear);
   return out;
@@ -413,6 +415,26 @@ export function mergeNow(a, b) {
 export function freshest(a, z) {
   const out = { ...a };
   for (const [k, v] of Object.entries(z)) if (!out[k] || (v.at_ms ?? 0) > (out[k].at_ms ?? 0)) out[k] = v;
+  return out;
+}
+
+const UPDATE_MS = 15 * 60000;   // (an update's state, and a cable that is in, are taken as the ones now for this long)
+const INSTALL_MS = 2 * 3600000;   // (as the server's rule: no install or download takes longer without another word)
+const PASSING = new Set(['installing', 'downloading', 'wifi_wait']);
+
+/**
+ * What the page shows of the car: the freshest of what the Sentry USB and the live frames say (`state`), the Overview's Now
+ * (nowValues()) and the logs (loggedValues()), made to agree as the Overview does:
+ *   - a cable that is in holds the port open: the port's own message says closed all the while;
+ *   - with no cable in, nothing is locked in: the latch says how the lock stands, not that something is there;
+ *   - an install or a download nobody said anything of for two hours is over: it is not known then.
+ */
+export function carValues({ state = {}, live = {}, logged = {} }, nowMs) {
+  const over = ({ update_state: u, ...rest }) => (u && !(PASSING.has(u.value) && nowMs - (u.at_ms ?? 0) > INSTALL_MS) ? { ...rest, update_state: u } : rest);
+  const out = freshest(freshest(over(state), over(live)), over(logged)), cable = out.plugged;
+  if (cable?.at_ms == null || nowMs - cable.at_ms > UPDATE_MS) return out;
+  if (cable.value && out.charge_port_open?.value === false) out.charge_port_open = { ...cable, value: true };
+  if (!cable.value && out.cable_latched?.value === true) out.cable_latched = { ...cable, value: false };
   return out;
 }
 
@@ -1038,12 +1060,16 @@ export function limitText(x, nowMs, formatTime) {
   }
 }
 
-const UPDATE_MS = 15 * 60000;   // (an update's state is taken as the one now for this long)
 /** Why a button is off although commands go through, from what is freshly known of the car; null when nothing is. */
 export function whyOff(verb, values, nowMs) {
   const now = (k, ms = FRESH_MS) => { const x = values[k]; return x && x.at_ms != null && nowMs - x.at_ms <= ms ? x.value : null; };
   if (onSleeping(verb) === 'refused' && now('asleep') === true) return 'The car is asleep. Wake it first.';
-  if (verb === 'charge-port-open' && (now('charging') === true || now('cable_latched') === true)) return 'A cable is plugged in. Use Release below.';
+  // (a cable stays in until something says it is out: held to the few seconds of the rest, the button would come and go
+  // between two readings)
+  const cable = now('charging', UPDATE_MS) === true ? true : now('plugged', UPDATE_MS);
+  if (verb === 'charge-port-open' && cable === true) return 'A cable is plugged in. Use Release below.';
+  if (verb === 'charge-port-close' && cable === true) return 'A cable is plugged in.';
+  if (verb === 'charge-cable-unlatch' && cable === false) return 'No cable is plugged in.';
   const update = now('update_state', UPDATE_MS);
   if (verb === 'sw-update-schedule') return update === 'none' ? 'There is no update to install.' : update === 'installing' ? 'It is installing now.' : null;
   // (the Tesla API only says that one waits, not whether it was given a time)

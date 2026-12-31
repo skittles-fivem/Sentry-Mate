@@ -478,6 +478,43 @@ test('what the Overview says of each row, in the words of this page', () => {
   assert.deepEqual([update(false, false), update(true, false), update(true, true)], ['None waiting', 'One is waiting', 'Installing']);
 });
 
+test('the charge port goes with the cable, steadily, as on the Overview', () => {
+  const x = (value, ago = 0, source = 'pi') => ({ value, source, at_ms: T - ago }), p = (value, ago = 0) => ({ value, at_ms: T - ago, sources: [{ kind: 'smo' }] });
+  const of = (state, charge = {}, at = T) => cc.carValues({ state, live: cc.nowValues({ charge }) }, at);
+  // the port's own message says closed all the while a cable is in
+  const inside = { charge_port_open: x(false), cable_latched: x(true, 70_000) };
+  // (the cable's word comes about once a minute: the buttons stay as they are between two of them)
+  for (const ago of [0, 60_000, 80_000, 180_000, 600_000]) {
+    const v = of(inside, { plugged: p(true, ago), status: p('complete', ago) });
+    assert.equal(cc.valueText('charge_port_open', v.charge_port_open), 'Open', `${ago}`);
+    assert.match(cc.whyOff('charge-port-open', v, T), /Use Release below/, `${ago}`);
+    assert.match(cc.whyOff('charge-port-close', v, T), /plugged in/, `${ago}`);
+    assert.equal(cc.whyOff('charge-cable-unlatch', v, T), null);
+  }
+  // no cable: the latch may be shut all the same, and holds no button
+  const out = of(inside, { plugged: p(false), status: p('disconnected') });
+  assert.deepEqual([out.charge_port_open.value, out.cable_latched.value], [false, false]);
+  assert.equal(cc.whyOff('charge-port-open', out, T), null);
+  assert.match(cc.whyOff('charge-cable-unlatch', out, T), /No cable/);
+  // not known, or long ago: what is said is shown, and the Sentry USB decides
+  for (const v of [of(inside), of(inside, { plugged: p(true, 16 * 60_000) })]) {
+    assert.equal(v.charge_port_open.value, false);
+    assert.equal(cc.whyOff('charge-port-open', v, T), null);
+  }
+});
+
+test('an install nobody spoke of for hours is not one that goes on', () => {
+  const H = 3_600_000, u = (value, ago, source = 'pi') => ({ update_state: { value, source, at_ms: T - ago } });
+  const said = (state, live = {}) => cc.carValues({ state, live }, T).update_state?.value;
+  assert.equal(said(u('installing', 6 * 24 * H)), undefined, 'six days ago');
+  assert.equal(said(u('installing', H)), 'installing');
+  assert.equal(said(u('downloading', 3 * H)), undefined);
+  assert.equal(said(u('available', 6 * 24 * H)), 'available', 'one that waits goes on waiting');
+  assert.equal(said(u('installing', 6 * 24 * H), u('none', 7 * 24 * H, 'tesla_api')), 'none', 'what is left is shown');
+  const p = (value, stale) => ({ value, stale, at_ms: T, sources: [{ kind: 'tesla_api' }] });
+  assert.equal(cc.nowValues({ off_can: { update_available: p(false), update_installing: p(true, true) } }).update_state.value, 'none');
+});
+
 test('what the logs said last is shown where nothing newer is, and says nothing of what may be sent', () => {
   const x = (value, ago = 60_000) => ({ value, source: 'smo', at_ms: T - ago });
   const logged = cc.loggedValues({ state: { keeper: x('dog'), gear: x('D', 0), asleep: x(true, 0), amps_max: x(8, 0), valet_on: x(null), p2d_on: { value: true }, limit_mph: x(85) }, fitted: {} });

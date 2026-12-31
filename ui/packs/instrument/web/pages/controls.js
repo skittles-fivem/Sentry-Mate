@@ -123,7 +123,7 @@ export async function mount(ctx) {
   keepLog(log);
 
   let logged = null;           // GET control/last-known: read after the page shows, it may take a moment
-  const values = () => cc.freshest(cc.freshest(C.state, cc.nowValues(live, { driverRight: C.driver_right })), cc.loggedValues(logged));
+  const values = () => cc.carValues({ state: C.state, live: cc.nowValues(live, { driverRight: C.driver_right }), logged: cc.loggedValues(logged) }, now());
   function keep(d) {
     const c = cc.readCommand(d, cmds.get(d.id) || null);
     c.group ??= cc.actionOf(C.verbs, c.verb, c.args)?.group ?? null;

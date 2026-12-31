@@ -672,9 +672,16 @@ fn ahead_for(e: &Engine, car: CarId, c: &Car, p: &Plan, now: u64) -> ApiResult<A
 fn car_now(app: &AppState, e: &Engine, car: CarId) -> ApiResult<(Car, tz::Tz)> {
     let (n, _) = now_view_live(e, car).map_err(crate::resources::now::failed)?;
     let now = app.now();
-    let said = app.control.with(app, |st| {
+    let (said, pi_cable) = app.control.with(app, |st| {
         st.link(app, car)?;
-        Ok::<_, ApiError>(car_state(app, st.links.get(&car), car))
+        let l = st.links.get(&car);
+        // (the Sentry USB says it beside its battery warm-up)
+        let cable = l.and_then(|l| l.status.as_ref()).and_then(|s| {
+            let w = s.v.get("warmup")?;
+            let age = w.get("age_ms").and_then(Value::as_u64).unwrap_or(0);
+            Some((w.get("plugged_in")?.as_bool()?, s.recv_ms.saturating_sub(age)))
+        });
+        Ok::<_, ApiError>((car_state(app, l, car), cable))
     })?;
     let heard = |k: &str| Some((&said[k]["value"], now.saturating_sub(said[k]["age_ms"].as_u64()?)));
     let flag = |k: &str| heard(k).and_then(|(v, at)| Some((v.as_bool()?, at)));
@@ -691,7 +698,8 @@ fn car_now(app: &AppState, e: &Engine, car: CarId) -> ApiResult<(Car, tz::Tz)> {
     let gear = confirm::gear(app, car).is_some_and(|(g, age)| age <= 5000 && g != "P");
     let car = Car {
         soc: n.soc_pct.as_ref().map(|v| v.value),
-        plugged: newer(ch.plugged.as_ref().map(|v| (v.value, v.at_ms)), flag("cable_latched")),
+        // (never by the latch, `cable_latched`: it says how the lock stands, not that a cable is in it)
+        plugged: newer(ch.plugged.as_ref().map(|v| (v.value, v.at_ms)), pi_cable),
         charging: newer(charging, flag("charging")),
         fast: ch.kind.as_ref().is_some_and(|k| k.value == "dc") && charging.is_some_and(|(on, _)| on),
         limit: limit.into_iter().flatten().max_by_key(|(_, at)| *at),

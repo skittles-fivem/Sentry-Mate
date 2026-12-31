@@ -264,6 +264,8 @@ async fn unplugged_the_heating_goes_off_and_the_limit_back() {
     let body = json!({ "minute": minute_in(&k, 40 * MIN), "pct": 90, "back_pct": 80, "heat": true });
     assert_eq!(admin.post(&url(&k), body).await.status, 201);
     until(&k, &mut admin, &link, "heating", |v| v["items"][0]["heating"] == true).await;
+    // (the latch says engaged all the while: it is no word of a cable)
+    k.watched_frame(0x25D, &[("CP_latchState", 2.0)]).await;
     car_at(&k, 85.0, false, Some(12.0));
     until(&k, &mut admin, &link, "over", |v| v["items"][0]["phase"] == "waiting").await;
     assert_eq!(k.world().state["precond_on"], false);
