@@ -4071,6 +4071,11 @@ mod tests {
         assert!(misses(&e) > before, "the send's reads asked the held store: {:?}", e.live_stats());
         // (the waits of a send for the held store, all its reads together: its first read's wait at least, the
         // deadline at most, with room for a loaded machine)
+        // (a send notes its times once its Now is on the stream: a moment after it came here, on a loaded machine)
+        let until = Instant::now() + Duration::from_secs(5);
+        while e.live_stats().send.store_wait.n == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let spent = e.live_stats().send;
         let most = u64::try_from((SEND_DEADLINE + Duration::from_millis(700)).as_micros()).unwrap();
         assert!(spent.store_wait.max_us >= 190_000 && spent.store_wait.max_us < most, "{spent:?}");
