@@ -22,7 +22,7 @@
 # The Rust image is pinned by digest (both stages): a moved tag on Docker Hub
 # can't change what builds the release. Dependabot (.github/dependabot.yml)
 # proposes a new digest; crates/sentry-mate/tests/repo_hygiene.rs checks it.
-FROM rust:1.100.1-alpine@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0 AS manifests
+FROM rust:1.101.0-alpine@sha256:8d4d01b8a90fa378730b35ca7a07c6dae02c95a3b4ca5e4905807206f26ae997 AS manifests
 WORKDIR /src
 COPY . .
 RUN for f in crates/*/src/lib.rs; do if [ -f "$f" ]; then : > "$f"; fi; done \
@@ -31,7 +31,7 @@ RUN for f in crates/*/src/lib.rs; do if [ -f "$f" ]; then : > "$f"; fi; done \
       ! -path './crates/*/src/lib.rs' ! -path './crates/*/src/main.rs' -delete \
  && find . -type d -empty -delete
 
-FROM rust:1.100.1-alpine@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0 AS build
+FROM rust:1.101.0-alpine@sha256:8d4d01b8a90fa378730b35ca7a07c6dae02c95a3b4ca5e4905807206f26ae997 AS build
 # (the Rust image has musl-dev and gcc already: nothing to fetch then)
 RUN apk info -e musl-dev >/dev/null || apk add --no-cache musl-dev
 WORKDIR /src
